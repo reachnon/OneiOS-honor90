@@ -2339,6 +2339,22 @@ fn prepare_copyout_msg(m: *mut Msg, dest_id: u32) -> CopyoutMeta {
     meta
 }
 
+/// A message's mach_msg_max_trailer_t (format 0): its size field says `size`, then the sequence number, the sender's
+/// security token (euid, egid) and audit token, and `context`.
+fn trailer(m: &Msg, size: u32, seqno: u32, context: u64) -> [u8; 68] {
+    let mut tr = [0u8; 68];
+    tr[4..8].copy_from_slice(&size.to_ne_bytes());
+    tr[8..12].copy_from_slice(&seqno.to_ne_bytes());
+    let asid = if m.sender_asid != 0 { m.sender_asid } else { 100000 };
+    let (euid, egid) = (m.sender_uid as i32, m.sender_gid as i32);
+    let audit = [m.sender_auid, euid, egid, m.sender_ruid as i32, m.sender_rgid as i32, m.sender_pid, asid, 1];
+    for (field, v) in tr[12..52].chunks_exact_mut(4).zip([euid, egid].iter().chain(&audit)) {
+        field.copy_from_slice(&v.to_ne_bytes());
+    }
+    tr[52..60].copy_from_slice(&context.to_ne_bytes());
+    tr
+}
+
 // Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
 // buffer, map/copy OOL buffers, and free arena storage.
 fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u64) {
@@ -2397,18 +2413,8 @@ fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u6
         if (*m).body_len != 0 {
             ptr::copy_nonoverlapping((*m).body(), p, (*m).body_len as usize);
         }
-        let mut tr = [0u8; 68];
         let tsize = trailer_size(options);
-        tr[4..8].copy_from_slice(&tsize.to_ne_bytes());
-        tr[8..12].copy_from_slice(&meta.seqno.to_ne_bytes());
-        let euid = (*m).sender_uid as i32;
-        let egid = (*m).sender_gid as i32;
-        let ruid = (*m).sender_ruid as i32;
-        let rgid = (*m).sender_rgid as i32;
-        let asid = if (*m).sender_asid != 0 { (*m).sender_asid } else { 100000 };
-        let audit: [i32; 8] = [(*m).sender_auid, euid, egid, ruid, rgid, (*m).sender_pid, asid, 1];
-        ptr::copy_nonoverlapping(audit.as_ptr().cast::<u8>(), tr.as_mut_ptr().add(20), 32);
-        tr[52..60].copy_from_slice(&meta.context.to_ne_bytes());
+        let tr = trailer(&*m, tsize, meta.seqno, meta.context);
         ptr::copy_nonoverlapping(tr.as_ptr(), out.add(meta.size as usize), tsize as usize);
         ((*m).id, (*m).body(), (*m).body_len)
     };
@@ -4619,6 +4625,69 @@ pub fn port_set_attributes(_name: u32, _flavor: i32, _info: &[i32]) -> c_int {
     0
 }
 
+/// What mach_port_peek answers of a queued message.
+#[derive(Clone, Copy, Debug)]
+pub struct Peeked {
+    pub seqno: u32,
+    pub size: u32,
+    pub id: i32,
+    pub trailer: [u8; 68],
+    pub trailer_bytes: u32,
+}
+
+/// mach_port_peek (XNU's ipc_mqueue_peek_locked): the message at `seqno` in the queue of `name`'s receive right in
+/// `task`'s space (0: the head), without taking it. Its size is the kernel's: the user's with the header's 8 more
+/// bytes and each port descriptor's 4. The trailer is the one the message was queued with (trailer size 8, no
+/// context) and the sequence number, up to the audit trailer, and only for a buffer of `room` bytes that holds it.
+pub fn port_peek(task: c_int, name: u32, trailer_type: u32, seqno: u32, room: u32) -> Result<Peeked, c_int> {
+    let _h = IpcHold::new();
+    if !(0..kMaxTasks as c_int).contains(&task) {
+        return Err(16); // KERN_INVALID_TASK
+    }
+    // SAFETY: hold g->lock; the index is in range.
+    unsafe {
+        if !(*task_ptr(task)).used {
+            return Err(16);
+        }
+        if name == 0 || name == kDead {
+            return Err(17); // KERN_INVALID_RIGHT
+        }
+        let trailer_bytes = trailer_size(u64::from(trailer_type));
+        if (trailer_type >> 24) & 0xf > 3 || trailer_bytes > room {
+            return Err(18); // KERN_INVALID_VALUE
+        }
+        let e = entry_in(task, name);
+        // XNU looks the name up to its object first: a dead name has none.
+        if e.is_null() || (!(*e).pset && ((*e).dead_urefs != 0 || !port_alive((*e).port, (*e).port_gen))) {
+            return Err(15); // KERN_INVALID_NAME
+        }
+        if !(*e).recv {
+            return Err(17);
+        }
+        let p = port_ptr((*e).port);
+        let want = if seqno == 0 { (*p).seqno } else { seqno };
+        let ahead = want.wrapping_sub((*p).seqno); // one before the head wraps past the count
+        if ahead >= (*p).count {
+            return Err(5); // KERN_FAILURE: nothing queued there
+        }
+        let mut m = (*p).head;
+        for _ in 0..ahead {
+            if m.is_null() {
+                break;
+            }
+            m = (*m).next;
+        }
+        if m.is_null() {
+            return Err(5);
+        }
+        let mut size = msg_size(m) + 8;
+        if (*m).bits & 0x80000000 != 0 {
+            size += (0..(*m).ndesc as usize).map(|i| 16 - desc_size((*(*m).descs.add(i)).type_)).sum::<u32>();
+        }
+        Ok(Peeked { seqno: want, size, id: (*m).id as i32, trailer: trailer(&*m, 8, want, 0), trailer_bytes })
+    }
+}
+
 pub fn port_get_context(name: u32, context: &mut u64) -> c_int {
     let _h = IpcHold::new();
     let e = entry(name);
@@ -5212,6 +5281,37 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn peek_describes_a_queued_message_and_leaves_it() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let (port, me) = (port_allocate(1), current_task());
+        let peek = |name, ttype, seqno, room| port_peek(me, name, ttype, seqno, room).map(|p| (p.seqno, p.size, p.id));
+        assert_eq!(peek(port, 0, 0, 68), Err(5));
+        for id in [0x111i32, 0x222] {
+            let mut msg = [0u8; 40];
+            msg[20..24].copy_from_slice(&id.to_ne_bytes());
+            assert_eq!(kernel_send(port, 20, &msg, 0), 0);
+        }
+        let (head, size, id) = peek(port, 0, 0, 68).unwrap();
+        assert_eq!((size, id), (48, 0x111));
+        assert_eq!(peek(port, 0, head.wrapping_add(1), 68).map(|p| p.2), Ok(0x222));
+        assert_eq!(peek(port, 0, head.wrapping_add(2), 68), Err(5));
+        // Nothing was taken: the first message is still the one received.
+        let (mut out, mut got) = ([0u8; 256], 0);
+        assert_eq!(receive_into(port, 0, out.as_mut_ptr() as u64, 256, &mut got), 0);
+        assert_eq!((got, i32::from_ne_bytes(out[20..24].try_into().unwrap())), (40, 0x111));
+        assert_eq!(peek(port, 0, 0, 68).map(|p| p.2), Ok(0x222));
+        // The audit trailer (elements 3) is 52 bytes and needs that room; a higher element is refused.
+        let p = port_peek(me, port, 3 << 24, 0, 68).unwrap();
+        assert_eq!((p.trailer_bytes, p.trailer[4]), (52, 8));
+        assert_eq!(peek(port, 3 << 24, 0, 51), Err(18));
+        assert_eq!(peek(port, 4 << 24, 0, 68), Err(18));
+        assert_eq!((peek(0, 0, 0, 68), peek(kDead, 0, 0, 68)), (Err(17), Err(17)));
+        assert_eq!(peek(name_of(kMaxNames as u32 - 1), 0, 0, 68), Err(15));
     }
     #[test]
     fn single_descriptor_envelopes_round_trip_and_release() {

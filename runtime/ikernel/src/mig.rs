@@ -987,6 +987,29 @@ pub fn serve(
             *n = r.spec(&sp);
             return 0;
         }
+        MIG_mach_port_peek => {
+            // (name, trailer_type, request_seqnop, trailer_infopCnt) -> request_seqnop, msg_sizep, msg_idp,
+            // trailer_infopCnt, trailer_infop[cnt]: what a receive would get, left queued. Chromium's WaitableEvent
+            // asks whether its port has a message this way.
+            *n = if rq.bits & 0x80000000 != 0 || rq.data_size != 16 {
+                r.simple(-304, &[]) // MIG_BAD_ARGUMENTS
+            } else if kind != Kobj::kTask {
+                r.simple(16, &[]) // KERN_INVALID_TASK
+            } else {
+                match ipc::port_peek(rq.kobj_data as c_int, arg(rq, 0), arg(rq, 4), arg(rq, 8), arg(rq, 12)) {
+                    Ok(p) => {
+                        let mut out = [0u8; 16 + 68];
+                        for (field, v) in out.chunks_exact_mut(4).zip([p.seqno, p.size, p.id as u32, p.trailer_bytes]) {
+                            field.copy_from_slice(&v.to_ne_bytes());
+                        }
+                        out[16..].copy_from_slice(&p.trailer);
+                        r.simple(KERN_SUCCESS, &out[..16 + p.trailer_bytes as usize])
+                    }
+                    Err(kr) => r.simple(kr, &[]),
+                }
+            };
+            return 0;
+        }
         MIG_mach_port_get_context_from_user => {
             // (name) -> context (this task's own ports)
             let mut ctx: u64 = 0;
