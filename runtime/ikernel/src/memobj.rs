@@ -10,7 +10,7 @@
 //! make_entry(VM_COPY) handoffs (e.g. lsd's 11.5 MiB CSStore) to run zero-copy.
 
 use core::cell::{Cell, UnsafeCell};
-use core::ffi::{c_char, c_int, c_ulonglong, c_void};
+use core::ffi::{c_char, c_int, c_ulonglong, c_void, CStr};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
 
@@ -1094,11 +1094,19 @@ fn maps_suffix(lines: &[u8], addr: u64) -> &[u8] {
 /// Streams host mappings from the first one intersecting or following addr.
 /// Return false to stop. Callbacks can query logical_prot, but must not
 /// recursively walk maps while the thread's read buffer is borrowed.
-pub(crate) fn visit_maps<V: FnMut(u64, u64, u64, c_int, bool, &[u8]) -> bool>(addr: u64, mut visit: V) {
+pub(crate) fn visit_maps<V: FnMut(u64, u64, u64, c_int, bool, &[u8]) -> bool>(addr: u64, visit: V) {
+    visit_maps_in(c"/proc/self/maps", addr, visit);
+}
+
+/// visit_maps of the process whose maps file this is. False where the file cannot be opened.
+pub(crate) fn visit_maps_in<V>(maps: &CStr, addr: u64, mut visit: V) -> bool
+where
+    V: FnMut(u64, u64, u64, c_int, bool, &[u8]) -> bool,
+{
     // SAFETY: a NUL-terminated path.
-    let fd = unsafe { libc::open(c"/proc/self/maps".as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    let fd = unsafe { libc::open(maps.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 {
-        return;
+        return false;
     }
     g_maps_chunk.with(|chunk| {
         g_maps_line.with(|line| {
@@ -1156,9 +1164,10 @@ pub(crate) fn visit_maps<V: FnMut(u64, u64, u64, c_int, bool, &[u8]) -> bool>(ad
     });
     // SAFETY: our fd.
     unsafe { libc::close(fd) };
+    true
 }
 
-fn trim_spaces(mut p: &[u8]) -> &[u8] {
+pub(crate) fn trim_spaces(mut p: &[u8]) -> &[u8] {
     while let [b' ', rest @ ..] = p {
         p = rest;
     }

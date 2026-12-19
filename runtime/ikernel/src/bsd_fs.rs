@@ -1394,7 +1394,7 @@ fn attr_bits(mask: u32) -> impl Iterator<Item = u32> {
     (0..32).filter(move |&bit| mask & (1 << bit) != 0)
 }
 
-fn vnode_type(mode: libc::mode_t) -> u32 {
+pub fn vnode_type(mode: libc::mode_t) -> u32 {
     match mode & libc::S_IFMT {
         libc::S_IFREG => 1,
         libc::S_IFDIR => 2,

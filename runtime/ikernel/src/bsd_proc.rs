@@ -9,8 +9,10 @@ use core::sync::atomic::{AtomicI64, Ordering};
 use crate::darwin as d;
 use crate::global::cbuf;
 use crate::loader;
+use crate::path;
 use crate::proc;
 use crate::trap::{Ctx, Sys};
+use crate::{bsd_fs, memobj, vm};
 
 fn exe_name(path: &[u8]) -> &[u8] {
     match path.iter().rposition(|&b| b == b'/') {
@@ -84,6 +86,110 @@ pub fn proc_info_extended_id(c: &mut Ctx, a: &[u64]) -> Sys {
     }
     let b: [u64; 6] = [a[0], a[1], a[2], a[5], a[6], a[7]];
     proc_info(c, &b)
+}
+
+/// Whether the caller may look into another process: itself, or root.
+fn can_inspect(pid: i32) -> bool {
+    pid == proc::self_pid() || proc::cred_copy().euid == 0
+}
+
+/// A host path as the guest names it, into a field of MAXPATHLEN bytes; "/" for one outside its root.
+fn guest_path_field(host: &[u8], out: &mut [u8]) {
+    let guest = match host.strip_prefix(path::root().to_bytes()) {
+        Some([]) | None => b"/".as_slice(),
+        Some(rest) if rest[0] == b'/' => rest,
+        Some(_) => b"/",
+    };
+    let n = guest.len().min(out.len() - 1);
+    out[..n].copy_from_slice(&guest[..n]);
+}
+
+/// PROC_PIDREGIONPATHINFO, its 2 and 3, and PROC_PIDREGIONPATH (flavors 8, 22, 23 and 31): the first mapping that
+/// ends past the address `arg`, only a file's for all but flavor 8; for flavor 23 the first of a file on the volume
+/// `arg`. The answer is a proc_regioninfo (96 bytes) and a vnode_info_path (1176), or for 31 a proc_regionpath: the
+/// start, the length and the path.
+fn region_path(pid: i32, flavor: c_int, arg: u64, buf: u64, cap: u64) -> Sys {
+    let host = proc::host_pid_of(pid);
+    if host <= 0 {
+        return Sys::fail(d::ESRCH_);
+    }
+    if !can_inspect(pid) {
+        return Sys::fail(d::EPERM_);
+    }
+    let maps = std::ffi::CString::new(format!("/proc/{host}/maps")).unwrap();
+    let start = if flavor == 23 { vm::kGuestLo } else { arg.max(vm::kGuestLo) };
+    let mut b = [0u8; 96 + 1176];
+    let mut found = false;
+    let opened = memobj::visit_maps_in(&maps, start, |lo, hi, off, prot, shared, name| {
+        if lo >= vm::kGuestHi {
+            return false;
+        }
+        let name = memobj::trim_spaces(name);
+        let file = if name.starts_with(b"/") { name } else { b"" };
+        if prot == 0 || (file.is_empty() && flavor != 8) {
+            return true;
+        }
+        let Ok(host_path) = std::ffi::CString::new(file) else { return true };
+        if flavor == 23 && bsd_fs::volume_dev(&host_path) as u32 as u64 != arg {
+            return true;
+        }
+        found = true;
+        let size = hi - lo;
+        if flavor == 31 {
+            b[..8].copy_from_slice(&lo.to_ne_bytes());
+            b[8..16].copy_from_slice(&size.to_ne_bytes());
+            guest_path_field(file, &mut b[16..16 + 1024]);
+            return false;
+        }
+        // Protection, maximum protection, inheritance (copy), flags (PROC_REGION_SHARED) and offset.
+        put_u32s(&mut b[..16], &[prot as u32, 7, 1, u32::from(shared)]);
+        b[16..24].copy_from_slice(&off.to_ne_bytes());
+        let share_mode: u32 = if shared { 4 } else { 2 }; // SM_TRUESHARED, SM_PRIVATE
+        b[60..64].copy_from_slice(&share_mode.to_ne_bytes());
+        b[80..88].copy_from_slice(&lo.to_ne_bytes());
+        b[88..96].copy_from_slice(&size.to_ne_bytes());
+        if !file.is_empty() {
+            // SAFETY: zero is a valid stat, which stat(2) fills.
+            let mut st: libc::stat = unsafe { core::mem::zeroed() };
+            if unsafe { libc::stat(host_path.as_ptr(), &mut st) } == 0 {
+                put_vinfo_stat(&mut b[96..96 + 136], &st);
+                b[232..236].copy_from_slice(&bsd_fs::vnode_type(st.st_mode).to_ne_bytes());
+            }
+            guest_path_field(file, &mut b[248..]);
+        }
+        false
+    });
+    match (opened, found) {
+        (false, _) => Sys::fail(d::ESRCH_),
+        (_, false) => Sys::fail(d::EINVAL_),
+        _ => copy_out(buf, cap, if flavor == 31 { &b[..16 + 1024] } else { &b }),
+    }
+}
+
+/// struct vinfo_stat, the first 136 bytes of a vnode_info.
+fn put_vinfo_stat(b: &mut [u8], st: &libc::stat) {
+    put_u32s(&mut b[..4], &[st.st_dev as u32]);
+    b[4..6].copy_from_slice(&(st.st_mode as u16).to_ne_bytes());
+    b[6..8].copy_from_slice(&(st.st_nlink as u16).to_ne_bytes());
+    b[8..16].copy_from_slice(&(st.st_ino as u64).to_ne_bytes());
+    put_u32s(&mut b[16..24], &[st.st_uid, st.st_gid]);
+    let times = [
+        st.st_atime as i64,
+        st.st_atime_nsec as i64,
+        st.st_mtime as i64,
+        st.st_mtime_nsec as i64,
+        st.st_ctime as i64,
+        st.st_ctime_nsec as i64,
+        st.st_ctime as i64, // the birth time
+        st.st_ctime_nsec as i64,
+        st.st_size as i64,
+        st.st_blocks as i64,
+    ];
+    for (field, v) in b[24..104].chunks_exact_mut(8).zip(times) {
+        field.copy_from_slice(&v.to_ne_bytes());
+    }
+    put_u32s(&mut b[104..108], &[st.st_blksize as u32]);
+    put_u32s(&mut b[116..120], &[st.st_rdev as u32]);
 }
 
 /// proc_info(callnum, pid, flavor, arg, buffer, buffersize)
@@ -215,6 +321,7 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
                     }
                     Sys::ok(len as u64)
                 }
+                8 | 22 | 23 | 31 => region_path(pid, flavor, a[3], buf, cap),
                 _ => {
                     ilog!(kMissing, "proc_info pidinfo flavor %d", flavor);
                     Sys::fail(d::ENOTSUP_)

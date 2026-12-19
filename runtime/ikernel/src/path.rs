@@ -1151,6 +1151,45 @@ mod tests {
         assert_eq!(syscall(B___pthread_fchdir, &[u64::MAX]), Sys::ok(0));
     }
 
+    /// iDroid #3412: proc_info's queries for the file mapped at an address.
+    #[test]
+    fn proc_info_names_the_file_mapped_at_an_address() {
+        use crate::gen::B_proc_info;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let page = crate::vm::test_guest_page();
+        let host = test_root().join("private/var/mobile/mapped");
+        std::fs::write(&host, vec![7u8; 8192]).unwrap();
+        let file = std::fs::File::open(&host).unwrap();
+        // SAFETY: over this test's own page.
+        let map = unsafe {
+            let flags = libc::MAP_PRIVATE | libc::MAP_FIXED;
+            libc::mmap(page as *mut _, 4096, libc::PROT_READ, flags, file.as_raw_fd(), 4096)
+        };
+        assert_eq!(map as u64, page);
+        let mut out = [0u8; 1272];
+        let ask = |flavor: u64, arg: u64, out: &mut [u8]| {
+            syscall(B_proc_info, &[2, 1, flavor, arg, out.as_mut_ptr() as u64, out.len() as u64])
+        };
+        let word = |b: &[u8], at: usize| u64::from_ne_bytes(b[at..at + 8].try_into().unwrap());
+        assert_eq!(ask(31, page + 100, &mut out[..1040]), Sys::ok(1040));
+        assert_eq!((word(&out, 0), word(&out, 8)), (page, 4096));
+        assert_eq!(cbuf(&out[16..]), c"/private/var/mobile/mapped");
+        assert_eq!(ask(31, page, &mut out[..1039]), Sys::fail(darwin::ENOMEM_));
+        for (flavor, arg) in [(8, page), (22, page), (23, 0x1000002)] {
+            out.fill(0);
+            assert_eq!(ask(flavor, arg, &mut out), Sys::ok(1272), "flavor {flavor}");
+            assert_eq!(out[0], 1); // VM_PROT_READ
+            assert_eq!((word(&out, 16), word(&out, 80), word(&out, 88)), (4096, page, 4096));
+            assert_eq!(word(&out, 96 + 88), 8192); // vst_size
+            assert_eq!(out[96 + 136], 1); // VREG
+            assert_eq!(cbuf(&out[248..]), c"/private/var/mobile/mapped");
+        }
+        assert_eq!(ask(31, crate::vm::kGuestHi, &mut out), Sys::fail(darwin::EINVAL_));
+        assert_eq!(syscall(B_proc_info, &[2, 77, 31, page, 0, 0]), Sys::fail(darwin::ESRCH_));
+    }
+
     /// iDroid #3607: mkdir_extended, mkfifo_extended and umask_extended, and a clone's mode under a umask.
     #[test]
     fn extended_calls_check_the_filesec_and_a_clone_keeps_its_mode() {
