@@ -784,6 +784,26 @@ pub fn write_held(addr: u64) -> bool {
     monotonic_ns() - g_released_ns.load(Ordering::SeqCst) < 2 * 1000000000
 }
 
+/// One zeroed page of this process's memory inside the guest's address range, for a test that passes guest pointers.
+#[cfg(test)]
+pub fn test_guest_page() -> u64 {
+    use core::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static NEXT: AtomicU64 = AtomicU64::new(0x14_0000_0000);
+    // SAFETY: the address is a hint, never MAP_FIXED. The page is the caller's for good.
+    let p = unsafe {
+        libc::mmap(
+            NEXT.fetch_add(kPage, Relaxed) as *mut libc::c_void,
+            kPage as usize,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    } as u64;
+    assert!(range_in_guest(p, kPage), "{p:#x}");
+    p
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

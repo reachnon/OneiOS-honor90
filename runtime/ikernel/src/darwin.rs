@@ -207,6 +207,13 @@ pub const MAP_TPRO_: c_int = 0x80000;
 pub const AT_FDCWD_: c_int = -2;
 pub const AT_SYMLINK_NOFOLLOW_: c_int = 0x20;
 pub const AT_REMOVEDIR_: c_int = 0x80;
+/// faccessat's AT_EACCESS.
+pub const AT_EACCESS_: c_int = 0x10;
+/// The flags fstatat, and fchmodat and fchownat, take: AT_SYMLINK_NOFOLLOW 0x20, AT_SYMLINK_NOFOLLOW_ANY 0x800,
+/// AT_RESOLVE_BENEATH 0x2000 and AT_UNIQUE 0x8000, and for fstatat alone AT_REALDEV 0x200 and AT_FDONLY 0x400.
+/// XNU answers EINVAL for any other bit before it looks at the name.
+pub const AT_STAT_FLAGS_: u32 = 0xae20;
+pub const AT_ATTR_FLAGS_: u32 = 0xa820;
 
 /// struct timespec (Darwin, 64-bit).
 #[repr(C)]

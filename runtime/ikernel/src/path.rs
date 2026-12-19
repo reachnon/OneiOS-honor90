@@ -786,6 +786,110 @@ mod tests {
         assert_eq!(revision(B_getattrlist, name, 0x20), (5, 0));
     }
 
+    /// iDroid #3515 to #3524: the checks XNU makes before it looks at a name or a buffer.
+    #[test]
+    fn descriptors_and_flags_are_refused_as_xnu_refuses_them() {
+        use crate::gen::*;
+        use darwin::*;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let root = test_root();
+        let dir = root.join("private/var/mobile/flags");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        symlink("nowhere", dir.join("dangling")).unwrap();
+        let cwd = AT_FDCWD_ as u64;
+        let name = |n: &'static CStr| n.as_ptr() as u64;
+        let file = name(c"/private/var/mobile/flags/file");
+        let folder = name(c"/private/var/mobile/flags");
+        let link = name(c"/private/var/mobile/flags/dangling");
+        let mut fds = [0; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        let pipe = fds[0] as u64;
+        let sock = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_STREAM, 0) } as u64;
+        let open = syscall(B_open, &[file, 2, 0]);
+        assert_eq!(open.err, 0);
+        let (fd, closed) = (open.v0, 999_999u64);
+
+        // getentropy: the length before the buffer, then the buffer.
+        let page = crate::vm::test_guest_page();
+        // SAFETY: the page is this test's own.
+        let bytes = unsafe { &mut *(page as *mut [u8; 256]) };
+        let out = page;
+        assert_eq!(syscall(B_getentropy, &[0, 257]), Sys::fail(EINVAL_));
+        assert_eq!(syscall(B_getentropy, &[0, 0]), Sys::ok(0));
+        assert_eq!(syscall(B_getentropy, &[8, 16]), Sys::fail(EFAULT_));
+        assert_eq!(syscall(B_getentropy, &[out, 256]), Sys::ok(0));
+        assert_ne!(*bytes, [0; 256]);
+
+        assert_eq!(syscall(B_munmap, &[page, 0]), Sys::fail(EINVAL_));
+
+        for (bad, err) in [(pipe, EINVAL_), (sock, EINVAL_), (closed, EBADF_)] {
+            assert_eq!(syscall(B_fsync, &[bad]), Sys::fail(err));
+        }
+        assert_eq!(syscall(B_fsync, &[fd]), Sys::ok(0));
+
+        // flock: LOCK_SH 1, LOCK_EX 2, LOCK_NB 4, LOCK_UN 8, read a bit at a time.
+        for op in [1, 2, 1 | 2 | 4, 8, 8 | 2, 8 | 0x40] {
+            assert_eq!(syscall(B_flock, &[fd, op]), Sys::ok(0), "operation {op:#x}");
+        }
+        assert_eq!(syscall(B_flock, &[fd, 4]), Sys::fail(EBADF_));
+        assert_eq!(syscall(B_flock, &[closed, 2]), Sys::fail(EBADF_));
+        assert_eq!(syscall(B_flock, &[pipe, 2]), Sys::fail(ENOTSUP_));
+        assert_eq!(syscall(B_flock, &[sock, 0]), Sys::fail(ENOTSUP_));
+
+        for flag in [8u64, 0x40, 0x8000_0000] {
+            assert_eq!(syscall(B_renameatx_np, &[cwd, 0, cwd, 0, flag]), Sys::fail(EINVAL_));
+        }
+
+        // fcntl hints: F_NOCACHE 48, F_RDADVISE 44, F_RDAHEAD 45, F_FULLFSYNC 51, F_SPECULATIVE_READ 101.
+        let dirfd = syscall(B_open, &[folder, 0, 0]).v0;
+        for cmd in [48, 44, 45, 51, 85, 101] {
+            assert_eq!(syscall(B_fcntl, &[fd, cmd, 0]), Sys::ok(0));
+            for bad in [pipe, sock, closed] {
+                assert_eq!(syscall(B_fcntl, &[bad, cmd, 0]), Sys::fail(EBADF_), "command {cmd}");
+            }
+            let want = if cmd == 44 || cmd == 101 { Sys::fail(EINVAL_) } else { Sys::ok(0) };
+            assert_eq!(syscall(B_fcntl, &[dirfd, cmd, 0]), want, "command {cmd} of a directory");
+        }
+
+        // ioctl: TIOCPTYGRANT is a pty master's; an unknown request of a closed descriptor is EBADF.
+        const TIOCPTYGRANT: u64 = 0x2000_7454;
+        assert_eq!(syscall(B_ioctl, &[fd, TIOCPTYGRANT, 0]), Sys::fail(ENOTTY_));
+        assert_eq!(syscall(B_ioctl, &[closed, TIOCPTYGRANT, 0]), Sys::fail(EBADF_));
+        assert_eq!(syscall(B_ioctl, &[fd, 0x2000_7a7a, 0]), Sys::fail(ENOTTY_));
+        assert_eq!(syscall(B_ioctl, &[closed, 0x2000_7a7a, 0]), Sys::fail(EBADF_));
+        let pty = unsafe { libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY) };
+        if pty >= 0 {
+            assert_eq!(syscall(B_ioctl, &[pty as u64, TIOCPTYGRANT, 0]), Sys::ok(0));
+            unsafe { libc::close(pty) };
+        }
+
+        // faccessat and the other *at flags.
+        assert_eq!(syscall(B_faccessat, &[cwd, file, 4, 0x40]), Sys::fail(EINVAL_));
+        assert_eq!(syscall(B_faccessat, &[cwd, 0, 4, 0]), Sys::fail(EFAULT_));
+        assert_eq!(syscall(B_faccessat, &[cwd, file, 4, 0x10]), Sys::ok(0));
+        assert_eq!(syscall(B_faccessat, &[cwd, link, 0, 0]), Sys::fail(ENOENT_));
+        assert_eq!(syscall(B_faccessat, &[cwd, link, 4, 0x20]), Sys::ok(0));
+        let slashed = name(c"/private/var/mobile/flags/file/");
+        assert_eq!(syscall(B_faccessat, &[cwd, slashed, 0, 0x20]), Sys::fail(ENOTDIR_));
+        assert_eq!(syscall(B_access, &[name(c"/private/var/mobile/flags/"), 0]), Sys::ok(0));
+        let mut st = [0u8; 256];
+        let st = st.as_mut_ptr() as u64;
+        assert_eq!(syscall(B_fstatat64, &[cwd, file, st, 0x80]), Sys::fail(EINVAL_));
+        assert_eq!(syscall(B_fstatat64, &[cwd, link, st, 0x620]), Sys::ok(0));
+        assert_eq!(syscall(B_fchmodat, &[cwd, file, 0o644, 0x200]), Sys::fail(EINVAL_));
+        assert_eq!(syscall(B_fchownat, &[cwd, file, u64::MAX, u64::MAX, 0x40]), Sys::fail(EINVAL_));
+
+        assert_eq!(syscall(B_unlink, &[folder]), Sys::fail(EPERM_));
+
+        for fd in [fd, dirfd, sock, pipe, fds[1] as u64] {
+            assert_eq!(syscall(B_close, &[fd]), Sys::ok(0));
+        }
+    }
+
     #[test]
     fn document_identity_follows_tracked_saves_but_not_clones() {
         use crate::gen::{B_chflags, B_clonefileat, B_getattrlist, B_rename, B_renameatx_np};

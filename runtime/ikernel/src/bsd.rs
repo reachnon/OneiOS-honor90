@@ -683,6 +683,25 @@ fn duplicated(from: c_int, to: c_int, clofork: bool) -> Sys {
     host(to)
 }
 
+/// pipe(2)'s, not a named pipe's.
+fn is_anonymous_pipe(fd: c_int) -> bool {
+    const PIPEFS_MAGIC: i64 = 0x5049_5045;
+    // SAFETY: a plain fstatfs into a local.
+    unsafe {
+        let mut fs = zeroed::<libc::statfs>();
+        fstatfs(fd, &mut fs) == 0 && fs.f_type as i64 == PIPEFS_MAGIC
+    }
+}
+
+/// Whether fd, whose fstat is st, is a socket or an anonymous pipe: a descriptor with no file behind it.
+pub(crate) fn is_pipe_or_socket(fd: c_int, st: &libc::stat) -> bool {
+    match st.st_mode & S_IFMT {
+        S_IFSOCK => true,
+        S_IFIFO => is_anonymous_pipe(fd),
+        _ => false,
+    }
+}
+
 unsafe fn do_fcntl(a: &[u64]) -> Sys {
     let fd = a[0] as c_int;
     let cmd = a[1] as c_int;
@@ -739,7 +758,21 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 gp::<u8>(arg).add(len).write(0);
                 Sys::ok(0)
             }
-            48 | 44 | 45 | 51 | 85 | 101 | 95 | 96 | 64 | 53 | 54 => Sys::ok(0),
+            // F_NOCACHE, F_RDADVISE, F_RDAHEAD, F_FULLFSYNC, F_BARRIERFSYNC and
+            // F_SPECULATIVE_READ: hints about a file's own reading and writing, accepted and not
+            // acted on. XNU answers EBADF for a descriptor that is closed, a pipe or a socket,
+            // and EINVAL for the two read-ahead ranges of a directory.
+            48 | 44 | 45 | 51 | 85 | 101 => {
+                let mut st = zeroed::<libc::stat>();
+                if fstat(fd, &mut st) != 0 || is_pipe_or_socket(fd, &st) {
+                    Sys::fail(d::EBADF_)
+                } else if matches!(cmd, 44 | 101) && st.st_mode & S_IFMT == S_IFDIR {
+                    Sys::fail(d::EINVAL_)
+                } else {
+                    Sys::ok(0)
+                }
+            }
+            95 | 96 | 64 | 53 | 54 => Sys::ok(0),
             59 | 61 | 97 | 98 | 83 | 104 => {
                 if cmd == 97 && arg != 0 {
                     let mut st = zeroed::<libc::stat>();
@@ -1021,7 +1054,15 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
             0x40487413 | 0x80487414 | 0x80487415 | 0x80487416 => return do_ioctl_termios(fd, req, arg),
             0x40087468 => return host(ioctl(fd, 0x5413, gp::<c_void>(arg))),
             0x80087467 => return host(ioctl(fd, 0x5414, gp::<c_void>(arg))),
-            0x20007454 => return Sys::ok(0),
+            0x20007454 => {
+                // TIOCPTYGRANT: a pty master's alone, the only descriptor that answers TIOCGPTN.
+                // The host's refusal varies, so anything else open is ENOTTY.
+                let mut ptn = 0u32;
+                if ioctl(fd, 0x80045430u32 as _, &mut ptn as *mut u32) == 0 {
+                    return Sys::ok(0);
+                }
+                return Sys::fail(if fcntl(fd, F_GETFD) < 0 { d::EBADF_ } else { d::ENOTTY_ });
+            }
             0x20007452 => {
                 let mut unlock = 0;
                 return host(ioctl(fd, 0x40045431, &mut unlock as *mut c_int));
@@ -1158,6 +1199,10 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                 }
             }
             return Sys::ok(0);
+        }
+        // A closed descriptor is EBADF whatever is asked of it, and is nothing missing.
+        if fcntl(fd, F_GETFD) < 0 {
+            return Sys::fail(d::EBADF_);
         }
         ilog!(kMissing, "ioctl %#llx", a[1]);
         Sys::fail(d::ENOTTY_)
@@ -2288,6 +2333,9 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             r
         },
         B_fstatat64 => unsafe {
+            if a[3] as u32 & !d::AT_STAT_FLAGS_ != 0 {
+                return Sys::fail(d::EINVAL_);
+            }
             let mut hp = [0; path::kMax];
             let follow = a[3] as c_int & d::AT_SYMLINK_NOFOLLOW_ == 0;
             let e = metadata_path(a[0] as i64, a[1], follow, &mut hp, None);
@@ -2298,21 +2346,36 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
         },
         B_access | B_faccessat => unsafe {
+            // faccessat takes AT_EACCESS, AT_SYMLINK_NOFOLLOW (asks about a link itself),
+            // AT_SYMLINK_NOFOLLOW_ANY, AT_RESOLVE_BENEATH and AT_UNIQUE. XNU refuses any other
+            // bit before it looks at the path.
+            let flags = if num == B_faccessat { a[3] as u32 } else { 0 };
+            if flags & !(d::AT_EACCESS_ as u32 | d::AT_ATTR_FLAGS_) != 0 {
+                return Sys::fail(d::EINVAL_);
+            }
+            let name = a[usize::from(num == B_faccessat)];
+            // A NULL guest path faults, as XNU answers it (iDroid #3291).
+            if name == 0 {
+                return Sys::fail(d::EFAULT_);
+            }
+            // A name that ends in a slash asks for the directory it names, whatever the flags
+            // say. The resolver drops the slash.
+            let as_dir = matches!(gstr(name).to_bytes(), [_, .., b'/']);
+            let link_itself = flags & d::AT_SYMLINK_NOFOLLOW_ as u32 != 0 && !as_dir;
             let mut hp = [0u8; path::kMax];
             let e = if num == B_access {
-                // A NULL guest path faults, as XNU answers it (iDroid #3291).
-                if a[0] == 0 {
-                    d::EFAULT_
-                } else {
-                    path::resolve(gstr(a[0]), true, &mut hp, None, None)
-                }
+                path::resolve(gstr(name), true, &mut hp, None, None)
             } else {
-                at_path(a[0] as i64, a[1], true, &mut hp)
+                at_path(a[0] as i64, name, !link_itself, &mut hp)
             };
             if e != 0 {
                 return Sys::fail(e);
             }
             let hp = cbuf(&hp);
+            let mut st = zeroed::<libc::stat>();
+            if as_dir && stat(hp.as_ptr(), &mut st) == 0 && st.st_mode & S_IFMT != S_IFDIR {
+                return Sys::fail(d::ENOTDIR_);
+            }
             if disk_node(hp, &mut false, &mut 0, None) {
                 return Sys::ok(0);
             }
@@ -2331,6 +2394,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             if amode & W_OK != 0 && d::is_macos_sealed_host_path(hp) {
                 return Sys::fail(d::EROFS_);
+            }
+            // The link itself was asked about: it is there, and a link's own mode refuses nobody.
+            if link_itself && lstat(hp.as_ptr(), &mut st) == 0 && st.st_mode & S_IFMT == S_IFLNK {
+                return Sys::ok(0);
             }
             host(access(hp.as_ptr(), amode))
         },
@@ -2410,7 +2477,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_mmap => do_mmap(a),
         B_munmap => {
             let (addr, len) = (a[0], vm::round_up(a[1]));
-            if addr & (vm::kPage - 1) != 0 || !vm::range_in_guest(addr, len) {
+            // XNU unmaps no empty range.
+            if a[1] == 0 || addr & (vm::kPage - 1) != 0 || !vm::range_in_guest(addr, len) {
                 return Sys::fail(d::EINVAL_);
             }
             vm::release(addr, len);
@@ -2531,10 +2599,22 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_issetugid => Sys::ok(0),
         B_thread_selfid => Sys::ok(unsafe { gettid() } as u64),
         B_getentropy => unsafe {
-            if getrandom(gp(a[0]), a[1] as usize, 0) < 0 {
+            // At most 256 bytes a call, checked before the buffer. The copy answers EFAULT for a
+            // buffer that is not the guest's.
+            let len = a[1] as usize;
+            if len > 256 {
+                return Sys::fail(d::EINVAL_);
+            }
+            if len == 0 {
+                return Sys::ok(0);
+            }
+            let mut bytes = [0u8; 256];
+            if getrandom(bytes.as_mut_ptr().cast(), len, 0) != len as isize {
                 Sys::fail(d::EIO_)
-            } else {
+            } else if bsd_sysctl::copy_out(a[0], bytes.as_ptr().cast(), len) {
                 Sys::ok(0)
+            } else {
+                Sys::fail(d::EFAULT_)
             }
         },
         B_gettimeofday => unsafe {

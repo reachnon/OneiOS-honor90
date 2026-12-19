@@ -306,6 +306,22 @@ pub fn volume_dev_fd(fd: c_int) -> i32 {
     }
 }
 
+/// XNU reads the operation a bit at a time where Linux wants exactly one of them: LOCK_UN wins over the locks,
+/// LOCK_EX over LOCK_SH, other bits are ignored and none of the three is EBADF. A pipe or a socket is ENOTSUP. The
+/// bits are the same on both.
+fn do_flock(fd: c_int, op: c_int) -> Sys {
+    let lock = [libc::LOCK_UN, libc::LOCK_EX, libc::LOCK_SH].into_iter().find(|bit| op & bit != 0);
+    let mut st = unsafe { zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Sys::fail(d::EBADF_);
+    }
+    if crate::bsd::is_pipe_or_socket(fd, &st) {
+        return Sys::fail(d::ENOTSUP_);
+    }
+    let Some(lock) = lock else { return Sys::fail(d::EBADF_) };
+    host(unsafe { libc::flock(fd, lock | (op & libc::LOCK_NB)) })
+}
+
 pub fn fs_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     unsafe { fs_call_inner(c, n, a, out) }
 }
@@ -435,9 +451,18 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 if rmd {
                     ilog!(kLoad, "rmdir %s by pid %d", hp.as_ptr(), proc::self_pid());
                 }
-                host(if rmd { libc::rmdir(hp.as_ptr().cast()) } else { path::unlink_file(cbuf(&hp)) })
+                let r = host(if rmd { libc::rmdir(hp.as_ptr().cast()) } else { path::unlink_file(cbuf(&hp)) });
+                // XNU says EPERM for unlink of a directory where Linux says EISDIR.
+                if !rmd && r.err == d::EISDIR_ {
+                    Sys::fail(d::EPERM_)
+                } else {
+                    r
+                }
             }
         }
+        // RENAME_SECLUDE 0x1, RENAME_SWAP 0x2, RENAME_EXCL 0x4, RENAME_NOFOLLOW_ANY 0x10 and
+        // RENAME_RESOLVE_BENEATH 0x20 are all there are: XNU refuses others before the paths.
+        B_renameatx_np if a[4] as u32 & !0x37 != 0 => Sys::fail(d::EINVAL_),
         B_rename | B_renameat | B_renameatx_np => {
             let isat = n != B_rename;
             let fd1 = if isat { a[0] as c_int } else { d::AT_FDCWD_ };
@@ -529,6 +554,8 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 }
             }
         }
+        B_fchmodat if a[3] as u32 & !d::AT_ATTR_FLAGS_ != 0 => Sys::fail(d::EINVAL_),
+        B_fchownat if a[4] as u32 & !d::AT_ATTR_FLAGS_ != 0 => Sys::fail(d::EINVAL_),
         B_chmod | B_fchmodat => {
             let isat = n == B_fchmodat;
             let e =
@@ -673,9 +700,13 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
         }
         // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
         // installs from stalling on host block-device flushes during boot.
+        // A pipe or a socket has nothing to write out: EINVAL.
         B_fsync | B_fsync_nocancel => {
-            if libc::fcntl(a[0] as c_int, libc::F_GETFD) < 0 {
+            let mut st = zeroed::<libc::stat>();
+            if libc::fstat(a[0] as c_int, &mut st) != 0 {
                 Sys::fail(d::EBADF_)
+            } else if crate::bsd::is_pipe_or_socket(a[0] as c_int, &st) {
+                Sys::fail(d::EINVAL_)
             } else {
                 Sys::ok(0)
             }
@@ -751,7 +782,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
         }
         B_poll | B_poll_nocancel => do_poll(a),
         B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(n, a),
-        B_flock => host(libc::flock(a[0] as c_int, a[1] as c_int)),
+        B_flock => do_flock(a[0] as c_int, a[1] as c_int),
         B_getdtablesize => Sys::ok(1000),
         B_umask => Sys::ok(u64::from(libc::umask(a[0] as libc::mode_t))),
         B_mkfifo => {
