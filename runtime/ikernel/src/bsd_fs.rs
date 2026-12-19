@@ -1254,6 +1254,27 @@ mod tests {
         assert_eq!(out.v0, 1);
         assert_ne!(rfds[(rfd / 8) as usize] & (1u8 << (rfd % 8)), 0);
 
+        // iDroid #3303: a timeout out of range is refused, a very long one is not, and the sets are left alone.
+        for (sec, usec, ready) in
+            [(-1i64, 0i64, None), (0, -1, None), (0, 1_000_000, None), (i64::MAX, 999_999, Some(1))]
+        {
+            let tv = [sec, usec];
+            rfds[(rfd / 8) as usize] |= 1u8 << (rfd % 8);
+            let args = [(rfd + 1) as u64, rfds.as_mut_ptr() as u64, 0, 0, tv.as_ptr() as u64];
+            assert!(fs_call(&mut ctx, B_select, &args, &mut out));
+            assert_eq!(out, ready.map_or(Sys::fail(d::EINVAL_), Sys::ok), "{sec} s {usec} us");
+            assert_ne!(rfds[(rfd / 8) as usize] & (1u8 << (rfd % 8)), 0);
+        }
+        // More descriptors than the stack holds: each answer is in its own place.
+        let mut many = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; 100];
+        many[0].fd = rfd;
+        many[64].fd = rfd;
+        many[99].fd = rfd;
+        assert!(fs_call(&mut ctx, B_poll, &[many.as_mut_ptr() as u64, 100, 0], &mut out));
+        assert_eq!(out, Sys::ok(3));
+        let ready: Vec<usize> = (0..100).filter(|&i| many[i].revents != 0).collect();
+        assert_eq!(ready, [0, 64, 99]);
+
         // XNU syncs no pipe (iDroid #3515).
         assert!(fs_call(&mut ctx, B_fsync, &[rfd as u64], &mut out));
         assert_eq!(out.err, d::EINVAL_);
@@ -2362,6 +2383,46 @@ unsafe fn do_utimes(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     host(libc::utimes(hp.as_ptr().cast(), if has_times { tv.as_ptr() } else { null() }))
 }
 
+/// The descriptors of one poll or select: on the stack up to 64, as nearly every call is, else on the heap.
+struct PollSet {
+    near: [libc::pollfd; 64],
+    far: Vec<libc::pollfd>,
+    len: usize,
+}
+
+impl PollSet {
+    fn new() -> Self {
+        PollSet { near: [libc::pollfd { fd: -1, events: 0, revents: 0 }; 64], far: Vec::new(), len: 0 }
+    }
+
+    fn push(&mut self, f: libc::pollfd) {
+        if self.len < self.near.len() {
+            self.near[self.len] = f;
+        } else {
+            if self.far.is_empty() {
+                self.far.extend_from_slice(&self.near);
+            }
+            self.far.push(f);
+        }
+        self.len += 1;
+    }
+
+    fn fds(&mut self) -> &mut [libc::pollfd] {
+        if self.far.is_empty() {
+            &mut self.near[..self.len]
+        } else {
+            &mut self.far
+        }
+    }
+
+    /// poll(2) on them. Returns how many are ready, or -1 and errno.
+    fn poll(&mut self, timeout: c_int) -> c_int {
+        let fds = self.fds();
+        // SAFETY: the slice is this set's own.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) }
+    }
+}
+
 unsafe fn do_poll(a: &[u64]) -> Sys {
     // (struct pollfd*, nfds, timeout ms): the layout and the low event bits are Linux's.
     let nfds = a[1] as u32;
@@ -2369,17 +2430,17 @@ unsafe fn do_poll(a: &[u64]) -> Sys {
         return Sys::fail(d::EINVAL_);
     }
     let gfds = a[0] as *mut libc::pollfd;
-    let mut fds = Vec::with_capacity(nfds as usize);
+    let mut fds = PollSet::new();
     for i in 0..nfds as usize {
         let mut f = read_unaligned(gfds.add(i));
         f.events = (f.events & 0x3f) | if (f.events & 0xc0) != 0 { libc::POLLIN } else { 0 };
         fds.push(f);
     }
-    let r = libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, a[2] as c_int);
+    let r = fds.poll(a[2] as c_int);
     if r < 0 {
         return Sys::fail(d::err(errno()));
     }
-    for (i, f) in fds.iter().enumerate() {
+    for (i, f) in fds.fds().iter().enumerate() {
         let mut g = read_unaligned(gfds.add(i));
         let mut ev = f.revents & 0x3f;
         if (ev & libc::POLLIN) != 0 && (g.events & 0x40) != 0 {
@@ -2404,8 +2465,22 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
         if a[2] != 0 { a[2] as *mut u8 } else { null_mut() },
         if a[3] != 0 { a[3] as *mut u8 } else { null_mut() },
     ];
+    let mut timeout = -1 as c_int;
+    if a[4] != 0 {
+        let sec = read_unaligned(a[4] as *const i64);
+        let sub = if ps {
+            read_unaligned((a[4] + 8) as *const i64)
+        } else {
+            i64::from(read_unaligned((a[4] + 8) as *const i32)) * 1000
+        };
+        if sec < 0 || !(0..1_000_000_000).contains(&sub) {
+            return Sys::fail(d::EINVAL_);
+        }
+        let ms = sec.saturating_mul(1000).saturating_add((sub + 999_999) / 1_000_000);
+        timeout = ms.min(i64::from(c_int::MAX)) as c_int;
+    }
     const K_EV: [i16; 3] = [libc::POLLIN, libc::POLLOUT, libc::POLLPRI];
-    let mut fds = Vec::new();
+    let mut fds = PollSet::new();
     for fd in 0..nd {
         let mut ev = 0i16;
         for k in 0..3 {
@@ -2417,18 +2492,7 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
             fds.push(libc::pollfd { fd, events: ev, revents: 0 });
         }
     }
-    let mut timeout = -1 as c_int;
-    if a[4] != 0 {
-        let sec = read_unaligned(a[4] as *const i64);
-        let sub = if ps {
-            read_unaligned((a[4] + 8) as *const i64)
-        } else {
-            i64::from(read_unaligned((a[4] + 8) as *const i32)) * 1000
-        };
-        let ms = sec.wrapping_mul(1000).wrapping_add(sub.wrapping_add(999_999) / 1_000_000);
-        timeout = if ms > i64::from(i32::MAX) { i32::MAX } else { ms as c_int };
-    }
-    let r = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout);
+    let r = fds.poll(timeout);
     if r < 0 {
         return Sys::fail(d::err(errno()));
     }
@@ -2439,7 +2503,7 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
         }
     }
     let mut ready = 0u64;
-    for f in &fds {
+    for f in fds.fds().iter() {
         if (f.revents & libc::POLLNVAL) != 0 {
             return Sys::fail(d::EBADF_);
         }
