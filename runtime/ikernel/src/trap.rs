@@ -270,6 +270,8 @@ fn dispatch_call(uc: *mut ucontext_t) {
                     | gen::B_writev_nocancel
                     | gen::B_wait4
                     | gen::B_wait4_nocancel
+                    | gen::B_waitid
+                    | gen::B_waitid_nocancel
                     | gen::B_accept
                     | gen::B_accept_nocancel
                     | gen::B_recvfrom

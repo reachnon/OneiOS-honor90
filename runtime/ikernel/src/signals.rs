@@ -365,17 +365,17 @@ fn park(th: *mut ThreadHost, uc: *mut ucontext_t) {
 // Darwin arm64 signal ABI structures (public XNU/Darwin layouts for 64-bit arm64).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct DarwinSigInfo {
-    signo: i32,
-    err: i32,
-    code: i32,
-    pid: i32,
-    uid: u32,
-    status: i32,
-    addr: u64,
-    value: u64,
-    band: i64,
-    pad: [u64; 7],
+pub struct DarwinSigInfo {
+    pub signo: i32,
+    pub err: i32,
+    pub code: i32,
+    pub pid: i32,
+    pub uid: u32,
+    pub status: i32,
+    pub addr: u64,
+    pub value: u64,
+    pub band: i64,
+    pub pad: [u64; 7],
 }
 const _: () = assert!(size_of::<DarwinSigInfo>() == 104);
 

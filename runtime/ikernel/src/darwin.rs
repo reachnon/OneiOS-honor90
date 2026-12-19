@@ -215,6 +215,15 @@ pub const AT_EACCESS_: c_int = 0x10;
 pub const AT_STAT_FLAGS_: u32 = 0xae20;
 pub const AT_ATTR_FLAGS_: u32 = 0xa820;
 
+/// struct rusage as Darwin lays it out (144 bytes): the same fields in the same places as Linux's on a 64-bit
+/// little-endian machine (a timeval's microseconds are an int and padding there), but the maximum resident size is
+/// in bytes, not KiB.
+pub fn rusage_from_linux(mut ru: libc::rusage) -> [u8; 144] {
+    ru.ru_maxrss = ru.ru_maxrss.saturating_mul(1024);
+    // SAFETY: plain integers without padding; transmute checks the size.
+    unsafe { core::mem::transmute(ru) }
+}
+
 // A kauth_filesec (sys/kauth.h), what the *_extended calls and setattrlist's ATTR_CMN_EXTENDED_SECURITY carry: a
 // magic, the owner's and the group's 16-byte ids, then an ACL: an entry count, flags and the entries of 24 bytes.
 pub const kFilesecMagic: u32 = 0x012cc16d;

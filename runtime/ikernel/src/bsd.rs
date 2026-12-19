@@ -2597,6 +2597,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_execve => proc::execve(c, a),
         B_fork => proc::fork(),
         B_wait4 | B_wait4_nocancel => proc::wait4(c, a),
+        B_waitid | B_waitid_nocancel => proc::wait_id(c, a),
         B_pid_suspend => proc::suspend_resume(a[0] as i32, true),
         B_pid_resume => proc::suspend_resume(a[0] as i32, false),
         B_getuid => Sys::ok(unsafe { (*proc::cred()).ruid } as u64),

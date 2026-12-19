@@ -14,6 +14,7 @@ use crate::log::{kLogFd, log_on, log_program, Log};
 use crate::signals::{
     current_thread, guest_sigchld_autoreap, guest_signal_has_pending, guest_signal_is_caught, guest_signals_on_exec,
     guest_signals_on_fork, guest_signals_reset_default, guest_signals_set_mask, probes_enable, thread_prepare,
+    DarwinSigInfo,
 };
 use crate::sys::{errno, set_errno};
 use crate::trap::{Ctx, Sys};
@@ -231,6 +232,9 @@ struct Proc {
     child_exited: AtomicU32,      // nonzero when a child exited (for lock-free SIGCHLD autoreap)
     container: [u8; 512],         // sandbox data container path, if containerized
     pending_container: [u8; 512], // issued to this pid, not inherited on fork or spawn
+    // RUSAGE_CHILDREN: the guest children its wait calls collected (kept across exec, as XNU's p_cru; a new process
+    // starts with none).
+    children_ru: libc::rusage,
 }
 
 #[repr(C)]
@@ -3065,6 +3069,234 @@ pub fn reap_auto_reaped_children() {
     }
 }
 
+/// A collected child's usage, added to what RUSAGE_CHILDREN answers as XNU's ruadd adds it: times and counts summed,
+/// the largest resident size kept.
+fn add_usage(to: &mut libc::rusage, ru: &libc::rusage) {
+    let add_time = |to: &mut libc::timeval, t: &libc::timeval| {
+        to.tv_sec += t.tv_sec;
+        to.tv_usec += t.tv_usec;
+        if to.tv_usec >= 1_000_000 {
+            to.tv_sec += 1;
+            to.tv_usec -= 1_000_000;
+        }
+    };
+    add_time(&mut to.ru_utime, &ru.ru_utime);
+    add_time(&mut to.ru_stime, &ru.ru_stime);
+    to.ru_maxrss = to.ru_maxrss.max(ru.ru_maxrss);
+    for (to, add) in [
+        (&mut to.ru_ixrss, ru.ru_ixrss),
+        (&mut to.ru_idrss, ru.ru_idrss),
+        (&mut to.ru_isrss, ru.ru_isrss),
+        (&mut to.ru_minflt, ru.ru_minflt),
+        (&mut to.ru_majflt, ru.ru_majflt),
+        (&mut to.ru_nswap, ru.ru_nswap),
+        (&mut to.ru_inblock, ru.ru_inblock),
+        (&mut to.ru_oublock, ru.ru_oublock),
+        (&mut to.ru_msgsnd, ru.ru_msgsnd),
+        (&mut to.ru_msgrcv, ru.ru_msgrcv),
+        (&mut to.ru_nsignals, ru.ru_nsignals),
+        (&mut to.ru_nvcsw, ru.ru_nvcsw),
+        (&mut to.ru_nivcsw, ru.ru_nivcsw),
+    ] {
+        *to += add;
+    }
+}
+
+/// RUSAGE_CHILDREN: the usage of the guest children this process's wait calls collected.
+pub fn children_usage() -> libc::rusage {
+    // SAFETY: the table is live, and its lock guards the slot.
+    unsafe {
+        let _h = shm::Hold::new(&(*table_ptr()).lock);
+        (*self_ptr()).children_ru
+    }
+}
+
+/// Which of the caller's children a waitid names (idtype and id).
+#[derive(Clone, Copy)]
+enum Waited {
+    Any,
+    Pid(i32),
+    Group(i32),
+}
+
+impl Waited {
+    /// SAFETY: `p` is a slot of the table, read under its lock.
+    unsafe fn names(self, p: *const Proc) -> bool {
+        // SAFETY: as above.
+        unsafe {
+            match self {
+                Waited::Any => true,
+                Waited::Pid(pid) => (*p).pid == pid,
+                Waited::Group(group) => (*p).pgid == group,
+            }
+        }
+    }
+}
+
+/// waitid(idtype, id, siginfo_t* infop, options). The numbers of bsd/sys/wait.h differ from Linux's. The notification
+/// is copied out before it is consumed, so one that cannot be written can be waited for again, and WNOWAIT leaves it.
+pub fn wait_id(c: &mut Ctx, a: &[u64]) -> Sys {
+    const NOHANG: u32 = 1;
+    const EXITED: u32 = 4;
+    const STOPPED: u32 = 8;
+    const CONTINUED: u32 = 16;
+    const NOWAIT: u32 = 32;
+    let (id, flags) = (a[1] as i32, a[3] as u32);
+    let which = match a[0] as i32 {
+        0 => Waited::Any,
+        1 if id > 0 => Waited::Pid(id),
+        2 if id >= 0 => Waited::Group(id),
+        _ => return Sys::fail(d::EINVAL_),
+    };
+    if flags == 0 || flags & !(NOHANG | EXITED | STOPPED | CONTINUED | NOWAIT) != 0 {
+        return Sys::fail(d::EINVAL_);
+    }
+    let mut events = 0;
+    for (flag, event) in [(EXITED, libc::WEXITED), (STOPPED, libc::WSTOPPED), (CONTINUED, libc::WCONTINUED)] {
+        if flags & flag != 0 {
+            events |= event;
+        }
+    }
+    let autoreap = guest_sigchld_autoreap();
+    if autoreap {
+        reap_auto_reaped_children();
+    }
+    let seen = events_word();
+    let t = table_ptr();
+    loop {
+        let before = seen.load(Ordering::SeqCst);
+        let mut live = false; // a child that may still have something to say
+        let mut leaving = false; // one that has said its last to the table, and not yet to the host
+        let mut wait_host = 0;
+        let mut reaped = None; // a collected child's host pid, guest pid and task, and whether to report it
+                               // SAFETY: the lock guards the table; each host wait under it returns at once, so a recycled host pid cannot be
+                               // taken for the child's.
+        unsafe {
+            let _h = shm::Hold::new(&(*t).lock);
+            let me = self_pid();
+            for k in 0..kMaxProcs {
+                let p = addr_of_mut!((*t).procs[k]);
+                if !(*p).used || (*p).ppid != me || (*p).pid == me || !which.names(p) {
+                    continue;
+                }
+                if (*p).host_pid <= 0 || events == 0 {
+                    live = true; // being made, or WNOHANG alone, which still checks for a child
+                    continue;
+                }
+                let mut info: libc::siginfo_t = core::mem::zeroed();
+                let host = (*p).host_pid as libc::id_t;
+                if host_waitid(host, &mut info, events | libc::WNOWAIT | libc::WNOHANG) != 0 {
+                    match errno() {
+                        libc::ECHILD => continue, // another wait collected it
+                        e => return Sys::fail(d::err(e)),
+                    }
+                }
+                if info.si_pid() == 0 {
+                    live = true;
+                    leaving |= (*p).exited && flags & EXITED != 0;
+                    if let Waited::Pid(_) = which {
+                        wait_host = (*p).host_pid;
+                    }
+                    continue;
+                }
+                let terminal = matches!(info.si_code, libc::CLD_EXITED | libc::CLD_KILLED | libc::CLD_DUMPED);
+                let report = !(terminal && autoreap);
+                if report {
+                    let mut out = DarwinSigInfo {
+                        signo: 20, // SIGCHLD
+                        pid: (*p).pid,
+                        uid: (*p).cred.ruid,
+                        code: info.si_code,
+                        status: info.si_status(),
+                        ..Default::default()
+                    };
+                    if info.si_code != libc::CLD_EXITED {
+                        out.status = linux_signal_to_darwin(out.status);
+                    } else if (*p).exited {
+                        // The table keeps the exit bits the host's 8 cut off, and the signal of a guest crash.
+                        if libc::WIFSIGNALED((*p).status) {
+                            out.code = libc::CLD_KILLED;
+                            out.status = libc::WTERMSIG((*p).status);
+                        } else {
+                            out.status = ((*p).status as u32 >> 8) as i32;
+                        }
+                    }
+                    if !trap::copy_out(a[2], addr_of!(out).cast(), core::mem::size_of_val(&out)) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    if flags & NOWAIT != 0 {
+                        return Sys::ok(0);
+                    }
+                }
+                if !terminal {
+                    // Consume the stop or continue with its own filter: a wait4 could reap an exit that came since.
+                    let event = if info.si_code == libc::CLD_CONTINUED { libc::WCONTINUED } else { libc::WSTOPPED };
+                    let mut change: libc::siginfo_t = core::mem::zeroed();
+                    if host_waitid(host, &mut change, event | libc::WNOHANG) != 0 || change.si_pid() == 0 {
+                        live = true;
+                        continue;
+                    }
+                    return Sys::ok(0);
+                }
+                let mut st = 0;
+                let mut ru: libc::rusage = core::mem::zeroed();
+                if libc::wait4((*p).host_pid, &mut st, libc::WNOHANG, &mut ru) != (*p).host_pid {
+                    continue;
+                }
+                (*p).exited = true;
+                (*p).used = false;
+                if report {
+                    add_usage(&mut (*self_ptr()).children_ru, &ru);
+                }
+                reaped = Some(((*p).host_pid, (*p).pid, take_task(p), report));
+                break;
+            }
+        }
+        if let Some((host, pid, task, report)) = reaped {
+            if task >= 0 {
+                ipc::task_destroy(task, pid); // when the child could not (killed)
+            }
+            torch::release_process(host);
+            if report {
+                return Sys::ok(0);
+            }
+            continue;
+        }
+        if !live {
+            return Sys::fail(d::ECHILD_);
+        }
+        if flags & NOHANG != 0 {
+            return Sys::ok(0);
+        }
+        let mut interrupted = false;
+        if wait_host > 0 {
+            // SAFETY: zeroed siginfo_t is a valid out buffer. WNOWAIT: the status is taken under the lock above.
+            unsafe {
+                let mut info: libc::siginfo_t = core::mem::zeroed();
+                let r = libc::waitid(libc::P_PID, wait_host as libc::id_t, &mut info, events | libc::WNOWAIT);
+                interrupted = r < 0 && errno() == libc::EINTR;
+            }
+        } else {
+            // Exits bump the word. A stop, a continue and a host death no one reported do not: look again for those.
+            shm::wait(seen, before, if leaving { 1_000_000 } else { 50_000_000 }, Some(&mut interrupted));
+        }
+        if interrupted && guest_signal_has_pending(c.th) {
+            return Sys::fail(d::EINTR_);
+        }
+    }
+}
+
+/// waitid(2) on one host process, again after a signal. 0, or -1 and errno.
+unsafe fn host_waitid(host: libc::id_t, info: &mut libc::siginfo_t, options: c_int) -> c_int {
+    loop {
+        // SAFETY: info is a live siginfo_t.
+        let r = unsafe { libc::waitid(libc::P_PID, host, info, options) };
+        if r == 0 || errno() != libc::EINTR {
+            return r;
+        }
+    }
+}
+
 /// wait4(pid, status*, options, rusage*)
 pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
     let autoreap = guest_sigchld_autoreap();
@@ -3088,10 +3320,12 @@ pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
     let options = (a[2] as c_int) & (libc::WNOHANG | libc::WUNTRACED);
     loop {
         let mut st: c_int = 0;
+        // SAFETY: an all-zero rusage is valid.
+        let mut ru: libc::rusage = unsafe { core::mem::zeroed() };
         let mut r: libc::pid_t;
         loop {
-            // SAFETY: plain waitpid(2).
-            r = unsafe { libc::waitpid(hpid, &mut st, options) };
+            // SAFETY: plain wait4(2).
+            r = unsafe { libc::wait4(hpid, &mut st, options, &mut ru) };
             if r < 0 && errno() == libc::EINTR && guest_signal_has_pending(c.th) {
                 return Sys::fail(d::EINTR_);
             }
@@ -3117,6 +3351,9 @@ pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
                     (*p).exited = true;
                     (*p).used = false;
                     reap_task = take_task(p);
+                    if !autoreap {
+                        add_usage(&mut (*self_ptr()).children_ru, &ru); // whether asked for or not
+                    }
                 }
             }
         }
@@ -3136,7 +3373,7 @@ pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
                 ptr::write_unaligned(a[1] as *mut c_int, dst);
             }
             if a[3] != 0 {
-                ptr::write_bytes(a[3] as *mut u8, 0, 144);
+                ptr::write_unaligned(a[3] as *mut [u8; 144], d::rusage_from_linux(ru));
             }
         }
         return Sys::ok(out_pid as u64);
@@ -4058,6 +4295,93 @@ mod tests {
         // SAFETY: as above.
         assert_ne!(unsafe { (*table_ptr()).stack_logs.load(Ordering::SeqCst) }, before);
         child.wait().unwrap();
+    }
+
+    /// iDroid #3636 and #3330: waitid's numbers, WNOWAIT, a report that cannot be written, and the children's usage.
+    #[test]
+    fn waitid_observes_before_it_collects() {
+        use crate::gen::*;
+        const EXITED: u64 = 4;
+        const STOPPED: u64 = 8;
+        const CONTINUED: u64 = 16;
+        const NOWAIT: u64 = 32;
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(42);
+        let call = |num, args: &[u64]| {
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            crate::bsd::bsd(&mut ctx, num, args)
+        };
+        let start = |slot: usize, pid: i32, pgid: i32, script: &str| {
+            let child = std::process::Command::new("/bin/sh").args(["-c", script]).spawn().unwrap();
+            // SAFETY: this test owns a fresh process table.
+            unsafe {
+                let p = addr_of_mut!((*table_ptr()).procs[slot]);
+                ptr::write_bytes(p, 0, 1);
+                (*p).used = true;
+                (*p).pid = pid;
+                (*p).ppid = 42;
+                (*p).pgid = pgid;
+                (*p).host_pid = child.id() as i32;
+                (*p).task_gone = true;
+                (*p).cred.ruid = 501;
+            }
+            child.id() as i32
+        };
+        let page = crate::vm::test_guest_page();
+        // SAFETY: the page is this test's own.
+        let info = unsafe { &mut *(page as *mut DarwinSigInfo) };
+        assert_eq!(call(B_waitid, &[0, 0, page, EXITED]), Sys::fail(d::ECHILD_));
+        for bad in [[3, 0, page, EXITED], [1, 0, page, EXITED], [0, 0, page, 0], [0, 0, page, EXITED | 2]] {
+            assert_eq!(call(B_waitid, &bad), Sys::fail(d::EINVAL_));
+        }
+
+        let host = start(1, 43, 1, "kill -STOP $$; exit 7");
+        assert_eq!(call(B_waitid, &[2, 9, page, EXITED]), Sys::fail(d::ECHILD_));
+        assert_eq!(call(B_waitid, &[2, 1, page, STOPPED]), Sys::ok(0));
+        // Darwin's SIGSTOP is 17.
+        assert_eq!((info.signo, info.code, info.pid, info.uid, info.status), (20, libc::CLD_STOPPED, 43, 501, 17));
+        assert_eq!(call(B_waitid, &[0, 0, page, EXITED | STOPPED | 1]), Sys::ok(0)); // the stop was taken
+                                                                                     // SAFETY: this test's own child.
+        unsafe { libc::kill(host, libc::SIGCONT) };
+        assert_eq!(call(B_waitid, &[1, 43, page, EXITED | NOWAIT]), Sys::ok(0));
+        assert_eq!((info.code, info.status), (libc::CLD_EXITED, 7));
+        assert_eq!(call(B_waitid, &[1, 43, 8, EXITED]), Sys::fail(d::EFAULT_));
+        *info = DarwinSigInfo::default();
+        assert_eq!(call(B_waitid, &[0, 0, page, EXITED | CONTINUED]), Sys::ok(0));
+        assert_eq!((info.pid, info.status), (43, 7));
+        assert_eq!(call(B_waitid, &[1, 43, page, EXITED]), Sys::fail(d::ECHILD_));
+
+        // The status the table kept, past the 8 bits of the host's.
+        start(1, 44, 1, "exit 1");
+        // SAFETY: this test's own table.
+        unsafe {
+            (*table_ptr()).procs[1].exited = true;
+            (*table_ptr()).procs[1].status = 0x12345 << 8;
+        }
+        assert_eq!(call(B_waitid, &[0, 0, page, EXITED]), Sys::ok(0));
+        assert_eq!((info.pid, info.status), (44, 0x12345));
+
+        let usage = |who: i64| {
+            assert_eq!(call(B_getrusage, &[who as u64, page]), Sys::ok(0));
+            // SAFETY: the 144 bytes just written.
+            unsafe { *(page as *const libc::rusage) }
+        };
+        let children = usage(-1);
+        assert!(children.ru_maxrss > 64 * 1024 && children.ru_minflt > 0, "{}", children.ru_maxrss);
+        assert_eq!(children.ru_maxrss, children_usage().ru_maxrss * 1024);
+        assert!(usage(0).ru_maxrss > 1 << 20);
+        assert_eq!(call(B_getrusage, &[1, page]), Sys::fail(d::EINVAL_));
+
+        start(1, 45, 1, "exit 3");
+        assert_eq!(call(B_wait4, &[45, page, 0, page + 16]), Sys::ok(45));
+        // SAFETY: what wait4 just wrote.
+        unsafe {
+            assert_eq!(*(page as *const i32), 3 << 8);
+            let ru = *((page + 16) as *const libc::rusage);
+            assert!(ru.ru_minflt > 0);
+            assert!(children_usage().ru_minflt >= children.ru_minflt + ru.ru_minflt);
+        }
     }
 
     #[test]

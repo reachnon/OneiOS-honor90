@@ -896,9 +896,28 @@ pub fn misc_call(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
             Sys::ok(0)
         }
         B_getrusage => {
+            // RUSAGE_SELF (0) and RUSAGE_CHILDREN (-1), as Linux numbers them. A guest process is a host process:
+            // its own usage is Linux's. Its children's is what its wait4 and waitid collected of its guest
+            // children, not Linux's, which also counts ikernel's own helper processes.
+            let ru = match a[0] as libc::c_int {
+                libc::RUSAGE_CHILDREN => proc::children_usage(),
+                libc::RUSAGE_SELF => {
+                    // SAFETY: an all-zero rusage is valid, and getrusage fills it.
+                    let mut ru: libc::rusage = unsafe { core::mem::zeroed() };
+                    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } != 0 {
+                        *out = Sys::fail(d::err(errno()));
+                        return true;
+                    }
+                    ru
+                }
+                _ => {
+                    *out = Sys::fail(d::EINVAL_);
+                    return true;
+                }
+            };
             if a[1] != 0 {
                 // SAFETY: guest supplies a 144-byte struct rusage buffer.
-                unsafe { gp::<u8>(a[1]).write_bytes(0, 144) };
+                unsafe { write_guest(a[1], d::rusage_from_linux(ru)) };
             }
             Sys::ok(0)
         }
