@@ -1497,6 +1497,67 @@ pub fn map_dylinker(guest_path: &CStr, out: &mut Image) -> c_int {
 
 // ---- initial stack (KernelArgs) ------------------------------------------------------------------------------------
 
+/// Writes KernelArgs and its strings at the top of the stack [lo, hi) and returns the initial sp, or None if they do
+/// not fit. The strings are in the order XNU's exec_copyout_strings puts them in, each group from a multiple of 8:
+/// executable_path, then argv and envp, then the rest of apple[]. What follows a string is so what Darwin programs
+/// expect behind it, and the 16 zero bytes below hi stop a scan that reads past the last string a word at a time,
+/// before the page above the stack.
+///
+/// SAFETY: [lo, hi) is mapped writable.
+unsafe fn layout_stack_args(
+    lo: u64,
+    hi: u64,
+    exe_mh: u64,
+    exec_apple: &CStr,
+    argv: &[&CStr],
+    envp: &[&CStr],
+    apple: &[&CStr],
+) -> Option<u64> {
+    const ZERO_PAD: usize = 16;
+    let bytes = |strings: &[&CStr]| strings.iter().map(|s| s.to_bytes_with_nul().len()).sum::<usize>();
+    let argv_at = bytes(&[exec_apple]).next_multiple_of(8);
+    let apple_at = (argv_at + bytes(argv) + bytes(envp)).next_multiple_of(8);
+    let strings = (apple_at + bytes(apple)).next_multiple_of(8);
+    // mh, argc, argv[], 0, envp[], 0, executable_path, apple[], 0
+    let pointers = 6 + argv.len() + envp.len() + apple.len();
+    let string_area = hi.checked_sub((strings + ZERO_PAD) as u64)?;
+    let sp = string_area.checked_sub(pointers as u64 * 8)? & !15;
+    if sp < lo {
+        return None;
+    }
+    // SAFETY: [sp, hi) is inside the range the caller vouches for, and the strings and pointers were measured above.
+    unsafe {
+        ptr::write_bytes(sp as *mut u8, 0, (hi - sp) as usize);
+        let mut at = sp as *mut u64;
+        let mut put = |v: u64| {
+            at.write(v);
+            at = at.add(1);
+        };
+        let copy = |cursor: &mut u64, s: &CStr| {
+            let (here, s) = (*cursor, s.to_bytes_with_nul());
+            ptr::copy_nonoverlapping(s.as_ptr(), here as *mut u8, s.len());
+            *cursor += s.len() as u64;
+            here
+        };
+        put(exe_mh);
+        put(argv.len() as u64);
+        let mut cursor = string_area + argv_at as u64;
+        for group in [argv, envp] {
+            for s in group {
+                put(copy(&mut cursor, s));
+            }
+            put(0);
+        }
+        put(copy(&mut { string_area }, exec_apple));
+        cursor = string_area + apple_at as u64;
+        for s in apple {
+            put(copy(&mut cursor, s));
+        }
+        put(0);
+    }
+    Some(sp)
+}
+
 /// Allocates the main thread's stack and writes KernelArgs:
 ///   [mh] [argc] argv... 0 envp... 0 apple... 0
 /// Returns the initial sp. argv and envp are null-terminated arrays of C strings.
@@ -1612,49 +1673,48 @@ pub fn build_stack(
         );
         napple += 1;
 
-        let mut nenv = 0usize;
-        if !envp.is_null() {
-            while !(*envp.add(nenv)).is_null() {
-                nenv += 1;
-            }
-        }
-
-        // Strings at the top, then the pointer block below them.
-        let mut sp = kTop;
-        let mut push_str = |s: *const c_char| -> u64 {
-            let n = libc::strlen(s) + 1;
-            sp -= n as u64;
-            ptr::copy_nonoverlapping(s.cast::<u8>(), sp as *mut u8, n);
-            sp
+        let strings = |list: *const *const c_char, most: usize| -> Vec<&CStr> {
+            let each = (0..most).map(|i| *list.add(i)).take_while(|s| !s.is_null());
+            each.map(|s| CStr::from_ptr(s)).collect()
         };
-        let argc_usize = argc.max(0) as usize;
-        let mut ptrs: Vec<u64> = Vec::with_capacity(argc_usize + nenv + napple + 8);
-        ptrs.push(exe.mh);
-        ptrs.push(argc as u64);
-        for i in 0..argc_usize {
-            ptrs.push(push_str(*argv.add(i)));
-        }
-        ptrs.push(0);
-        for i in 0..nenv {
-            ptrs.push(push_str(*envp.add(i)));
-        }
-        ptrs.push(0);
-        ptrs.push(push_str(exec_apple.as_ptr().cast()));
-        for entry in &apple[..napple] {
-            ptrs.push(push_str(entry.as_ptr().cast()));
-        }
-        ptrs.push(0);
-        sp &= !15u64;
-        sp -= (ptrs.len() * 8) as u64;
-        sp &= !15u64;
-        ptr::copy_nonoverlapping(ptrs.as_ptr().cast::<u8>(), sp as *mut u8, ptrs.len() * 8);
-        sp
+        let argv = strings(argv, argc.max(0) as usize);
+        let envp = strings(envp, if envp.is_null() { 0 } else { usize::MAX });
+        let apple = apple[..napple].iter().map(|s| cbuf(s)).collect::<Vec<_>>();
+        layout_stack_args(lo, kTop, exe.mh, cbuf(&exec_apple), &argv, &envp, &apple)
+            .unwrap_or_else(|| fatal!("the arguments do not fit on the stack"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stack_strings_are_in_xnu_order_below_a_zero_pad() {
+        let mut stack = [0xaau128; 64];
+        let lo = stack.as_mut_ptr() as u64;
+        let hi = lo + 1024;
+        let (argv, envp, apple) = ([c"prog", c"-x"], [c"A=1", c"LONGER=value"], [c"ptr_munge=0x1", c"th_port=0x2"]);
+        // SAFETY: the array above.
+        let sp = unsafe { layout_stack_args(lo, hi, 0x1234, c"executable_path=/bin/p", &argv, &envp, &apple) }.unwrap();
+        assert_eq!(sp % 16, 0);
+        // SAFETY: written by the call, inside the array.
+        let word = |i: u64| unsafe { *((sp + i * 8) as *const u64) };
+        let string = |i: u64| unsafe { CStr::from_ptr(word(i) as *const c_char) };
+        assert_eq!([word(0), word(1), word(4), word(7), word(11)], [0x1234, 2, 0, 0, 0]);
+        assert_eq!([string(2), string(3)], argv);
+        assert_eq!([string(5), string(6)], envp);
+        assert_eq!([string(8), string(9), string(10)], [c"executable_path=/bin/p", apple[0], apple[1]]);
+        // Ascending: the path, argv, envp, apple[], each next to the one before but for the groups' alignment.
+        let order = [8, 2, 3, 5, 6, 9, 10].map(word);
+        assert!(order.is_sorted());
+        assert_eq!((word(3) - word(2), word(5) - word(3), word(6) - word(5)), (5, 3, 4));
+        assert_eq!((word(8) % 8, word(2) % 8, word(9) % 8), (0, 0, 0));
+        assert!(word(10) + 12 <= hi - 16);
+        assert_eq!(stack[63], 0);
+        // SAFETY: refused before anything is written.
+        assert_eq!(unsafe { layout_stack_args(hi - 64, hi, 0, c"executable_path=/bin/p", &argv, &envp, &apple) }, None);
+    }
 
     #[test]
     fn compositor_restore_matches_only_the_layouts_patched_by_fwprep() {
