@@ -7,8 +7,20 @@ has 136 commits. 99 of them touch `kernel/`, `gpu/`, `guest/` or `tools/fwprep`.
 
 ## Backported to Rust
 
-Each item follows the upstream behavior and has a host test where one is practical. None is
-behind a switch.
+Each item follows the upstream behavior and has a host test where one is practical. Changes that
+alter how running programs behave have a name in [`ikernel-features`](../booter.md#idroid-features),
+which turns them off.
+
+### Siri and app launch
+
+* `AF_MULTIPATH` streams over one TCP connection, which Siri uses [#3466](https://github.com/tiann/iDroid/commit/d4ca9a4).
+* `execve` and `posix_spawn` with `SETEXEC` end the other threads of the old image first
+  [#3634](https://github.com/tiann/iDroid/commit/39e1b08). The Rust port could not end a thread before, so Mach `thread_terminate` came with it.
+  Upstream ends the process when a thread does not stop within 4 s; ours logs it and goes on, since such a thread
+  ends before it runs guest code again.
+* Port queue limits, `MACH_SEND_TIMEOUT` and send-possible notifications [#3310](https://github.com/tiann/iDroid/commit/062f82c). Switch: `port-limit`.
+* A program's own handler gets its faults [#3662](https://github.com/tiann/iDroid/commit/f8a2699). Switch: `fault-handlers`. A stack that ran into its
+  guard page gets no frame, where upstream would fault again in the kernel. Only apps get the JVM option.
 
 ### Refusals and limits
 
@@ -17,6 +29,7 @@ behind a switch.
   the other `*at` calls [#3523](https://github.com/tiann/iDroid/commit/8e051d4) and `unlink` of a directory [#3524](https://github.com/tiann/iDroid/commit/d88e53e).
 * `setrlimit` checks the limits XNU checks [#462](https://github.com/tiann/iDroid/commit/d9559d5). Every call answered success before.
 * A full port table or name space is an error for the caller, not the end of the process [#3249](https://github.com/tiann/iDroid/commit/257a7a5).
+* Message descriptors are checked against the bytes sent, from one copy [#3248](https://github.com/tiann/iDroid/commit/72d455f).
 * A memory entry keeps and enforces its own protection [#3325](https://github.com/tiann/iDroid/commit/bb13aac).
 
 ### Calls that were missing or answered nothing
@@ -49,7 +62,7 @@ behind a switch.
 
 ## Not applicable
 
-* macOS guests only: home ownership [#3320](https://github.com/tiann/iDroid/commit/43c2882), the JVM address half of #3662, and the parent device IDs [#3658](https://github.com/tiann/iDroid/commit/64fb039)
+* macOS guests only: home ownership [#3320](https://github.com/tiann/iDroid/commit/43c2882) and the parent device IDs [#3658](https://github.com/tiann/iDroid/commit/64fb039)
   for Dawn's macOS backend.
 * Soft PACGA stubs [#3441](https://github.com/tiann/iDroid/commit/7165fcb): the Rust port has no soft PACGA.
 * PanVK acquire fence [#3591](https://github.com/tiann/iDroid/commit/fb1db8d): our GPU host has no such branch.
@@ -65,17 +78,12 @@ behind a switch.
 Worth a later pass, and compared with our code unless it says otherwise:
 
 * [#2960](https://github.com/tiann/iDroid/commit/00624fe) earlier reclaim of unmapped shared files. A large change to the memory objects.
-* [#3466](https://github.com/tiann/iDroid/commit/d4ca9a4) `AF_MULTIPATH` streams over one TCP connection, which Siri uses.
-* [#3662](https://github.com/tiann/iDroid/commit/f8a2699) guest fault handlers.
-* [#3310](https://github.com/tiann/iDroid/commit/062f82c) port queue limits and `MACH_SEND_TIMEOUT`.
-* [#3634](https://github.com/tiann/iDroid/commit/39e1b08) sibling threads are retired before exec.
 * [#3635](https://github.com/tiann/iDroid/commit/17b09ff) System V semaphore sets.
 * [#3659](https://github.com/tiann/iDroid/commit/c0887a2) `TASK_SUPPRESSION_POLICY`.
 * [#3177](https://github.com/tiann/iDroid/commit/c2b948e) QoS to Linux nice. It overlaps our scheduler tiers and needs a switch and a phone A/B run.
 * [#3373](https://github.com/tiann/iDroid/commit/758238b) exec target checks in advance. It adds a helper process to each spawn.
 * [#3380](https://github.com/tiann/iDroid/commit/3134c5b) Night Shift and True Tone. They need display work in the host and the app.
-* [#3248](https://github.com/tiann/iDroid/commit/72d455f) descriptor checks against the message size, and [#3224](https://github.com/tiann/iDroid/commit/e462df8) the 16 KiB tail zero-fill. Both come
-  from the earlier list.
+* [#3224](https://github.com/tiann/iDroid/commit/e462df8) the 16 KiB tail zero-fill, from the earlier list.
 * [#3422](https://github.com/tiann/iDroid/commit/ab9709a)'s host and kernel swap changes. See the [ab9709aa notes](idroid-ab9709aa.md#gpu-patches).
 * Not compared yet: [#3374](https://github.com/tiann/iDroid/commit/1f53050) (`mach_vm_remap_new`), [#2977](https://github.com/tiann/iDroid/commit/b684292) (shared pages on remap), [#3113](https://github.com/tiann/iDroid/commit/52d3126) (kevent
   Mach identity), [#3605](https://github.com/tiann/iDroid/commit/352a571) (TPIDRRO reads) and [#3638](https://github.com/tiann/iDroid/commit/afb60f0) (descriptor counts).
@@ -103,7 +111,7 @@ Two upstream guest files changed.
 
 ## Verification
 
-* `runtime/ikernel/test-host.sh`: 480 unit tests passed (5 ignored) and 6 root checks. It was 462 before.
+* `runtime/ikernel/test-host.sh`: 486 unit tests passed (5 ignored) and 6 root checks. It was 462 before.
   Two tests fail now and then, on unmodified `main` too:
   `skywalk_epollet_bluetoothd_startup_sequence_and_burst` (1 of 200 parallel runs there) and
   `a_watchdog_kill_asks_the_hung_main_thread_before_it_ends_it` (2 of 60 sequential runs there).

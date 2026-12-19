@@ -5893,7 +5893,6 @@ mod tests {
         shm::init();
         init(1);
         proc::init_first(1);
-        let me = current_task();
         let (port, told) = (port_allocate(1), port_allocate(1));
         assert_eq!(port_insert_right(port, port, 20), 0);
         assert_eq!(port_set_attributes(port, 1, &[1025]), 18);
