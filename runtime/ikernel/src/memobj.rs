@@ -64,7 +64,38 @@ struct Entry {
 const kEntries: usize = 4096;
 // A subentry still maps the same backing file. Keep its right to charge the
 // complete object separate from that of a full memory-entry port.
+pub const VM_PROT_IS_MASK: u32 = 0x40;
 const PARTIAL_ENTRY: u64 = 1 << 63;
+// A memory entry port's kobject data is the entry's index, PARTIAL_ENTRY, and from this bit the protections the port
+// does not give, as XNU's named entry keeps a protection of its own: an entry made read only of a writable object is
+// the same object here. Nothing set there gives all three.
+const REFUSED_PROT: u32 = 32;
+
+fn entry_index(data: u64) -> u64 {
+    data & 0xffff_ffff
+}
+
+/// The entry a port names, whole or partial, without its protection.
+fn entry_range(data: u64) -> u64 {
+    data & (PARTIAL_ENTRY | 0xffff_ffff)
+}
+
+/// The protections a memory entry port gives.
+pub fn entry_prot(data: u64) -> c_int {
+    7 & !((data >> REFUSED_PROT) as c_int)
+}
+
+/// With the cur_prot of map_entry and map_entry_remote: the low bits are the protection as given, none included.
+/// Without it a protection of 0 is the helper's own default (read, and in another task read and write).
+pub const kExactProt: c_int = 0x100;
+
+fn wanted_prot(cur_prot: c_int, default: c_int) -> c_int {
+    if cur_prot & kExactProt != 0 || cur_prot & 7 != 0 {
+        cur_prot & 7
+    } else {
+        default
+    }
+}
 const kRemoteMaps: usize = 512;
 const kRemoteLo: u64 = 0x410000000; // inside unused [kDefaultRangeEnd, kHeapRangeLo) gap
 const kRemoteHi: u64 = 0x4f0000000;
@@ -704,15 +735,15 @@ fn retain_object(i: c_int, require_immutable: Option<bool>) -> Option<(bool, u64
     Some((immutable, unsafe { (*tb).entries[i as usize].size }))
 }
 
-fn port_for(i: c_int) -> u32 {
-    ipc::kobject_port(Kobj::kMemEntry, i as u64)
+fn port_for(entry: u64, prot: c_int) -> u32 {
+    ipc::kobject_port(Kobj::kMemEntry, entry | ((!prot & 7) as u64) << REFUSED_PROT)
 }
 
-fn port_for_range(index: u64, offset: u64, len: u64, require_immutable: Option<bool>) -> Option<u32> {
-    let id = index & !PARTIAL_ENTRY;
+fn port_for_range(index: u64, offset: u64, len: u64, require_immutable: Option<bool>, prot: c_int) -> Option<u32> {
+    let id = entry_index(index);
     let (_, size) = retain_object(c_int::try_from(id).ok()?, require_immutable)?;
     let full = index == id && offset == 0 && size == len;
-    Some(ipc::kobject_port(Kobj::kMemEntry, if full { id } else { id | PARTIAL_ENTRY }))
+    Some(port_for(if full { id } else { id | PARTIAL_ENTRY }, prot))
 }
 
 fn reclaim_dead_remote() {
@@ -1661,7 +1692,7 @@ pub fn init() {
 /// Called with the IPC lock held: takes no lock of its own (an entry a port names is not
 /// freed under it, so the count is all that changes).
 pub fn port_gone(index: u64) {
-    let index = index & !PARTIAL_ENTRY;
+    let index = entry_index(index);
     if g_ptr().is_null() || index == 0 || index >= kEntries as u64 {
         return;
     }
@@ -2100,20 +2131,29 @@ pub fn vm_copy(src: u64, size: u64, dst: u64) -> c_int {
 }
 
 /// mach_make_memory_entry_64. *size in/out; returns a kern_return_t and the new entry's
-/// send right name in *name.
+/// send right name in *name. Its protection is permission's; a view of a parent may not have
+/// more than the parent's (KERN_PROTECTION_FAILURE).
 pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, name: &mut u32) -> c_int {
     ensure_table();
     let len = vm::round_up(*size);
     if len == 0 {
         return 4;
     }
+    let mut prot = permission as c_int & 7;
     if parent != 0 {
         let mut pidx = 0u64;
         if ipc::kobject_of(parent, Some(&mut pidx)) != Kobj::kMemEntry {
             return 4;
         }
+        // VM_PROT_IS_MASK asks for as much of it as the parent gives; more than it gives is refused otherwise.
+        if permission & VM_PROT_IS_MASK != 0 {
+            prot &= entry_prot(pidx);
+        }
+        if prot & !entry_prot(pidx) != 0 {
+            return kKernProtectionFailure;
+        }
         // A sub-range of an existing entry: share its object (offsets are applied at map).
-        let Some(port) = port_for_range(pidx, offset, len, None) else { return 4 };
+        let Some(port) = port_for_range(entry_range(pidx), offset, len, None, prot) else { return 4 };
         *name = port;
         return 0;
     }
@@ -2142,7 +2182,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
             }
         } else if local && l.lo == addr && l.file_off == 0 {
             if want_copy && l.cow_ro && l.immutable {
-                if let Some(port) = port_for_range(l.entry_id as u64, offset - addr, len, Some(true)) {
+                if let Some(port) = port_for_range(l.entry_id as u64, offset - addr, len, Some(true), prot) {
                     *size = len;
                     *name = port;
                     ilog!(
@@ -2154,7 +2194,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
                     return 0;
                 }
             } else if !want_copy && l.shared && !l.immutable {
-                if let Some(port) = port_for_range(l.entry_id as u64, offset - addr, len, Some(false)) {
+                if let Some(port) = port_for_range(l.entry_id as u64, offset - addr, len, Some(false), prot) {
                     *size = len;
                     *name = port;
                     ilog!(kVm, "memory entry from %#llx: shares entry %d", offset as c_ulonglong, l.entry_id);
@@ -2168,7 +2208,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
             let shared_id = entry_backing_maps(addr);
             if shared_id > 0 {
                 // No complete local record is available for this view.
-                if let Some(port) = port_for_range(shared_id as u64 | PARTIAL_ENTRY, 0, len, Some(false)) {
+                if let Some(port) = port_for_range(shared_id as u64 | PARTIAL_ENTRY, 0, len, Some(false), prot) {
                     *size = len;
                     *name = port;
                     ilog!(kVm, "memory entry from %#llx: shares entry %d", offset as c_ulonglong, shared_id);
@@ -2285,7 +2325,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
     // SAFETY: our fd.
     unsafe { libc::close(fd) };
     *size = len;
-    *name = port_for(idx); // takes over the reference the entry was made with
+    *name = port_for(idx as u64, prot); // takes over the reference the entry was made with
     ilog!(
         kVm,
         "memory entry %d: %#llx bytes (flags %#x) from %#llx",
@@ -2300,6 +2340,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
 /// Assign the single object charge under the same lock that guards entry reuse.
 /// Physical residency is still managed by the host.
 pub fn assign_ownership(index: u64, target_pid: Option<i32>, tag: i32, flags: i32) -> bool {
+    let index = entry_range(index);
     if index == 0 || index >= kEntries as u64 || !(-1..=5).contains(&tag) || flags & !3 != 0 {
         return false;
     }
@@ -2331,7 +2372,7 @@ pub fn assign_ownership(index: u64, target_pid: Option<i32>, tag: i32, flags: i3
 pub(crate) fn charge_for_test(index: u64) -> (i32, i32, i32, u64) {
     let _h = shm::Hold::new(table_lock());
     // SAFETY: tests pass a live, full entry id.
-    let entry = unsafe { (*g_ptr()).entries[index as usize] };
+    let entry = unsafe { (*g_ptr()).entries[entry_range(index) as usize] };
     (entry.charged_pid, entry.ledger_tag, entry.ledger_flags, entry.size)
 }
 
@@ -2386,7 +2427,7 @@ pub fn map_entry(
     copy: bool,
     cur_prot: c_int,
 ) -> c_int {
-    let index = index & !PARTIAL_ENTRY;
+    let index = entry_index(index);
     ensure_table();
     let e = {
         let _h = shm::Hold::new(table_lock());
@@ -2426,7 +2467,7 @@ pub fn map_entry(
         unsafe { libc::close(fd) };
         return kr;
     }
-    let prot = if cur_prot != 0 { cur_prot } else { PROT_READ };
+    let prot = wanted_prot(cur_prot, PROT_READ);
     // For immutable CoW snapshots >= kCowMinSize, map write-protected initially and track in
     // LocalMap so immediate client `mach_vm_copy` (e.g. CSStore moving into a tagged heap
     // range) stays zero-copy; any guest write transparently unprotects via on_write_fault().
@@ -2662,7 +2703,7 @@ pub fn map_entry_remote(
     copy: bool,
     cur_prot: c_int,
 ) -> c_int {
-    let index = index & !PARTIAL_ENTRY;
+    let index = entry_index(index);
     ensure_table();
     if ipc::pid_of_task(target_task) < 0 {
         return 4;
@@ -2733,7 +2774,7 @@ pub fn map_entry_remote(
             }
             addr = cur;
             (*tb).remote_cursor = cur + len;
-            let prot = if cur_prot != 0 { cur_prot & 7 } else { PROT_READ | PROT_WRITE };
+            let prot = wanted_prot(cur_prot, PROT_READ | PROT_WRITE);
             fill_remote(remote_slot(slot as usize), target_task, index as i32, prot, addr, len, offset, copy, imm);
         }
     }

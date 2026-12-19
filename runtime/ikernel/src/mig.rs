@@ -1213,6 +1213,26 @@ pub fn serve(
     0
 }
 
+/// The protection to map a memory entry with, which gives `given`, or None where more than that is asked, now or at
+/// most. In XNU's order (vm_sanitize_cur_and_max_prots, then vm_map_enter_mem_object): a current protection beyond the
+/// maximum is cut to it; an executable one is readable too; each marked VM_PROT_IS_MASK is cut to what the entry gives;
+/// then both are checked. A mask can leave nothing, which must not become the mapping helpers' default.
+fn entry_map_prot(cur: i32, max: i32, given: c_int) -> Option<c_int> {
+    const IS_MASK: i32 = memobj::VM_PROT_IS_MASK as i32;
+    let mut want_max = max & 7;
+    let mut want = cur & 7 & want_max;
+    if want & libc::PROT_EXEC != 0 {
+        want |= libc::PROT_READ;
+    }
+    if max & IS_MASK != 0 {
+        want_max &= given;
+    }
+    if cur & IS_MASK != 0 {
+        want &= given;
+    }
+    ((want | want_max) & !given == 0).then_some(want | memobj::kExactProt)
+}
+
 /// The MIG_mach_vm_map case of serve().
 fn mach_vm_map(r: &mut Reply, rq: &Request) -> u32 {
     // [object port] address, size, mask, flags, offset, copy, cur, max, inheritance
@@ -1228,6 +1248,9 @@ fn mach_vm_map(r: &mut Reply, rq: &Request) -> u32 {
             ilog!(kMissing, "mach_vm_map of object %#x (not a memory entry)", rq.ports[0]);
             return r.simple(KERN_INVALID_ARGUMENT, &[]);
         }
+        let Some(prot) = entry_map_prot(cur, arg(rq, 44), memobj::entry_prot(idx)) else {
+            return r.simple(17 /*KERN_INVALID_RIGHT*/, &[]);
+        };
         let kr = if target_task != ipc::current_task() {
             memobj::map_entry_remote(
                 target_task,
@@ -1238,10 +1261,10 @@ fn mach_vm_map(r: &mut Reply, rq: &Request) -> u32 {
                 flags,
                 arg(rq, 28),
                 arg::<i32>(rq, 36) != 0,
-                cur & 7,
+                prot,
             )
         } else {
-            memobj::map_entry(idx, &mut addr, size, mask, flags, arg(rq, 28), arg::<i32>(rq, 36) != 0, cur & 7)
+            memobj::map_entry(idx, &mut addr, size, mask, flags, arg(rq, 28), arg::<i32>(rq, 36) != 0, prot)
         };
         return if kr != 0 { r.simple(kr, &[]) } else { r.simple(KERN_SUCCESS, &addr.to_ne_bytes()) };
     }
@@ -1530,6 +1553,29 @@ mod tests {
         assert_eq!(take_ownership(Kobj::kMemEntry, object, owner, 4, 0), KERN_INVALID_ARGUMENT);
         assert_eq!(vm::deallocate(addr, len), 0);
 
+        // An entry's protection is its own (#3325): a view cannot have more than its parent, and a map cannot ask for
+        // more than the entry gives, now or at most.
+        assert_eq!(vm::map_anon(&mut addr, len, 0, 3, 3), KERN_SUCCESS);
+        assert_eq!(memobj::make_entry(&mut size, addr, 0x500041, 0, &mut name), KERN_SUCCESS);
+        assert_eq!(ipc::kobject_of(name, Some(&mut object)), Kobj::kMemEntry);
+        assert_eq!(memobj::entry_prot(object), 1);
+        assert_eq!(memobj::make_entry(&mut prefix, 0, 3, name, &mut view), 2);
+        assert_eq!(memobj::make_entry(&mut prefix, 0, 0x43, name, &mut view), KERN_SUCCESS);
+        assert_eq!(ipc::kobject_of(view, Some(&mut partial)), Kobj::kMemEntry);
+        assert_eq!(memobj::entry_prot(partial), 1);
+        let mut mapped = 0;
+        let prot = entry_map_prot(0x43, 0x47, memobj::entry_prot(partial)).unwrap();
+        assert_eq!(memobj::map_entry(partial, &mut mapped, vm::kPage, 0, 1, 0, false, prot), KERN_SUCCESS);
+        let mut host = -1;
+        memobj::visit_maps(mapped, |lo, _, _, prot, _, _| {
+            host = if lo <= mapped { prot } else { -1 };
+            false
+        });
+        assert_eq!(host & 3, 1);
+        assert_eq!(vm::deallocate(mapped, vm::kPage), 0);
+        assert_eq!((ipc::port_deallocate(view), ipc::port_deallocate(name)), (0, 0));
+        assert_eq!(vm::deallocate(addr, len), 0);
+
         // Plain, copied and partially overwritten ranges cannot gain
         // ownership from an arbitrary request flag or a stale address.
         for (allocation, extract, overwrite) in [(0, 0x540043, false), (2, 0x200003, false), (2, 0x500043, true)] {
@@ -1550,6 +1596,18 @@ mod tests {
         // SAFETY: deallocate reinstated the reservation.
         unsafe { libc::munmap(reservation, len as usize) };
         std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn a_memory_entry_is_mapped_with_no_more_than_it_gives() {
+        let exact = |p| Some(p | memobj::kExactProt);
+        assert_eq!(entry_map_prot(3, 3, 3), exact(3));
+        assert_eq!(entry_map_prot(1, 3, 1), None); // the maximum counts too
+        assert_eq!(entry_map_prot(3, 1, 1), exact(1)); // cut to the maximum first
+        assert_eq!(entry_map_prot(0x43, 0x47, 1), exact(1));
+        assert_eq!(entry_map_prot(0x42, 0x47, 1), exact(0)); // nothing left is nothing, not a default
+        assert_eq!(entry_map_prot(4, 7, 7), exact(5));
+        assert_eq!(entry_map_prot(0, 0, 0), exact(0));
     }
 
     #[test]
