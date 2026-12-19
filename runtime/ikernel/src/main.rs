@@ -34,6 +34,7 @@ mod codec;
 mod codesign;
 mod commpage;
 mod darwin;
+mod fsevents;
 mod gen;
 mod global;
 mod gnss;

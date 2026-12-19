@@ -17,8 +17,8 @@ use crate::log::{log_on, Log};
 use crate::sys::{self, errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{bsd_name, Ctx, Sys};
 use crate::{
-    bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, hostlink, iokit, ipc,
-    kevent, loader, log, memobj, path, proc, signals, threads, torch, vm,
+    bsd_fs, bsd_if, bsd_lock, bsd_misc, bsd_net, bsd_proc, bsd_sysctl, codesign, commpage, fsevents, hostlink, iokit,
+    ipc, kevent, loader, log, memobj, path, proc, signals, threads, torch, vm,
 };
 
 fn gp<T>(addr: u64) -> *mut T {
@@ -679,6 +679,7 @@ fn duplicated(from: c_int, to: c_int, clofork: bool) -> Sys {
         kevent::socket_duplicated(from, to);
         bsd_fs::revision::duplicated(from, to);
         bsd_net::necp_duplicated(from, to, clofork);
+        fsevents::fd_duplicated(from, to);
     }
     host(to)
 }
@@ -1153,7 +1154,12 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                     }
                 }
                 ptr::write_unaligned(gp(out_fd), pfd[0]);
+                fsevents::note(pfd[0]);
                 return Sys::ok(0);
+            }
+            fsevents::kGetCurrentId => {
+                let e = fsevents::current_id(fd, arg);
+                return if e != 0 { Sys::fail(e) } else { Sys::ok(0) };
             }
             0x8004667e => {
                 let on = ptr::read_unaligned(gp::<i32>(arg));
@@ -2213,6 +2219,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 crate::bt::close_fd(fd);
                 crate::gnss::close_fd(fd);
                 crate::baseband::close_device_fd(fd);
+                fsevents::forget(fd);
             }
             let lo = if fd >= 0 { bsd_net::net_lo_closing(fd) } else { -1 };
             let r = {
