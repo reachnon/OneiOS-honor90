@@ -792,13 +792,14 @@ pub fn serve(
         }
         MIG_host_get_exception_ports
         | MIG_task_get_exception_ports_from_user
-        | MIG_thread_get_exception_ports_from_user => {
-            // No handlers: 32 null port descriptors, then NDR, masksCnt 0 (the other arrays
-            // share that count and take no space).
-            let names = [0u32; 32];
-            let disp = [MACH_MSG_TYPE_MOVE_SEND; 32];
-            let zero = 0u32;
-            *n = r.ports(&names, &disp, 32, &zero.to_ne_bytes());
+        | MIG_thread_get_exception_ports_from_user
+        | MIG_host_set_exception_ports
+        | MIG_task_set_exception_ports
+        | MIG_thread_set_exception_ports
+        | MIG_host_swap_exception_ports
+        | MIG_task_swap_exception_ports
+        | MIG_thread_swap_exception_ports => {
+            *n = exception_ports(&mut r, kind, rq);
             return 0;
         }
         MIG_host_set_special_port_from_user => {
@@ -806,11 +807,7 @@ pub fn serve(
             *n = r.simple(ipc::host_special_set(arg(rq, 0), if rq.nports != 0 { rq.ports[0] } else { 0 }), &[]);
             return 0;
         }
-        MIG_host_set_exception_ports | MIG_task_set_exception_ports | MIG_thread_set_exception_ports => {
-            // Exceptions become signals here (no exception messages are sent): accepted.
-            *n = r.simple(KERN_SUCCESS, &[]);
-            return 0;
-        }
+
         MIG_mach_ports_register => {
             // _kernelrpc_mach_ports_register3: three ports
             let mut k = 0u32;
@@ -1211,6 +1208,69 @@ pub fn serve(
     *n = r.simple(MIG_BAD_ID, &[]);
     let _ = c;
     0
+}
+
+/// host, task and thread _{get,set,swap}_exception_ports. (mask) or (mask, port, behavior, flavor) -> 32 port
+/// descriptors, then a count and that many masks, behaviors and flavors.
+fn exception_ports(r: &mut Reply, kind: Kobj, rq: &Request) -> u32 {
+    let get = matches!(
+        rq.id,
+        MIG_host_get_exception_ports
+            | MIG_task_get_exception_ports_from_user
+            | MIG_thread_get_exception_ports_from_user
+    );
+    let swap = matches!(
+        rq.id,
+        MIG_host_swap_exception_ports | MIG_task_swap_exception_ports | MIG_thread_swap_exception_ports
+    );
+    let complex = rq.bits & 0x80000000 != 0;
+    let well_formed = if get {
+        !complex && rq.size == 36 && rq.data_size == 4
+    } else {
+        // SAFETY: parse() has read the descriptor count of a complex message from the body.
+        let one = complex && rq.size == 60 && unsafe { rq.body.cast::<u32>().read_unaligned() } == 1;
+        one && rq.nports == 1 && rq.data_size == 12
+    };
+    if !well_formed {
+        return r.simple(-304 /*MIG_BAD_ARGUMENTS*/, &[]);
+    }
+    let target = match rq.id {
+        MIG_host_get_exception_ports | MIG_host_set_exception_ports | MIG_host_swap_exception_ports => {
+            if (kind != Kobj::kHost && kind != Kobj::kHostPriv) || proc::cred_copy().euid != 0 {
+                return r.simple(KERN_INVALID_ARGUMENT, &[]);
+            }
+            ipc::ExcTarget::Host
+        }
+        MIG_task_get_exception_ports_from_user | MIG_task_set_exception_ports | MIG_task_swap_exception_ports => {
+            if kind != Kobj::kTask {
+                return r.simple(16 /*KERN_INVALID_TASK*/, &[]);
+            }
+            ipc::ExcTarget::Task(rq.kobj_data)
+        }
+        _ if kind != Kobj::kThread => return r.simple(KERN_INVALID_ARGUMENT, &[]),
+        _ => ipc::ExcTarget::Thread(rq.remote),
+    };
+    let mask = arg(rq, 0);
+    let result = if get {
+        ipc::exception_ports_get(target, mask)
+    } else {
+        ipc::exception_ports_set(target, mask, rq.ports[0], arg(rq, 4), arg(rq, 8), swap)
+    };
+    let old = match result {
+        Ok(old) => old,
+        Err(kr) => return r.simple(kr, &[]),
+    };
+    if !get && !swap {
+        return r.simple(KERN_SUCCESS, &[]);
+    }
+    let mut names = [0u32; 32];
+    names[..old.ports.len()].copy_from_slice(&old.ports);
+    let mut data = (old.count as u32).to_ne_bytes().to_vec();
+    data.extend(old.masks[..old.count].iter().flat_map(|v| v.to_ne_bytes()));
+    for array in [&old.behaviors, &old.flavors] {
+        data.extend(array[..old.count].iter().flat_map(|v| v.to_ne_bytes()));
+    }
+    r.ports(&names, &[MACH_MSG_TYPE_MOVE_SEND; 32], 32, &data)
 }
 
 /// The protection to map a memory entry with, which gives `given`, or None where more than that is asked, now or at

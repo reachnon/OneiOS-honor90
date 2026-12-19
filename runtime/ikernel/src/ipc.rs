@@ -290,6 +290,7 @@ struct Port {
     el_assoc_gen: u32,
     el_waiting: bool,
     pd_notify: NotifyRef, // MACH_NOTIFY_PORT_DESTROYED: where the receive right goes when it would die
+    exc_ports: *mut ExcAction, // a thread's exception actions (kExcSlots of them), allocated when first set
     owner_task: i32,      // kernel objects that are a task's (its threads, its semaphores): that
     // task; they end with it. -1: none
     owner_prev: u32,
@@ -330,13 +331,27 @@ struct FileportCleanup {
     next: *mut FileportCleanup,
 }
 
+/// One exception type's handler: a send right (by port key) and how it wants its messages.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ExcAction {
+    port_key: u64,
+    behavior: i32,
+    flavor: i32,
+}
+
+/// EXC_TYPES_COUNT; types 1 to 13 are valid in a mask.
+const kExcSlots: usize = 14;
+const kValidExcMask: u32 = ((1 << kExcSlots) - 1) & !1;
+
 #[repr(C)]
 struct Task {
     used: bool,
     pid: i32,
-    task_port: u32,       // port id of its task port
-    special: [u32; 16],   // special ports (port ids, a send right each)
-    registered: [u32; 3], // mach_ports_register / PSPA_REGISTERED_PORTS
+    task_port: u32,              // port id of its task port
+    special: [u32; 16],          // special ports (port ids, a send right each)
+    registered: [u32; 3],        // mach_ports_register / PSPA_REGISTERED_PORTS
+    exc: [ExcAction; kExcSlots], // task exception handlers, by exception type
     name_next: u32,
     name_hi: u32,       // one past highest name index ever allocated in this task
     events: AtomicU32,  // kevent notifications for this task (shared futex)
@@ -373,6 +388,7 @@ struct Ipc {
     clock_port: u32,
     calendar_clock_port: u32,
     host_special: [u32; 64], // host special ports set by launchd (port ids, a send right each)
+    host_exc: [ExcAction; kExcSlots], // host exception handlers, by exception type
     io_objects: [u64; kMaxIoObjects], // weak port keys indexed by registry node, never task-local names
     port_free_q: [u32; kMaxPorts], // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
     ports: [Port; kMaxPorts],
@@ -1672,6 +1688,13 @@ fn kill_port(id: u32, wake_self: bool) {
         }
         (*p).tail = ptr::null_mut();
         (*p).count = 0;
+        let exc = core::mem::replace(&mut (*p).exc_ports, ptr::null_mut());
+        if !exc.is_null() {
+            for i in 0..kExcSlots {
+                drop_send(port_for_key((*exc.add(i)).port_key));
+            }
+            shm::free(exc.cast());
+        }
         (*p).gen
     };
     leave_sets(id);
@@ -2959,6 +2982,14 @@ pub fn task_create_for_spawn(pid: i32, parent: c_int) -> c_int {
                 (*port_ptr(id)).srights += 1;
             }
         }
+        for i in 1..kExcSlots {
+            let action = (*ptk).exc[i];
+            let id = port_for_key(action.port_key);
+            if id != 0 {
+                (*tk).exc[i] = action;
+                (*port_ptr(id)).srights += 1;
+            }
+        }
     }
     t
 }
@@ -3063,6 +3094,10 @@ pub fn task_destroy(t: c_int, pid: i32) {
         }
         for i in 0..3 {
             drop_send((*tk).registered[i]);
+        }
+        for i in 1..kExcSlots {
+            let action = core::mem::take(&mut (*tk).exc[i]);
+            drop_send(port_for_key(action.port_key));
         }
         // Its threads and semaphores go with it (whoever else holds a right has a dead name).
         loop {
@@ -3277,6 +3312,164 @@ pub fn registered_set(t: c_int, which: c_int, name: u32) -> c_int {
     drop_send(old);
     unsafe { (*task_ptr(t)).registered[which as usize] = id };
     0
+}
+
+/// Whose exception ports: the host's, a task's (its index) or a thread's (its name here).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ExcTarget {
+    Host,
+    Task(u64),
+    Thread(u32),
+}
+
+/// What get and swap answer: one entry for each distinct handler, with the types it has.
+/// The ports are send rights in this task's space, 0 where nothing is set.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct ExceptionPorts {
+    pub count: usize,
+    pub masks: [u32; kExcSlots],
+    pub ports: [u32; kExcSlots],
+    pub behaviors: [i32; kExcSlots],
+    pub flavors: [i32; kExcSlots],
+}
+
+/// The table of a target, null for a thread that has none yet and gets none. The IPC lock is held.
+fn exc_table(target: ExcTarget, create: bool) -> Result<*mut ExcAction, c_int> {
+    // SAFETY: the caller holds the IPC lock; every index is checked.
+    unsafe {
+        match target {
+            ExcTarget::Host => Ok(ptr::addr_of_mut!((*ipc_g()).host_exc).cast()),
+            ExcTarget::Task(t) => {
+                if t >= kMaxTasks as u64 || !(*task_ptr(t as c_int)).used {
+                    return Err(16); // KERN_INVALID_TASK
+                }
+                Ok(ptr::addr_of_mut!((*task_ptr(t as c_int)).exc).cast())
+            }
+            ExcTarget::Thread(name) => {
+                let e = entry(name);
+                if e.is_null() || (*e).dead_urefs != 0 || !port_alive((*e).port, (*e).port_gen) {
+                    return Err(4);
+                }
+                let p = port_ptr((*e).port);
+                if (*p).kind != Kind::kKobj || (*p).kobj != Kobj::kThread {
+                    return Err(4);
+                }
+                if (*p).exc_ports.is_null() && create {
+                    (*p).exc_ports = shm::make::<ExcAction>(kExcSlots);
+                }
+                Ok((*p).exc_ports)
+            }
+        }
+    }
+}
+
+/// XNU's checks of a new handler: the port's id, 0 to clear. The IPC lock is held.
+fn exc_new_port(mask: u32, name: u32, behavior: i32) -> Result<u32, c_int> {
+    const CODES: u32 = 0x80000000;
+    const BACKTRACE: u32 = 0x20000000;
+    const FLAGS: u32 = CODES | 0x40000000 /*MACH_EXCEPTION_ERRORS*/ | BACKTRACE;
+    let base = behavior as u32 & !FLAGS;
+    // EXCEPTION_IDENTITY_PROTECTED (4) and a preferred backtrace go with 64-bit codes only.
+    let wants_codes = base == 4 || behavior as u32 & BACKTRACE != 0;
+    if mask & !kValidExcMask != 0 || (wants_codes && behavior as u32 & CODES == 0) {
+        return Err(4);
+    }
+    if name == 0 {
+        return Ok(0);
+    }
+    if name == kDead {
+        return Err(17);
+    }
+    if !(1..=5).contains(&base) {
+        return Err(4);
+    }
+    let e = entry(name);
+    // SAFETY: the caller holds the IPC lock.
+    unsafe {
+        if e.is_null()
+            || (*e).dead_urefs != 0
+            || ((*e).send_urefs == 0 && !(*e).recv)
+            || !port_alive((*e).port, (*e).port_gen)
+        {
+            return Err(17);
+        }
+        Ok((*e).port)
+    }
+}
+
+/// The handlers of `mask`'s types, with a new send right for each. The IPC lock is held.
+fn exc_collect(table: *mut ExcAction, mask: u32) -> ExceptionPorts {
+    let mut out = ExceptionPorts::default();
+    if table.is_null() {
+        return out;
+    }
+    let mut keys = [0u64; kExcSlots];
+    for i in (1..kExcSlots).filter(|i| mask & 1 << i != 0) {
+        // SAFETY: a table has kExcSlots entries; the caller holds the IPC lock.
+        let action = unsafe { &mut *table.add(i) };
+        let id = port_for_key(action.port_key);
+        if id == 0 {
+            *action = ExcAction::default(); // its port has died
+        }
+        let same = |k: &usize| {
+            keys[*k] == action.port_key && out.behaviors[*k] == action.behavior && out.flavors[*k] == action.flavor
+        };
+        if let Some(k) = (0..out.count).find(same) {
+            out.masks[k] |= 1 << i;
+            continue;
+        }
+        let k = out.count;
+        keys[k] = action.port_key;
+        out.masks[k] = 1 << i;
+        out.behaviors[k] = action.behavior;
+        out.flavors[k] = action.flavor;
+        if id != 0 {
+            // SAFETY: a live port, under the IPC lock.
+            unsafe { (*port_ptr(id)).srights += 1 };
+            out.ports[k] = insert(id, R_SEND);
+        }
+        out.count += 1;
+    }
+    out
+}
+
+pub fn exception_ports_get(target: ExcTarget, mask: u32) -> Result<ExceptionPorts, c_int> {
+    if mask & !kValidExcMask != 0 {
+        return Err(4);
+    }
+    let _h = IpcHold::new();
+    Ok(exc_collect(exc_table(target, false)?, mask))
+}
+
+/// Sets `mask`'s types to the port `name` (0: none) and answers what they were where `swap` asks for it. Handlers are
+/// kept for who asks for them back, as crash reporters do: exceptions become signals here, no message is sent.
+pub fn exception_ports_set(
+    target: ExcTarget,
+    mask: u32,
+    name: u32,
+    behavior: i32,
+    flavor: i32,
+    swap: bool,
+) -> Result<ExceptionPorts, c_int> {
+    let _h = IpcHold::new();
+    let id = exc_new_port(mask, name, behavior)?;
+    let table = exc_table(target, id != 0 || swap)?;
+    let old = if swap { exc_collect(table, mask) } else { ExceptionPorts::default() };
+    if table.is_null() {
+        return Ok(old);
+    }
+    for i in (1..kExcSlots).filter(|i| mask & 1 << i != 0) {
+        let mut action = ExcAction::default();
+        if id != 0 {
+            action = ExcAction { port_key: port_key(id), behavior, flavor };
+            // SAFETY: a live port, under the IPC lock.
+            unsafe { (*port_ptr(id)).srights += 1 };
+        }
+        // SAFETY: a table has kExcSlots entries.
+        let before = unsafe { core::mem::replace(&mut *table.add(i), action) };
+        drop_send(port_for_key(before.port_key));
+    }
+    Ok(old)
 }
 
 // The caller holds the IPC lock. A lookup or an interest registration gets one
@@ -5281,6 +5474,65 @@ mod tests {
                 }
             }
         }
+    }
+    #[test]
+    fn exception_ports_are_kept_swapped_and_inherited() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let me = current_task();
+        let srights = |name| {
+            let _h = IpcHold::new();
+            // SAFETY: the name is this test's live port.
+            unsafe { (*port_ptr((*entry(name)).port)).srights }
+        };
+        let (a, b) = (port_allocate(1), port_allocate(1));
+        let thread = kobject_port(Kobj::kThread, 0);
+        for target in [ExcTarget::Task(me as u64), ExcTarget::Thread(thread), ExcTarget::Host] {
+            let set = |mask, name, behavior, swap| exception_ports_set(target, mask, name, behavior, 6, swap);
+            // Type 0 and types past the last, a base behavior that is none, and protected identity without codes.
+            assert_eq!(set(1, a, 1, false), Err(4));
+            assert_eq!(set(1 << 14, a, 1, false), Err(4));
+            assert_eq!(set(2, a, 6, false), Err(4));
+            assert_eq!(set(2, a, 4, false), Err(4));
+            assert_eq!(set(2, kDead, 1, false), Err(17));
+            assert_eq!(exception_ports_get(target, 1), Err(4));
+            assert_eq!(set(0b1110, a, 0x8000_0001u32 as i32, false).map(|o| o.count), Ok(0));
+            assert_eq!(srights(a), 3);
+            let old = set(0b0110, b, 1, true).unwrap();
+            assert_eq!((old.count, old.masks[0], old.ports[0], old.flavors[0]), (1, 0b0110, a, 6));
+            let now = exception_ports_get(target, 0b11110).unwrap();
+            assert_eq!(
+                (now.count, &now.masks[..3], &now.ports[..3]),
+                (3, &[0b0110, 0b1000, 0b10000][..], &[b, a, 0][..])
+            );
+            if target == ExcTarget::Task(me as u64) {
+                let before = srights(b);
+                let child = task_create_for_spawn(77, me);
+                assert_eq!(srights(b), before + 2);
+                assert_eq!(exception_ports_get(ExcTarget::Task(child as u64), 0b10).map(|o| o.ports[0]), Ok(b));
+                task_destroy(child, 77);
+                assert_eq!(srights(b), before + 1); // the name the last get gave
+            }
+            set(kValidExcMask, 0, 0, false).unwrap();
+            for name in [a, b] {
+                while srights(name) > 0 {
+                    assert_eq!(port_mod_refs(name, 0, -1), 0);
+                }
+            }
+        }
+        assert_eq!(exception_ports_get(ExcTarget::Task(kMaxTasks as u64), 2), Err(16));
+        assert_eq!(exception_ports_get(ExcTarget::Thread(a), 2), Err(4));
+        // A dying thread gives its handlers' rights back.
+        exception_ports_set(ExcTarget::Thread(thread), 2, a, 1, 0, false).unwrap();
+        assert_eq!(srights(a), 1);
+        {
+            let _h = IpcHold::new();
+            // SAFETY: the name is this test's live port.
+            kill_port(unsafe { (*entry(thread)).port }, false);
+        }
+        assert_eq!(srights(a), 0);
     }
     #[test]
     fn peek_describes_a_queued_message_and_leaves_it() {
