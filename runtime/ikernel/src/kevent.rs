@@ -2526,9 +2526,14 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
         let token = s.next_token;
         kn(i).wait_token = token;
         let mine = || kn(i).used && kn(i).wait_token == token;
+        let mut ending = false;
         if mine() && !kn(i).wl_woken {
             st().wl_waiters[i as usize] += 1;
             while mine() && !kn(i).wl_woken {
+                ending = crate::signals::thread_ending();
+                if ending {
+                    break;
+                }
                 let seq = g_wl_seq[i as usize].load(Ordering::Acquire);
                 temp_unlock();
                 futex_call(g_wl_seq[i as usize].as_ptr().cast(), FUTEX_WAIT_PRIVATE, seq as c_int, ptr::null());
@@ -2537,6 +2542,11 @@ fn apply_workloop(kq: c_int, c: &Kev) -> c_int {
             st().wl_waiters[i as usize] -= 1;
         }
         if mine() {
+            if ending {
+                // Nobody waits here any more: the waker must not find the knote.
+                detach_knote(i);
+                return d::EINTR_;
+            }
             kn(i).wl_woken = false;
         }
         return 0;
@@ -2872,6 +2882,41 @@ pub fn reset_after_fork() {
     // mutability makes the write sound).
     unsafe { ptr::write(&g_lock as *const Lock as *mut Lock, Lock::new()) };
     g_kev_wakes.with(|c| c.set(ptr::null_mut()));
+    reset_queues();
+    let s = st();
+    if s.epoll >= 0 {
+        // SAFETY: this process's epoll fd.
+        unsafe { libc::close(s.epoll) };
+    }
+    s.epoll = -1;
+    s.threads_started = false;
+}
+
+/// exec: no knotes or kqueues of the old image, whose guest threads have ended. The host's helper threads and their
+/// epoll instance stay, so each watch is taken off the epoll first.
+pub fn reset_after_exec() {
+    kev_hold!();
+    for i in 0..st().knote_end {
+        if !kn(i).used {
+            continue;
+        }
+        remove_process_watch(i);
+        if kn(i).edge_fd >= 0 {
+            unwatch_edge(i);
+        }
+        if kn(i).in_epoll {
+            // SAFETY: plain epoll_ctl on this process's epoll.
+            unsafe {
+                libc::epoll_ctl(st().epoll, libc::EPOLL_CTL_DEL, kn(i).kev.ident as c_int, ptr::null_mut());
+            }
+        }
+    }
+    reset_queues();
+    kick_timers();
+}
+
+/// Empties the tables. Called with g_lock held, or in a process with one thread.
+fn reset_queues() {
     let s = st();
     s.busy_waiters = 0;
     for bits in &mut s.sock_connecting {
@@ -2935,12 +2980,6 @@ pub fn reset_after_fork() {
         s.kq_end = 0;
     }
     s.workq_kq = -1;
-    if s.epoll >= 0 {
-        // SAFETY: this process's epoll fd.
-        unsafe { libc::close(s.epoll) };
-    }
-    s.epoll = -1;
-    s.threads_started = false;
 }
 
 /// Register the process's NECP notification source on the existing epoll thread.
@@ -3203,6 +3242,13 @@ pub fn kevent(c: &mut Ctx, which: c_int, a: &[u64]) -> Sys {
                 libc::timespec { tv_sec: (left / 1000000000) as libc::time_t, tv_nsec: (left % 1000000000) as c_long };
             tp = &rel;
         }
+        if crate::signals::thread_ending() {
+            // The events stay for the queue's other threads, and the queue may go.
+            kev_hold!();
+            kqp(kq).waiters -= 1;
+            put_queue(kq);
+            return Sys::fail(d::EINTR_);
+        }
         futex_call(word.cast(), FUTEX_WAIT_PRIVATE, seq as c_int, tp);
         waiting = true;
     }
@@ -3347,7 +3393,7 @@ pub fn dump_recent() {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3727,7 +3773,7 @@ mod tests {
     }
 
     // Keep synthetic table state and lifetime IPC watchers out of other tests.
-    fn isolated_kevent_test() -> bool {
+    pub(crate) fn isolated_kevent_test() -> bool {
         const CHILD: &str = "IKERNEL_TEST_KEVENT_CHILD";
         if std::env::var_os(CHILD).is_none() {
             let name = std::thread::current().name().unwrap().to_owned();

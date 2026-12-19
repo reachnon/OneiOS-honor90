@@ -1590,6 +1590,22 @@ unsafe fn rw_enqueue(q: &mut RwQueue, kind: usize, w: *mut RwWaiter) {
     }
 }
 
+// A waiter that gives up leaves the queue. False: it is no longer in it (granted).
+unsafe fn rw_remove(q: &mut RwQueue, kind: usize, w: *mut RwWaiter) -> bool {
+    unsafe {
+        let mut at: *mut *mut RwWaiter = &mut q.first[kind];
+        while !(*at).is_null() {
+            if *at == w {
+                *at = (*w).next;
+                q.count[kind] -= 1;
+                return true;
+            }
+            at = &mut (**at).next;
+        }
+        false
+    }
+}
+
 // The first waiter of a kind leaves with `bits`.
 unsafe fn rw_wake_first(q: &mut RwQueue, kind: usize, bits: u32) {
     unsafe {
@@ -1780,6 +1796,16 @@ fn psynch_rw_lock(kind: usize, a: &[u64]) -> Sys {
     rw_table_unlock();
     unsafe {
         while (*wp).granted.load(Ordering::Acquire) == 0 {
+            if crate::signals::thread_ending() {
+                // The waiter is on this stack: it leaves the queue first (unless it was granted just now).
+                rw_table_lock();
+                let here = rw_remove(q, kind, wp);
+                rw_table_unlock();
+                if here {
+                    return Sys::fail(d::EINTR_);
+                }
+                continue;
+            }
             syscall(
                 SYS_futex,
                 (*wp).granted.as_ptr(),
@@ -1885,6 +1911,9 @@ fn psynch_mutexwait(m: u64) -> Sys {
                 return Sys::ok(0);
             }
             continue;
+        }
+        if crate::signals::thread_ending() {
+            return Sys::fail(d::EINTR_);
         }
         unsafe {
             syscall(
@@ -2915,6 +2944,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 let policy: u32 = 0x100; // ulock-based mutexes, first-fit
                 ptr::write_unaligned(data.add(48).cast::<u32>(), policy);
             }
+            threads::registered();
             // FINEPRIO | BSDTHREADCTL | SETSELF | QOS_MAINTENANCE | DISPATCHFUNC | KEVENT |
             // QOS_DEFAULT (no WORKLOOP: libdispatch then delivers events with kevent threads)
             Sys::ok(0x4000_00df) // + WORKLOOP

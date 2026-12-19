@@ -16,7 +16,7 @@ use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering
 use crate::global::Global;
 use crate::log::{log_on, Log};
 use crate::mig::Kobj;
-use crate::signals::create_host_thread;
+use crate::signals::{create_host_thread, thread_ending};
 use crate::trap::Ctx;
 use crate::{bsd_misc, commpage, gpu, iosurface, lock, memobj, mig, proc, shm, sys, trap, vm};
 
@@ -2588,7 +2588,7 @@ fn dequeue(id: u32) -> *mut Msg {
     }
 }
 
-fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out_size: &mut u32) -> u64 {
+pub(crate) fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out_size: &mut u32) -> u64 {
     let mut waited_on: Option<(*mut Port, u32, u32)> = None;
     let mut deadline = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     if timeout_ms > 0 {
@@ -2696,8 +2696,13 @@ fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out
         }
         // SAFETY: waitp_ptr points into the permanent g->ports array; seq and waiters are preserved across reuse.
         unsafe {
-            shm::wait(&*ptr::addr_of!((*waitp_ptr).seq), seq, left, None);
+            if !thread_ending() {
+                shm::wait(&*ptr::addr_of!((*waitp_ptr).seq), seq, left, None);
+            }
             (*ptr::addr_of!((*waitp_ptr).waiters)).fetch_sub(1, Ordering::Relaxed);
+        }
+        if thread_ending() {
+            return MACH_RCV_INTERRUPTED as u64; // (and takes no message another thread could have)
         }
     }
 }
@@ -4148,6 +4153,9 @@ pub fn eventlink_wait(name: u32, count: &mut u64, signal: bool, deadline: Option
                     }
                     kr
                 };
+                if waited && thread_ending() {
+                    return done(p, 37, claimed);
+                }
                 if (*p).el_peer == 0 {
                     return done(p, 37, claimed); // the eventlink ended
                 }

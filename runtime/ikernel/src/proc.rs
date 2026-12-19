@@ -13,8 +13,8 @@ use crate::global::{cbuf, copy_cstr, find, Global};
 use crate::log::{kLogFd, log_on, log_program, Log};
 use crate::signals::{
     current_thread, guest_sigchld_autoreap, guest_signal_has_pending, guest_signal_is_caught, guest_signals_on_exec,
-    guest_signals_on_fork, guest_signals_reset_default, guest_signals_set_mask, probes_enable, thread_prepare,
-    DarwinSigInfo,
+    guest_signals_on_fork, guest_signals_reset_default, guest_signals_set_mask, probes_enable, thread_ending,
+    thread_prepare, DarwinSigInfo,
 };
 use crate::sys::{errno, set_errno};
 use crate::trap::{Ctx, Sys};
@@ -2389,7 +2389,12 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
 
     if setexec {
+        // Other threads of the old image end with it, before the file actions change what they use.
+        stay_if_ending();
+        threads::kill_others();
         crate::bsd_aio::exec();
+        trap::reset_sync_after_fork();
+        gpu::reset_after_fork();
     }
     gpu::release_spawn_surface_ram();
     // File actions.
@@ -2412,7 +2417,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             } else if (0..1024).contains(&fd) && ty != 1 {
                 keep[fd as usize] = true;
             }
-            // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): the
+            // POSIX_SPAWN_SETEXEC still has the old image's kevent state here (reset_after_exec below): the
             // descriptor an action closes or replaces is no longer the socket it held back.
             if ty == 1 {
                 if setexec {
@@ -2514,6 +2519,9 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     if (flags & 0x08) != 0 {
         // POSIX_SPAWN_SETSIGMASK: apply signal mask
         guest_signals_set_mask(current_thread(), sigmask);
+    }
+    if setexec {
+        kevent::reset_after_exec();
     }
     trap::necp_reset(trap::NecpReset::Exec);
     enter_image(effective_gpath, argv.cast(), envp.cast(), setexec);
@@ -2653,10 +2661,9 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
     // Other threads of the old image end with it (exec keeps only the calling thread).
     stay_if_ending();
-    crate::bsd_aio::exec();
     threads::kill_others();
-    threads::reset_after_fork();
-    kevent::reset_after_fork();
+    crate::bsd_aio::exec();
+    kevent::reset_after_exec();
     gpu::reset_after_fork();
     iosurface::reset_after_fork();
     iokit::reset_after_fork();
@@ -3448,7 +3455,7 @@ pub fn wait_id(c: &mut Ctx, a: &[u64]) -> Sys {
             // Exits bump the word. A stop, a continue and a host death no one reported do not: look again for those.
             shm::wait(seen, before, if leaving { 1_000_000 } else { 50_000_000 }, Some(&mut interrupted));
         }
-        if interrupted && guest_signal_has_pending(c.th) {
+        if thread_ending() || interrupted && guest_signal_has_pending(c.th) {
             return Sys::fail(d::EINTR_);
         }
     }
@@ -3494,7 +3501,7 @@ pub fn wait4(c: &mut Ctx, a: &[u64]) -> Sys {
         loop {
             // SAFETY: plain wait4(2).
             r = unsafe { libc::wait4(hpid, &mut st, options, &mut ru) };
-            if r < 0 && errno() == libc::EINTR && guest_signal_has_pending(c.th) {
+            if r < 0 && errno() == libc::EINTR && (thread_ending() || guest_signal_has_pending(c.th)) {
                 return Sys::fail(d::EINTR_);
             }
             if !(r < 0 && errno() == libc::EINTR) {

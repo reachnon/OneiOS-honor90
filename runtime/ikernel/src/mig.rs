@@ -10,7 +10,7 @@ use core::ptr;
 use crate::bsd_sysctl::{memsize, ncpu};
 use crate::gen::*;
 use crate::global::cbuf;
-use crate::signals::{thread_get_state_port, thread_resume_port, thread_suspend_port};
+use crate::signals::{thread_get_state_port, thread_resume_port, thread_suspend_port, thread_terminate_port};
 use crate::trap::Ctx;
 use crate::{ipc, memobj, proc, trap, vm};
 
@@ -1062,6 +1062,16 @@ pub fn serve(
         }
         MIG_thread_resume => {
             *n = r.simple(thread_resume_port(rq.remote), &[]);
+            return 0;
+        }
+        MIG_thread_terminate => {
+            let kr = if kind == Kobj::kThread { thread_terminate_port(rq.remote) } else { KERN_INVALID_ARGUMENT };
+            *n = r.simple(kr, &[]);
+            // The libsystem stub moves the send right in (thread_act_consume_ref_t): XNU's copyin takes it from the
+            // caller's space, whatever the answer. A stub that copies it keeps it, a dead name once the thread ended.
+            if rq.bits & 0x1f == 17 {
+                ipc::port_deallocate(rq.remote);
+            }
             return 0;
         }
         MIG_thread_get_state_to_user => {

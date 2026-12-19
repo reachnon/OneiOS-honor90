@@ -17,8 +17,8 @@ use crate::ipc;
 use crate::kevent;
 use crate::lock::{futex_call, Hold, Lock};
 use crate::signals::{
-    create_host_thread, current_thread, guest_signals_set_mask, thread_prepare, thread_retire, threads_retired_reset,
-    ThreadHost,
+    create_host_thread, current_thread, end_if_terminating, guest_signals_set_mask, log_stragglers, set_pthread_made,
+    stop_exec_siblings, thread_prepare, thread_retire, threads_retired_reset, ThreadHost,
 };
 use crate::sys::{FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{Ctx, Sys};
@@ -269,6 +269,26 @@ struct Start {
     worker: *mut Worker,
     sigmask: u32, // creator's Darwin signal mask (0 for workqueue threads)
     initial_nice: c_int,
+    pthread_made: bool, // XNU's thread_terminate refuses it
+}
+
+/// Threads started and not in the live table yet: exec waits for them too (stop_exec_siblings cannot see them).
+static g_starting: AtomicI32 = AtomicI32::new(0);
+
+/// Starts the host thread of `s`. On failure `s` is freed.
+fn start_thread(s: Start) -> c_int {
+    let s = Box::into_raw(Box::new(s));
+    g_starting.fetch_add(1, Ordering::SeqCst);
+    let e = detached_attr(|attr| {
+        let mut t: libc::pthread_t = 0;
+        create_host_thread(&mut t, attr, host_thread_main, s.cast())
+    });
+    if e != 0 {
+        g_starting.fetch_sub(1, Ordering::SeqCst);
+        // SAFETY: thread creation failed so host_thread_main never took ownership of s.
+        unsafe { drop(Box::from_raw(s)) };
+    }
+    e
 }
 
 thread_local! {
@@ -280,6 +300,10 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
     // SAFETY: arg is the Box<Start> spawn/start_worker leaked for this thread.
     let mut s = unsafe { *Box::from_raw(arg.cast::<Start>()) };
     let th = thread_prepare();
+    g_starting.fetch_sub(1, Ordering::SeqCst);
+    if s.pthread_made {
+        set_pthread_made(th);
+    }
     guest_signals_set_mask(th, s.sigmask);
     let port = s.port.restore();
     // SAFETY: thread_prepare returns this thread's live block.
@@ -377,6 +401,8 @@ struct Wq {
     constrained: c_int,
     pending: [Request; kMaxPending],
     npending: c_int,
+    /// exec: from kill_others until the new image registers its thread functions, no request starts or wakes a worker.
+    draining: bool,
 }
 
 // XNU's admission: constrained requests (neither overcommit nor event delivery) run on
@@ -394,6 +420,7 @@ static g_wq: Global<Wq> = Global::new(Wq {
     constrained: 0,
     pending: [Request { upcall_flags: 0, wl_id: 0 }; kMaxPending],
     npending: 0,
+    draining: false,
 });
 
 /// # Safety
@@ -638,7 +665,9 @@ fn dispatch_worker_request(rq: &Request) {
         let _h = Hold::new(wq_lock());
         // SAFETY: under g_wq_lock.
         let q = unsafe { wq() };
-        if constrained && q.constrained >= kMaxConstrained {
+        if q.draining {
+            Action::Done
+        } else if constrained && q.constrained >= kMaxConstrained {
             if !enqueue_pending(&mut q.pending, &mut q.npending, *rq) {
                 logf!("ikernel: workqueue: constrained request dropped (queue full)");
             }
@@ -706,30 +735,27 @@ fn dispatch_worker_request(rq: &Request) {
                 (*w).port
             };
             {
+                // Counted as starting before `spawning` goes down: exec sees the worker in one of the two.
+                g_starting.fetch_add(1, Ordering::SeqCst);
                 let _h = Hold::new(wq_lock());
                 // SAFETY: under g_wq_lock.
                 let q = unsafe { wq() };
                 q.spawning -= 1;
                 q.nworkers += 1;
             }
-            let s = Box::into_raw(Box::new(Start {
+            let _counted = StartingGuard;
+            let e = start_thread(Start {
                 regs: GuestRegs::default(),
                 port,
                 kevent_flags: rq.upcall_flags,
                 worker: w,
                 sigmask: 0,
                 initial_nice: want_nice,
-            }));
-            let e = detached_attr(|attr| {
-                let mut t: libc::pthread_t = 0;
-                create_host_thread(&mut t, attr, host_thread_main, s.cast())
+                pthread_made: true,
             });
             if e != 0 {
-                // SAFETY: the failed start never published either allocation to a worker.
-                let worker = unsafe {
-                    drop(Box::from_raw(s));
-                    Box::from_raw(w)
-                };
+                // SAFETY: the failed start never published the worker.
+                let worker = unsafe { Box::from_raw(w) };
                 port.terminate(port.name);
                 vm::deallocate(worker.stack_base, kWqStackSize + vm::kPage + kPthreadTOffset + reg().pthread_size);
                 {
@@ -791,6 +817,7 @@ fn park_until_request(w: *mut Worker) {
     // SAFETY: workers are never freed; wake is atomic.
     let wake = unsafe { &(*w).wake };
     while wake.load(Ordering::Acquire) == 0 {
+        end_if_terminating();
         futex(wake, FUTEX_WAIT_PRIVATE, 0);
     }
 }
@@ -884,26 +911,93 @@ pub fn workloop_request(id: u64, qos: i32) {
 /// In a new process (fork) or after exec: forget the workqueue and workers of
 /// the old image (their host threads are gone).
 pub fn reset_after_fork() {
-    CURRENT_WORKER.with(|c| c.set(ptr::null_mut()));
-    // SAFETY: a forked child or a fresh image runs one thread: nothing holds or reads the lock.
+    // SAFETY: a forked child runs one thread: nothing holds or reads the lock.
     unsafe {
         ptr::write(g_wq_lock.get(), Lock::new());
-        let q = wq();
-        q.idle = ptr::null_mut();
-        q.nworkers = 0;
-        q.spawning = 0;
-        q.constrained = 0;
-        q.npending = 0;
+        wq().draining = false;
+        g_execing.store(false, Ordering::SeqCst);
+        reset_workers(wq());
     }
-    g_kevent_requested[0].store(false, Ordering::SeqCst);
-    g_kevent_requested[1].store(false, Ordering::SeqCst);
-    g_manager_busy.store(false, Ordering::SeqCst);
     threads_retired_reset();
 }
 
-/// exec: other guest threads of the process end.
+/// Forgets the old image's workers. Called with g_wq_lock held, or in a process with one thread.
+fn reset_workers(q: &mut Wq) {
+    CURRENT_WORKER.with(|c| c.set(ptr::null_mut()));
+    g_starting.store(0, Ordering::SeqCst);
+    q.idle = ptr::null_mut();
+    q.nworkers = 0;
+    q.spawning = 0;
+    q.constrained = 0;
+    q.npending = 0;
+    g_kevent_requested[0].store(false, Ordering::SeqCst);
+    g_kevent_requested[1].store(false, Ordering::SeqCst);
+    g_manager_busy.store(false, Ordering::SeqCst);
+}
+
+/// The image registered its thread functions (bsdthread_register): workers may start.
+pub fn registered() {
+    let _h = Hold::new(wq_lock());
+    // SAFETY: under g_wq_lock.
+    unsafe { wq() }.draining = false;
+}
+
+/// exec: the other guest threads of the process end, before anything of the old image goes. The host's own helper
+/// threads (kevent, timers) stay: until the new image registers, what they request starts no worker.
 pub fn kill_others() {
-    ilog!(kMissing, "execve: other threads of the old image are not stopped");
+    if g_execing.swap(true, Ordering::SeqCst) {
+        // Another thread is replacing the image, and ends this one.
+        loop {
+            end_if_terminating();
+            // SAFETY: plain pause; the request's signal, sent again until it is taken, ends it.
+            unsafe { libc::pause() };
+        }
+    }
+    {
+        let _h = Hold::new(wq_lock());
+        // SAFETY: under g_wq_lock.
+        unsafe { wq() }.draining = true;
+    }
+    let alone = || {
+        let spawning = {
+            let _h = Hold::new(wq_lock());
+            // SAFETY: under g_wq_lock.
+            unsafe { wq() }.spawning
+        };
+        // In this order: a thread leaves each count only after it is in the next.
+        spawning <= 0 && g_starting.load(Ordering::SeqCst) <= 0
+    };
+    let tick = libc::timespec { tv_sec: 0, tv_nsec: 2 * 1000 * 1000 };
+    let mut ended = false;
+    for _ in 0..kExecDrainTries {
+        if stop_exec_siblings() && alone() && stop_exec_siblings() {
+            ended = true;
+            break;
+        }
+        // SAFETY: plain nanosleep.
+        unsafe { libc::nanosleep(&tick, ptr::null_mut()) };
+    }
+    if !ended {
+        // Each still has its request, so it ends before it runs guest code again.
+        log_stragglers();
+    }
+    let _h = Hold::new(wq_lock());
+    // SAFETY: under g_wq_lock.
+    reset_workers(unsafe { wq() });
+    g_execing.store(false, Ordering::SeqCst);
+}
+
+static g_execing: AtomicBool = AtomicBool::new(false); // one thread replaces the image
+
+/// 2 ms each: a thread in a long host call (a file read) gets 4 s to return from it.
+const kExecDrainTries: c_int = 2000;
+
+/// The second count of a thread being started, dropped once start_thread has made its own.
+struct StartingGuard;
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        g_starting.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The workqueue kqueue has deliverable events: make sure a worker will collect them.
@@ -911,8 +1005,18 @@ pub fn kevent_request(manager: bool) {
     if manager && g_manager_busy.load(Ordering::SeqCst) {
         return; // the busy manager collects on return
     }
+
     if g_kevent_requested[manager as usize].compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;
+    }
+    {
+        let _h = Hold::new(wq_lock());
+        // SAFETY: under g_wq_lock.
+        if unsafe { wq() }.draining {
+            // No worker would come to clear the reservation.
+            g_kevent_requested[manager as usize].store(false, Ordering::SeqCst);
+            return;
+        }
     }
     ilog!(kTrap, "  workq: kevent request%s", if manager { c" (manager)" } else { c"" }.as_ptr());
     // The manager thread carries no QoS; a kevent thread runs at default QoS (4).
@@ -927,7 +1031,7 @@ pub fn kevent_request(manager: bool) {
     dispatch_worker_request(&rq);
 }
 
-fn spawn_with_nice(r: &GuestRegs, thread_port: ipc::ThreadPort, initial_nice: c_int) {
+fn spawn_with_nice(r: &GuestRegs, thread_port: ipc::ThreadPort, initial_nice: c_int, pthread_made: bool) {
     let cur = current_thread();
     let sigmask = if !cur.is_null() {
         // SAFETY: cur is the calling thread's live ThreadHost block.
@@ -935,27 +1039,20 @@ fn spawn_with_nice(r: &GuestRegs, thread_port: ipc::ThreadPort, initial_nice: c_
     } else {
         0
     };
-    let s = Box::into_raw(Box::new(Start {
+    start_thread(Start {
         regs: *r,
         port: thread_port,
         kevent_flags: 0,
         worker: ptr::null_mut(),
         sigmask,
         initial_nice,
-    }));
-    let e = detached_attr(|attr| {
-        let mut t: libc::pthread_t = 0;
-        create_host_thread(&mut t, attr, host_thread_main, s.cast())
+        pthread_made,
     });
-    if e != 0 {
-        // SAFETY: thread creation failed so host_thread_main never took ownership of s.
-        unsafe { drop(Box::from_raw(s)) };
-    }
 }
 
 /// Starts a host thread that enters guest code with these registers.
 pub fn spawn(r: &GuestRegs, thread_port: u32) {
-    spawn_with_nice(r, ipc::ThreadPort::from_name(thread_port), current_process_sched_tier().baseline_nice());
+    spawn_with_nice(r, ipc::ThreadPort::from_name(thread_port), current_process_sched_tier().baseline_nice(), false);
 }
 
 /// bsdthread_create(func, func_arg, stack, pthread, flags)
@@ -983,7 +1080,7 @@ pub fn bsdthread_create(c: &mut Ctx, a: &[u64]) -> Sys {
     // SAFETY: a[3] is the guest's pthread_t, mapped by libpthread before the call.
     unsafe { set_port_slot(r.x18, port.name) };
     let initial_nice = nice_for_bsdthread_create(current_process_sched_tier(), raw_flags);
-    spawn_with_nice(&r, port, initial_nice);
+    spawn_with_nice(&r, port, initial_nice, true);
     // SAFETY: as above.
     let sig = unsafe { (a[3] as *const u64).read_unaligned() };
     ilog!(
@@ -1017,6 +1114,7 @@ pub fn bsdthread_terminate(c: &mut Ctx, a: &[u64]) -> Sys {
             // The main thread (dispatch_main): a host leader that exits turns the process into
             // a zombie in /proc while its threads run on. Park it instead.
             loop {
+                end_if_terminating();
                 libc::pause();
             }
         }
@@ -1158,6 +1256,98 @@ mod tests {
         assert!(!is_constrained(&Request { upcall_flags: 0x00010000, wl_id: 0 }));
         assert!(!is_constrained(&Request { upcall_flags: kFlagKevent, wl_id: 0 }));
         assert!(!is_constrained(&Request { upcall_flags: kFlagWorkloop, wl_id: 0 }));
+    }
+
+    /// What a test's guest thread waits in. Each must end once the thread is asked to.
+    fn blocked_in(which: usize) {
+        static WORD: [u64; 2] = [0; 2];
+        let mut c = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let word = WORD.as_ptr() as u64;
+        let r = match which {
+            0 => crate::bsd::bsd(&mut c, 301, &[word, 0, 0, 0, 0, 0, 0, 0]).err,
+            1 | 2 => crate::bsd::bsd(&mut c, 305 + which as c_int, &[word, 0x100, 0, 0, 0, 0, 0, 0]).err,
+            3 => {
+                let mut size = 0;
+                let mut buf = [0u8; 256];
+                ipc::receive(ipc::port_allocate(1), 2, buf.as_mut_ptr(), 256, -1, &mut size) as c_int
+            }
+            _ => {
+                let mut ends = [0; 2];
+                ipc::eventlink_create(&mut ends);
+                assert_eq!(ipc::eventlink_associate(ends[0], 1), 0);
+                ipc::eventlink_wait(ends[0], &mut 0, false, None) as c_int
+            }
+        };
+        let want = [darwin::EINTR_, darwin::EINTR_, darwin::EINTR_, ipc::MACH_RCV_INTERRUPTED as c_int, 37];
+        assert_eq!(r, want[which.min(4)], "wait {which}");
+        ENDED.fetch_add(1, Ordering::SeqCst);
+        end_if_terminating();
+    }
+    static ENDED: AtomicI32 = AtomicI32::new(0);
+    static READY: AtomicI32 = AtomicI32::new(0); // the thread port of the last one started
+
+    extern "C" fn blocked_main(which: *mut c_void) -> *mut c_void {
+        let th = thread_prepare();
+        let port = ipc::ThreadPort::create();
+        // SAFETY: this thread's live block.
+        unsafe { (*th).set_thread_port(port) };
+        let which = which as usize;
+        if which >= 100 {
+            set_pthread_made(th);
+        }
+        READY.store(port.name as c_int, Ordering::SeqCst);
+        futex(&READY, FUTEX_WAKE_PRIVATE, 1);
+        blocked_in(which % 100);
+        panic!("thread {which} went on after it was asked to end");
+    }
+
+    extern "C" fn no_op(_: c_int) {}
+
+    #[test]
+    fn exec_and_thread_terminate_end_threads_in_their_waits() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        ipc::init(1);
+        crate::proc::init_first(1);
+        // SAFETY: the kernel's own handler is not installed in a host test; this one only interrupts.
+        unsafe {
+            let mut sa: libc::sigaction = core::mem::zeroed();
+            sa.sa_sigaction = no_op as *const () as usize;
+            libc::sigaction(crate::signals::kTerminateSignal, &sa, ptr::null_mut());
+        }
+        let start = |which: usize| {
+            READY.store(0, Ordering::SeqCst);
+            let mut t: libc::pthread_t = 0;
+            assert_eq!(create_host_thread(&mut t, ptr::null(), blocked_main, which as *mut c_void), 0);
+            while READY.load(Ordering::SeqCst) == 0 {
+                futex(&READY, FUTEX_WAIT_PRIVATE, 0);
+            }
+            READY.load(Ordering::SeqCst) as u32
+        };
+        let first = start(0);
+        assert_eq!(crate::signals::thread_terminate_port(first), 0);
+        assert_eq!(ENDED.load(Ordering::SeqCst), 1);
+        assert_eq!(crate::signals::thread_terminate_port(first), 4);
+        let pthread = start(100);
+        assert_eq!(crate::signals::thread_terminate_port(pthread), 53);
+        for which in 1..5 {
+            start(which);
+        }
+        kill_others();
+        assert_eq!(ENDED.load(Ordering::SeqCst), 6);
+        assert!(stop_exec_siblings());
+        // Until the new image registers, an event starts no worker and reserves none.
+        kevent_request(false);
+        assert!(!g_kevent_requested[0].load(Ordering::SeqCst));
+        // SAFETY: one thread.
+        assert!(unsafe { wq() }.draining);
+        registered();
+        assert!(!unsafe { wq() }.draining);
+        // An image that never registered can be replaced too.
+        kill_others();
+        kill_others();
     }
 
     #[test]

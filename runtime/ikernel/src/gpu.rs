@@ -644,7 +644,7 @@ fn exchange(
         let mut n;
         loop {
             n = libc::sendmsg(fd, &msg, libc::MSG_NOSIGNAL);
-            if !(n < 0 && errno() == libc::EINTR) {
+            if !(n < 0 && errno() == libc::EINTR) || crate::signals::thread_ending() {
                 break;
             }
         }
@@ -671,8 +671,10 @@ fn exchange(
         reply.msg_control = control.as_mut_ptr().cast();
         reply.msg_controllen = libc::CMSG_SPACE(size_of::<c_int>() as u32) as _;
         loop {
+            // A thread that is ending gives the exchange up: the caller closes the connection, so its answer cannot
+            // be read as another call's.
             n = libc::recvmsg(fd, &mut reply, libc::MSG_CMSG_CLOEXEC);
-            if !(n < 0 && errno() == libc::EINTR) {
+            if !(n < 0 && errno() == libc::EINTR) || crate::signals::thread_ending() {
                 break;
             }
         }
@@ -1436,7 +1438,7 @@ pub fn reset_after_fork() {
     g_ram_lock.renew();
     note_lock.renew();
     if host_empty() {
-        *g!(g_slot) = -1; // the parent's, by its pid in the table
+        give_back(); // after exec; a fork's is the parent's, by its pid in the table
     } else {
         for &fd in g!(g_idle).iter() {
             close_fd(fd);
@@ -1667,7 +1669,7 @@ pub fn method(
                 }
                 closes = g_closes.load(Ordering::SeqCst);
             }
-            while g_closes.load(Ordering::SeqCst) == closes {
+            while g_closes.load(Ordering::SeqCst) == closes && !crate::signals::thread_ending() {
                 shm::wait(&g_closes, closes, -1, None);
             }
             kIOReturnNotOpen

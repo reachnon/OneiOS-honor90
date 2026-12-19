@@ -2646,6 +2646,8 @@ unsafe fn do_sem_op(n: c_int, a: &[u64]) -> Sys {
                 }
             } else if n == B_sem_trywait {
                 break Sys::fail(d::EAGAIN_);
+            } else if crate::signals::thread_ending() {
+                break Sys::fail(d::EINTR_);
             } else {
                 shm::wait(w, 0, -1, None);
             }
