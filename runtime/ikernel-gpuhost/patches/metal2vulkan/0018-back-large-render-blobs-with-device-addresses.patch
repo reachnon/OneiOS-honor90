@@ -11,8 +11,10 @@ Carry table bytes through function and stage artifacts, count them
 in pipeline footprint and content digests, and invalidate prior keys
 and cache encodings. Device addresses never enter the cache.
 
+Rebased onto iDroid e74136f4: upstream took format 637 for bfloat, so this one is format 638.
+
 diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
-index 9b82fbd97f717ddbc41faa8ee14421f83c0239c1..34cb134bee3cc5c9617015a5d1a2807403fc1530 100644
+index 06097473e99816ce7206e9ec6dcd1096c616e27d..9987d68d03245ee3646c9fa9d6d02b702cbec16e 100644
 --- a/crates/metal2vulkan/src/cache/codec.rs
 +++ b/crates/metal2vulkan/src/cache/codec.rs
 @@ -895,6 +895,7 @@ codec_enum! {
@@ -42,33 +44,33 @@ index 9b82fbd97f717ddbc41faa8ee14421f83c0239c1..34cb134bee3cc5c9617015a5d1a28074
      SpecializationLayout { constants }
      SpecConstant { id, key, size, default }
 diff --git a/crates/metal2vulkan/src/cache/mod.rs b/crates/metal2vulkan/src/cache/mod.rs
-index 0c946563ba82eeb5af50c12c2e3fe4ddeab3ec10..139c4e75f9c162ac300bf085dceccd33ac2efa0e 100644
+index 0fd34754a9112874649f5a0701c5c4099d1e3156..1c222eea8be8194c6147e07575a4dae3194f10fb 100644
 --- a/crates/metal2vulkan/src/cache/mod.rs
 +++ b/crates/metal2vulkan/src/cache/mod.rs
 @@ -60,7 +60,7 @@ mod tests;
  /// unchanged version, and its bless records the version. Independent of the crate's version and of
  /// [`ARTIFACT_FORMAT_VERSION`]. The commit that bumps it says what changed; this comment keeps no
  /// history.
--pub const SEMANTICS_VERSION: u32 = 2489;
-+pub const SEMANTICS_VERSION: u32 = 2490;
+-pub const SEMANTICS_VERSION: u32 = 2491;
++pub const SEMANTICS_VERSION: u32 = 2492;
  
  /// The byte-layout version of encoded artifacts (`CompiledFunction::to_bytes` and the
  /// [`PipelineArtifact`] encodings). Every encoded artifact carries it, and a decode under another
-@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2489;
+@@ -70,7 +70,7 @@ pub const SEMANTICS_VERSION: u32 = 2491;
  /// re-typed in an encoded type, its `codec` body or its `envelope`. A variant removed while its tag
  /// stays unused needs no bump: an entry holding it fails to decode, which is a miss. The commit that
  /// bumps it says what changed; this comment keeps no history.
--pub const ARTIFACT_FORMAT_VERSION: u32 = 636;
-+pub const ARTIFACT_FORMAT_VERSION: u32 = 637;
+-pub const ARTIFACT_FORMAT_VERSION: u32 = 637;
++pub const ARTIFACT_FORMAT_VERSION: u32 = 638;
  
  /// The version of what this crate gives a runtime for the runs of a compiled pipeline, beside the
  /// compile: the device a run opens and what it enables, the Vulkan and Metal vocabularies a runtime
 diff --git a/crates/metal2vulkan/src/cache/tests.rs b/crates/metal2vulkan/src/cache/tests.rs
-index 926b46821c8cf4260f2f54c416a0ee65cf6c055b..ac64e83fb6be890d9543fb16f5450b188cce54e7 100644
+index ab0eb4b22e82878ce8d497e67310d45ec886c736..6db3397a254d5c64cc1f2b7147d7084a52e5ad16 100644
 --- a/crates/metal2vulkan/src/cache/tests.rs
 +++ b/crates/metal2vulkan/src/cache/tests.rs
-@@ -655,6 +655,14 @@ fn the_version_602_member_round_trips() {
-     assert_eq!(decode::<PrecisionNote>(&encode(&note)), Ok(note));
+@@ -674,6 +674,14 @@ fn the_version_637_member_round_trips() {
+     assert_ne!(encode(&half), encode(&bfloat));
  }
  
 +/// Format 631 retains which stage's immutable table an address supplies.
@@ -82,7 +84,7 @@ index 926b46821c8cf4260f2f54c416a0ee65cf6c055b..ac64e83fb6be890d9543fb16f5450b18
  /// The precision notes format versions 153, 155 and 161 joined from every side encode and decode
  /// together in one render pipeline: `PrecisionNote::CubeGradientFootprint`,
  /// `HalfTexelConversion` and `SrgbTexelDecode`, each beside the others rather than only on its own
-@@ -974,6 +982,24 @@ fn a_content_digest_is_the_content_not_the_key() {
+@@ -993,6 +1001,24 @@ fn a_content_digest_is_the_content_not_the_key() {
      let mut edited = render.clone();
      edited.graphics.alpha_to_one = !edited.graphics.alpha_to_one;
      assert_ne!(edited.content_digest(), digest);
@@ -522,10 +524,10 @@ index efde7a50d25f837d78a7418f9ab183b634bc28f6..03a0869ab0cc6366270296bcbf9114e0
                  required_subgroup_size: None,
                  stage_flags: vk::PipelineShaderStageCreateFlags::empty(),
 diff --git a/crates/metal2vulkan/src/pipeline/link/tests.rs b/crates/metal2vulkan/src/pipeline/link/tests.rs
-index 02f9c99fb8184d4714ebb1a21019a3804d57d5fe..67a2831db52efeb5e281b744a0cecd7ec6b9ce6b 100644
+index 10ce836058cf517b181d21edddaf93e7506a2d9d..99d693ac5df0becc1f5cae98eff03355fb8f1753 100644
 --- a/crates/metal2vulkan/src/pipeline/link/tests.rs
 +++ b/crates/metal2vulkan/src/pipeline/link/tests.rs
-@@ -175,6 +175,7 @@ pub(super) fn artifact(
+@@ -176,6 +176,7 @@ pub(super) fn artifact(
      FunctionArtifact {
          key: FunctionCompileKey::new([0; 32]),
          module,

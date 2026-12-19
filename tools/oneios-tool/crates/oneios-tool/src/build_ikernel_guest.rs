@@ -1106,6 +1106,13 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "        pthread_mutex_unlock(&state->lock);\n",
             "        [previous release];\n",
             "        if (!active) break;\n",
+            "        int64_t ts;\n",
+            "        memcpy(&ts, buf, sizeof(ts));\n",
+            "        if (!first) {\n",
+            "          first = ts;\n",
+            "          base = CMClockGetTime(CMClockGetHostTimeClock());\n",
+            "        }\n",
+            "        CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));\n",
             "        NSDictionary *limits = captureLimits;\n",
             "        if (tag == 0) {\n",
             "          if (cameraEncoderStarting()) {\n",
@@ -1133,13 +1140,6 @@ pub(crate) fn patch_camera_provider(source: &str) -> Result<String> {
             "            CVPixelBufferRelease(pixel);\n",
             "            continue;\n",
             "          }\n",
-            "          int64_t ts;\n",
-            "          memcpy(&ts, buf, sizeof(ts));\n",
-            "          if (!first) {\n",
-            "            first = ts;\n",
-            "            base = CMClockGetTime(CMClockGetHostTimeClock());\n",
-            "          }\n",
-            "          CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));\n",
             "          CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,\n",
             "                                kCVImageBufferYCbCrMatrix_ITU_R_601_4,\n",
             "                                kCVAttachmentMode_ShouldPropagate);\n",
@@ -2726,9 +2726,17 @@ static int gSpeaker = -1;"#,
     )?;
     let source = replace_once(
         &source,
-        "write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);",
-        "speaker_record(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);",
+        "write(gSpeaker, mainBuffer, (size_t)frames * gSpeakerFormat.mBytesPerFrame);",
+        "speaker_record(gSpeaker, mainBuffer, (size_t)frames * gSpeakerFormat.mBytesPerFrame);",
         "speaker WriteMix",
+    )?;
+    // Upstream's iPhone stream is Float32 (iDroid #3446). The AAudio path takes 16-bit PCM and plays nothing else, so
+    // the stream and the IDAU header stay 16-bit.
+    let source = replace_once(
+        &source,
+        "  gSpeakerFormat = kFormat;",
+        "  gSpeakerFormat = kStereoFormat;",
+        "speaker sample width",
     )?;
     let source = replace_once(
         &source,
@@ -4130,12 +4138,17 @@ static void initialize_microphone(void) {
     }
   }
 }
+static const Format kFormat = {32, 8, 1, 8}, kStereoFormat = {16, kBytesPerFrame, 1, kBytesPerFrame};
+static Format gSpeakerFormat;
+static void init_speaker_format(void) {
+  gSpeakerFormat = kFormat;
+}
 static void start(void) {
-  const uint32_t format[4] = {0x55414449, 48000, 2, 16};
+  const uint32_t format[4] = {0x55414449, 48000, 2, gSpeakerFormat.mBitsPerChannel};
   if (gSpeaker >= 0) write(gSpeaker, format, sizeof format);
 }
 static void mix(const void *mainBuffer, unsigned frames) {
-  if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * kBytesPerFrame);
+  if (gSpeaker >= 0) write(gSpeaker, mainBuffer, (size_t)frames * gSpeakerFormat.mBytesPerFrame);
 }
 static bool accepts(const Format *f, const Format *own, int object) {
   return f->mBitsPerChannel == own->mBitsPerChannel;
@@ -4380,6 +4393,13 @@ int main(void) {
                     "        pthread_mutex_unlock(&state->lock);\n",
                     "        [previous release];\n",
                     "        if (!active) break;\n",
+                    "        int64_t ts;\n",
+                    "        memcpy(&ts, buf, sizeof(ts));\n",
+                    "        if (!first) {\n",
+                    "          first = ts;\n",
+                    "          base = CMClockGetTime(CMClockGetHostTimeClock());\n",
+                    "        }\n",
+                    "        CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));\n",
                     "        NSDictionary *limits = captureLimits;\n",
                     "        if (tag == 0) {\n",
                     "          if (cameraEncoderStarting()) {\n",
@@ -4407,13 +4427,6 @@ int main(void) {
                     "            CVPixelBufferRelease(pixel);\n",
                     "            continue;\n",
                     "          }\n",
-                    "          int64_t ts;\n",
-                    "          memcpy(&ts, buf, sizeof(ts));\n",
-                    "          if (!first) {\n",
-                    "            first = ts;\n",
-                    "            base = CMClockGetTime(CMClockGetHostTimeClock());\n",
-                    "          }\n",
-                    "          CMTime pts = CMTimeAdd(base, CMTimeMake(ts - first, 1000000000));\n",
                     "          CVBufferSetAttachment(pixel, kCVImageBufferYCbCrMatrixKey,\n",
                     "                                kCVImageBufferYCbCrMatrix_ITU_R_601_4,\n",
                     "                                kCVAttachmentMode_ShouldPropagate);\n",
@@ -5335,6 +5348,8 @@ int main(void) {
   check_clock(kSpeaker, 1, 1, 100000000);
   check_clock(kActuator, 625, 12, 1920000);
   gSpeaker = 42;
+  (void)kFormat;
+  init_speaker_format();
   start();
   const uint32_t header[] = {0x55414449, 48000, 2, 16};
   assert(calls == 1 && !memcmp(header, record, sizeof header));

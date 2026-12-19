@@ -1,4 +1,4 @@
-From a1b9ae4aab54791d4a68e5dcf4b3476b14f33aea Mon Sep 17 00:00:00 2001
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: OneiOS <oneios@localhost>
 Date: Sun, 13 Dec 2026 23:26:09 +0530
 Subject: [PATCH] OneiOS: allow swizzled unknown-usage textures and 1D/MS array
@@ -12,9 +12,9 @@ Port OneiOS's texture descriptor and view-cast fixes onto metal2vulkan a8ff25327
    TextureSwizzleWithWrites.
 2. view_type_check() (rt 0035): allow Metal's 1D <-> 1DArray and 2DMultisample <->
    2DMultisampleArray view casts and 2DMultisampleArray slice subranges.
-Rebased onto iDroid ab9709aa: upstream allows render-target usage with a swizzle, so swizzle_check refuses shader writes alone.
+Rebased onto iDroid e74136f4: view_type_check holds the 1D array rule upstream added inline, and
+swizzle_check refuses shader writes alone.
 
----
 diff --git a/crates/metal2vulkan-runtime/src/tests/cube_views.rs b/crates/metal2vulkan-runtime/src/tests/cube_views.rs
 index 2a0458cc6e492d3f10a9394eb38f02fbee7d6373..4ff2777cd65913e57da6d4110b41924a4c7c67c4 100644
 --- a/crates/metal2vulkan-runtime/src/tests/cube_views.rs
@@ -135,10 +135,10 @@ index 0000000000000000000000000000000000000000..ae3de885315bacfc138f42400eb06fb2
 +    assert!(swizzle_check(&plain, own_usage(&plain)).is_ok());
 +}
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index eef0657c173bcdecd7b32511ac30999442b40d80..86fc55d6675f88e01283e85bceb38194231dab3a 100644
+index 1218e1bda6c09e6668d2226149d6db6ad6a45309..bd2939f1d07648400c3a92dd6c7f868749a0c61c 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -4120,13 +4120,32 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
+@@ -4104,13 +4104,32 @@ fn usage_taken(d: &TextureDescriptor) -> TextureUsage {
      }
  }
  
@@ -175,13 +175,13 @@ index eef0657c173bcdecd7b32511ac30999442b40d80..86fc55d6675f88e01283e85bceb38194
      Ok((shape, usage))
  }
  
-@@ -7554,39 +7573,19 @@ impl Texture {
+@@ -7548,40 +7567,19 @@ impl Texture {
          }
          let own_format_only =
              !flagged && !formats::views_without_usage(p.pixel_format, pixel_format);
 -        let every_slice = slice_count == self::slices(p);
 -        let fits = match texture_type {
--            T::Type2D => slice_count == 1,
+-            T::Type1D | T::Type2D => slice_count == 1,
 -            T::Cube => slice_count == 6,
 -            T::CubeArray => slice_count.is_multiple_of(6),
 -            _ => true,
@@ -192,9 +192,9 @@ index eef0657c173bcdecd7b32511ac30999442b40d80..86fc55d6675f88e01283e85bceb38194
 -                slice_count,
 -            }));
 -        }
--        // Metal's casts (Apple's `makeTextureView(pixelFormat:textureType:levels:slices:)`): 1D to
--        // 1D, 2D to 2D or a 2D array, a 2D array, a cube or a cube array to any of those four, and
--        // 3D to 3D. Vulkan views a cube's or a cube array's image, which is cube-compatible, as a
+-        // Metal views a single layer of a 1D or 2D array as a non-array texture. Both
+-        // views keep the image dimension and select the layer in the subresource range.
+-        // Vulkan views a cube's or a cube array's image, which is cube-compatible, as a
 -        // 2D texture, a 2D array of its layers, a cube of six of them or a cube array of a multiple
 -        // of six (`imageCubeArray`, in the floor), and any image as a 2D array of one layer, with
 -        // no query, so each is one form on every device.
@@ -205,6 +205,7 @@ index eef0657c173bcdecd7b32511ac30999442b40d80..86fc55d6675f88e01283e85bceb38194
 -                    return gap(TextureViewKind::Slices);
 -                }
 -            }
+-            (T::Type1DArray, T::Type1D) => {}
 -            (T::Type2D, T::Type2DArray) | (T::Type2DArray, T::Type2D) => {}
 -            (T::Cube | T::CubeArray, T::Type2D | T::Type2DArray | T::Cube | T::CubeArray) => {}
 -            (T::Type2DArray, T::Cube | T::CubeArray) if inner.imaged().cube => {}
@@ -227,7 +228,7 @@ index eef0657c173bcdecd7b32511ac30999442b40d80..86fc55d6675f88e01283e85bceb38194
          d.texture_type = texture_type;
          [d.width, d.height, d.depth] =
              [p.width, p.height, p.depth].map(|extent| (extent >> levels.start).max(1));
-@@ -10278,7 +10277,7 @@ impl Buffer {
+@@ -10284,7 +10282,7 @@ impl Buffer {
          index: Option<u32>,
          planes: [(u64, u64); 2],
      ) -> Result<Texture, Error> {
@@ -236,7 +237,7 @@ index eef0657c173bcdecd7b32511ac30999442b40d80..86fc55d6675f88e01283e85bceb38194
          if taken.contains(TextureUsage::SHADER_WRITE)
              || d.texture_type != TextureType::Type2D
              || d.mipmap_level_count != 1
-@@ -10583,7 +10582,7 @@ fn texel_shape(d: &TextureDescriptor) -> Result<TextureUsage, Error> {
+@@ -10589,7 +10587,7 @@ fn texel_shape(d: &TextureDescriptor) -> Result<TextureUsage, Error> {
              max: 1,
          });
      }
@@ -245,7 +246,7 @@ index eef0657c173bcdecd7b32511ac30999442b40d80..86fc55d6675f88e01283e85bceb38194
      if d.swizzle != TextureSwizzleChannels::DEFAULT
          && usage.intersects(TextureUsage::SHADER_WRITE | TextureUsage::RENDER_TARGET)
      {
-@@ -11372,3 +11371,52 @@ mod explicit_in_block_tests {
+@@ -11395,3 +11393,52 @@ mod explicit_in_block_tests {
          ));
      }
  }

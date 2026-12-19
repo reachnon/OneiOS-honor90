@@ -7,21 +7,28 @@ Keep upstream's ARM proprietary and Mesa PanVK fallback when Shared
 coherence is active on AArch64 Android. The import still has to
 satisfy the in-place mapping and memory-type checks.
 
-Rebased onto iDroid ab9709aa: upstream's Mali driver tests now expect NonCoherentHostImports.
+Rebased onto iDroid e74136f4: upstream's Mali driver tests, with and without the verified-clean
+driver info, expect NonCoherentHostImports.
 
----
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index 566d41d57d4c2230b2c7ebe5dbbc426789ba2d5b..ebb37e75fcaa3ec905278b751788b3a770f5722d 100644
+index 677c114b4a78fe42aa1c5353b1d32049ce9fd138..8816418bec94572be001c19e219db18cce210b21 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1239,10 +1239,9 @@ impl Device {
+@@ -1218,8 +1218,7 @@ impl Device {
+             max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
+             max_vertex_stride: limits.max_vertex_input_binding_stride,
+         };
+-        let driver = vulkan12.driver_id;
+-        let arm_proprietary = driver == vk::DriverId::ARM_PROPRIETARY;
++        let arm_proprietary = vulkan12.driver_id == vk::DriverId::ARM_PROPRIETARY;
+         let qualcomm = capabilities
+             .driver_bugs
+             .contains(&crate::floor::DriverBug::StaleAttachmentReads);
+@@ -1252,7 +1251,9 @@ impl Device {
          imports.non_coherent_host_import =
              cfg!(all(target_os = "android", target_arch = "aarch64"))
                  && coherence.is_some()
--                && matches!(
--                    vulkan12.driver_id,
--                    vk::DriverId::ARM_PROPRIETARY | vk::DriverId::MESA_PANVK
--                );
+-                && (arm_proprietary || driver == vk::DriverId::MESA_PANVK);
 +                && capabilities
 +                    .driver_bugs
 +                    .contains(&crate::floor::DriverBug::NonCoherentHostImports);
@@ -29,10 +36,10 @@ index 566d41d57d4c2230b2c7ebe5dbbc426789ba2d5b..ebb37e75fcaa3ec905278b751788b3a7
              depth: vulkan12.supported_depth_resolve_modes,
              stencil: vulkan12.supported_stencil_resolve_modes,
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 22ec2d29ddc35130bb542ae06abd088e8f50cfc7..6012a75c1df19eb3dbf3c253da2fb048a633fee9 100644
+index c02deec306de6ac9de35cb1df8598ee1c9307816..23842ba4dfcdbd9cc8c4d22f58038664a68e8da3 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-@@ -99,6 +99,18 @@ const ROWS: &[Row] = rows! {
+@@ -126,6 +126,18 @@ const ROWS: &[Row] = rows! {
          versions: 0..,
          repro: "crates/metal2vulkan-runtime/src/tests/fetch.rs",
      },
@@ -50,12 +57,12 @@ index 22ec2d29ddc35130bb542ae06abd088e8f50cfc7..6012a75c1df19eb3dbf3c253da2fb048
 +    },
  };
  
- /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 882627a408d37b808440f8ee6a2a95a97c7344af..bc8df1eeef4244083938d8a9fd4f86881a9ab0da 100644
+index 50150afb8d36e0749d90db66333a2cdfc1ebf7e0..e501d3f0378770616b21f83f4cd7071627e2c996 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1348,6 +1348,8 @@ pub enum DriverBug {
+@@ -1351,6 +1351,8 @@ pub enum DriverBug {
      DeclaredSharedHeapCoherence,
      /// Split the first attachment read and rebind descriptor arrays after updates.
      StaleAttachmentReads,
@@ -65,10 +72,10 @@ index 882627a408d37b808440f8ee6a2a95a97c7344af..bc8df1eeef4244083938d8a9fd4f8688
  
  /// No Metal counterpart: one item of the floor that a device lacks.
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index 2247c287680967c7866b793ec2b24c80237e1395..a204f150e6b7b4e657a02b97530f7adecbcf2e73 100644
+index 2c94521c2bb342cd8b3f6a1f93c0b7079a79e7a9..9238b60cdaf046bf2ef34298da9f42a7cb6dfcbf 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-@@ -45,6 +45,9 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
+@@ -52,6 +52,9 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
              let want: &[DriverBug] = match driver {
                  vk::DriverId::AMD_OPEN_SOURCE => &[DriverBug::PipelineLibraries],
                  vk::DriverId::QUALCOMM_PROPRIETARY => &[DriverBug::StaleAttachmentReads],
@@ -78,41 +85,73 @@ index 2247c287680967c7866b793ec2b24c80237e1395..a204f150e6b7b4e657a02b97530f7ade
                  _ => &[],
              };
              assert_eq!(bugs, want, "driver ID {id} at {version:#x}");
-@@ -53,16 +56,17 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
- }
+@@ -61,11 +64,11 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
  
- /// The ARM Mali AFBC row applies only to ARM's proprietary driver at `0x0c40_1000` and dies at
--/// `0x0c40_1001`, leaving other Mali versions (e.g. Mali-G52/G715) and other drivers untouched.
-+/// `0x0c40_1001`, leaving other Mali versions (e.g. Mali-G52/G715) and other drivers with only the
-+/// host-import row that every ARM proprietary and PanVK version keeps.
+ /// The ARM Mali AFBC row applies to ARM's proprietary driver at `0x0c40_1000` except on the
+ /// exact verified-clean `v1.r49p1-03bet0` `driverInfo` builds, dies at `0x0c40_1001`, and leaves
+-/// other Mali versions and other drivers untouched.
++/// other Mali versions and PanVK with only the host-import row that every version keeps.
  #[test]
  fn mali_optimal_color_afbc_bug_range() {
      let mali = vk::DriverId::ARM_PROPRIETARY;
--    assert_eq!(applying_to(mali, 0x0c40_0fff), Vec::<DriverBug>::new());
-+    assert_eq!(applying_to(mali, 0x0c40_0fff), [DriverBug::NonCoherentHostImports]);
-     assert!(applying_to(mali, 0x0c40_1000).contains(&DriverBug::OptimalColorAfbc));
--    assert_eq!(applying_to(mali, 0x0c40_1001), Vec::<DriverBug>::new());
-+    assert_eq!(applying_to(mali, 0x0c40_1001), [DriverBug::NonCoherentHostImports]);
+-    assert_eq!(applying_to(mali, 0x0c40_0fff, b""), Vec::<DriverBug>::new());
++    assert_eq!(applying_to(mali, 0x0c40_0fff, b""), [DriverBug::NonCoherentHostImports]);
+     assert!(applying_to(mali, 0x0c40_1000, b"").contains(&DriverBug::OptimalColorAfbc));
+     assert!(
+         applying_to(mali, 0x0c40_1000, b"v1.r49p1-01eac0").contains(&DriverBug::OptimalColorAfbc)
+@@ -78,13 +81,13 @@ fn mali_optimal_color_afbc_bug_range() {
+     for verified in MALI_R49P1_03BET0_VERIFIED {
+         assert_eq!(
+             applying_to(mali, 0x0c40_1000, verified),
+-            Vec::<DriverBug>::new()
++            [DriverBug::NonCoherentHostImports]
+         );
+     }
+-    assert_eq!(applying_to(mali, 0x0c40_1001, b""), Vec::<DriverBug>::new());
++    assert_eq!(applying_to(mali, 0x0c40_1001, b""), [DriverBug::NonCoherentHostImports]);
      assert_eq!(
-         applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
+         applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000, b""),
 -        Vec::<DriverBug>::new()
 +        [DriverBug::NonCoherentHostImports]
      );
  }
  
-@@ -71,12 +75,12 @@ fn mali_optimal_color_afbc_bug_range() {
+@@ -94,7 +97,7 @@ fn mali_optimal_color_afbc_bug_range() {
  #[test]
  fn mali_declared_shared_heap_coherence_bug_range() {
      let mali = vk::DriverId::ARM_PROPRIETARY;
--    assert_eq!(applying_to(mali, 0x0c40_0fff), Vec::<DriverBug>::new());
-+    assert_eq!(applying_to(mali, 0x0c40_0fff), [DriverBug::NonCoherentHostImports]);
-     assert!(applying_to(mali, 0x0c40_1000).contains(&DriverBug::DeclaredSharedHeapCoherence));
--    assert_eq!(applying_to(mali, 0x0c40_1001), Vec::<DriverBug>::new());
-+    assert_eq!(applying_to(mali, 0x0c40_1001), [DriverBug::NonCoherentHostImports]);
+-    assert_eq!(applying_to(mali, 0x0c40_0fff, b""), Vec::<DriverBug>::new());
++    assert_eq!(applying_to(mali, 0x0c40_0fff, b""), [DriverBug::NonCoherentHostImports]);
+     assert!(applying_to(mali, 0x0c40_1000, b"").contains(&DriverBug::DeclaredSharedHeapCoherence));
+     assert!(applying_to(mali, 0x0c40_1000, b"v1.r49p1-01eac0")
+         .contains(&DriverBug::DeclaredSharedHeapCoherence));
+@@ -105,13 +108,13 @@ fn mali_declared_shared_heap_coherence_bug_range() {
+     for verified in MALI_R49P1_03BET0_VERIFIED {
+         assert_eq!(
+             applying_to(mali, 0x0c40_1000, verified),
+-            Vec::<DriverBug>::new()
++            [DriverBug::NonCoherentHostImports]
+         );
+     }
+-    assert_eq!(applying_to(mali, 0x0c40_1001, b""), Vec::<DriverBug>::new());
++    assert_eq!(applying_to(mali, 0x0c40_1001, b""), [DriverBug::NonCoherentHostImports]);
      assert_eq!(
-         applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000),
+         applying_to(vk::DriverId::MESA_PANVK, 0x0c40_1000, b""),
 -        Vec::<DriverBug>::new()
 +        [DriverBug::NonCoherentHostImports]
      );
  }
  
+@@ -143,10 +146,11 @@ fn applying_reads_vulkan12_driver_info_exact() {
+     let mali_r49p1_bugs = vec![
+         DriverBug::OptimalColorAfbc,
+         DriverBug::DeclaredSharedHeapCoherence,
++        DriverBug::NonCoherentHostImports,
+     ];
+ 
+     for verified in MALI_R49P1_03BET0_VERIFIED {
+-        assert_eq!(check(verified), Vec::<DriverBug>::new());
++        assert_eq!(check(verified), [DriverBug::NonCoherentHostImports]);
+     }
+     assert_eq!(check_buf([0; 256]), mali_r49p1_bugs);
+     assert_eq!(check_buf([b'v'; 256]), mali_r49p1_bugs);

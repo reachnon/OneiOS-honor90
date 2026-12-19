@@ -1,8 +1,31 @@
 # iDroid GPU patch inventory
 
+## GPU compatibility at the December 19 iDroid update
+
+`oneios-tool build ikernel gpu` reads the [iDroid e74136f4 source lock](https://github.com/tiann/iDroid/blob/e74136f4065b5eaa88d6437d71b150d7ffc94325/gpu/sources.lock).
+The upstream bases are the same as at `ab9709aa`. The [port notes](idroid-e74136f4.md) cover the rest
+of the update.
+
+| Component | Upstream base | iDroid | Runtime | Userland | Total |
+| --- | --- | ---: | ---: | ---: | ---: |
+| [Reims](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817) | `35ae0d81` | 62 | 22 | 3 | 87 |
+| [Metal2Vulkan](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec) | `13d88d6e` | 113 | 26 | 5 | 144 |
+| [Mesa Turnip](https://gitlab.freedesktop.org/mesa/mesa/-/commit/fe24cbaefe403aad62f8f4705612a68cbf68cc9a) | `fe24cbae` | 1 | 11 | 0 | 12 |
+
+The new upstream entries include a [cache of permanent pipeline failures](https://github.com/tiann/iDroid/pull/3663),
+[fewer cold-boot pipeline cache rewrites](https://github.com/tiann/iDroid/pull/3005) and
+[cached clean chunks for slow Shared reads](https://github.com/tiann/iDroid/pull/3006).
+The [Metal2Vulkan mapping](../../runtime/ikernel-gpuhost/patches/metal2vulkan-base/README.md) lists the five rebased overlays.
+
+### Verification
+
+A clean replay applied every patch. The final trees are Reims `9682cce0`, Metal2Vulkan `46c0925f`,
+Mesa `10c68ecf` and libadrenotools `be9ea825`. The Android library, compiler, GPU host, driver
+set and signed graphics bundle were built from them. No phone ran this revision.
+
 ## GPU compatibility at the December 18 iDroid update
 
-`oneios-tool build ikernel gpu` reads the [iDroid ab9709aa source lock](https://github.com/tiann/iDroid/blob/ab9709aa20dbaf95ee869b212f636d0078855cc0/gpu/sources.lock).
+At that update, `oneios-tool build ikernel gpu` read the [iDroid ab9709aa source lock](https://github.com/tiann/iDroid/blob/ab9709aa20dbaf95ee869b212f636d0078855cc0/gpu/sources.lock).
 The pinned Reims, Metal2Vulkan and Mesa commits are the same as at `c554e1d0`. The lock adds a
 `panvk` line that has no patch series. The [port notes](idroid-ab9709aa.md) list each changed patch.
 

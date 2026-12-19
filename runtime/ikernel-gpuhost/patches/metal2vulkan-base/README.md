@@ -1,7 +1,7 @@
 # Metal2Vulkan patch mapping
 
 The native GPU build uses [Metal2Vulkan 13d88d6e](https://github.com/steelbrain/metal2vulkan/commit/13d88d6e636b3b8052906604d8ec29a11eb212ec)
-with the 98 patches in [iDroid ab9709aa manifest order](https://github.com/tiann/iDroid/blob/ab9709aa20dbaf95ee869b212f636d0078855cc0/gpu/patches/metal2vulkan/series).
+with the 113 patches in [iDroid e74136f4 manifest order](https://github.com/tiann/iDroid/blob/e74136f4065b5eaa88d6437d71b150d7ffc94325/gpu/patches/metal2vulkan/series).
 Every manifest entry applies in full. The builder then applies the individual
 [runtime overlays](../metal2vulkan) and [rendering overlays](../../../../userland/metal/ikernel-patches/metal2vulkan)
 in filename order within each directory. This directory records the migration only.
@@ -42,11 +42,25 @@ prefix. The table pairs old file numbers with one-based manifest positions.
   descriptions. Runtime 0018 keeps the new texture-row symbols and gives
   render constants distinct cache versions. With the two additional
   upstream patches the cache version reaches 2478 before the local
-  changes. At iDroid ab9709aa, runtime 0018 sets the cache semantics version to 2490 and
-  the artifact format to 637 over the upstream values.
+  changes. At iDroid e74136f4, runtime 0018 sets the cache semantics version to 2492 and
+  the artifact format to 638 over the upstream values.
 * Rendering 0001 preserves the upstream ordered-subpass test for pipelines
   reading inputs and handles dynamic colour fetch. Rendering 0003 tracks
   cross-pixel barriers alongside position 38's split-fetch state.
+
+## iDroid e74136f4 update (December 19)
+
+The manifest grew from 98 to 113 entries. Every entry applies in full. Source preparation
+produced tree `46c0925f096de79d9ea1f2f2592bff7e9a8fe7c9` after all 144 patches.
+
+| OneiOS patch | Change at this pin |
+| --- | --- |
+| Runtime 0000-1, 0000-2 | Upstream's driver table now also reads `driverInfo`, to leave out the verified `v1.r49p1-03bet0` Mali builds. Our rows and tests take it. Those builds keep only `NonCoherentHostImports`. |
+| Runtime 0018 | Rebased onto the new cache versions (2492 and 638). |
+| Rendering 0001 | On Mali, upstream orders every pipeline of an ordered subpass. The dynamic-rendering blend flag follows the same rule. |
+| Rendering 0005 | Upstream now allows the single-slice 1D view of a 1D array too. `view_type_check` replaces that inline rule and keeps it. |
+
+The other patches applied unchanged.
 
 ## iDroid ab9709aa update (December 18)
 

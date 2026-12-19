@@ -7,8 +7,10 @@ Subject: [PATCH] OneiOS: set rasterization-order blend flag on dynamic
 Keep the upstream own-input subpass contract. Also enable raster order on
 devices with dynamic feedback and apply it to dynamic color fetch pipelines.
 
+Rebased onto iDroid e74136f4: on Mali every pipeline of an ordered subpass takes the flag.
+
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index bc8df1eeef4244083938d8a9fd4f86881a9ab0da..8c229743c75b9bff35a57e6fed598891515a8e08 100644
+index e501d3f0378770616b21f83f4cd7071627e2c996..93a95699c32be26f22a6d0e7c6e68152d3d55195 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
 @@ -255,13 +255,13 @@ const _: () = {
@@ -33,18 +35,19 @@ index bc8df1eeef4244083938d8a9fd4f86881a9ab0da..8c229743c75b9bff35a57e6fed598891
      &[ash::ext::rasterization_order_attachment_access::NAME];
  
 diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
-index 12492c664b7c907d1deee8e407670dbad3c8f109..f59f2119b46241e1beb6546d6fc0b564ad0f041a 100644
+index 55f6033b428daea98ac404e8196cf1fa5478d0c8..61e7201b023b9c54b757f7fa44d6897c25703cc0 100644
 --- a/crates/metal2vulkan-runtime/src/render.rs
 +++ b/crates/metal2vulkan-runtime/src/render.rs
-@@ -3750,27 +3750,17 @@ impl RenderCompiled {
+@@ -3827,29 +3827,18 @@ impl RenderCompiled {
          // Against the render pass object of its formats where the device renders through them, else
          // for dynamic rendering of its formats.
          let (pass, reads_inputs) = self.form(inputs);
-+        // Only a pipeline reading inputs takes an ordered subpass's flag.
++        // Only a pipeline reading inputs takes an ordered subpass's flag, except on Mali, where
++        // every one does (`Core::raster_order_all`) and the encoder records no in-pass barrier.
 +        // Dynamic framebuffer fetch needs the same ordering on a color target.
 +        blend = blend.flags(color_blend_flags(
 +            core.raster_order,
-+            reads_inputs && pass.is_some_and(|p| p.ordered),
++            (reads_inputs || core.raster_order_all) && pass.is_some_and(|p| p.ordered),
 +            pass.is_none(),
 +            !self.draws.fetched.is_empty(),
 +            fixed.colors.iter().any(|&f| f != vk::Format::UNDEFINED),
@@ -62,8 +65,10 @@ index 12492c664b7c907d1deee8e407670dbad3c8f109..f59f2119b46241e1beb6546d6fc0b564
 -                // the subpass's flag needs no pipeline's (the subpass "supports pipelines created
 -                // with" it); and the second scope of the flag's dependency is the input attachment
 -                // reads of its own pipeline's fragments, so a pipeline that reads none gains
--                // nothing by it.
--                if pass.ordered && reads_inputs {
+-                // nothing by it. Where the device asks for it on every pipeline of an ordered
+-                // subpass (`Core::raster_order_all`, Mali), the encoder records no in-pass barrier
+-                // after a draw that reads nothing.
+-                if pass.ordered && (reads_inputs || self.core.raster_order_all) {
 -                    blend = blend.flags(
 -                        vk::PipelineColorBlendStateCreateFlags::RASTERIZATION_ORDER_ATTACHMENT_ACCESS_EXT,
 -                    );
@@ -74,7 +79,7 @@ index 12492c664b7c907d1deee8e407670dbad3c8f109..f59f2119b46241e1beb6546d6fc0b564
              None => info.push_next(&mut rendering),
          };
          let mut info = info
-@@ -4635,3 +4625,59 @@ impl crate::kept::Handle for RenderPipelineState {
+@@ -4714,3 +4703,59 @@ impl crate::kept::Handle for RenderPipelineState {
          Arc::as_ptr(&object.inner) as *const () as usize
      }
  }

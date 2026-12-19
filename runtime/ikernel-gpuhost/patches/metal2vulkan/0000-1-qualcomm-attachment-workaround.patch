@@ -7,18 +7,19 @@ Keep iDroid's two-subpass and array-rebind workarounds on Qualcomm's
 proprietary driver across all versions. Test each driver's rows separately
 so the open-source Turnip path stays independent.
 
-Rebased onto iDroid ab9709aa: the driver table also holds upstream's Mali rows.
+Rebased onto iDroid e74136f4: the table now also matches the driver info string, and the driver ID
+stays for the new Mali raster order switch.
 
----
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index e7b7610b3e31e67009d38ce9afc969ccd5c09c2a..566d41d57d4c2230b2c7ebe5dbbc426789ba2d5b 100644
+index 5eb6f5fb46698126549ffdba446ec840af6d0d4d..677c114b4a78fe42aa1c5353b1d32049ce9fd138 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1209,7 +1209,9 @@ impl Device {
-             max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
+@@ -1219,8 +1219,10 @@ impl Device {
              max_vertex_stride: limits.max_vertex_input_binding_stride,
          };
--        let qualcomm = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+         let driver = vulkan12.driver_id;
+-        let qualcomm = driver == vk::DriverId::QUALCOMM_PROPRIETARY;
+         let arm_proprietary = driver == vk::DriverId::ARM_PROPRIETARY;
 +        let qualcomm = capabilities
 +            .driver_bugs
 +            .contains(&crate::floor::DriverBug::StaleAttachmentReads);
@@ -26,10 +27,10 @@ index e7b7610b3e31e67009d38ce9afc969ccd5c09c2a..566d41d57d4c2230b2c7ebe5dbbc4267
          let rebinds_arrays = qualcomm;
          let adreno_drain_compute_bda = qualcomm;
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index dbd790da77c83f6f774289caa7c8501bbe8972e8..22ec2d29ddc35130bb542ae06abd088e8f50cfc7 100644
+index 50d15539d2045f016352d4abad8b0b2a7c87b656..c02deec306de6ac9de35cb1df8598ee1c9307816 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-@@ -93,6 +93,12 @@ const ROWS: &[Row] = rows! {
+@@ -120,6 +120,12 @@ const ROWS: &[Row] = rows! {
          repro: "https://github.com/tiann/iDroid/pull/2258",
          dies: "mali_declared_shared_heap_coherence_bug_range",
      },
@@ -41,12 +42,12 @@ index dbd790da77c83f6f774289caa7c8501bbe8972e8..22ec2d29ddc35130bb542ae06abd088e
 +    },
  };
  
- /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index db98fca6860abde682c437b76edd390149323b6d..882627a408d37b808440f8ee6a2a95a97c7344af 100644
+index f1affea99ed24dee9b2fb47f385a820d554a416c..50150afb8d36e0749d90db66333a2cdfc1ebf7e0 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1346,6 +1346,8 @@ pub enum DriverBug {
+@@ -1349,6 +1349,8 @@ pub enum DriverBug {
      /// maintenance during rapid compositing/scrolling; direct host-pointer imports keep
      /// declaration tracking unchanged.
      DeclaredSharedHeapCoherence,
@@ -56,12 +57,12 @@ index db98fca6860abde682c437b76edd390149323b6d..882627a408d37b808440f8ee6a2a95a9
  
  /// No Metal counterpart: one item of the floor that a device lacks.
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index 8ec2983f72453c07dfb83befd601d5e5cf73682d..2247c287680967c7866b793ec2b24c80237e1395 100644
+index 0cbfcad9d3f07fa7e2024b2df40211d55760afe9..2c94521c2bb342cd8b3f6a1f93c0b7079a79e7a9 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-@@ -42,10 +42,12 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
+@@ -49,10 +49,12 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
          for driver in (0..=64).map(vk::DriverId::from_raw) {
-             let bugs = applying_to(driver, version);
+             let bugs = applying_to(driver, version, b"");
              let id = driver.as_raw();
 -            assert!(
 -                driver == amdvlk || bugs.is_empty(),
@@ -76,26 +77,37 @@ index 8ec2983f72453c07dfb83befd601d5e5cf73682d..2247c287680967c7866b793ec2b24c80
          }
      }
  }
-@@ -79,7 +81,8 @@ fn mali_declared_shared_heap_coherence_bug_range() {
+@@ -186,9 +188,9 @@ fn applying_reads_vulkan12_driver_info_exact() {
  }
  
  /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
--/// graphics pipeline libraries where Vulkan names AMD's open-source driver, and no row elsewhere.
+-/// graphics pipeline libraries where Vulkan names AMD's open-source driver, the two Mali r49p1
+-/// rows on ARM's `0x0c40_1000` driver except the verified-clean `v1.r49p1-03bet0` builds, and no
+-/// row elsewhere. Its capabilities line is printed, for the leg's log.
 +/// graphics pipeline libraries where Vulkan names AMD's open-source driver, and the
 +/// Android workarounds only on the drivers named by their respective rows.
- /// Its capabilities line is printed, for the leg's log.
++/// Its capabilities line is printed, for the leg's log.
  #[cfg(any(m2v_gpu, m2v_cpu_icd))]
  #[test]
-@@ -103,11 +106,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
+@@ -214,19 +216,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
              .unwrap_or_else(|below| panic!("{name}: {below}"));
          println!("capabilities: {name}: {capabilities:?}");
          let amdvlk = driver.driver_id == vk::DriverId::AMD_OPEN_SOURCE;
+-        let mali_r49p1 = driver.driver_id == vk::DriverId::ARM_PROPRIETARY
+-            && version == 0x0c40_1000
+-            && !MALI_R49P1_03BET0_VERIFIED.contains(&info);
 -        let want: &[DriverBug] = if amdvlk {
 -            &[DriverBug::PipelineLibraries]
+-        } else if mali_r49p1 {
+-            &[
+-                DriverBug::OptimalColorAfbc,
+-                DriverBug::DeclaredSharedHeapCoherence,
+-            ]
 -        } else {
 -            &[]
 -        };
-+        let want = applying_to(driver.driver_id, version);
++        let want = applying_to(driver.driver_id, version, info);
          assert_eq!(
              capabilities.driver_bugs,
              want,

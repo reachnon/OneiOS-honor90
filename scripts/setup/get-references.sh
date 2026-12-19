@@ -9,7 +9,7 @@
 # REF_DIR=... puts the clones in another folder. Each fetch is a shallow fetch of the pinned commit; if the
 # server refuses it, a shallow fetch of the branch. Source only: no firmware, no Apple files, no release assets.
 # iDroid is a tracked submodule outside these tables. See docs/references.md for the checkout commands.
-# The gitlink and oneios-tool IDROID_COMMIT select ab9709aa for the reference, guest and native GPU lock.
+# The gitlink and oneios-tool IDROID_COMMIT select e74136f4 for the reference, guest and native GPU lock.
 set -eu
 REPO=$(git -C "$(dirname "$0")" rev-parse --show-toplevel 2>/dev/null || (cd "$(dirname "$0")/../.." && pwd))
 DEST=${REF_DIR:-$REPO/external}
@@ -26,7 +26,7 @@ DEST=${REF_DIR:-$REPO/external}
 # metal2vulkan, mesa-droidvm  the Metal plug-in's translator and Turnip's source, at the pins of the kernel base's
 #                   scripts/data/gpu-metal-vulkan-inputs.json and adreno-compiler-inputs.json. userland/metal/build.sh
 #                   patches copies of them (patches/metal2vulkan, patches/mesa of Droid-VM-UniXNU); these stay as fetched.
-#                   Native iKernel uses Reims 35ae0d81 and Metal2Vulkan 13d88d6e with iDroid ab9709aa manifests.
+#                   Native iKernel uses Reims 35ae0d81 and Metal2Vulkan 13d88d6e with iDroid e74136f4 manifests.
 #                   metal2vulkan stays at 624bab3 (2026-11-23): upstream development replaced the runtime the bridge and its
 #                   51 patches are written for (5d725aeec); docs/gpu.md section 7, "metal2vulkan's upstream".
 #                   metal2vulkan-rt (userland/metal/rt): its pin, development d8735b75, is fetched into this same clone by

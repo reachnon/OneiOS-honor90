@@ -3886,7 +3886,8 @@ guest still gets 0 periods, the capture line's `reads from the helper` and `no f
 ### iKernel: no microphone at all (fix-ikernel-mic, 2026-12-18; host-tested, not booted)
 
 **The fault (every iKernel boot, the S24 Ultra included):** iOS had no input device. The native
-`iDroidAudio.driver` (iDroid `guest/audio/idroid_audio.c`, the same file at the c554e1d0 and ab9709aa pins) opens
+`iDroidAudio.driver` (iDroid `guest/audio/idroid_audio.c`; at the e74136f4 pin its speaker stream is Float32, which the guest
+patch keeps at the 16-bit PCM our host plays) opens
 `/dev/idroid-mic-pcm` and `/dev/idroid-mic-demand` once, at its `Initialize`, and publishes its `DigitalMic` input only
 when both open (`mic_available()`). Upstream's C++ kernel maps them onto two FIFOs beside the root
 (`kernel/bsd.cpp` `open_microphone`), which iDroid's Android app makes and feeds (`MicLink.java`). The Rust iKernel
