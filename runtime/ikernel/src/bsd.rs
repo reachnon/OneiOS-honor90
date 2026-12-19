@@ -587,8 +587,9 @@ type RlimitResource = c_int;
 
 const _: () = assert!(size_of::<rlimit>() == 16);
 
+/// Darwin's resource number, whose bit 12 is _RLIMIT_POSIX_FLAG: the rest is one of RLIM_NLIMITS.
 fn rlimit_resource(r: u64) -> Option<RlimitResource> {
-    Some(match r & 0xfff {
+    Some(match r as u32 & !0x1000 {
         0 => RLIMIT_CPU,
         1 => RLIMIT_FSIZE,
         2 => RLIMIT_DATA,
@@ -624,6 +625,18 @@ fn rlimit_to_darwin(v: u64) -> u64 {
     v.min(DARWIN_RLIM_INFINITY)
 }
 
+/// XNU's dosetrlimit checks: the soft limit may not exceed the hard one, and only the superuser may raise the hard
+/// one, or the soft one above it. 0 or a Darwin errno.
+fn check_set_rlimit(new: &rlimit, old_max: u64, superuser: bool) -> c_int {
+    if new.rlim_cur > new.rlim_max {
+        d::EINVAL_
+    } else if new.rlim_max > old_max && !superuser {
+        d::EPERM_
+    } else {
+        0
+    }
+}
+
 unsafe fn do_rlimit(n: c_int, a: &[u64]) -> Sys {
     static NOFILE_CUR: AtomicU64 = AtomicU64::new(u64::MAX);
     static NOFILE_MAX: AtomicU64 = AtomicU64::new(u64::MAX);
@@ -633,6 +646,18 @@ unsafe fn do_rlimit(n: c_int, a: &[u64]) -> Sys {
     unsafe {
         if n == B_setrlimit {
             let mut rl = ptr::read_unaligned(gp::<rlimit>(a[1]));
+            let mut old = zeroed::<rlimit>();
+            let shown = NOFILE_MAX.load(Ordering::Relaxed);
+            if r == RLIMIT_NOFILE && shown != u64::MAX {
+                old.rlim_max = shown;
+            } else if getrlimit(r, &mut old) != 0 {
+                return Sys::fail(d::err(errno()));
+            }
+            let asked = rlimit { rlim_cur: rlimit_to_darwin(rl.rlim_cur), rlim_max: rlimit_to_darwin(rl.rlim_max) };
+            let e = check_set_rlimit(&asked, rlimit_to_darwin(old.rlim_max), proc::cred_copy().euid == 0);
+            if e != 0 {
+                return Sys::fail(e);
+            }
             // Keep the host's RLIMIT_NOFILE intact: ikernel places internal descriptors (log,
             // inert control sockets, fileports) at high numbers (>= 900, 2000+), and lowering
             // the hard limit in an unprivileged process would permanently break them.
@@ -3194,6 +3219,21 @@ mod tests {
         assert_eq!(rt.c_cflag & CIBAUD, 0);
         assert_eq!((rt.c_ispeed, rt.c_ospeed), (57600, 57600));
         assert_eq!(termios_to_darwin(&rt).ispeed, 57600);
+    }
+
+    #[test]
+    fn rlimit_set_checks() {
+        let limit = |cur, max| rlimit { rlim_cur: cur, rlim_max: max };
+        for superuser in [false, true] {
+            assert_eq!(check_set_rlimit(&limit(5, 4), 9, superuser), d::EINVAL_);
+            assert_eq!(check_set_rlimit(&limit(4, 9), 9, superuser), 0);
+            assert_eq!(check_set_rlimit(&limit(1, 2), 9, superuser), 0);
+        }
+        assert_eq!(check_set_rlimit(&limit(4, 10), 9, false), d::EPERM_);
+        assert_eq!(check_set_rlimit(&limit(10, 10), 9, false), d::EPERM_);
+        assert_eq!(check_set_rlimit(&limit(10, 10), 9, true), 0);
+        assert_eq!(check_set_rlimit(&limit(4, DARWIN_RLIM_INFINITY), DARWIN_RLIM_INFINITY, false), 0);
+        assert_eq!(rlimit_resource(0x2000), None);
     }
 
     #[test]
