@@ -2603,7 +2603,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_geteuid => Sys::ok(unsafe { (*proc::cred()).euid } as u64),
         B_getgid => Sys::ok(unsafe { (*proc::cred()).rgid } as u64),
         B_getegid => Sys::ok(unsafe { (*proc::cred()).egid } as u64),
-        B_issetugid => Sys::ok(0),
+        B_issetugid => Sys::ok(unsafe { (*proc::cred()).sugid } as u64),
         B_thread_selfid => Sys::ok(unsafe { gettid() } as u64),
         B_getentropy => unsafe {
             // At most 256 bytes a call, checked before the buffer. The copy answers EFAULT for a

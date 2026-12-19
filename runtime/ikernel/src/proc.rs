@@ -37,7 +37,7 @@ pub const kProcessGroup: i32 = 1;
 
 /// This process's credentials (XNU keeps them per process, across fork and exec).
 #[repr(C)]
-#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Cred {
     pub ruid: u32,
     pub euid: u32,
@@ -45,6 +45,58 @@ pub struct Cred {
     pub rgid: u32,
     pub egid: u32,
     pub svgid: u32,
+    /// issetugid(): a call that changed the credential since the last exec (XNU's P_SUGID).
+    pub sugid: bool,
+    /// The groups setgroups and initgroups gave besides egid, the first `ngroups` of them. Read and written under
+    /// the process lock: take a copy with `cred_copy` before looking.
+    pub ngroups: u32,
+    pub groups: [u32; kMaxGroups],
+}
+
+/// NGROUPS: the most groups a credential holds, its egid among them.
+pub const kMaxGroups: usize = 16;
+
+impl Default for Cred {
+    fn default() -> Self {
+        Self::of(0, 0)
+    }
+}
+
+impl Cred {
+    /// `uid` and `gid` as the real, effective and saved ids, in no other group.
+    const fn of(uid: u32, gid: u32) -> Self {
+        Cred {
+            ruid: uid,
+            euid: uid,
+            svuid: uid,
+            rgid: gid,
+            egid: gid,
+            svgid: gid,
+            sugid: false,
+            ngroups: 0,
+            groups: [0; kMaxGroups],
+        }
+    }
+
+    /// The groups getgroups answers and membership counts, as XNU's credential holds them: egid first, then the
+    /// groups set that differ from it, at most kMaxGroups in all. Returns how many.
+    pub fn group_list(&self, out: &mut [u32; kMaxGroups]) -> usize {
+        out[0] = self.egid;
+        let mut n = 1;
+        for &gid in &self.groups[..(self.ngroups as usize).min(kMaxGroups)] {
+            if n < kMaxGroups && !out[..n].contains(&gid) {
+                out[n] = gid;
+                n += 1;
+            }
+        }
+        n
+    }
+
+    pub fn in_group(&self, gid: u32) -> bool {
+        let mut list = [0; kMaxGroups];
+        let n = self.group_list(&mut list);
+        list[..n].contains(&gid)
+    }
 }
 
 pub const kAuthIdNone: u32 = u32::MAX - 100; // Darwin KAUTH_UID_NONE / KAUTH_GID_NONE
@@ -276,6 +328,8 @@ fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
             copy_cstr(&mut (*s).path, path.to_bytes());
             set_comm(s, path);
             (*s).uuid = uuid;
+            // XNU's exec_handle_sugid: every exec clears the taint. No image here is run set-ID, so none sets it again.
+            (*s).cred.sugid = false;
             if !replacing {
                 return;
             }
@@ -2444,9 +2498,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
 // the child's credentials from the process, not from the forking thread.
 thread_local! {
     static t_assumed_by: Cell<i32> = const { Cell::new(0) }; // 0: none
-    static t_cred: UnsafeCell<Cred> = const {
-        UnsafeCell::new(Cred { ruid: 0, euid: 0, svuid: 0, rgid: 0, egid: 0, svgid: 0 })
-    };
+    static t_cred: UnsafeCell<Cred> = const { UnsafeCell::new(Cred::of(0, 0)) };
 }
 
 fn assumed() -> bool {
@@ -2465,6 +2517,54 @@ pub fn cred() -> *mut Cred {
     }
 }
 
+/// The calling thread's credential, read whole: no other thread's change is in it by half.
+pub fn cred_copy() -> Cred {
+    // SAFETY: the table is live, and its lock guards this process's credential.
+    unsafe {
+        let _h = shm::Hold::new(&(*table_ptr()).lock);
+        *cred()
+    }
+}
+
+/// setgroups and initgroups: root's list replaces the groups, each kept once. Under the process lock, which fork
+/// and spawn copy credentials under, so a child gets the old list or the new one whole. Returns a Darwin errno.
+pub fn set_groups(gids: &[u32]) -> c_int {
+    let mut groups = [0; kMaxGroups];
+    let mut n = 0;
+    for &gid in gids {
+        if n < kMaxGroups && !groups[..n].contains(&gid) {
+            groups[n] = gid;
+            n += 1;
+        }
+    }
+    // SAFETY: as cred_copy.
+    unsafe {
+        let _h = shm::Hold::new(&(*table_ptr()).lock);
+        let cr = cred();
+        if (*cr).euid != 0 {
+            return d::EPERM_;
+        }
+        (*cr).groups = groups;
+        (*cr).ngroups = n as u32;
+    }
+    0
+}
+
+/// Decide and commit a set-ID call under the process lock. One that changes the credential taints the process until
+/// its next exec (XNU's kauth_cred_proc_update with PROC_SETTOKEN_SETUGID). Returns what `change` answered, and the
+/// credential after it.
+pub fn change_ids(change: impl FnOnce(&mut Cred) -> bool) -> (bool, Cred) {
+    // SAFETY: as cred_copy.
+    unsafe {
+        let _h = shm::Hold::new(&(*table_ptr()).lock);
+        let cr = &mut *cred();
+        let before = *cr;
+        let allowed = change(cr);
+        cr.sugid |= *cr != before;
+        (allowed, *cr)
+    }
+}
+
 /// Whether the calling thread acts as an identity it assumed (settid), not as its process.
 pub fn assumed_identity() -> bool {
     assumed()
@@ -2474,7 +2574,7 @@ pub fn assumed_identity() -> bool {
 /// process's when uid is kAuthIdNone. Returns 0 or a Darwin errno.
 pub fn assume_identity(uid: u32, gid: u32) -> c_int {
     // SAFETY: self_ptr() is this process's live Proc slot.
-    let euid = unsafe { (*self_ptr()).cred.euid };
+    let (euid, sugid) = unsafe { ((*self_ptr()).cred.euid, (*self_ptr()).cred.sugid) };
     if euid != 0 {
         return d::EPERM_;
     }
@@ -2491,7 +2591,7 @@ pub fn assume_identity(uid: u32, gid: u32) -> c_int {
     t_cred.with(|c| {
         // SAFETY: thread-local cell, accessed only by the current thread.
         unsafe {
-            *c.get() = Cred { ruid: uid, euid: uid, svuid: uid, rgid: gid, egid: gid, svgid: gid };
+            *c.get() = Cred { sugid, ..Cred::of(uid, gid) };
         }
     });
     t_assumed_by.with(|c| c.set(self_pid()));
@@ -4100,6 +4200,48 @@ mod tests {
         assert_eq!(assume_identity(kAuthIdNone, 0), 0);
         assert!(!assumed_identity());
         assert_eq!(assume_identity(kAuthIdNone, 0), d::EPERM_);
+
+        use crate::gen::*;
+        // iDroid #3661: root's groups, each once and egid first; 16 in all.
+        let call = |num, args: &[u64]| {
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            crate::bsd::bsd(&mut ctx, num, args)
+        };
+        let groups = |size: u64, out: u64| call(B_getgroups, &[size, out]);
+        let page = crate::vm::test_guest_page();
+        // SAFETY: the page is this test's own.
+        let list = unsafe { &mut *(page as *mut [u32; 32]) };
+        assert_eq!(groups(0, 0), Sys::ok(1));
+        list[..5].copy_from_slice(&[20, 80, 20, 0, 12]);
+        assert_eq!(call(B_setgroups, &[17, page]), Sys::fail(d::EINVAL_));
+        assert_eq!(call(B_setgroups, &[5, 8]), Sys::fail(d::EFAULT_));
+        assert_eq!(call(B_setgroups, &[5, page]), Sys::ok(0));
+        assert_eq!(groups(0, 0), Sys::ok(4));
+        assert_eq!(groups(3, page), Sys::fail(d::EINVAL_));
+        assert_eq!(groups(16, 8), Sys::fail(d::EFAULT_));
+        assert_eq!(groups(16, page), Sys::ok(4));
+        assert_eq!(list[..4], [0, 20, 80, 12]);
+        assert!(cred_copy().in_group(80) && !cred_copy().in_group(81));
+        for (k, gid) in list.iter_mut().enumerate() {
+            *gid = 100 + k as u32;
+        }
+        assert_eq!(call(B_initgroups, &[16, page, 501]), Sys::ok(0));
+        assert_eq!(groups(0, 0), Sys::ok(16));
+        assert!(cred_copy().in_group(114) && !cred_copy().in_group(115));
+
+        // iDroid #3617: a set-ID call that changes the credential taints until the next exec.
+        assert_eq!(call(B_issetugid, &[]), Sys::ok(0));
+        assert_eq!(call(B_setuid, &[0]), Sys::ok(0));
+        assert_eq!(call(B_issetugid, &[]), Sys::ok(0));
+        assert_eq!(call(B_seteuid, &[501]), Sys::ok(0));
+        assert_eq!(call(B_issetugid, &[]), Sys::ok(1));
+        assert_eq!(call(B_setgroups, &[0, 0]), Sys::ok(0));
+        assert_eq!(groups(0, 0), Sys::ok(16));
+        assert_eq!(call(B_setuid, &[502]), Sys::fail(d::EPERM_));
+        assert_eq!(call(B_seteuid, &[0]), Sys::ok(0));
+        assert_eq!(call(B_issetugid, &[]), Sys::ok(1));
+        publish_image(c"/sbin/launchd", [42; 16], false);
+        assert_eq!(call(B_issetugid, &[]), Sys::ok(0));
 
         let mut cr = Cred::default();
         assert!(cred_of_pid(1, &mut cr));

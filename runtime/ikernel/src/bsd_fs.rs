@@ -15,7 +15,7 @@ use crate::path;
 use crate::proc;
 use crate::shm;
 use crate::sys::errno;
-use crate::trap::{bsd_name, copy_in, Ctx, Sys};
+use crate::trap::{bsd_name, copy_in, copy_out, Ctx, Sys};
 
 pub(crate) mod attribution;
 pub(crate) mod revision;
@@ -996,13 +996,34 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 }
             }
         }
-        B_setgroups | B_initgroups | B_setlogin => Sys::ok(0),
-        B_getgroups => {
-            if a[0] != 0 && a[1] != 0 {
-                let g0 = (*proc::cred()).egid;
-                write_unaligned(a[1] as *mut u32, g0);
+        B_setgroups | B_initgroups => {
+            // (ngroups, gidset[, gmuid]): root's, as XNU's; anyone else's is answered and kept out, as before.
+            let count = a[0] as u32 as usize;
+            let mut gids = [0u32; proc::kMaxGroups];
+            if count > gids.len() {
+                Sys::fail(d::EINVAL_)
+            } else if count != 0 && !copy_in(gids.as_mut_ptr().cast(), a[1], count * 4) {
+                Sys::fail(d::EFAULT_)
+            } else {
+                proc::set_groups(&gids[..count]);
+                Sys::ok(0)
             }
-            Sys::ok(1)
+        }
+        B_setlogin => Sys::ok(0),
+        B_getgroups => {
+            // (gidsetsize, gidset): the groups membership counts; with a size of 0, only how many.
+            let mut gids = [0u32; proc::kMaxGroups];
+            let count = proc::cred_copy().group_list(&mut gids);
+            let size = a[0] as u32 as usize;
+            if size == 0 {
+                Sys::ok(count as u64)
+            } else if size < count {
+                Sys::fail(d::EINVAL_)
+            } else if !copy_out(a[1], gids.as_ptr().cast(), count * 4) {
+                Sys::fail(d::EFAULT_)
+            } else {
+                Sys::ok(count as u64)
+            }
         }
         B_getlogin => {
             if a[0] != 0 && a[1] >= 5 {
@@ -1958,7 +1979,7 @@ fn guest_may_write(st: &libc::stat, cr: &proc::Cred) -> bool {
     if st.st_uid == cr.euid {
         return (st.st_mode as u32 & 0o200) != 0;
     }
-    if st.st_gid == cr.egid {
+    if cr.in_group(st.st_gid) {
         return (st.st_mode as u32 & 0o020) != 0;
     }
     (st.st_mode as u32 & 0o002) != 0
@@ -2119,7 +2140,7 @@ unsafe fn do_setattrlist(held: c_int, alist: u64, buf: u64, size: u64, options: 
     }
 
     // Authorize, against the file as it is.
-    let cr = *proc::cred();
+    let cr = proc::cred_copy();
     d::apply_guest_mode(&mut st, Some(host_path), FD, FOLLOW, true, true);
     let is_link = (st.st_mode & libc::S_IFMT) == libc::S_IFLNK;
     let root = cr.euid == 0;
@@ -2524,42 +2545,43 @@ unsafe fn do_sem_op(n: c_int, a: &[u64]) -> Sys {
 unsafe fn do_setid(n: c_int, a: &[u64]) -> Sys {
     // XNU's rules: the superuser sets any id (setuid/setgid set all three); others
     // only switch between their real and saved ids.
-    let cr = &mut *proc::cred();
     let gid = matches!(n, B_setgid | B_setegid | B_setregid);
-    let root = cr.euid == 0;
-    let (r, e, sv) =
-        if gid { (&mut cr.rgid, &mut cr.egid, &mut cr.svgid) } else { (&mut cr.ruid, &mut cr.euid, &mut cr.svuid) };
-    let allowed = |v: u32, r: u32, sv: u32| root || v == r || v == sv;
-    let v = a[0] as u32;
-    let ok = if matches!(n, B_setreuid | B_setregid) {
-        let nr = a[0] as u32;
-        let ne = a[1] as u32;
-        if (nr != u32::MAX && !allowed(nr, *r, *sv)) || (ne != u32::MAX && !allowed(ne, *r, *sv)) {
+    let (ok, cr) = proc::change_ids(|cr| {
+        let root = cr.euid == 0;
+        let (r, e, sv) =
+            if gid { (&mut cr.rgid, &mut cr.egid, &mut cr.svgid) } else { (&mut cr.ruid, &mut cr.euid, &mut cr.svuid) };
+        let allowed = |v: u32, r: u32, sv: u32| root || v == r || v == sv;
+        let v = a[0] as u32;
+        if matches!(n, B_setreuid | B_setregid) {
+            let nr = a[0] as u32;
+            let ne = a[1] as u32;
+            if (nr != u32::MAX && !allowed(nr, *r, *sv)) || (ne != u32::MAX && !allowed(ne, *r, *sv)) {
+                false
+            } else {
+                if nr != u32::MAX {
+                    *r = nr;
+                }
+                if ne != u32::MAX {
+                    *e = ne;
+                }
+                if nr != u32::MAX || (ne != u32::MAX && ne != *r) {
+                    *sv = *e;
+                }
+                true
+            }
+        } else if !allowed(v, *r, *sv) {
             false
         } else {
-            if nr != u32::MAX {
-                *r = nr;
-            }
-            if ne != u32::MAX {
-                *e = ne;
-            }
-            if nr != u32::MAX || (ne != u32::MAX && ne != *r) {
-                *sv = *e;
+            if matches!(n, B_seteuid | B_setegid) || !root {
+                *e = v;
+            } else {
+                *r = v;
+                *e = v;
+                *sv = v;
             }
             true
         }
-    } else if !allowed(v, *r, *sv) {
-        false
-    } else {
-        if matches!(n, B_seteuid | B_setegid) || !root {
-            *e = v;
-        } else {
-            *r = v;
-            *e = v;
-            *sv = v;
-        }
-        true
-    };
+    });
     if !ok {
         return Sys::fail(d::EPERM_);
     }
