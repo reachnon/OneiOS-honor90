@@ -223,6 +223,11 @@ struct Proc {
     suspend_seq: AtomicU32,
     execs: u32, // EVFILT_PROC: images entered (NOTE_EXEC)
     forks: u32, // children created (NOTE_FORK)
+    // Its process watcher sleeps on this word, but for slot 0's, which sleeps on the table's: see Wakes.
+    wake_seq: AtomicU32,
+    // The slots of the processes with an EVFILT_PROC knote on this one (watch_proc). A bit may outlive its knote or
+    // its process, until the slot is taken again: that costs a spurious wakeup, never a lost one.
+    watchers: Slots,
     path: [u8; 512],
     uuid: [u8; 16],
     comm: [u8; 17],               // the executable's name (p_comm, MAXCOMLEN), from its full path
@@ -260,7 +265,7 @@ struct Table {
     display_starts: [DisplayStart; DISPLAY_CLIENTS.len()],
     backboard_input: AtomicU32, // 1 once backboardd opened a HID service
     stack_logs: AtomicU32,      // bumped when a thread asked for its stack has logged it
-    events: AtomicU32,          // bumped on every exec, fork and exit (EVFILT_PROC)
+    events: AtomicU32,          // bumped on every process event; slot 0's process watcher sleeps on it
     slots: [*mut c_void; 8],    // shared kernel objects other modules keep (by name below)
     next_pid: i32,
     pressure_note: AtomicU32,
@@ -290,6 +295,81 @@ unsafe fn self_ptr() -> *mut Proc {
     unsafe { addr_of_mut!((*t).procs[idx]) }
 }
 
+/// One bit for each process slot.
+type Slots = [u64; kMaxProcs / 64];
+
+/// The wakeups of one process event (exec, fork, exit, a pressure change). Only the processes it concerns are woken:
+/// those that follow the process it happens to, and its parent where that has to look at it. They used to share one
+/// word, so every exec woke every process of the system to scan its knotes.
+///
+/// Made and bumped under the table's lock after the change it announces, so a slot cannot change hands meanwhile, and
+/// sent by drop after the lock is released. A watcher loads its word before it reads the table under the lock: it sees
+/// the new state or does not sleep. An exit cannot park this thread between the two (DeferredExit).
+#[must_use]
+struct Wakes {
+    slots: Slots,
+    _exit: shm::DeferredExit,
+}
+
+impl Wakes {
+    /// SAFETY: the caller holds the table's lock; `process` is a slot of it, and `also` is one or null.
+    unsafe fn of(process: *const Proc, also: *const Proc) -> Wakes {
+        // SAFETY: as above.
+        unsafe {
+            let mut slots = (*process).watchers;
+            if !also.is_null() {
+                let slot = slot_of(also);
+                slots[slot / 64] |= 1 << (slot % 64);
+            }
+            Self::bump(slots)
+        }
+    }
+
+    /// SAFETY: the caller holds the table's lock.
+    unsafe fn bump(slots: Slots) -> Wakes {
+        let t = table_ptr();
+        // SAFETY: the live shared table, and slots of it.
+        unsafe {
+            (*t).events.fetch_add(1, Ordering::Release);
+            for slot in set_slots(&slots) {
+                (*addr_of!((*t).procs[slot].wake_seq)).fetch_add(1, Ordering::Release);
+            }
+        }
+        Wakes { slots, _exit: shm::defer_exit() }
+    }
+}
+
+impl Drop for Wakes {
+    fn drop(&mut self) {
+        let t = table_ptr();
+        // SAFETY: the words live in the shared arena. A slot taken again meanwhile gets a spurious wakeup.
+        unsafe {
+            shm::futex_wake_all(&*addr_of!((*t).events));
+            for slot in set_slots(&self.slots) {
+                shm::futex_wake_all(&*addr_of!((*t).procs[slot].wake_seq));
+            }
+        }
+    }
+}
+
+fn set_slots(slots: &Slots) -> impl Iterator<Item = usize> + '_ {
+    (0..kMaxProcs).filter(|slot| slots[slot / 64] >> (slot % 64) & 1 != 0)
+}
+
+fn slot_of(p: *const Proc) -> usize {
+    // SAFETY: p points into the live table's procs.
+    unsafe { p.offset_from(addr_of!((*table_ptr()).procs).cast()) as usize }
+}
+
+/// `slot` is taken by a new process: what its previous occupant followed does not wake it.
+/// SAFETY: the caller holds the table's lock.
+unsafe fn reset_watch_slot(t: *mut Table, slot: usize) {
+    for k in 0..kMaxProcs {
+        // SAFETY: a slot of the live table.
+        unsafe { (*t).procs[k].watchers[slot / 64] &= !(1 << (slot % 64)) };
+    }
+}
+
 /// Under the process lock, claim the task once. The IPC slot and the process
 /// table entry have independent lifetimes. Destroy the task after unlocking.
 unsafe fn take_task(p: *mut Proc) -> c_int {
@@ -307,7 +387,7 @@ unsafe fn take_task(p: *mut Proc) -> c_int {
 /// or a concurrent wait4 may already have retired the task or the process.
 fn discard_child(pslot: usize, slot: c_int, pid: i32, host: libc::pid_t) {
     let t = table_ptr();
-    let task = {
+    let (task, _wakes) = {
         // SAFETY: t is the live shared process table; lock guards procs[pslot].
         unsafe {
             let _h = shm::Hold::new(&(*t).lock);
@@ -317,7 +397,7 @@ fn discard_child(pslot: usize, slot: c_int, pid: i32, host: libc::pid_t) {
             }
             (*p).exited = true;
             (*p).used = false;
-            take_task(p)
+            (take_task(p), Wakes::of(p, null())) // who followed it finds it gone
         }
     };
     if task >= 0 {
@@ -343,7 +423,7 @@ fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
     let t = table_ptr();
     // SAFETY: t is the live shared process table.
     unsafe {
-        {
+        let _wakes = {
             let _h = shm::Hold::new(&(*t).lock);
             let s = self_ptr();
             copy_cstr(&mut (*s).path, path.to_bytes());
@@ -355,8 +435,8 @@ fn publish_image(path: &CStr, uuid: [u8; 16], replacing: bool) {
                 return;
             }
             (*s).execs = (*s).execs.wrapping_add(1);
-        }
-        shm::wake_all(&(*t).events);
+            Wakes::of(s, null())
+        };
     }
 }
 
@@ -839,32 +919,93 @@ pub fn self_comm() -> [u8; 17] {
     unsafe { (*self_ptr()).comm }
 }
 
-/// EVFILT_PROC: a shared word bumped (and futex-woken) on every exec, fork and exit, and a
-/// process's counters. False if there is no such process.
+/// The shared word this process's watcher sleeps on: bumped (and futex-woken) by the events that concern it, or by
+/// every event for the first process, which looks after them all.
 pub fn events_word() -> &'static AtomicU32 {
     let t = table_ptr();
     if t.is_null() {
         &g_fallback_events
-    } else {
+    } else if g_self.load(Ordering::Relaxed) == 0 {
         // SAFETY: t lives in the shared arena for the lifetime of the process.
         unsafe { &(*t).events }
+    } else {
+        // SAFETY: as above, and this process's slot stays its own.
+        unsafe { &(*self_ptr()).wake_seq }
     }
 }
 
-pub fn event_state(pid: i32, execs: &mut u32, forks: &mut u32, exited: &mut bool, status: &mut i32) -> bool {
+/// What EVFILT_PROC looks at in a process. `pid` and `slot` (where it was found last, a hint) are asked for.
+#[derive(Clone, Copy, Default, Debug)]
+pub struct EventState {
+    pub pid: i32,
+    pub slot: u16,
+    pub found: bool,
+    pub exited: bool,
+    pub execs: u32,
+    pub forks: u32,
+    pub status: i32,
+}
+
+/// SAFETY: the caller holds the table's lock.
+unsafe fn read_event_state(t: *mut Table, state: &mut EventState) -> *mut Proc {
+    // SAFETY: as above; the hint is checked against the table's size and the pid.
+    unsafe {
+        let mut p = addr_of_mut!((*t).procs[state.slot as usize % kMaxProcs]);
+        if !(*p).used || (*p).pid != state.pid {
+            p = by_pid(t, state.pid);
+        }
+        state.found = !p.is_null();
+        if state.found {
+            state.slot = slot_of(p) as u16;
+            state.exited = (*p).exited;
+            state.execs = (*p).execs;
+            state.forks = (*p).forks;
+            state.status = (*p).status;
+        }
+        p
+    }
+}
+
+/// The states of several processes, in one hold of the table's lock.
+pub fn event_states(states: &mut [EventState]) {
+    let t = table_ptr();
+    // SAFETY: t is the live shared process table; lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        for state in states {
+            read_event_state(t, state);
+        }
+    }
+}
+
+/// EVFILT_PROC: a process's state, and from now on its events wake this process's watcher. None if there is none.
+pub fn watch_proc(pid: i32) -> Option<EventState> {
+    let t = table_ptr();
+    let mut state = EventState { pid, ..EventState::default() };
+    // SAFETY: t is the live shared process table; lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = read_event_state(t, &mut state);
+        if p.is_null() {
+            return None;
+        }
+        let me = g_self.load(Ordering::Relaxed) as usize;
+        (*p).watchers[me / 64] |= 1 << (me % 64);
+    }
+    Some(state)
+}
+
+/// This process's last EVFILT_PROC knote on `pid` is gone.
+pub fn unwatch_proc(pid: i32) {
     let t = table_ptr();
     // SAFETY: t is the live shared process table; lock guards procs.
     unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = by_pid(t, pid);
-        if p.is_null() {
-            return false;
+        if !p.is_null() {
+            let me = g_self.load(Ordering::Relaxed) as usize;
+            (*p).watchers[me / 64] &= !(1 << (me % 64));
         }
-        *execs = (*p).execs;
-        *forks = (*p).forks;
-        *exited = (*p).exited;
-        *status = (*p).status;
-        true
     }
 }
 
@@ -1396,7 +1537,7 @@ fn release_task(status: c_int) {
     }
     // SAFETY: lock guards procs; wake_all wakes waiters on events.
     unsafe {
-        {
+        let _wakes = {
             let _h = shm::Hold::new(&(*t).lock);
             let s = self_ptr();
             (*s).status = status;
@@ -1405,8 +1546,8 @@ fn release_task(status: c_int) {
             if !parent.is_null() {
                 (*parent).child_exited.store(1, Ordering::Release);
             }
-        }
-        shm::wake_all(&(*t).events);
+            Wakes::of(s, parent) // a wait of the parent's sleeps on its word too
+        };
     }
     torch::on_process_exit();
     ipc::task_destroy(task, pid);
@@ -1653,9 +1794,18 @@ fn shed_under_pressure() {
     let previous = pressure_note();
     let note = next_pressure(previous, pct as i32);
     if note != previous {
-        // SAFETY: pid 1 publishes transitions to the shared process watchers.
-        unsafe { (*t).pressure_note.store(note, Ordering::Release) };
-        shm::wake_all(events_word());
+        // SAFETY: pid 1 publishes transitions to every process's watcher; the lock guards procs.
+        unsafe {
+            (*t).pressure_note.store(note, Ordering::Release);
+            let _wakes = {
+                let _h = shm::Hold::new(&(*t).lock);
+                let mut slots = Slots::default();
+                for k in (0..kMaxProcs).filter(|&k| (*t).procs[k].used) {
+                    slots[k / 64] |= 1 << (k % 64);
+                }
+                Wakes::bump(slots)
+            };
+        }
     }
     if pct >= 12 {
         return;
@@ -1798,7 +1948,7 @@ pub fn poll_children() -> bool {
                 continue;
             }
             // SAFETY: t is the live shared process table; lock guards procs[kid.slot].
-            let (task, pid, path_copy, request) = unsafe {
+            let (task, pid, path_copy, request, wakes) = unsafe {
                 let _h = shm::Hold::new(&(*t).lock);
                 let p = addr_of_mut!((*t).procs[kid.slot]);
                 if !(*p).used || (*p).exited || (*p).pid != kid.pid || (*p).host_pid != kid.host {
@@ -1809,7 +1959,7 @@ pub fn poll_children() -> bool {
                 (*p).status = if code == CLD_EXITED { (st & 0xff) << 8 } else { linux_signal_to_darwin(st) & 0x7f };
                 (*p).exited = true;
                 (*self_ptr()).child_exited.store(1, Ordering::Release);
-                (take_task(p), pid, path_copy, (*p).kill_request)
+                (take_task(p), pid, path_copy, (*p).kill_request, Wakes::of(p, self_ptr()))
             };
             if code == libc::CLD_KILLED && st == libc::SIGKILL && request.sender != 0 {
                 // The pressure path already logged the victim and available memory.
@@ -1839,8 +1989,7 @@ pub fn poll_children() -> bool {
                 ipc::task_destroy(task, kid.pid);
             }
             torch::release_process(kid.host);
-            // SAFETY: t lives in the shared arena.
-            unsafe { shm::wake_all(&(*t).events) };
+            drop(wakes);
         }
         running
     });
@@ -2084,7 +2233,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             reap_auto_reaped_children();
         }
         // SAFETY: t is the live shared process table; lock guards slot allocation.
-        let alloc = unsafe {
+        let (alloc, _wakes) = unsafe {
             let _h = shm::Hold::new(&(*t).lock);
             let mut found_slot: Option<usize> = None;
             for k in 0..kMaxProcs {
@@ -2129,13 +2278,14 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             if have_persona {
                 adopt_persona(p, &persona);
             }
+            reset_watch_slot(t, ps);
             (*s).forks = (*s).forks.wrapping_add(1);
-            shm::wake_all(&(*t).events);
+            let wakes = Wakes::of(s, null());
             (*p).task = new_slot;
             (*p).suspend_count.store(if (flags & 0x80) != 0 { 1 } else { 0 }, Ordering::Relaxed); // POSIX_SPAWN_START_SUSPENDED
             copy_cstr(&mut (*p).path, effective_gpath.to_bytes());
             set_comm(p, effective_gpath);
-            (new_pid, new_slot, ps)
+            ((new_pid, new_slot, ps), wakes)
         };
         pid = alloc.0;
         slot = alloc.1;
@@ -2194,15 +2344,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         return finish(Sys::fail(d::err(e)));
     }
     if host > 0 {
-        // SAFETY: lock guards procs[pslot].host_pid.
-        unsafe {
-            let _h = shm::Hold::new(&(*t).lock);
-            let p = addr_of_mut!((*t).procs[pslot]);
-            if (*p).used && (*p).pid == pid {
-                (*p).host_pid = host;
-            }
-        }
-        kevent::watch_processes();
+        publish_host_pid(pslot, pid, host);
         if want_setpgroup {
             let pr = setpgid(pid, spawn_pgroup);
             if pr.err != 0 {
@@ -2377,6 +2519,22 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     enter_image(effective_gpath, argv.cast(), envp.cast(), setexec);
 }
 
+/// A child's host process is there: this process's watcher looks after it from now on, which it does not while it has
+/// no child, and sleeps then until it is told.
+fn publish_host_pid(pslot: usize, pid: i32, host: libc::pid_t) {
+    let t = table_ptr();
+    // SAFETY: lock guards procs[pslot].host_pid.
+    let _wakes = unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = addr_of_mut!((*t).procs[pslot]);
+        ((*p).used && (*p).pid == pid).then(|| {
+            (*p).host_pid = host;
+            Wakes::of(p, self_ptr())
+        })
+    };
+    kevent::watch_processes();
+}
+
 /// fork(): the child is a copy of this process (the host's fork) with only the calling
 /// thread, as a new task with an empty port space that inherits the special ports.
 /// Returns the child's pid and 0 to the parent, and (anything, 1) to the child.
@@ -2385,7 +2543,7 @@ pub fn fork() -> Sys {
         reap_auto_reaped_children();
     }
     let t = table_ptr();
-    let (pid, slot, pslot) = unsafe {
+    let (pid, slot, pslot, wakes) = unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let mut found_slot: Option<usize> = None;
         for k in 0..kMaxProcs {
@@ -2421,10 +2579,11 @@ pub fn fork() -> Sys {
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
         (*p).comm = (*s).comm;
         (*p).uuid = (*s).uuid;
+        reset_watch_slot(t, ps);
         (*s).forks = (*s).forks.wrapping_add(1);
-        shm::wake_all(&(*t).events);
-        (pid, slot, ps)
+        (pid, slot, ps, Wakes::of(s, null()))
     };
+    drop(wakes);
     let surfaces = iosurface::inherit_for_fork(slot);
     let host = fork_guest();
     drop(surfaces);
@@ -2434,15 +2593,7 @@ pub fn fork() -> Sys {
         return Sys::fail(d::err(e));
     }
     if host > 0 {
-        // SAFETY: lock guards procs[pslot].host_pid.
-        unsafe {
-            let _h = shm::Hold::new(&(*t).lock);
-            let p = addr_of_mut!((*t).procs[pslot]);
-            if (*p).used && (*p).pid == pid {
-                (*p).host_pid = host;
-            }
-        }
-        kevent::watch_processes();
+        publish_host_pid(pslot, pid, host);
         ilog!(kTrap, "  fork -> pid %d (host %d, task %d)", pid, host, slot);
         return Sys::ok2(pid as u64, 0);
     }
@@ -3505,7 +3656,13 @@ fn send_kill(pid: i32, snapshot: Option<libc::pid_t>, mut request: KillRequest) 
             // SAFETY: one initialized descriptor, owned through the wait.
             unsafe { libc::poll(&mut fd, 1, 100) };
         }
-        shm::wake_all(events_word());
+        // Its parent confirms the death.
+        // SAFETY: t is the live shared process table; lock guards procs.
+        let _wakes = unsafe {
+            let _h = shm::Hold::new(&(*t).lock);
+            let p = by_pid(t, pid);
+            (!p.is_null()).then(|| Wakes::of(p, by_pid(t, (*p).ppid)))
+        };
     }
     Ok(())
 }
@@ -4474,6 +4631,55 @@ mod tests {
     }
 
     #[test]
+    fn a_process_event_wakes_only_the_watchers_it_concerns() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(1);
+        let t = table_ptr();
+        // SAFETY: this test owns a fresh process table.
+        unsafe {
+            for k in 1..5 {
+                let p = addr_of_mut!((*t).procs[k]);
+                ((*p).used, (*p).pid, (*p).ppid) = (true, 100 + k as i32, if k == 4 { 101 } else { 1 });
+            }
+        }
+        let words = || unsafe {
+            let w = |k: usize| (*t).procs[k].wake_seq.load(Ordering::SeqCst);
+            [(*t).events.load(Ordering::SeqCst), w(1), w(2), w(3), w(4)]
+        };
+        // Process 102 follows 104.
+        g_self.store(2, Ordering::Relaxed);
+        assert!(std::ptr::eq(events_word(), unsafe { &(*t).procs[2].wake_seq }));
+        assert_eq!(watch_proc(104).map(|s| (s.slot, s.execs)), Some((4, 0)));
+        let exec = || {
+            g_self.store(4, Ordering::Relaxed);
+            publish_image(c"/usr/bin/next", [0; 16], true);
+            g_self.store(2, Ordering::Relaxed);
+        };
+        exec();
+        assert_eq!(words(), [1, 0, 1, 0, 0]);
+        // Its state is found by the slot it had, and by its pid where that hint is wrong.
+        let mut states = [4, 1].map(|slot| EventState { pid: 104, slot, ..EventState::default() });
+        event_states(&mut states);
+        assert!(states.iter().all(|s| s.found && s.slot == 4 && s.execs == 1));
+        // A host process for it wakes its watcher, and who made it.
+        g_self.store(1, Ordering::Relaxed);
+        publish_host_pid(4, 104, 0);
+        assert_eq!(words(), [2, 1, 2, 0, 0]);
+        // Nothing is left of a watch that ends, or of what a slot's previous occupant followed.
+        g_self.store(2, Ordering::Relaxed);
+        unwatch_proc(104);
+        exec();
+        assert_eq!(words(), [3, 1, 2, 0, 0]);
+        watch_proc(104).unwrap();
+        // SAFETY: one thread uses this table.
+        unsafe { reset_watch_slot(t, 2) };
+        exec();
+        assert_eq!(words(), [4, 1, 2, 0, 0]);
+        g_self.store(0, Ordering::Relaxed);
+    }
+
+    #[test]
     fn executable_uuid_tracks_target_exec_and_reaped_slots() {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
@@ -4665,12 +4871,9 @@ mod tests {
         let before = w.load(Ordering::SeqCst);
         publish_image(c"/sbin/launchd", [42; 16], true);
         assert_eq!(w.load(Ordering::SeqCst), before + 1);
-        let (mut execs, mut forks, mut exited, mut status) = (0, 0, true, 99);
-        assert!(event_state(1, &mut execs, &mut forks, &mut exited, &mut status));
-        assert_eq!(execs, 1);
-        assert_eq!(forks, 0);
-        assert!(!exited);
-        assert_eq!(status, 0);
+        let state = watch_proc(1).unwrap();
+        assert_eq!((state.execs, state.forks, state.exited, state.status), (1, 0, false, 0));
+        assert!(watch_proc(999).is_none());
 
         // pgid / sid queries
         assert_eq!(getpgid(0), Sys::ok(1));

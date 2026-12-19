@@ -111,6 +111,7 @@ struct Knote {
     wl_woken: bool,   // workloop sync waiter: SYNC_WAKE arrived
     p_execs: u32,     // EVFILT_PROC: the target's counters when last seen
     p_forks: u32,
+    p_slot: u16,    // where it was in the process table
     p_pending: u32, // EVFILT_PROC: NOTE_* bits not yet delivered
     pressure_seen: u32,
     p_status: i32,      // its exit status
@@ -141,6 +142,7 @@ impl Knote {
         wl_woken: false,
         p_execs: 0,
         p_forks: 0,
+        p_slot: 0,
         p_pending: 0,
         pressure_seen: proc::PRESSURE_NORMAL,
         p_status: 0,
@@ -240,6 +242,8 @@ struct WaitingSocket {
 struct State {
     // Only timers with a pending deadline, including disabled timers that accumulate expirations.
     timers: [u64; kMaxKnotes.div_ceil(64)],
+    // The EVFILT_PROC and EVFILT_MEMORYSTATUS knotes: all that a process event is looked up for.
+    process_watches: [u64; kMaxKnotes.div_ceil(64)],
     // Published under g_lock by the timer thread. A cancelled deadline
     // still guarantees a rescan at that time.
     timer_next: u64,
@@ -278,6 +282,7 @@ struct State {
 
 static g_state: Global<State> = Global::new(State {
     timers: [0; kMaxKnotes.div_ceil(64)],
+    process_watches: [0; kMaxKnotes.div_ceil(64)],
     timer_next: u64::MAX,
     timer_wake_ns: None,
     wl_watch_armed: false,
@@ -914,6 +919,7 @@ fn detach_knote(i: c_int) {
     if k.kev.filter == EVFILT_TIMER {
         disarm_timer(i);
     }
+    remove_process_watch(i);
     if i < st().free_knote_hint {
         st().free_knote_hint = i;
     }
@@ -1173,26 +1179,94 @@ const NOTE_FORK: u32 = 0x40000000;
 const NOTE_EXEC: u32 = 0x20000000;
 const NOTE_EXITSTATUS: u32 = 0x04000000;
 
+fn add_process_watch(i: c_int) {
+    st().process_watches[i as usize / 64] |= 1 << (i % 64);
+}
+
+/// The EVFILT_PROC and EVFILT_MEMORYSTATUS knotes, in slot order. Nothing is taken out or added while it runs.
+fn process_watches() -> impl Iterator<Item = c_int> {
+    (0..(st().knote_end as usize).div_ceil(64)).flat_map(|word| {
+        let mut bits = st().process_watches[word];
+        std::iter::from_fn(move || {
+            (bits != 0).then(|| {
+                let bit = bits.trailing_zeros();
+                bits &= bits - 1;
+                (word * 64) as c_int + bit as c_int
+            })
+        })
+    })
+}
+
+/// A knote goes. With the last one on a process, its events stop waking this process's watcher. Idents that differ only
+/// above the pid are separate knotes on one process, as in XNU's filt_procattach.
+fn remove_process_watch(i: c_int) {
+    let word = &mut st().process_watches[i as usize / 64];
+    let bit = 1 << (i % 64);
+    if *word & bit == 0 {
+        return;
+    }
+    *word &= !bit;
+    let gone = &kn(i).kev;
+    let pid = gone.ident as i32;
+    if gone.filter == EVFILT_PROC
+        && !process_watches().any(|j| kn(j).kev.filter == EVFILT_PROC && kn(j).kev.ident as i32 == pid)
+    {
+        proc::unwatch_proc(pid);
+    }
+}
+
+/// Brings the EVFILT_PROC and EVFILT_MEMORYSTATUS knotes up to date after a process event, reading the process table
+/// in one hold of its lock for each batch of them. Called with g_lock held.
+fn process_scan() {
+    const BATCH: usize = 64;
+    let pressure = proc::pressure_note();
+    let mut knotes = [0; BATCH];
+    let mut states = [proc::EventState::default(); BATCH];
+    let mut n = 0;
+    let mut flush = |knotes: &[c_int], states: &mut [proc::EventState]| {
+        if !states.is_empty() {
+            proc::event_states(states);
+            for (&i, state) in knotes.iter().zip(states) {
+                proc_check(i, state);
+            }
+        }
+    };
+    for i in process_watches() {
+        let k = kn(i);
+        if k.kev.filter == EVFILT_MEMORYSTATUS {
+            if pressure_changed(k, pressure) {
+                activate(i);
+            }
+            continue;
+        }
+        knotes[n] = i;
+        states[n] = proc::EventState { pid: k.kev.ident as i32, slot: k.p_slot, ..Default::default() };
+        n += 1;
+        if n == BATCH {
+            flush(&knotes, &mut states);
+            n = 0;
+        }
+    }
+    flush(&knotes[..n], &mut states[..n]);
+}
+
 /// Updates EVFILT_PROC knote i from its target's state; activates it if a note it asked for
 /// happened. Called with g_lock held.
-fn proc_check(i: c_int) {
+fn proc_check(i: c_int, state: &proc::EventState) {
     let k = kn(i);
-    let mut execs = 0u32;
-    let mut forks = 0u32;
-    let mut exited = false;
-    let mut status = 0i32;
     let mut notes = 0u32;
-    if !proc::event_state(k.kev.ident as i32, &mut execs, &mut forks, &mut exited, &mut status) {
-        exited = true; // reaped meanwhile
-        status = k.p_status;
-    }
-    if execs != k.p_execs {
-        notes |= NOTE_EXEC;
-        k.p_execs = execs;
-    }
-    if forks != k.p_forks {
-        notes |= NOTE_FORK;
-        k.p_forks = forks;
+    let mut exited = true; // reaped meanwhile
+    let mut status = k.p_status;
+    if state.found {
+        (k.p_slot, exited, status) = (state.slot, state.exited, state.status);
+        if state.execs != k.p_execs {
+            notes |= NOTE_EXEC;
+            k.p_execs = state.execs;
+        }
+        if state.forks != k.p_forks {
+            notes |= NOTE_FORK;
+            k.p_forks = state.forks;
+        }
     }
     if exited && (k.p_pending & NOTE_EXIT) == 0 && (k.kev.flags & EV_EOF) == 0 {
         notes |= NOTE_EXIT;
@@ -1244,14 +1318,7 @@ extern "C" fn proc_main(_: *mut c_void) -> *mut c_void {
         let children = proc::poll_children();
         {
             kev_hold!();
-            let pressure = proc::pressure_note();
-            for i in 0..st().knote_end {
-                if kn(i).used && kn(i).kev.filter == EVFILT_PROC {
-                    proc_check(i);
-                } else if kn(i).used && kn(i).kev.filter == EVFILT_MEMORYSTATUS && pressure_changed(kn(i), pressure) {
-                    activate(i);
-                }
-            }
+            process_scan();
         }
         // PID 1 samples pressure even before the first child is published.
         shm::wait(w, seq, if pid == 1 || children { 1000000000 } else { -1 }, None);
@@ -1575,25 +1642,25 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
                 }
             }
             EVFILT_MEMORYSTATUS => {
+                add_process_watch(i);
                 watch_processes();
                 if pressure_changed(k, proc::pressure_note()) {
                     activate(i);
                 }
             }
             EVFILT_PROC => {
-                let mut execs = 0u32;
-                let mut forks = 0u32;
-                let mut exited = false;
-                let mut status = 0i32;
-                if !proc::event_state(c.ident as i32, &mut execs, &mut forks, &mut exited, &mut status) {
+                // Reads its state and has its events wake this process's watcher in one step.
+                let Some(state) = proc::watch_proc(c.ident as i32) else {
                     detach_knote(i);
                     return d::ESRCH_;
-                }
-                k.p_execs = execs;
-                k.p_forks = forks;
-                k.p_status = status;
+                };
+                k.p_execs = state.execs;
+                k.p_forks = state.forks;
+                k.p_status = state.status;
+                k.p_slot = state.slot;
+                add_process_watch(i);
                 watch_processes();
-                if exited {
+                if state.exited {
                     k.p_pending = NOTE_EXIT;
                     activate(i);
                 }
@@ -2829,6 +2896,7 @@ pub fn reset_after_fork() {
         }
     }
     s.timers[..(s.knote_end as usize).div_ceil(64)].fill(0);
+    s.process_watches[..(s.knote_end as usize).div_ceil(64)].fill(0);
     s.timer_next = u64::MAX;
     s.timer_wake_ns = None;
     s.wl_watch_armed = false;
