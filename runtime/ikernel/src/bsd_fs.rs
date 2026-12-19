@@ -365,15 +365,27 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 Sys::ok(count as u64)
             }
         }
-        B_mkdir | B_mkdirat => {
+        B_mkdir | B_mkdirat | B_mkdir_extended => {
+            // mkdir_extended(path, uid, gid, mode, xsecurity) is mkdirx_np's: XNU only audits uid and gid, as a new
+            // directory is its creator's, and takes the ACL xsecurity carries, which is checked and not kept.
             let isat = n == B_mkdirat;
+            let refused = if n == B_mkdir_extended { copy_in_filesec(a[4]) } else { 0 };
+            if refused != 0 {
+                *out = Sys::fail(refused);
+                return true;
+            }
             let e = at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[usize::from(isat)], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
-                let want = a[if isat { 2 } else { 1 }] as u32 & 0o7777;
+                let want = match n {
+                    B_mkdirat => a[2],
+                    B_mkdir_extended => a[3],
+                    _ => a[1],
+                } as u32
+                    & 0o7777;
                 if libc::mkdir(hp.as_ptr().cast(), (want | 0o700) as libc::mode_t) != 0 {
                     Sys::fail(d::err(errno()))
                 } else {
@@ -784,15 +796,23 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
         B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(n, a),
         B_flock => do_flock(a[0] as c_int, a[1] as c_int),
         B_getdtablesize => Sys::ok(1000),
-        B_umask => Sys::ok(u64::from(libc::umask(a[0] as libc::mode_t))),
-        B_mkfifo => {
+        // umask_extended(newmask, xsecurity): XNU sets the mask and does not look at xsecurity.
+        B_umask | B_umask_extended => Sys::ok(u64::from(libc::umask(a[0] as libc::mode_t))),
+        B_mkfifo | B_mkfifo_extended => {
+            // mkfifo_extended(path, uid, gid, mode, xsecurity): as mkdir_extended.
+            let refused = if n == B_mkfifo_extended { copy_in_filesec(a[4]) } else { 0 };
+            if refused != 0 {
+                *out = Sys::fail(refused);
+                return true;
+            }
+            let mode = a[if n == B_mkfifo_extended { 3 } else { 1 }];
             let e = at(d::AT_FDCWD_, a[0], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
             } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
-                host(libc::mkfifo(hp.as_ptr().cast(), a[1] as libc::mode_t))
+                host(libc::mkfifo(hp.as_ptr().cast(), mode as libc::mode_t))
             }
         }
         B_pathconf | B_fpathconf => {
@@ -1880,11 +1900,9 @@ unsafe fn clone_tree(src: &CStr, dst: &CStr, own: bool, depth: c_int) -> c_int {
                 libc::lsetxattr(dst.as_ptr(), name.as_ptr(), value.as_ptr().cast(), v as usize, 0);
             }
         }
-        let gperms = guest.st_mode as u32 & 0o7777;
-        let hperms = (st.st_mode as u32 & 0o7777) | if kind == libc::S_IFDIR { 0o700 } else { 0o600 };
-        if gperms != hperms {
-            d::set_guest_mode(Some(dst), -1, gperms, false);
-        }
+        // The copy was made through the host, under the caller's umask; a clone keeps the source's mode whatever the
+        // umask, so it is set, not compared with what was asked for.
+        d::set_guest_mode(Some(dst), -1, guest.st_mode as u32 & 0o7777, false);
         let fl = d::get_guest_flags(Some(src), -1, false);
         if fl != 0 {
             d::set_guest_flags(Some(dst), -1, fl, false);
@@ -1911,6 +1929,26 @@ const K_FSOPT_UTIMES_NULL: u64 = 0x400;
 const K_FSOPT_NO_FOLLOW_ANY: u64 = 0x800;
 const K_FSOPT_RESOLVE_BENEATH: u64 = 0x1000;
 const K_FSOPT_RESTRICTED_LOOKUP: u64 = K_FSOPT_NO_FOLLOW_ANY | K_FSOPT_RESOLVE_BENEATH;
+
+/// The xsecurity of a `*_extended` call: a kauth_filesec in the guest's memory (d::filesec_size), or none at 0.
+/// XNU's kauth_copyinfilesec reads it whole before the call does anything else: EFAULT where it cannot be read,
+/// EINVAL where it is not one. The ACL is not kept: no file here has one (open_extended, stat64_extended).
+fn copy_in_filesec(addr: u64) -> c_int {
+    if addr == 0 {
+        return 0;
+    }
+    let mut whole = [0u8; d::kFilesecHeader + d::kAclMaxEntries as usize * d::kAclEntrySize];
+    if !copy_in(whole.as_mut_ptr().cast(), addr, d::kFilesecHeader) {
+        return d::EFAULT_;
+    }
+    let word = |at: usize| u32::from_ne_bytes(whole[at..at + 4].try_into().unwrap());
+    let Some(size) = d::filesec_size(word(0), word(36)) else { return d::EINVAL_ };
+    let acl = size - d::kFilesecHeader;
+    if acl != 0 && !copy_in(whole.as_mut_ptr().cast(), addr + d::kFilesecHeader as u64, acl) {
+        return d::EFAULT_;
+    }
+    0
+}
 
 fn guest_may_write(st: &libc::stat, cr: &proc::Cred) -> bool {
     if cr.euid == 0 {
@@ -2050,20 +2088,15 @@ unsafe fn do_setattrlist(held: c_int, alist: u64, buf: u64, size: u64, options: 
                 let ref_off = i32::from_ne_bytes(p[0..4].try_into().unwrap());
                 let ref_len = u32::from_ne_bytes(p[4..8].try_into().unwrap());
                 let start = p_off as i64 + i64::from(ref_off);
-                if ref_off < 0 || start + 44 > size as i64 {
+                if ref_off < 0 || start + d::kFilesecHeader as i64 > size as i64 {
                     return Sys::fail(d::EINVAL_);
                 }
                 let start_u = start as usize;
                 let magic = u32::from_ne_bytes(data[start_u..start_u + 4].try_into().unwrap());
                 let count = u32::from_ne_bytes(data[start_u + 36..start_u + 40].try_into().unwrap());
-                let no_acl = count == u32::MAX;
-                let whole = 44u64 + if no_acl { 0 } else { u64::from(count) * 24 };
-                if magic != 0x012cc16d
-                    || (!no_acl && count > 128)
-                    || whole != u64::from(ref_len)
-                    || (start as u64) + whole > size
-                {
-                    return Sys::fail(d::EINVAL_);
+                match d::filesec_size(magic, count) {
+                    Some(whole) if whole as u64 == u64::from(ref_len) && start as u64 + whole as u64 <= size => {}
+                    _ => return Sys::fail(d::EINVAL_),
                 }
                 dropped |= 1u32 << b;
             }

@@ -215,6 +215,24 @@ pub const AT_EACCESS_: c_int = 0x10;
 pub const AT_STAT_FLAGS_: u32 = 0xae20;
 pub const AT_ATTR_FLAGS_: u32 = 0xa820;
 
+// A kauth_filesec (sys/kauth.h), what the *_extended calls and setattrlist's ATTR_CMN_EXTENDED_SECURITY carry: a
+// magic, the owner's and the group's 16-byte ids, then an ACL: an entry count, flags and the entries of 24 bytes.
+pub const kFilesecMagic: u32 = 0x012cc16d;
+pub const kFilesecHeader: usize = 44;
+pub const kAclMaxEntries: u32 = 128;
+pub const kAclEntrySize: usize = 24;
+
+/// The whole size of the filesec with this magic and entry count, or None where XNU refuses it (EINVAL): another
+/// magic, or too many entries. A count of -1 is no ACL, and no entries.
+pub fn filesec_size(magic: u32, count: u32) -> Option<usize> {
+    match count {
+        _ if magic != kFilesecMagic => None,
+        u32::MAX => Some(kFilesecHeader),
+        0..=kAclMaxEntries => Some(kFilesecHeader + count as usize * kAclEntrySize),
+        _ => None,
+    }
+}
+
 /// struct timespec (Darwin, 64-bit).
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]

@@ -1091,6 +1091,58 @@ mod tests {
         assert_eq!(syscall(B___pthread_fchdir, &[u64::MAX]), Sys::ok(0));
     }
 
+    /// iDroid #3607: mkdir_extended, mkfifo_extended and umask_extended, and a clone's mode under a umask.
+    #[test]
+    fn extended_calls_check_the_filesec_and_a_clone_keeps_its_mode() {
+        use crate::gen::*;
+        use darwin::*;
+        use std::os::unix::fs::PermissionsExt;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        // This thread's own umask, so no other test's files are made under it.
+        // SAFETY: no pointers.
+        assert_eq!(unsafe { libc::unshare(libc::CLONE_FS) }, 0);
+        let dir = test_root().join("private/var/mobile/extended");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        let page = crate::vm::test_guest_page();
+        let filesec = |magic: u32, count: u32| {
+            // SAFETY: the page is this test's own.
+            unsafe {
+                (page as *mut u32).write(magic);
+                ((page + 36) as *mut u32).write(count);
+            }
+        };
+        let name = |n: &'static CStr| n.as_ptr() as u64;
+        let made = name(c"/private/var/mobile/extended/made");
+        for (magic, count, err) in [(1, 0, EINVAL_), (kFilesecMagic, 129, EINVAL_)] {
+            filesec(magic, count);
+            for call in [B_mkdir_extended, B_mkfifo_extended] {
+                assert_eq!(syscall(call, &[made, 0, 0, 0o755, page]), Sys::fail(err));
+                assert_eq!(syscall(call, &[made, 0, 0, 0o755, 8]), Sys::fail(EFAULT_));
+            }
+        }
+        assert!(!dir.join("made").exists());
+
+        let mode = |n: &str| std::fs::symlink_metadata(dir.join(n)).unwrap().permissions().mode() & 0o7777;
+        filesec(kFilesecMagic, u32::MAX);
+        syscall(B_umask, &[0o022]);
+        assert_eq!(syscall(B_mkdir_extended, &[made, 0, 0, 0o775, page]), Sys::ok(0));
+        assert_eq!(mode("made"), 0o755);
+        let fifo = name(c"/private/var/mobile/extended/fifo");
+        assert_eq!(syscall(B_mkfifo_extended, &[fifo, 0, 0, 0o640, 0]), Sys::ok(0));
+        assert_eq!(mode("fifo"), 0o640);
+
+        std::fs::write(dir.join("made/tool"), b"x").unwrap();
+        std::fs::set_permissions(dir.join("made/tool"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(syscall(B_umask_extended, &[0o077, 8]), Sys::ok(0o022));
+        let cwd = AT_FDCWD_ as u64;
+        let copy = name(c"/private/var/mobile/extended/copy");
+        assert_eq!(syscall(B_clonefileat, &[cwd, made, cwd, copy, 0]), Sys::ok(0));
+        assert_eq!((mode("copy"), mode("copy/tool")), (0o755, 0o755));
+    }
+
     #[test]
     fn network_cache_names() {
         assert!(network_cache_link(b"/r/NetworkCache/v/Blobs/abc", b"/r/NetworkCache/v/Records/x/y-blob"));
