@@ -1223,7 +1223,7 @@ fn process_scan() {
     let mut knotes = [0; BATCH];
     let mut states = [proc::EventState::default(); BATCH];
     let mut n = 0;
-    let mut flush = |knotes: &[c_int], states: &mut [proc::EventState]| {
+    let flush = |knotes: &[c_int], states: &mut [proc::EventState]| {
         if !states.is_empty() {
             proc::event_states(states);
             for (&i, state) in knotes.iter().zip(states) {
