@@ -829,7 +829,10 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                     Sys::fail(e)
                 } else {
                     path::resolve(cbuf(&guest), true, &mut hp, None, None);
-                    do_getattrlist(cbuf(&hp), cbuf(&guest), a[1], a[2], a[3], a[4], fd)
+                    match AttrList::copy_in(a[1]) {
+                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[2], a[3], a[4], fd),
+                        None => Sys::fail(d::EFAULT_),
+                    }
                 }
             } else {
                 let i = usize::from(n == B_getattrlistat);
@@ -839,7 +842,10 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 if e != 0 {
                     Sys::fail(e)
                 } else {
-                    do_getattrlist(cbuf(&hp), cbuf(&guest), a[i + 1], a[i + 2], a[i + 3], options, -1)
+                    match AttrList::copy_in(a[i + 1]) {
+                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[i + 2], a[i + 3], options, -1),
+                        None => Sys::fail(d::EFAULT_),
+                    }
                 }
             }
         }
@@ -1185,15 +1191,7 @@ mod tests {
         };
         let mut buf = [0u8; 256];
         let r = unsafe {
-            do_getattrlist(
-                &file_c,
-                c"/private/var/hello.txt",
-                (&alist as *const AttrList) as u64,
-                buf.as_mut_ptr() as u64,
-                buf.len() as u64,
-                0,
-                -1,
-            )
+            do_getattrlist(&file_c, c"/private/var/hello.txt", &alist, buf.as_mut_ptr() as u64, buf.len() as u64, 0, -1)
         };
         assert_eq!(r.err, 0);
         let total = u32::from_ne_bytes(buf[0..4].try_into().unwrap()) as usize;
@@ -1320,6 +1318,14 @@ struct AttrList {
     fork: u32,
 }
 
+impl AttrList {
+    fn copy_in(addr: u64) -> Option<Self> {
+        // SAFETY: plain integers, for which zero is valid.
+        let mut list = unsafe { zeroed::<Self>() };
+        copy_in((&raw mut list).cast(), addr, size_of::<Self>()).then_some(list)
+    }
+}
+
 #[repr(C)]
 struct AttrReference {
     offset: i32,
@@ -1438,16 +1444,32 @@ unsafe fn dir_entry_count(host: &CStr) -> u32 {
     count
 }
 
+// Darwin bsd/sys/attr.h: ATTR_CMNEXT_*, which share the fork bitmap.
+const CMNEXT_RELPATH: u32 = 0x4;
+const CMNEXT_LINKID: u32 = 0x10;
+const CMNEXT_NOFIRMLINKPATH: u32 = 0x20;
+const CMNEXT_REALDEVID: u32 = 0x40;
+const CMNEXT_REALFSID: u32 = 0x80;
+const CMNEXT_KNOWN: u32 = CMNEXT_RELPATH | CMNEXT_LINKID | CMNEXT_NOFIRMLINKPATH | CMNEXT_REALDEVID | CMNEXT_REALFSID;
+const CMNEXT_VALID: u32 = 0x1ffc;
+const FORK_VALID: u32 = 0x3;
+
 unsafe fn do_getattrlist(
     host_path: &CStr,
     guest: &CStr,
-    alist: u64,
+    list: &AttrList,
     buf: u64,
     size: u64,
     options: u64,
     fd: c_int,
 ) -> Sys {
-    let AttrList { common, volume: vol, directory: dir, file, fork, .. } = read_unaligned(alist as *const AttrList);
+    let AttrList { common, volume: vol, directory: dir, file, fork, .. } = *list;
+    // FSOPT_ATTR_CMN_EXTENDED makes the fork bitmap the ATTR_CMNEXT_* one; XNU refuses the bits of the other.
+    let extended = options & revision::EXTENDED != 0;
+    if fork & (if extended { FORK_VALID } else { CMNEXT_VALID }) != 0 {
+        return Sys::fail(d::EINVAL_);
+    }
+    let ext = if extended { fork & CMNEXT_KNOWN } else { 0 };
     ilog!(
         kTrap,
         "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu",
@@ -1479,15 +1501,18 @@ unsafe fn do_getattrlist(
     const DIR_KNOWN: u32 = 0x3f;
     const FILE_KNOWN: u32 = 0x37ff & !0x800;
     let returned = common & 0x80000000 != 0;
-    if !returned && (common & !CMN_KNOWN | vol & !VOL_KNOWN | dir & !DIR_KNOWN | file & !FILE_KNOWN) != 0 {
+    let unknown_ext = if extended { fork & !CMNEXT_KNOWN } else { 0 };
+    if !returned && (common & !CMN_KNOWN | vol & !VOL_KNOWN | dir & !DIR_KNOWN | file & !FILE_KNOWN | unknown_ext) != 0
+    {
         ilog!(
             kMissing,
-            "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x",
+            "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x fork %#x",
             guest.as_ptr(),
             common & !CMN_KNOWN,
             vol & !VOL_KNOWN,
             dir & !DIR_KNOWN,
-            file & !FILE_KNOWN
+            file & !FILE_KNOWN,
+            unknown_ext
         );
         return Sys::fail(d::EINVAL_);
     }
@@ -1505,12 +1530,13 @@ unsafe fn do_getattrlist(
         + attr_bits(rc).map(|b| align4(cmn_size(b))).sum::<u32>()
         + attr_bits(rv & 0x7fffffff).map(|b| VOL[b as usize]).sum::<u32>()
         + attr_bits(rd).map(|b| DIR[b as usize]).sum::<u32>()
-        + attr_bits(rf).map(|b| FILE[b as usize]).sum::<u32>();
+        + attr_bits(rf).map(|b| FILE[b as usize]).sum::<u32>()
+        + attr_bits(ext).map(|b| if 1 << b == CMNEXT_REALDEVID { 4 } else { 8 }).sum::<u32>();
     let mut o = AttrOut { buf: buf as *mut u8, cap: size as u32, fixed: 4, var: fixed, overflow: false };
     let error_packed = rc & 0x20000000 != 0 && (!returned || options & 8 != 0);
     if returned {
         let cmn = if error_packed { rc } else { rc & !0x20000000 };
-        o.words(&[cmn | 0x80000000, rv, rd, rf, 0]);
+        o.words(&[cmn | 0x80000000, rv, rd, rf, ext]);
     }
     if error_packed {
         o.put32(0);
@@ -1674,6 +1700,21 @@ unsafe fn do_getattrlist(
             _ => unreachable!(),
         }
     }
+    for bit in attr_bits(ext) {
+        match 1 << bit {
+            // The path from the volume's own root.
+            CMNEXT_RELPATH => match bytes.strip_prefix(mnt.on.to_bytes()) {
+                _ if vol_root => o.reference(b"/\0"),
+                Some(rest) if mnt.on != c"/" => o.reference(rest),
+                _ => o.reference(bytes),
+            },
+            CMNEXT_LINKID => o.put64(st.st_ino as u64),
+            CMNEXT_NOFIRMLINKPATH => o.reference(bytes), // iOS has no firmlinks
+            CMNEXT_REALDEVID => o.put32(mnt.fsid as u32),
+            CMNEXT_REALFSID => o.words(&[mnt.fsid as u32, if mnt.kind == c"apfs" { 0x1a } else { 0x13 }]),
+            _ => unreachable!(),
+        }
+    }
     if size >= 4 {
         let total = if o.overflow && options & 4 == 0 { size as u32 } else { o.var };
         write_unaligned(buf as *mut u32, total);
@@ -1710,6 +1751,14 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     if a[4] & 0x40 != 0 {
         return Sys::ok(0);
     }
+    // XNU takes a bulk listing only with the attributes it needs and no volume group. Check the whole list before
+    // reading entries, whose offset moves. The entries then see this copy, not a list the guest may change.
+    let Some(list) = AttrList::copy_in(a[1]) else { return Sys::fail(d::EFAULT_) };
+    const REQUIRED: u32 = 0x1 | 0x80000000; // ATTR_CMN_NAME, ATTR_CMN_RETURNED_ATTRS
+    let refused = if a[4] & revision::EXTENDED != 0 { FORK_VALID } else { FORK_VALID | CMNEXT_VALID };
+    if list.volume != 0 || list.common & REQUIRED != REQUIRED || list.fork & refused != 0 {
+        return Sys::fail(d::EINVAL_);
+    }
     let guest = cbuf(&guest);
     let mut host = [0; path::kMax];
     path::resolve(guest, true, &mut host, None, None);
@@ -1739,7 +1788,7 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
             let r = do_getattrlist(
                 cbuf(&ch),
                 cbuf(&cg),
-                a[1],
+                &list,
                 rec.as_mut_ptr() as u64,
                 8184,
                 1 | (a[4] & (8 | revision::EXTENDED)),

@@ -568,6 +568,14 @@ mod tests {
         crate::bsd::bsd(&mut ctx, num, args)
     }
 
+    /// `v` where the guest could have it, as the calls that copy their arguments in require.
+    fn in_guest<T: Copy>(v: &T) -> u64 {
+        let page = crate::vm::test_guest_page();
+        // SAFETY: a fresh page of this test's own.
+        unsafe { (page as *mut T).write(*v) };
+        page
+    }
+
     /// One root for every test of this module (the root is process-wide, set once as at start-up).
     fn test_root() -> &'static std::path::Path {
         static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -649,12 +657,49 @@ mod tests {
         assert_eq!(stat.mode as u32 & libc::S_IFMT, libc::S_IFDIR);
         let attrs = [5u32, 8, 0, 0, 0, 0]; // ATTR_CMN_OBJTYPE
         let mut info = [0u32; 2];
-        let a = attrs.as_ptr() as u64;
+        let a = in_guest(&attrs);
         let b = info.as_mut_ptr() as u64;
         assert_eq!(syscall(B_getattrlist, &[c"/var".as_ptr() as u64, a, b, 8, 1]), Sys::ok(0));
         assert_eq!(info, [8, 5]); // VLNK
         assert_eq!(syscall(B_getattrlistat, &[fd, link, a, b, 8, 1]), Sys::ok(0));
         assert_eq!(info, [8, 2]); // VDIR
+    }
+
+    /// iDroid #3351: the ATTR_CMNEXT_* attributes, which share the fork bitmap.
+    #[test]
+    fn getattrlist_answers_the_extended_common_attributes() {
+        use crate::gen::B_getattrlist;
+        use std::os::unix::fs::MetadataExt;
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let file = c"/private/var/mobile/extended-attrs";
+        let host = test_root().join("private/var/mobile/extended-attrs");
+        std::fs::write(&host, b"x").unwrap();
+        let get = |name: &CStr, common: u32, fork: u32, options: u64| {
+            let mut out = [0u32; 64];
+            let list = in_guest(&[5u32, common, 0, 0, 0, fork]);
+            let r = syscall(B_getattrlist, &[name.as_ptr() as u64, list, out.as_mut_ptr() as u64, 256, options]);
+            (r, out)
+        };
+        for (common, fork, options) in [(2, 0x10, 0), (2, 1, 0x20), (2, 2, 0x20), (2, 0x100, 0x20)] {
+            assert_eq!(get(file, common, fork, options).0, Sys::fail(darwin::EINVAL_), "{fork:#x} {options:#x}");
+        }
+        // An unknown one is left out of the returned set instead.
+        let (r, out) = get(file, 0x80000000, 0x1f4, 0x20);
+        assert_eq!((r, &out[1..6]), (Sys::ok(0), &[0x80000000, 0, 0, 0, 0xf4][..]));
+        let text = |at: usize| {
+            let start = (at * 4) as i32 + out[at] as i32;
+            // SAFETY: the reference points into `out`, at a string the call ended.
+            unsafe { CStr::from_ptr(out.as_ptr().byte_offset(start as isize).cast()) }
+        };
+        assert_eq!(text(6), c"/mobile/extended-attrs");
+        assert_eq!(u64::from(out[8]) | u64::from(out[9]) << 32, std::fs::metadata(&host).unwrap().ino());
+        assert_eq!(text(10), file);
+        assert_eq!(out[12..15], [0x1000002, 0x1000002, 0x1a]);
+        assert_eq!(out[0] as usize % 4, 0);
+        let (_, out) = get(c"/private/var", 0x80000000, 4, 0x20);
+        assert_eq!(out[8], u32::from_ne_bytes(*b"/\0\0\0"));
     }
 
     #[test]
@@ -720,7 +765,7 @@ mod tests {
         // The 24B156 fstatfs_ext fast path reads f_flags at byte offset 44.
         let attrs = [5u32, 0x80000004, 0x8078d001, 0, 0, 0];
         let mut info = [0u32; 535];
-        let args = [dir.as_raw_fd() as u64, attrs.as_ptr() as u64, info.as_mut_ptr() as u64, 2140, 0x200];
+        let args = [dir.as_raw_fd() as u64, in_guest(&attrs), info.as_mut_ptr() as u64, 2140, 0x200];
         assert_eq!(syscall(B_fgetattrlist, &args), Sys::ok(0));
         assert_eq!(info[11] & 0x1001, 0x1000, "local writable mount");
         let base = 36 + info[9] as usize;
@@ -730,7 +775,7 @@ mod tests {
         let attrs = [5u32, 2, 0x80020000, 0, 0, 0];
         let caps = |path: &CStr| {
             let mut caps = [0u32; 10];
-            let args = [path.as_ptr() as u64, attrs.as_ptr() as u64, caps.as_mut_ptr() as u64, 40, 0x21];
+            let args = [path.as_ptr() as u64, in_guest(&attrs), caps.as_mut_ptr() as u64, 40, 0x21];
             assert_eq!(syscall(B_getattrlist, &args), Sys::ok(0));
             assert_eq!(caps[0], 40);
             caps
@@ -757,7 +802,7 @@ mod tests {
         let attrs = [5u32, 0x00180000, 0, 0, 0, 0];
         let revision = |call, arg, options| {
             let mut rec = [0u32; 3];
-            let args = [arg, attrs.as_ptr() as u64, rec.as_mut_ptr() as u64, 12, options];
+            let args = [arg, in_guest(&attrs), rec.as_mut_ptr() as u64, 12, options];
             assert_eq!(syscall(call, &args), Sys::ok(0));
             assert_eq!(rec[0], 12);
             (rec[1], rec[2])
@@ -908,7 +953,7 @@ mod tests {
         let id = |name: u64| {
             let attrs = [5u32, 0x00100000, 0, 0, 0, 0];
             let mut rec = [0u32; 2];
-            let args = [name, attrs.as_ptr() as u64, rec.as_mut_ptr() as u64, 8, 0x20];
+            let args = [name, in_guest(&attrs), rec.as_mut_ptr() as u64, 8, 0x20];
             assert_eq!(syscall(B_getattrlist, &args), Sys::ok(0));
             assert_eq!(rec[0], 8);
             rec[1]
@@ -975,12 +1020,27 @@ mod tests {
         assert_eq!(unsafe { libc::munmap(page, 4096) }, 0);
         assert_eq!(result, Sys::ok(0));
         let dir = std::fs::File::open(base).unwrap();
-        let attrs = [5u32, 0x80180000, 0, 0, 0, 0];
-        let mut rec = [0u32; 8];
-        let args = [dir.as_raw_fd() as u64, attrs.as_ptr() as u64, rec.as_mut_ptr() as u64, 32, 0x20];
+        let mut rec = [0u32; 12];
+        let out = rec.as_mut_ptr() as u64;
+        // iDroid #3351: refused whole, before an entry is read. NAME and RETURNED_ATTRS are required, a volume group
+        // and the fork bits are not taken, and ATTR_CMNEXT_* only with FSOPT_ATTR_CMN_EXTENDED.
+        for (attrs, options) in [
+            ([5u32, 0x80180000, 0, 0, 0, 0], 0x20),
+            ([5, 0x00180001, 0, 0, 0, 0], 0x20),
+            ([5, 0x80180001, 1, 0, 0, 0], 0x20),
+            ([5, 0x80180001, 0, 0, 0, 1], 0x20),
+            ([5, 0x80180001, 0, 0, 0, 0x10], 0),
+        ] {
+            let args = [dir.as_raw_fd() as u64, in_guest(&attrs), out, 48, options];
+            assert_eq!(syscall(B_getattrlistbulk, &args), Sys::fail(darwin::EINVAL_));
+        }
+        assert_eq!(syscall(B_getattrlistbulk, &[dir.as_raw_fd() as u64, 8, out, 48, 0x20]), Sys::fail(darwin::EFAULT_));
+        let attrs = [5u32, 0x80180001, 0, 0, 0, 0];
+        let args = [dir.as_raw_fd() as u64, in_guest(&attrs), out, 48, 0x20];
         assert_eq!(syscall(B_getattrlistbulk, &args), Sys::ok(1));
-        assert_eq!(&rec[..7], &[32, 0x80180000, 0, 0, 0, 0, 1]);
-        assert_ne!(rec[7], 0);
+        assert_eq!(&rec[..6], &[48, 0x80180001, 0, 0, 0, 0]);
+        assert_eq!(rec[8], 1);
+        assert_ne!(rec[9], 0);
     }
 
     #[test]
