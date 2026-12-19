@@ -77,6 +77,8 @@ const LO_PREFIX: &[u8] = b"/udp";
 const LO_PRIVILEGED: u32 = 1024;
 const LOOPBACK: u32 = 0x7f000001;
 
+const DARWIN_AF_MULTIPATH: c_int = 39;
+
 static HAS_ROUTES: AtomicBool = AtomicBool::new(false);
 static INERT_CTL: [AtomicU64; INERT_BITS as usize / 64] = [const { AtomicU64::new(0) }; INERT_BITS as usize / 64];
 // Lock-free per-fd cache avoiding 2 getsockopt() syscalls on every sendto/sendmsg on inet sockets.
@@ -1366,6 +1368,10 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 let mut dst = Address::default();
                 let mut src = Address::default();
                 let mut e = dst.read(ep.dst, ep.dst_len, false);
+                let multipath = e == 0 && is_multipath(fd);
+                if multipath && c_int::from(dst.storage.ss_family) == AF_INET {
+                    map_ipv4(&mut dst.storage, &mut dst.len);
+                }
                 // Without a live NECP registration WebKit retries migration
                 // indefinitely. Prove the path again after connect, before sending.
                 let web_quic = e == 0
@@ -1378,6 +1384,9 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 }
                 if e == 0 && ep.src != 0 {
                     e = src.read(ep.src, ep.src_len, true);
+                    if e == 0 && multipath && c_int::from(src.storage.ss_family) == AF_INET {
+                        map_ipv4(&mut src.storage, &mut src.len);
+                    }
                 }
                 if e == 0 && !vectors.is_empty() && !matches!(dst.storage.ss_family as c_int, AF_INET | AF_INET6) {
                     e = d::ENOTSUP_;
@@ -1488,6 +1497,9 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 } else {
                     getsockname(fd, addr.ptr(), &mut addr.len) as ssize_t
                 };
+                if r >= 0 && !is_recv {
+                    unmap_multipath(fd, &mut addr.storage, &mut addr.len);
+                }
                 if r >= 0 && dst != 0 {
                     addr.write(gp(dst), gp(len));
                 }
@@ -2499,7 +2511,89 @@ fn socket_bound_if(fd: c_int, a: &[u64], get: bool) -> Sys {
     }
 }
 
+/// A Darwin AF_MULTIPATH socket is a dual-stack TCP socket with this option set. It does nothing to a TCP socket and
+/// no guest call reaches it, and unlike a mark of ours by number it follows the socket through dup, fork, exec and
+/// SCM_RIGHTS.
+fn mark_multipath(fd: c_int) -> c_int {
+    let on: c_int = 1;
+    unsafe {
+        setsockopt(fd, IPPROTO_IPV6, IPV6_RECVPATHMTU, ptr::from_ref(&on).cast(), size_of::<c_int>() as socklen_t)
+    }
+}
+
+pub(crate) fn is_multipath(fd: c_int) -> bool {
+    let mut on: c_int = 0;
+    let mut len = size_of::<c_int>() as socklen_t;
+    unsafe { getsockopt(fd, IPPROTO_IPV6, IPV6_RECVPATHMTU, ptr::from_mut(&mut on).cast(), &mut len) == 0 && on != 0 }
+}
+
+/// An IPv4 address as the dual-stack socket of an AF_MULTIPATH one takes it.
+fn map_ipv4(ss: &mut sockaddr_storage, len: &mut socklen_t) {
+    unsafe {
+        let sin = ptr::from_ref(ss).cast::<sockaddr_in>().read();
+        let mut sin6: sockaddr_in6 = zeroed();
+        sin6.sin6_family = AF_INET6 as _;
+        sin6.sin6_port = sin.sin_port;
+        sin6.sin6_addr.s6_addr[10] = 0xff;
+        sin6.sin6_addr.s6_addr[11] = 0xff;
+        sin6.sin6_addr.s6_addr[12..].copy_from_slice(&sin.sin_addr.s_addr.to_ne_bytes());
+        *ss = zeroed();
+        ptr::from_mut(ss).cast::<sockaddr_in6>().write(sin6);
+    }
+    *len = size_of::<sockaddr_in6>() as socklen_t;
+}
+
+/// The IPv4 address an AF_MULTIPATH socket's host socket names in IPv6, as IPv4 again. Other sockets keep theirs.
+pub(crate) fn unmap_multipath(fd: c_int, ss: &mut sockaddr_storage, len: &mut socklen_t) {
+    if c_int::from(ss.ss_family) != AF_INET6 {
+        return;
+    }
+    unsafe {
+        let sin6 = ptr::from_ref(ss).cast::<sockaddr_in6>().read();
+        let [.., a, b, c, e] = sin6.sin6_addr.s6_addr;
+        if std::net::Ipv6Addr::from(sin6.sin6_addr.s6_addr).to_ipv4_mapped().is_none() || !is_multipath(fd) {
+            return;
+        }
+        let mut sin: sockaddr_in = zeroed();
+        sin.sin_family = AF_INET as _;
+        sin.sin_port = sin6.sin6_port;
+        sin.sin_addr.s_addr = u32::from_ne_bytes([a, b, c, e]);
+        *ss = zeroed();
+        ptr::from_mut(ss).cast::<sockaddr_in>().write(sin);
+    }
+    *len = size_of::<sockaddr_in>() as socklen_t;
+}
+
 fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
+    // AF_MULTIPATH: MPTCP, which assistantd's Siri server connection insists on (it never falls back to TCP). One TCP
+    // subflow is all the host gives: a dual-stack socket, as the destination's family is known only at connectx, which
+    // maps an IPv4 one into IPv6.
+    if domain == DARWIN_AF_MULTIPATH {
+        if ty != SOCK_STREAM {
+            return Sys::fail(d::err(EPROTOTYPE));
+        }
+        if protocol != 0 && protocol != IPPROTO_TCP {
+            return Sys::fail(d::EPROTONOSUPPORT_);
+        }
+        let fd = unsafe { socket(AF_INET6, SOCK_STREAM, 0) };
+        if fd < 0 {
+            return host(fd);
+        }
+        let off: c_int = 0;
+        let len = size_of::<c_int>() as socklen_t;
+        if unsafe { setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, ptr::from_ref(&off).cast(), len) } < 0
+            || mark_multipath(fd) < 0
+        {
+            let failed = Sys::fail(d::err(errno()));
+            unsafe { close(fd) };
+            return failed;
+        }
+        set_inert_ctl(fd, false);
+        set_fd_local_dgram(fd, false);
+        clear_fd_net_opts(fd);
+        kevent::socket_waiting(fd);
+        return Sys::ok(fd as _);
+    }
     if domain == 2 || domain == 30 {
         if (ty != SOCK_STREAM && ty != SOCK_DGRAM)
             || (protocol != 0 && protocol != IPPROTO_TCP && protocol != IPPROTO_UDP)
@@ -3583,6 +3677,14 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 0x201 => opt = 25, // Darwin TCP_NOTSENT_LOWAT -> Linux TCP_NOTSENT_LOWAT (25)
                 0x20 | 0x105 => {
                     // TCP_CONNECTIONTIMEOUT, TCP_FASTOPEN
+                    if !get {
+                        return Sys::ok(0);
+                    }
+                    policy = true;
+                }
+                // The MPTCP options (MPTCP_SERVICE_TYPE and up, which Network.framework sets on assistantd's Siri
+                // connection): an AF_MULTIPATH socket's, whose one subflow has no use for them.
+                0x213..=0x21a if is_multipath(fd) => {
                     if !get {
                         return Sys::ok(0);
                     }
@@ -5031,6 +5133,55 @@ mod tests {
             vectors.add(1).write(iovec { iov_base: ptr::null_mut(), iov_len: 5 });
             assert!(net_call(B_connectx, &args, &mut out));
             assert_eq!(out, Sys::fail(d::EFAULT_));
+            kevent::fd_closed(fd);
+        });
+    }
+
+    #[test]
+    fn a_multipath_socket_connects_over_one_tcp_connection_and_names_ipv4_peers() {
+        use std::net::TcpListener;
+        use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+        assert_eq!(open_socket(DARWIN_AF_MULTIPATH, SOCK_DGRAM, 0), Sys::fail(d::err(EPROTOTYPE)));
+        assert_eq!(open_socket(DARWIN_AF_MULTIPATH, SOCK_STREAM, IPPROTO_UDP), Sys::fail(d::EPROTONOSUPPORT_));
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        // SAFETY: the guest structures occupy distinct regions in the page.
+        with_guest_page(0x958000, |page| unsafe {
+            let opened = open_socket(DARWIN_AF_MULTIPATH, SOCK_STREAM, 0);
+            assert_eq!(opened.err, 0);
+            let sock = OwnedFd::from_raw_fd(opened.v0 as c_int);
+            let fd = sock.as_raw_fd();
+            let plain = OwnedFd::from_raw_fd(socket(AF_INET6, SOCK_STREAM | SOCK_CLOEXEC, 0));
+            assert!(is_multipath(fd) && !is_multipath(plain.as_raw_fd()));
+            // The mark is the socket's: a duplicate has it.
+            assert!(is_multipath(sock.try_clone().unwrap().as_raw_fd()));
+
+            let ep = page.cast::<ConnectxEndpoints>();
+            let (src, dst) = (page.add(64), page.add(80));
+            let (name, len, value) = (page.add(128), page.add(160).cast::<u32>(), page.add(168).cast::<c_int>());
+            src.cast::<[u8; 8]>().write([16, 2, 0, 0, 127, 0, 0, 2]);
+            let [hi, lo] = listener.local_addr().unwrap().port().to_be_bytes();
+            dst.cast::<[u8; 8]>().write([16, 2, hi, lo, 127, 0, 0, 1]);
+            ep.write(ConnectxEndpoints { srcif: 0, src: src as u64, src_len: 16, dst: dst as u64, dst_len: 16 });
+            let mut out = Sys::ok(0);
+            assert!(net_call(B_connectx, &[fd as u64, ep as u64, 0, 0, 0, 0, 0, 0], &mut out));
+            assert_eq!(out, Sys::ok(0));
+            let (_peer, source) = listener.accept().unwrap();
+            assert_eq!(source.ip(), Ipv4Addr::new(127, 0, 0, 2));
+
+            len.write(128);
+            assert!(net_call(B_getpeername, &[fd as u64, name as u64, len as u64, 0, 0, 0, 0, 0], &mut out));
+            assert_eq!((out, len.read()), (Sys::ok(0), 16));
+            assert_eq!(name.cast::<[u8; 8]>().read(), [16, 2, hi, lo, 127, 0, 0, 1]);
+            len.write(128);
+            assert!(net_call(B_getsockname, &[fd as u64, name as u64, len as u64, 0, 0, 0, 0, 0], &mut out));
+            assert_eq!(name.cast::<[u8; 2]>().read(), [16, 2]);
+            assert_eq!(name.add(4).cast::<[u8; 4]>().read(), [127, 0, 0, 2]);
+
+            value.write(1);
+            let service =
+                |fd: c_int| socket_option(fd, &[fd as u64, IPPROTO_TCP as u64, 0x213, value as u64, 4, 0, 0, 0], false);
+            assert_eq!(service(fd), Sys::ok(0));
+            assert_eq!(service(plain.as_raw_fd()), Sys::fail(d::ENOPROTOOPT_));
             kevent::fd_closed(fd);
         });
     }

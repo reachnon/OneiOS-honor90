@@ -1649,6 +1649,8 @@ pub fn connection_info(fd: c_int, arg: u64) -> Sys {
         if pending.revents & libc::POLLERR != 0 {
             return Sys::fail(d::ENOTSUP_);
         }
+        crate::bsd_net::unmap_multipath(fd, &mut src, &mut slen);
+        crate::bsd_net::unmap_multipath(fd, &mut dst, &mut dlen);
         req.flags = 0x2 | 0x80; // CIF_CONNECTED | CIF_PREFERRED
         req.index = match crate::bsd_net::connection_interface(fd, &src, &dst) {
             Ok(index) => index,
