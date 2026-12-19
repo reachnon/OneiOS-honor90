@@ -777,7 +777,18 @@ fn free_port(id: u32) {
     }
 }
 
+/// For callers with nowhere to report a full table (setup, and kernel objects whose users cannot do without): the
+/// table's owners are logged and the process ends.
 fn alloc_port(kind: Kind) -> u32 {
+    let id = try_alloc_port(kind);
+    if id == 0 {
+        out_of_ports();
+    }
+    id
+}
+
+/// A new port, or 0 when the system-wide port table is full.
+fn try_alloc_port(kind: Kind) -> u32 {
     let ig = ipc_g();
     // SAFETY: caller holds g->lock.
     let id = unsafe {
@@ -812,8 +823,12 @@ fn alloc_port(kind: Kind) -> u32 {
             (*p).hook_task = -1;
             (*p).owner_task = -1;
         }
-        return id;
     }
+    id
+}
+
+#[cold]
+fn out_of_ports() -> ! {
     // Who holds the table: ports by kind and kernel-object type, and those nobody can name.
     let mut by = [[0u32; Kobj::kAuditSession.0 as usize + 1]; 4];
     let mut orphans = 0u32;
@@ -864,6 +879,15 @@ fn port_for_key(key: u64) -> u32 {
 }
 
 fn alloc_name_in(t: c_int, want: u32) -> u32 {
+    let n = try_alloc_name_in(t, want);
+    if n == 0 {
+        fatal!("ipc: out of names");
+    }
+    n
+}
+
+/// The name `want`, or a new one; 0 when the task's name space is full.
+fn try_alloc_name_in(t: c_int, want: u32) -> u32 {
     let tbl = names(t);
     let tk = task_ptr(t);
     if want != 0 {
@@ -905,7 +929,7 @@ fn alloc_name_in(t: c_int, want: u32) -> u32 {
             }
         }
     }
-    fatal!("ipc: out of names");
+    0
 }
 
 fn owner_link(t: c_int, id: u32) {
@@ -1813,7 +1837,12 @@ fn insert_in(t: c_int, id: u32, right: u8) -> u32 {
     }
     let p = port_ptr(id);
     if right == R_SEND_ONCE {
-        let n = alloc_name_in(t, 0);
+        let n = try_alloc_name_in(t, 0);
+        if n == 0 {
+            // The task's name space is full: the right is let go, and the holder sees a dead name.
+            release_right(id, right);
+            return kDead;
+        }
         let e = entry_in(t, n);
         // SAFETY: caller holds g->lock.
         unsafe {
@@ -1828,7 +1857,11 @@ fn insert_in(t: c_int, id: u32, right: u8) -> u32 {
     let mut n = if idx != 0 { name_of(idx) } else { 0 };
     let existing = if n != 0 { entry_in(t, n) } else { ptr::null_mut() };
     if existing.is_null() || unsafe { (*existing).port != id } {
-        n = alloc_name_in(t, 0);
+        n = try_alloc_name_in(t, 0);
+        if n == 0 {
+            release_right(id, right);
+            return kDead;
+        }
         let ne = entry_in(t, n);
         // SAFETY: caller holds g->lock.
         unsafe {
@@ -4185,17 +4218,43 @@ pub fn eventlink_signal(name: u32) -> u64 {
 
 // --- name space -------------------------------------------------------------------
 
-/// MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4.
+/// As try_port_allocate, 0 where there is none.
 pub fn port_allocate(right: u32) -> u32 {
+    try_port_allocate(right).unwrap_or(0)
+}
+
+/// A new port's receive right under a new name, or KERN_NO_SPACE (the task's names) or KERN_RESOURCE_SHORTAGE (the
+/// system's ports).
+fn new_receive_right(kind: Kind) -> Result<u32, c_int> {
+    match try_alloc_port(kind) {
+        0 => Err(6),
+        id => match insert(id, R_RECEIVE) {
+            kDead => Err(3),
+            n => Ok(n),
+        },
+    }
+}
+
+/// MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4.
+pub fn try_port_allocate(right: u32) -> Result<u32, c_int> {
     let _h = IpcHold::new();
     if right == 1 {
-        let id = alloc_port(Kind::kNormal);
-        return insert(id, R_RECEIVE);
+        return new_receive_right(Kind::kNormal);
     }
+    if right != 3 && right != 4 {
+        return Err(18); // KERN_INVALID_VALUE
+    }
+    let n = try_alloc_name_in(cur_task(), 0);
+    if n == 0 {
+        return Err(3);
+    }
+    let e = entry(n);
     if right == 3 {
-        let id = alloc_port(Kind::kSet);
-        let n = alloc_name(0);
-        let e = entry(n);
+        let id = try_alloc_port(Kind::kSet);
+        if id == 0 {
+            free_name(n);
+            return Err(6);
+        }
         let p = port_ptr(id);
         // SAFETY: hold g->lock.
         unsafe {
@@ -4205,34 +4264,28 @@ pub fn port_allocate(right: u32) -> u32 {
             set_rev(cur_task(), id, index_of(n));
             (*p).recv_task = cur_task();
         }
-        return n;
-    }
-    if right == 4 {
-        let n = alloc_name(0);
-        let e = entry(n);
+    } else {
         // SAFETY: hold g->lock.
         unsafe {
             (*e).dead_urefs = 1;
             (*e).port = kDead;
         }
-        return n;
     }
-    0
+    Ok(n)
 }
 
-pub fn port_construct(options_ptr: u64, context: u64) -> u32 {
+pub fn port_construct(options_ptr: u64, context: u64) -> Result<u32, c_int> {
     let mut flags = 0u32;
     if options_ptr != 0 {
         // SAFETY: guest options pointer passed by caller.
         flags = unsafe { ptr::read_unaligned(options_ptr as *const u32) };
     }
     let _h = IpcHold::new();
-    let id = alloc_port(Kind::kNormal);
-    let n = insert(id, R_RECEIVE);
+    let n = new_receive_right(Kind::kNormal)?;
     let e = entry(n);
-    let p = port_ptr(id);
     // SAFETY: hold g->lock.
     unsafe {
+        let p = port_ptr((*e).port);
         (*p).context = context;
         if (flags & 0x10/*MPO_INSERT_SEND_RIGHT*/) != 0 {
             (*e).send_urefs = 1;
@@ -4240,7 +4293,7 @@ pub fn port_construct(options_ptr: u64, context: u64) -> u32 {
             (*p).mscount += 1;
         }
     }
-    n
+    Ok(n)
 }
 
 pub fn port_destruct(name: u32, srdelta: i32, _guard: u64) -> c_int {
@@ -5358,8 +5411,7 @@ pub fn clear_ready_hook(name: u32, cookie: u64) {
 
 pub fn mk_timer_create() -> u32 {
     let _h = IpcHold::new();
-    let id = alloc_port(Kind::kTimer);
-    insert(id, R_RECEIVE)
+    new_receive_right(Kind::kTimer).unwrap_or(0) // MACH_PORT_NULL: a table is full
 }
 
 pub fn mk_timer_destroy(name: u32) -> c_int {
@@ -5533,6 +5585,69 @@ mod tests {
             kill_port(unsafe { (*entry(thread)).port }, false);
         }
         assert_eq!(srights(a), 0);
+    }
+    #[test]
+    fn full_tables_are_reported_and_leave_nothing_behind() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let me = current_task();
+        let taken = || {
+            let _h = IpcHold::new();
+            // SAFETY: the IPC lock is held; every index is in range.
+            unsafe { (0..kMaxNames).filter(|&i| (*names(me).add(i)).used).count() }
+        };
+        // Every name of the task is taken.
+        let take_free_names = || {
+            let _h = IpcHold::new();
+            // SAFETY: as above; the entries marked here name no port.
+            unsafe {
+                let mut marked = Vec::new();
+                for i in 0x10..kMaxNames {
+                    let e = names(me).add(i);
+                    if !(*e).used {
+                        (*e).used = true;
+                        marked.push(i);
+                    }
+                }
+                marked
+            }
+        };
+        let service = port_allocate(1);
+        let marked = take_free_names();
+        assert_eq!(taken(), kMaxNames - 0x10 + (0..0x10).filter(|&i| unsafe { (*names(me).add(i)).used }).count());
+        for right in [1, 3, 4] {
+            assert_eq!(try_port_allocate(right), Err(3));
+        }
+        assert_eq!((port_construct(0, 0), mk_timer_create()), (Err(3), 0));
+        // A right that finds no name is let go, not leaked.
+        {
+            let _h = IpcHold::new();
+            // SAFETY: the name is this test's live port.
+            let id = unsafe { (*entry(service)).port };
+            let other = alloc_port(Kind::kNormal);
+            unsafe { (*port_ptr(other)).srights = 1 };
+            assert_eq!(insert(other, R_SEND), kDead);
+            assert_eq!(unsafe { (*port_ptr(other)).srights }, 0);
+            assert_ne!(id, 0);
+        }
+        for i in marked {
+            let _h = IpcHold::new();
+            // SAFETY: marked above.
+            unsafe { *names(me).add(i) = Entry::default() };
+        }
+        // Every port of the system is taken: the name that was chosen first is given back.
+        let before = taken();
+        {
+            let _h = IpcHold::new();
+            while try_alloc_port(Kind::kNormal) != 0 {}
+        }
+        for right in [1, 3] {
+            assert_eq!(try_port_allocate(right), Err(6));
+        }
+        assert_eq!((port_construct(0, 0), mk_timer_create(), taken()), (Err(6), 0, before));
+        assert!(try_port_allocate(4).is_ok());
     }
     #[test]
     fn peek_describes_a_queued_message_and_leaves_it() {

@@ -167,16 +167,18 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
             n as u64
         }
         M__kernelrpc_mach_port_allocate_trap => {
-            let n = ipc::port_allocate(a[1] as u32);
-            if n == 0 {
-                return KERN_INVALID_ARGUMENT;
+            match ipc::try_port_allocate(a[1] as u32) {
+                Ok(n) => put::<u32>(a[2], n),
+                Err(kr) => return kr as u64,
             }
-            put::<u32>(a[2], n);
             KERN_SUCCESS
         }
         M__kernelrpc_mach_port_construct_trap => {
             // (task, options*, context, name*)
-            put::<u32>(a[3], ipc::port_construct(a[1], a[2]));
+            match ipc::port_construct(a[1], a[2]) {
+                Ok(n) => put::<u32>(a[3], n),
+                Err(kr) => return kr as u64,
+            }
             KERN_SUCCESS
         }
         M__kernelrpc_mach_port_destruct_trap => {
