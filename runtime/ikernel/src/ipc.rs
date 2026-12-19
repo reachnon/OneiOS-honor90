@@ -40,7 +40,10 @@ pub const MACH_MSG_SUCCESS: u32 = 0;
 pub const MACH_SEND_INVALID_DATA: u32 = 0x10000002;
 pub const MACH_SEND_INVALID_DEST: u32 = 0x10000003;
 pub const MACH_SEND_TIMED_OUT: u32 = 0x10000004;
+pub const MACH_SEND_MSG_TOO_SMALL: u32 = 0x10000008;
 pub const MACH_SEND_INVALID_RIGHT: u32 = 0x1000000a;
+pub const MACH_SEND_TOO_LARGE: u32 = 0x1000000e;
+pub const MACH_SEND_INVALID_TYPE: u32 = 0x1000000f;
 pub const MACH_SEND_INVALID_HEADER: u32 = 0x10000010;
 pub const MACH_RCV_INVALID_NAME: u32 = 0x10004002;
 pub const MACH_RCV_TIMED_OUT: u32 = 0x10004003;
@@ -2070,6 +2073,99 @@ fn desc_size(type_: u8) -> u32 {
     }
 }
 
+/// XNU osfmk/ipc/ipc_policy.h, IPC_KMSG_MAX_BODY_SPACE, with the 68-byte maximum Mach trailer on arm64
+/// (osfmk/mach/message.h).
+const kMaxSendSize: u32 = 48 * 1024 * 1024 - 68;
+
+/// The most ports one message may carry, in port, guarded-port and out-of-line port descriptors together.
+const kMaxMsgPorts: u64 = 16383;
+
+/// A message's descriptors as they were when checked: the IPC lock does not protect the sender's bytes, so what is
+/// checked and what is used are one copy. Grows only as far as the check gets, whatever count the sender declares.
+#[derive(Default)]
+struct WireDescs {
+    small: [[u8; 16]; 4],
+    extra: Vec<[u8; 16]>,
+    n: usize,
+}
+
+impl WireDescs {
+    fn push(&mut self, d: [u8; 16]) {
+        match self.small.get_mut(self.n) {
+            Some(slot) => *slot = d,
+            None => self.extra.push(d),
+        }
+        self.n += 1;
+    }
+
+    fn get(&self, i: usize) -> &[u8; 16] {
+        self.small.get(i).unwrap_or_else(|| &self.extra[i - self.small.len()])
+    }
+}
+
+/// Checks a message's descriptor count and every descriptor against the bytes sent, before any of them is used or any
+/// right is taken. `keep` gets the descriptors. Returns the offset of the inline body.
+///
+/// # Safety
+/// buf has `size` readable bytes.
+unsafe fn scan_msg_descriptors(
+    buf: *const u8,
+    size: u32,
+    bits: u32,
+    mut keep: Option<&mut WireDescs>,
+) -> Result<usize, u32> {
+    if size < 24 {
+        return Err(MACH_SEND_MSG_TOO_SMALL);
+    }
+    if bits & 0x80000000 == 0 {
+        return Ok(24);
+    }
+    if size < 28 {
+        return Err(MACH_SEND_MSG_TOO_SMALL);
+    }
+    // SAFETY: each read is within `size`, checked before it.
+    let count = unsafe { ptr::read_unaligned(buf.add(24).cast::<u32>()) };
+    if count > (size - 28) / 12 {
+        return Err(MACH_SEND_MSG_TOO_SMALL);
+    }
+    let (mut off, end) = (28usize, size as usize);
+    let mut ports = 0u64;
+    for _ in 0..count {
+        if end - off < 12 {
+            return Err(MACH_SEND_MSG_TOO_SMALL);
+        }
+        let mut d = [0u8; 16];
+        // SAFETY: as above.
+        unsafe { ptr::copy_nonoverlapping(buf.add(off), d.as_mut_ptr(), 12) };
+        let type_ = d[11];
+        if type_ > 4 {
+            return Err(MACH_SEND_INVALID_TYPE);
+        }
+        let len = desc_size(type_) as usize;
+        if end - off < len {
+            return Err(MACH_SEND_MSG_TOO_SMALL);
+        }
+        // SAFETY: as above.
+        unsafe { ptr::copy_nonoverlapping(buf.add(off + 12), d[12..].as_mut_ptr(), len - 12) };
+        if (1..=3).contains(&type_) && d[9] > 1 {
+            return Err(MACH_SEND_INVALID_TYPE); // neither a physical (0) nor a virtual (1) copy
+        }
+        ports += match type_ {
+            0 | 4 => 1,
+            2 => u64::from(u32::from_ne_bytes([d[12], d[13], d[14], d[15]])),
+            _ => 0,
+        };
+        if ports > kMaxMsgPorts {
+            return Err(MACH_SEND_TOO_LARGE);
+        }
+        if let Some(k) = keep.as_deref_mut() {
+            k.push(d);
+        }
+        off += len;
+    }
+    Ok(off)
+}
+
 fn msg_size(m: *const Msg) -> u32 {
     // SAFETY: caller holds g->lock or owns m.
     unsafe {
@@ -2134,18 +2230,14 @@ fn copyin_msg(
     out: &mut *mut Msg,
     mut deallocs: Option<&mut DeallocList>,
 ) -> u64 {
-    let complex = bits & 0x80000000 != 0;
-    let header = if complex { 28 } else { 24 };
-    if size < header {
-        return MACH_SEND_INVALID_DATA as u64;
-    }
-    // SAFETY: the caller provides size bytes. Use one snapshot of the count
-    // for both allocation and traversal, even if the sender edits the buffer.
-    let count = if complex { unsafe { ptr::read_unaligned(buf.add(24).cast::<u32>()) } } else { 0 };
-    if count > 1024 || count * 12 > size - header {
-        return MACH_SEND_INVALID_DATA as u64;
-    }
-    let m = Msg::allocate(count, (size - header - count * 12) as usize);
+    let mut wire = WireDescs::default();
+    // SAFETY: the caller provides size bytes.
+    let off = match unsafe { scan_msg_descriptors(buf, size, bits, Some(&mut wire)) } {
+        Ok(off) => off,
+        Err(e) => return e as u64,
+    };
+    let count = wire.n as u32;
+    let m = Msg::allocate(count, size as usize - off);
     // SAFETY: caller holds g->lock; m is freshly allocated; buf holds `size` bytes from guest or kernel.
     unsafe {
         (*m).bits = bits & 0x80000000u32;
@@ -2170,7 +2262,6 @@ fn copyin_msg(
             (*m).reply_port = rp;
             (*m).reply_right = if rr == R_NONE { result_type(local_disp) } else { rr };
         }
-        let mut off = header as usize;
         let end = size as usize;
         if count != 0 {
             if !(*m).packed {
@@ -2178,13 +2269,8 @@ fn copyin_msg(
             }
             for i in 0..count {
                 let d = (*m).descs.add(i as usize);
-                let kind = if end - off >= 12 { *buf.add(off + 11) } else { u8::MAX };
-                if end - off < 12 || (kind != 0 && end - off < 16) {
-                    destroy_msg(m);
-                    return MACH_SEND_INVALID_DATA as u64;
-                }
-                let p = buf.add(off);
-                (*d).type_ = kind;
+                let p = wire.get(i as usize).as_ptr();
+                (*d).type_ = *p.add(11);
                 if (*d).type_ == 0 {
                     let name = ptr::read_unaligned(p.cast::<u32>());
                     let disp = *p.add(10) as u32;
@@ -2197,7 +2283,6 @@ fn copyin_msg(
                     }
                     (*d).port = dp;
                     (*d).right = if dr == R_NONE { result_type(disp) } else { dr };
-                    off += 12;
                 } else if (*d).type_ == 4 {
                     (*d).guard_ctx = ptr::read_unaligned(p.cast::<u64>());
                     (*d).guard_flags = ptr::read_unaligned(p.add(8).cast::<u16>());
@@ -2205,10 +2290,13 @@ fn copyin_msg(
                     let disp = *p.add(10) as u32;
                     let mut dp = 0u32;
                     let mut dr = R_NONE;
-                    let _ = copyin(name, disp, &mut dp, &mut dr);
+                    if !copyin(name, disp, &mut dp, &mut dr) {
+                        (*m).ndesc = i;
+                        destroy_msg(m);
+                        return MACH_SEND_INVALID_RIGHT as u64;
+                    }
                     (*d).port = dp;
                     (*d).right = if dr == R_NONE { result_type(disp) } else { dr };
-                    off += 16;
                 } else if (*d).type_ == 1 || (*d).type_ == 3 {
                     let addr = ptr::read_unaligned(p.cast::<u64>());
                     let sz = ptr::read_unaligned(p.add(12).cast::<u32>());
@@ -2226,7 +2314,6 @@ fn copyin_msg(
                             }
                         }
                     }
-                    off += 16;
                 } else if (*d).type_ == 2 {
                     let addr = ptr::read_unaligned(p.cast::<u64>());
                     let cnt = ptr::read_unaligned(p.add(12).cast::<u32>());
@@ -2239,7 +2326,13 @@ fn copyin_msg(
                     for k in 0..cnt as usize {
                         let mut dp = 0u32;
                         let mut dr = R_NONE;
-                        let _ = copyin(ptr::read_unaligned(nm.add(k)), disp, &mut dp, &mut dr);
+                        if !copyin(ptr::read_unaligned(nm.add(k)), disp, &mut dp, &mut dr) {
+                            // The names before this one were taken: they go with the message.
+                            (*d).count = k as u32;
+                            (*m).ndesc = i + 1;
+                            destroy_msg(m);
+                            return MACH_SEND_INVALID_RIGHT as u64;
+                        }
                         *(*d).ports.add(k) = dp;
                         *(*d).rights.add(k) = if dr == R_NONE { result_type(disp) } else { dr };
                     }
@@ -2251,7 +2344,6 @@ fn copyin_msg(
                             vm::deallocate(addr, bytes);
                         }
                     }
-                    off += 16;
                 } else {
                     (*m).ndesc = i;
                     destroy_msg(m);
@@ -2259,10 +2351,6 @@ fn copyin_msg(
                 }
                 (*m).ndesc = i + 1;
             }
-        }
-        if off > end {
-            destroy_msg(m);
-            return MACH_SEND_INVALID_DATA as u64;
         }
         if end > off {
             let body = (*m).body_for_copy((end - off) as u32);
@@ -5178,6 +5266,9 @@ pub fn kernel_send(dest_name: u32, dest_disposition: u32, msg: &[u8], reply_noti
 
 pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
     if (a.options & 1) != 0 {
+        if a.send_size > kMaxSendSize {
+            return MACH_SEND_TOO_LARGE as u64;
+        }
         let buf = a.buf as *mut u8;
         let remote_disp = a.bits & 0x1F;
         let mut kind = Kobj::kNone;
@@ -5500,6 +5591,61 @@ mod tests {
     }
 
     #[test]
+    fn descriptors_are_checked_against_the_bytes_sent() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let port = port_allocate(1);
+        // A complex message with `count` declared and these descriptors.
+        let send = |count: u32, descs: &[&[u8]]| {
+            let mut msg = vec![0u8; 24];
+            msg[..4].copy_from_slice(&0x8000_0000u32.to_ne_bytes());
+            msg.extend(count.to_ne_bytes());
+            descs.iter().for_each(|d| msg.extend(*d));
+            kernel_send(port, 20, &msg, 0) as u32
+        };
+        let port_desc = |name: u32, disposition: u8, type_: u8| {
+            let mut d = [0u8; 16];
+            let at = if type_ == 0 { 0 } else { 12 };
+            d[at..at + 4].copy_from_slice(&name.to_ne_bytes());
+            (d[10], d[11]) = (disposition, type_);
+            d
+        };
+        let ool_ports = |names: &[u32], count: u32| {
+            let mut d = [0u8; 16];
+            d[..8].copy_from_slice(&(names.as_ptr() as u64).to_ne_bytes());
+            (d[9], d[10], d[11]) = (1, 20, 2);
+            d[12..].copy_from_slice(&count.to_ne_bytes());
+            d
+        };
+        let good = port_desc(port, 20, 0);
+        assert_eq!(send(1, &[&good[..12]]), 0);
+        assert_eq!(send(u32::MAX, &[&good[..12]]), MACH_SEND_MSG_TOO_SMALL);
+        assert_eq!(send(2, &[&good[..12]]), MACH_SEND_MSG_TOO_SMALL);
+        assert_eq!(send(1, &[&port_desc(port, 20, 4)[..12]]), MACH_SEND_MSG_TOO_SMALL);
+        assert_eq!(send(1, &[&port_desc(port, 20, 5)]), MACH_SEND_INVALID_TYPE);
+        let mut bad_copy = ool_ports(&[], 0);
+        bad_copy[9] = 2;
+        assert_eq!(send(1, &[&bad_copy]), MACH_SEND_INVALID_TYPE);
+        // Too many ports is told before a name is read (the address is not a mapped one).
+        assert_eq!(send(1, &[&ool_ports(&[], 16384)]), MACH_SEND_TOO_LARGE);
+        // A bad name later in the message gives back what the earlier ones took.
+        let srights = || {
+            let _h = IpcHold::new();
+            // SAFETY: under the IPC lock.
+            unsafe { (*port_ptr((*entry(port)).port)).srights }
+        };
+        let before = srights();
+        assert_eq!(send(2, &[&good[..12], &port_desc(0xdead, 19, 4)]), MACH_SEND_INVALID_RIGHT);
+        assert_eq!(send(1, &[&ool_ports(&[port, port, 0xdead], 3)]), MACH_SEND_INVALID_RIGHT);
+        assert_eq!(srights(), before);
+        // Five descriptors: past the four kept on the stack.
+        assert_eq!(send(5, &[&good[..12]; 5]), 0);
+        assert_eq!(srights(), before + 6); // (and the one it is sent with)
+    }
+
+    #[test]
     fn short_bodies_share_the_message_block_on_delivery_and_discard() {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
@@ -5711,7 +5857,7 @@ mod tests {
                         // SAFETY: the head remains pinned by the IPC lock.
                         unsafe {
                             let head = (*port_ptr((*entry(port)).port)).head;
-                            assert_eq!((*head).packed, msg.len() <= 104);
+                            assert_eq!((*head).packed, len <= 64);
                         }
                     }
                     let mut out = [0u8; 256];

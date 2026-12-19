@@ -175,7 +175,12 @@ fn routine_name(id: u32) -> &'static CStr {
 
 /// Offset into the inline data (after NDR).
 fn arg<T: Copy>(rq: &Request, off: u32) -> T {
-    // SAFETY: rq.data points into the request message, as the C++ memcpy reads it.
+    // A request too short for the field reads as zero: never a byte past what was sent.
+    if off as usize + size_of::<T>() > rq.data_size as usize {
+        // SAFETY: the fields of a request are plain integers.
+        return unsafe { core::mem::zeroed() };
+    }
+    // SAFETY: rq.data has data_size readable bytes.
     unsafe { ptr::read_unaligned(rq.data.add(off as usize).cast::<T>()) }
 }
 
