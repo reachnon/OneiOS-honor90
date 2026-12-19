@@ -1233,8 +1233,9 @@ mod tests {
         assert_eq!(out.v0, 1);
         assert_ne!(rfds[(rfd / 8) as usize] & (1u8 << (rfd % 8)), 0);
 
+        // XNU syncs no pipe (iDroid #3515).
         assert!(fs_call(&mut ctx, B_fsync, &[rfd as u64], &mut out));
-        assert_eq!(out.err, 0);
+        assert_eq!(out.err, d::EINVAL_);
         unsafe {
             libc::close(rfd);
             libc::close(wfd);
