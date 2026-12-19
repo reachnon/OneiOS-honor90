@@ -115,9 +115,11 @@ pub const kSystemPersona: u32 = 99; // PERSONA_SYSTEM_UID
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
 pub struct Info {
+    pub pid: i32,
     pub comm: [u8; 17], // the executable's name (p_comm)
     pub uuid: [u8; 16], // main executable, shared by fork until the next exec
     pub ppid: i32,
+    pub pgid: i32,
     pub cred: Cred,
     pub exited: bool,
 }
@@ -235,6 +237,21 @@ struct Proc {
     // RUSAGE_CHILDREN: the guest children its wait calls collected (kept across exec, as XNU's p_cru; a new process
     // starts with none).
     children_ru: libc::rusage,
+}
+
+impl Proc {
+    /// Under the table's lock.
+    fn info(&self) -> Info {
+        Info {
+            pid: self.pid,
+            comm: self.comm,
+            uuid: self.uuid,
+            ppid: self.ppid,
+            pgid: if self.pgid != 0 { self.pgid } else { kProcessGroup }, // as pgid_of
+            cred: self.cred,
+            exited: self.exited,
+        }
+    }
 }
 
 #[repr(C)]
@@ -3673,8 +3690,29 @@ pub fn info_with_path(pid: i32, path: &mut [u8]) -> Option<Info> {
         if !path.is_empty() {
             copy_cstr(path, cbuf(&(*p).path).to_bytes());
         }
-        Some(Info { comm: (*p).comm, uuid: (*p).uuid, ppid: (*p).ppid, cred: (*p).cred, exited: (*p).exited })
+        Some((*p).info())
     }
+}
+
+/// Every process `wanted` picks, selected and read under one hold of the table's lock, so what is given is what was
+/// selected. One that is being made has no host process yet; one that exited is listed until its parent reaps it.
+pub fn infos(wanted: impl Fn(&Info) -> bool) -> Vec<Info> {
+    let t = table_ptr();
+    let mut out = Vec::with_capacity(kMaxProcs);
+    // SAFETY: lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        for k in 0..kMaxProcs {
+            let p = &(*t).procs[k];
+            if p.used && p.host_pid > 0 {
+                let info = p.info();
+                if wanted(&info) {
+                    out.push(info);
+                }
+            }
+        }
+    }
+    out
 }
 
 pub fn path_of(pid: i32, out: &mut [u8]) -> bool {
@@ -4295,6 +4333,57 @@ mod tests {
         // SAFETY: as above.
         assert_ne!(unsafe { (*table_ptr()).stack_logs.load(Ordering::SeqCst) }, before);
         child.wait().unwrap();
+    }
+
+    /// iDroid #3329: the list ps and killall read.
+    #[test]
+    fn kern_proc_lists_the_processes_a_selection_matches() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(42);
+        for (slot, pid, pgid, uid, exited) in [(1, 43, 7, 501, false), (2, 44, 7, 0, true), (3, 45, 9, 501, false)] {
+            // SAFETY: this test owns a fresh process table.
+            unsafe {
+                let p = addr_of_mut!((*table_ptr()).procs[slot]);
+                ptr::write_bytes(p, 0, 1);
+                (*p).used = true;
+                (*p).pid = pid;
+                (*p).pgid = pgid;
+                (*p).host_pid = if pid == 45 { 0 } else { 1 << 30 }; // 45 is being made
+                (*p).exited = exited;
+                (*p).cred.euid = uid;
+            }
+        }
+        let (oid, out) = (crate::vm::test_guest_page(), crate::vm::test_guest_page());
+        let len = out + 4096;
+        let ask = |op: i32, arg: i32, old: u64, cap: u64| {
+            // SAFETY: this test's own pages.
+            unsafe {
+                (oid as *mut [i32; 4]).write([1, 14, op, arg]);
+                (len as *mut u64).write(cap);
+            }
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            let r = crate::bsd_sysctl::sysctl(&mut ctx, &[oid, 4, old, len, 0, 0]);
+            // SAFETY: as above.
+            let (n, list) = unsafe { (*(len as *const u64), core::slice::from_raw_parts(out as *const u8, 4096)) };
+            let pid = |k: usize| i32::from_ne_bytes(list[k * 648 + 40..k * 648 + 44].try_into().unwrap());
+            (r, n, (0..(n / 648).min(3) as usize).map(pid).collect::<Vec<_>>(), list[36])
+        };
+        assert_eq!(ask(0, 0, 0, 0).1, 8 * 648);
+        assert_eq!(ask(0, 0, out, 4096).2, [42, 43, 44]);
+        let (r, n, pids, stat) = ask(2, 7, out, 4096);
+        assert_eq!((r, n, pids, stat), (Sys::ok(0), 2 * 648, vec![43, 44], 2));
+        let (_, _, pids, stat) = ask(5, 0, out, 4096);
+        assert_eq!((pids, stat), (vec![42, 44], 2));
+        assert_eq!(ask(5, 501, out, 4096).2, [43]);
+        let (r, n, ..) = ask(0, 0, out, 2 * 648);
+        assert_eq!((r, n), (Sys::fail(d::ENOMEM_), 0));
+        assert_eq!(ask(3, 1, out, 4096).1, 0);
+        // SAFETY: this test's own process.
+        unsafe { (*self_ptr()).cred.euid = 501 };
+        assert_eq!(ask(0, 0, out, 4096).2, [42]);
+        // SAFETY: as above.
+        unsafe { (*self_ptr()).cred.euid = 0 };
     }
 
     /// iDroid #3636 and #3330: waitid's numbers, WNOWAIT, a report that cannot be written, and the children's usage.

@@ -488,7 +488,7 @@ fn kern_proc_pid(pid: i32, oldp: u64, oldlenp: u64) -> Sys {
     if oldlenp == 0 {
         return if oldp != 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(0) };
     }
-    const kSize: usize = 648;
+    const kSize: usize = kKinfoProcSize;
     let mut info = proc::Info::default();
     let mut len: u64 = if proc::info_of_pid(pid, &mut info) { kSize as u64 } else { 0 };
     if oldp != 0 && len != 0 {
@@ -503,24 +503,7 @@ fn kern_proc_pid(pid: i32, oldp: u64, oldlenp: u64) -> Sys {
             }
             return Sys::fail(d::ENOMEM_);
         }
-        let mut b = [0u8; kSize];
-        let mut put = |off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
-        put(32, 0x4); // p_flag: P_LP64
-        put(40, pid as u32);
-        let cr = info.cred;
-        put(392, cr.ruid); // e_pcred
-        put(396, cr.svuid);
-        put(400, cr.rgid);
-        put(404, cr.svgid);
-        put(420, cr.euid); // e_ucred.cr_uid
-        put(428, cr.egid); // e_ucred.cr_groups[0]
-        put(560, info.ppid as u32); // e_ppid
-        put(564, proc::pgid_of(pid) as u32); // e_pgid
-        b[36] = if info.exited { 5 } else { 2 }; // p_stat: SZOMB until its parent reaps it, else SRUN
-        b[243..243 + info.comm.len()].copy_from_slice(&info.comm); // p_comm
-        let group_count: u16 = 1;
-        b[424..426].copy_from_slice(&group_count.to_ne_bytes()); // e_ucred.cr_ngroups
-        if !copy_out(oldp, b.as_ptr().cast(), kSize) {
+        if !copy_out(oldp, kinfo_proc(&info).as_ptr().cast(), kSize) {
             return Sys::fail(d::EFAULT_);
         }
     }
@@ -528,6 +511,78 @@ fn kern_proc_pid(pid: i32, oldp: u64, oldlenp: u64) -> Sys {
         return Sys::fail(d::EFAULT_);
     }
     Sys::ok(0)
+}
+
+const kKinfoProcSize: usize = 648;
+
+fn kinfo_proc(info: &proc::Info) -> [u8; kKinfoProcSize] {
+    let mut b = [0u8; kKinfoProcSize];
+    let mut put = |off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+    put(32, 0x4); // p_flag: P_LP64
+    put(40, info.pid as u32);
+    let cr = info.cred;
+    put(392, cr.ruid); // e_pcred
+    put(396, cr.svuid);
+    put(400, cr.rgid);
+    put(404, cr.svgid);
+    put(420, cr.euid); // e_ucred.cr_uid
+    put(428, cr.egid); // e_ucred.cr_groups[0]
+    put(560, info.ppid as u32); // e_ppid
+    put(564, info.pgid as u32); // e_pgid
+    b[36] = if info.exited { 5 } else { 2 }; // p_stat: SZOMB until its parent reaps it, else SRUN
+    b[243..243 + info.comm.len()].copy_from_slice(&info.comm); // p_comm
+    let group_count: u16 = 1;
+    b[424..426].copy_from_slice(&group_count.to_ne_bytes()); // e_ucred.cr_ngroups
+    b
+}
+
+/// KERN_PROC_ALL, _PGRP, _UID and _RUID: a kinfo_proc for each process that matches, as XNU's sysctl_prochandle
+/// gives them, unreaped ones included. Without a buffer the answer is the list's length with room for five more
+/// processes (KERN_PROCSLOP); a buffer too small for all of them is ENOMEM with a length of 0. The session and
+/// terminal selections match none here. A process that is not root sees itself alone, as iOS has it.
+fn kern_proc_list(op: c_int, arg: u32, oldp: u64, oldlenp: u64) -> Sys {
+    if oldlenp == 0 {
+        return Sys::fail(d::EFAULT_);
+    }
+    let (me, root) = (proc::self_pid(), proc::cred_copy().euid == 0);
+    let procs = proc::infos(|info| {
+        (root || info.pid == me)
+            && match op {
+                0 => true,
+                2 => info.pgid as u32 == arg,
+                5 => info.cred.euid == arg,
+                6 => info.cred.ruid == arg,
+                _ => false,
+            }
+    });
+    let mut len = (procs.len() * kKinfoProcSize) as u64;
+    let mut short = false;
+    if oldp == 0 {
+        len += 5 * kKinfoProcSize as u64;
+    } else {
+        let mut cap = 0u64;
+        if !copy_in((&raw mut cap).cast(), oldlenp, 8) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let room = (cap / kKinfoProcSize as u64) as usize;
+        short = room < procs.len();
+        for (i, info) in procs.iter().take(room).enumerate() {
+            if !copy_out(oldp + (i * kKinfoProcSize) as u64, kinfo_proc(info).as_ptr().cast(), kKinfoProcSize) {
+                return Sys::fail(d::EFAULT_);
+            }
+        }
+        if short {
+            len = 0;
+        }
+    }
+    if !copy_out_val(oldlenp, &len) {
+        return Sys::fail(d::EFAULT_);
+    }
+    if short {
+        Sys::fail(d::ENOMEM_)
+    } else {
+        Sys::ok(0)
+    }
 }
 
 /// sysctl(int* name, u_int namelen, void* oldp, size_t* oldlenp, void* newp, size_t newlen)
@@ -598,9 +653,12 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
             // KERN_PROC, KERN_PROC_PID
             return kern_proc_pid(name(3), a[2], a[3]);
         }
+        if n >= 3 && name(0) == 1 && name(1) == 14 {
+            return kern_proc_list(name(2), if n > 3 { name(3) as u32 } else { 0 }, a[2], a[3]);
+        }
         if n >= 2 && name(0) == 1 && name(1) == 14 {
-            // KERN_PROC: no process list yet
-            ilog!(kMissing, "sysctl kern.proc %d", if n > 2 { name(2) } else { -1 });
+            // KERN_PROC with no selection
+            ilog!(kMissing, "sysctl kern.proc %d", -1);
             if a[3] != 0 {
                 // SAFETY: as the C++.
                 unsafe { put_raw::<u64>(a[3], 0) };
