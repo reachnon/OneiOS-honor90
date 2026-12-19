@@ -413,14 +413,38 @@ pub fn is_free(addr: u64, len: u64) -> bool {
     n == 0 || first_used_in_range(p, n) == u64::MAX
 }
 
-/// Finds a free, page-aligned range of len bytes at or above hint (first fit), marks it
-/// used and returns it; 0 if none. align is a power of two >= kPage. (C++ defaults: hint
-/// kAllocHint, align kPage.)
-pub fn allocate(len: u64, hint: u64, align: u64) -> u64 {
-    allocate_in(len, hint, align, kGuestLo, kGuestHi)
+/// Checks that the page-aligned [addr, addr + round_up(len)) is free and marks it used, under one hold of the
+/// allocator's lock, so no other thread's allocation can land there in between. False if any of it is used or
+/// outside the guest's range.
+pub fn claim_if_free(addr: u64, len: u64) -> bool {
+    if addr & (kPage - 1) != 0 || len > kGuestHi || !range_in_guest(addr, round_up(len)) {
+        return false;
+    }
+    let _g = Guard::new();
+    let (p, n) = ((addr - kGuestLo) / kPage, round_up(len) / kPage);
+    if n != 0 {
+        if first_used_in_range(p, n) != u64::MAX {
+            return false;
+        }
+        set_range(p, n, true);
+    }
+    true
 }
 
-fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64) -> u64 {
+/// Finds a free, page-aligned range of len bytes at or above hint (first fit), marks it
+/// used and returns it; 0 if none. align is a power of two >= kPage. (C++ defaults: hint
+/// kAllocHint, align kPage.) The heap range is given last, once no other free range will do,
+/// whatever the hint: it is the heap-tagged allocations', which allocate_heap serves.
+pub fn allocate(len: u64, hint: u64, align: u64) -> u64 {
+    allocate_in(len, hint, align, kGuestLo, kGuestHi, true)
+}
+
+/// As allocate, for a heap-tagged request (malloc's, CoreServices', IOSurface's): the heap range first.
+pub fn allocate_heap(len: u64) -> u64 {
+    allocate_in(len, kHeapRangeLo, kPage, kGuestLo, kGuestHi, false)
+}
+
+fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64, avoid_heap: bool) -> u64 {
     let align = align.max(kPage);
     if len == 0 || len > hi - lo || !align.is_power_of_two() || align >= hi {
         return 0;
@@ -430,7 +454,7 @@ fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64) -> u64 {
     let _g = Guard::new();
     // Align absolute guest pages, not offsets from the 4 GiB bitmap base.
     let align_up = |p: u64| ((p + kGuestLo / kPage + step - 1) & !(step - 1)) - kGuestLo / kPage;
-    let search = |from: u64, to: u64| -> u64 {
+    let search_any = |from: u64, to: u64| -> u64 {
         let mut p = align_up(from);
         while p + n <= to {
             let b = bits();
@@ -458,6 +482,21 @@ fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64) -> u64 {
             p = align_up(hit + 1);
         }
         u64::MAX
+    };
+    let search = |from: u64, to: u64| -> u64 {
+        if !avoid_heap {
+            return search_any(from, to);
+        }
+        const HEAP_LO: u64 = (kHeapRangeLo - kGuestLo) / kPage;
+        const HEAP_HI: u64 = (kHeapRangeHi - kGuestLo) / kPage;
+        let mut r = u64::MAX;
+        if from < HEAP_LO {
+            r = search_any(from, to.min(HEAP_LO));
+        }
+        if r == u64::MAX && to > HEAP_HI {
+            r = search_any(from.max(HEAP_HI), to);
+        }
+        r
     };
     let h = (hint.clamp(lo, hi) - kGuestLo) / kPage;
     let bottom = (lo - kGuestLo) / kPage;
@@ -494,6 +533,9 @@ fn allocate_in(len: u64, hint: u64, align: u64, lo: u64, hi: u64) -> u64 {
     }
     if r == u64::MAX && h > bottom {
         r = search(bottom, (h + n).min(top));
+    }
+    if r == u64::MAX && avoid_heap {
+        r = search_any(bottom, top);
     }
     if r == u64::MAX {
         return 0;
@@ -550,7 +592,7 @@ pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int
         };
         // Search below the hint before reporting a full range. A global
         // allocation can spill above hi despite a suitable aligned hole below.
-        addr = allocate_in(len, hint, align, lo, hi);
+        addr = allocate_in(len, hint, align, lo, hi, !heap);
         if addr == 0 {
             return 3; // KERN_NO_SPACE
         }
@@ -558,9 +600,11 @@ pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int
         return 1; // KERN_INVALID_ADDRESS
     } else if !range_in_guest(addr, len) {
         return 3; // KERN_NO_SPACE (e.g. macOS libmalloc 40-bit fixed pointer-range probe)
-    } else if (flags & 0x4000) == 0 && !is_free(addr, len) {
+    } else if flags & 0x4000 == 0 && !claim_if_free(addr, len) {
         return 3;
     }
+    // Only an overwrite is of pages that are not yet this call's own.
+    let claimed = flags & (1 | 0x4000) != 0x4000;
     if (flags & 1) == 0 {
         note_ro_cache_write(addr, len);
     }
@@ -577,12 +621,12 @@ pub fn map_anon(addr_io: &mut u64, size: u64, mask: u64, flags: u32, prot: c_int
         )
     };
     if m == libc::MAP_FAILED {
-        if flags & 1 != 0 {
+        if claimed {
             mark(addr, len, false);
         }
         return 3;
     }
-    if flags & 1 == 0 {
+    if !claimed {
         mark(addr, len, true);
     }
     if flags & VM_FLAGS_PURGABLE != 0 {
@@ -835,9 +879,9 @@ mod tests {
         assert_ne!(aligned, 0);
         assert_eq!(aligned % (8 << 30), 0);
         mark(aligned, kPage, false);
-        let wrapped = allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd);
+        let wrapped = allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd, true);
         assert_eq!(wrapped, 8 << 30);
-        assert_eq!(allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd), 0);
+        assert_eq!(allocate_in(kPage, kAllocHint, 8 << 30, kGuestLo, kDefaultRangeEnd, true), 0);
         mark(wrapped, kPage, false);
         let first = allocate(kPage, u64::MAX, 0);
         assert_eq!(first, kGuestLo);
@@ -878,6 +922,36 @@ mod tests {
         }
     }
 
+    /// iDroid #3326: V8 asks for 16 GiB with a hint past the guest's range, which must leave the heap range free.
+    #[test]
+    fn untagged_mappings_stay_out_of_the_heap_range() {
+        let out_of_heap = |a: u64, len: u64| a != 0 && (a + len <= kHeapRangeLo || a >= kHeapRangeHi);
+        let big = allocate(16 << 30, 1 << 40, kPage);
+        assert!(out_of_heap(big, 16 << 30), "{big:#x}");
+        let hinted = allocate(kPage, kHeapRangeLo + (1 << 20), kPage);
+        assert!(out_of_heap(hinted, kPage), "{hinted:#x}");
+        mark(big, 16 << 30, false);
+        mark(hinted, kPage, false);
+    }
+
+    /// iDroid #3450: one of two threads that want the same free pages gets them.
+    #[test]
+    fn a_fixed_range_is_claimed_once() {
+        let at = allocate(4 * kPage, 0x1400000000, kPage);
+        assert!(!claim_if_free(at, kPage));
+        mark(at, 4 * kPage, false);
+        for _ in 0..200 {
+            let claims = std::thread::scope(|s| {
+                let claim = || usize::from(claim_if_free(at, 4 * kPage));
+                let other = s.spawn(claim);
+                claim() + other.join().unwrap()
+            });
+            assert_eq!(claims, 1);
+            mark(at, 4 * kPage, false);
+        }
+        assert!(!claim_if_free(at + 1, kPage) && !claim_if_free(kGuestHi, kPage) && !claim_if_free(at, u64::MAX));
+    }
+
     #[test]
     fn heap_tags() {
         assert!(is_heap_tag(2) && is_heap_tag(100) && !is_heap_tag(1) && !is_heap_tag(101));
@@ -885,10 +959,10 @@ mod tests {
 
     #[test]
     fn bitmap_alloc_mark() {
-        let a = allocate(3 * kPage, kHeapRangeLo, kPage);
+        let a = allocate_heap(3 * kPage);
         assert!(a >= kHeapRangeLo && a < kHeapRangeHi);
         assert!(!is_free(a, kPage));
-        let b = allocate(kPage, kHeapRangeLo, 4 * kPage);
+        let b = allocate_in(kPage, kHeapRangeLo, 4 * kPage, kGuestLo, kGuestHi, false);
         assert_eq!(b & (4 * kPage - 1), 0);
         assert!(b >= a + 3 * kPage);
         mark(a, 3 * kPage, false);

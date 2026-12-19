@@ -878,7 +878,7 @@ fn attach(id: u32, alloc_size: u64, create: bool, out: &mut Local, in_ram: bool,
             return false;
         }
     }
-    let addr = vm::allocate(len, vm::kHeapRangeLo, vm::kPage);
+    let addr = vm::allocate_heap(len);
     // SAFETY: MAP_FIXED over the range vm::allocate just reserved for this mapping.
     let r = if addr != 0 {
         unsafe {

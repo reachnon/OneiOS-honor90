@@ -525,16 +525,12 @@ fn do_mmap(a: &[u64]) -> Sys {
             return Sys::fail(d::EINVAL_);
         }
         vm::note_ro_cache_write(addr, len);
-    } else if addr == 0 || addr & (vm::kPage - 1) != 0 || !vm::is_free(addr, len) {
-        let heap = anon && vm::is_heap_tag(fd as u32 >> 24);
-        let hint = if heap {
-            vm::kHeapRangeLo
-        } else if addr != 0 {
-            addr
+    } else if addr == 0 || !vm::claim_if_free(addr, len) {
+        addr = if anon && vm::is_heap_tag(fd as u32 >> 24) {
+            vm::allocate_heap(len)
         } else {
-            vm::kAllocHint
+            vm::allocate(len, if addr != 0 { addr } else { vm::kAllocHint }, vm::kPage)
         };
-        addr = vm::allocate(len, hint, vm::kPage);
         if addr == 0 {
             return Sys::fail(d::ENOMEM_);
         }
@@ -575,7 +571,9 @@ fn do_mmap(a: &[u64]) -> Sys {
             mprotect(r, len as usize, prot);
         }
     }
-    vm::mark(addr, len, true);
+    if fixed {
+        vm::mark(addr, len, true);
+    }
     ilog!(kVm, "mmap %#llx+%#llx prot %d flags %#x fd %d off %#llx", addr, len, prot, flags, fd, off as u64);
     Sys::ok(addr)
 }
