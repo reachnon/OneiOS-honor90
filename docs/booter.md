@@ -2819,6 +2819,7 @@ given; `display=shm` is refused).
 | `ikernel-ppi` | `505` | the panel density iOS is told |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
 | `ikernel-log` | empty | ikernel's own `--log` mask |
+| `ikernel-features` | empty | Changes taken over from iDroid: `name` turns one on, `-name` off, separated by commas. See "iDroid features" below |
 
 ikernel's command line: `ikernel --root R --scratch S --panel-port P --panel WxH@PPI --refresh HZ --battery-socket
 S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu] [--log M] /sbin/launchd`; no RAM size, CPU set

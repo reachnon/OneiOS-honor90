@@ -64,6 +64,8 @@ pub struct Settings {
     pub vsync: bool,
     /// ikernel-swap-release=1|0 (1): swap-release pacing in `ikernel` (`0` sets `IKERNEL_SWAP_RELEASE=0`)
     pub swap_release: bool,
+    /// ikernel-features=LIST: what ikernel took over from iDroid, `name` on and `-name` off, by commas (docs/booter.md)
+    pub features: String,
     /// ikernel-swap-pacing=1|0 (1): limit compositor lead on the S24 Ultra with the staged GPU driver.
     pub swap_pacing: bool,
     /// ikernel-home-grid=1|0 (1): consumed by V54 guest preparation before takeover.
@@ -99,6 +101,7 @@ const KEYS: &[&str] = &[
     "ikernel-log",
     "ikernel-vsync",
     "ikernel-swap-release",
+    "ikernel-features",
     "ikernel-swap-pacing",
     "ikernel-home-grid",
     "ikernel-refresh-source",
@@ -127,6 +130,7 @@ impl Default for Settings {
             log: String::new(),
             vsync: true,
             swap_release: true,
+            features: String::new(),
             swap_pacing: true,
             home_grid: true,
             refresh_source: RefreshSource::Kms,
@@ -202,6 +206,12 @@ impl Settings {
             }
             "ikernel-vsync" => self.vsync = parse_bool(value)?,
             "ikernel-swap-release" => self.swap_release = parse_bool(value)?,
+            "ikernel-features" => {
+                if value.len() > 256 || !value.bytes().all(|b| b.is_ascii_lowercase() || matches!(b, b',' | b'-')) {
+                    return Err(KeyError::Bad);
+                }
+                self.features = value.to_owned();
+            }
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
             "ikernel-home-grid" => self.home_grid = parse_bool(value)?,
             "ikernel-refresh-source" => {
@@ -253,6 +263,7 @@ impl Settings {
                 "ikernel-log" => self.log.clone_from(&lower.log),
                 "ikernel-vsync" => self.vsync = lower.vsync,
                 "ikernel-swap-release" => self.swap_release = lower.swap_release,
+                "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
                 "ikernel-home-grid" => self.home_grid = lower.home_grid,
                 "ikernel-refresh-source" => self.refresh_source = lower.refresh_source,

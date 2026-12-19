@@ -18,7 +18,7 @@ use crate::sys::{
     _aarch64_ctx, errno, fpsimd_context, mcontext_t, set_errno, ucontext_t, FPSIMD_MAGIC, FUTEX_WAIT_PRIVATE,
     FUTEX_WAKE_PRIVATE, HWCAP_PACA,
 };
-use crate::{commpage, isa_compat, kevent, loader, memobj, proc, trap, vm};
+use crate::{commpage, isa_compat, kevent, loader, memobj, proc, shm, trap, vm};
 
 /// At the base of every guest thread's 256 KiB-aligned alternate signal stack.
 /// [base, base + kAltStackOffset) sits below sigaltstack so signals can never overwrite
@@ -69,6 +69,8 @@ pub struct ThreadHost {
     terminating: AtomicI32,
     /// Started for a pthread (bsdthread_create, or a workqueue thread): XNU's thread_terminate refuses it.
     pthread_made: AtomicBool,
+    /// The futex word of wait_interruptibly: a signal changes it, so one that comes just before the wait is not lost.
+    wait_word: AtomicPtr<AtomicU32>,
 }
 
 impl ThreadHost {
@@ -1075,6 +1077,51 @@ pub fn thread_terminate_port(port: u32) -> c_int {
     0 // it took the request just now: it is on its way out
 }
 
+/// How wait_interruptibly ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Waited {
+    Woken,
+    TimedOut,
+    Interrupted,
+}
+
+/// Waits while `w` holds `expect` (a shared futex; timeout_ns < 0: for ever). A guest signal that is to be delivered,
+/// or the thread's end, interrupts it.
+pub fn wait_interruptibly(w: &AtomicU32, expect: u32, timeout_ns: i64) -> Waited {
+    let th = tls_th();
+    let publish = |p: *mut AtomicU32| {
+        if !th.is_null() {
+            // SAFETY: this thread's live block.
+            unsafe { (*th).wait_word.store(p, Ordering::SeqCst) };
+        }
+    };
+    let pending = || thread_ending() || !th.is_null() && guest_signal_has_pending(th);
+    publish(ptr::from_ref(w).cast_mut());
+    let woken = pending() || shm::wait(w, expect, timeout_ns, None);
+    publish(null_mut());
+    if pending() {
+        Waited::Interrupted
+    } else if woken {
+        Waited::Woken
+    } else {
+        Waited::TimedOut
+    }
+}
+
+/// In a signal handler: the wait this thread is in, or about to enter, ends.
+fn interrupt_wait(th: *mut ThreadHost) {
+    if th.is_null() {
+        return;
+    }
+    // SAFETY: this thread's live block; the word is in the shared arena, which is never unmapped.
+    if let Some(w) = unsafe { (*th).wait_word.load(Ordering::SeqCst).as_ref() } {
+        let saved = errno();
+        w.fetch_add(1, Ordering::SeqCst);
+        shm::futex_wake_all(w);
+        set_errno(saved);
+    }
+}
+
 /// This thread is being ended (thread_terminate, exec): a wait should end without taking anything.
 pub fn thread_ending() -> bool {
     let th = tls_th();
@@ -1354,6 +1401,7 @@ pub fn thread_prepare() -> *mut ThreadHost {
         (*th).can_restart = 0;
         (*th).terminating.store(0, Ordering::Relaxed);
         (*th).pthread_made.store(false, Ordering::Relaxed);
+        (*th).wait_word.store(null_mut(), Ordering::Relaxed);
     }
     g_tls_th.with(|t| t.set(th));
     live_add(th);
@@ -2472,6 +2520,8 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
         let th = current_thread();
         if !th.is_null() && vm::in_guest(pc) {
             stop_if_suspended(th, uc);
+        } else if sig == kTerminateSignal {
+            interrupt_wait(tls_th());
         }
         return;
     }
@@ -2533,6 +2583,7 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
         } else {
             g_pending_guest_sigs.fetch_or(bit, Ordering::Release);
         }
+        interrupt_wait(th);
         return;
     }
     // A write into memory that is being made shareable: it waited, and goes again.

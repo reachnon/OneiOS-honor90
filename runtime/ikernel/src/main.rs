@@ -34,6 +34,7 @@ mod codec;
 mod codesign;
 mod commpage;
 mod darwin;
+mod features;
 mod fsevents;
 mod gen;
 mod global;
@@ -423,6 +424,7 @@ mod main_cpp {
             }
             // Set the boot epoch and session ID once, before any guest process is forked.
             crate::commpage::init_session();
+            crate::features::init();
             shm::init();
             iokit::init_panel_power();
             battery::init(); // before the first fork: every guest process reads the same report

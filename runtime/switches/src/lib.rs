@@ -1003,6 +1003,7 @@ pub const KEYS: &[Key] = &[
     flag("ikernel-realtime"),
     flag("ikernel-vsync"),
     flag("ikernel-swap-release"),
+    key("ikernel-features", Kind::Text { max_len: 257 }),
     flag("ikernel-swap-pacing"),
     flag("ikernel-home-grid"),
     key("ikernel-refresh-source", Kind::Choice(&["kms", "legacy"])),

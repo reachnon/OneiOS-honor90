@@ -1218,13 +1218,32 @@ pub fn serve(
     }
     // Routines that only need success: set-calls and policy hints.
     match rq.id {
+        MIG_mach_port_set_attributes => {
+            // (name, flavor, port_infoCnt, port_info[port_infoCnt])
+            let count: u32 = arg(rq, 8);
+            let well_formed = rq.bits & MACH_MSGH_BITS_COMPLEX == 0 && count <= 10 && rq.data_size == 12 + 4 * count;
+            let kr = if !well_formed {
+                -304 // MIG_BAD_ARGUMENTS
+            } else if kind != Kobj::kTask {
+                16 // KERN_INVALID_TASK
+            } else if rq.kobj_data as c_int != ipc::current_task() {
+                KERN_INVALID_ARGUMENT
+            } else {
+                let mut info = [0i32; 10];
+                for (i, v) in info[..count as usize].iter_mut().enumerate() {
+                    *v = arg(rq, 12 + 4 * i as u32);
+                }
+                ipc::port_set_attributes(arg(rq, 0), arg(rq, 4), &info[..count as usize])
+            };
+            *n = r.simple(kr, &[]);
+            return 0;
+        }
         // launchd checks its service ports' attributes
         MIG_mach_port_assert_attributes
         | MIG_task_policy_set
         | MIG_thread_policy_set
         | MIG_thread_policy
-        | MIG_thread_set_policy
-        | MIG_mach_port_set_attributes => {
+        | MIG_thread_set_policy => {
             *n = r.simple(KERN_SUCCESS, &[]);
             return 0;
         }
