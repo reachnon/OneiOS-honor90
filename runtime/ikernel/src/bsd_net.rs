@@ -5072,7 +5072,11 @@ mod tests {
         assert_eq!(necp_scope(&[&[200, 28, 0, 0, 0][..], &input].concat()), NecpScope::WifiLinkLocal);
     }
 
-    pub(super) fn with_guest_page(offset: u64, test: impl FnOnce(*mut u8)) {
+    pub(super) fn with_guest_page(test: impl FnOnce(*mut u8)) {
+        // Each call has its own place: where two tests that run at once ask for one, the second page is put elsewhere,
+        // outside guest memory.
+        static NEXT: AtomicU64 = AtomicU64::new(0x2000_0000);
+        let offset = NEXT.fetch_add(4 * vm::kPage, Ordering::Relaxed);
         // SAFETY: the kernel chooses an unused page near the guest hint. No MAP_FIXED.
         unsafe {
             let page = mmap(
@@ -5096,7 +5100,7 @@ mod tests {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         // SAFETY: all guest structures and data occupy distinct regions in the page.
-        with_guest_page(0x950000, |page| unsafe {
+        with_guest_page(|page| unsafe {
             let sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
             assert!(sock >= 0);
             let sock = OwnedFd::from_raw_fd(sock);
@@ -5145,7 +5149,7 @@ mod tests {
         assert_eq!(open_socket(DARWIN_AF_MULTIPATH, SOCK_STREAM, IPPROTO_UDP), Sys::fail(d::EPROTONOSUPPORT_));
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         // SAFETY: the guest structures occupy distinct regions in the page.
-        with_guest_page(0x958000, |page| unsafe {
+        with_guest_page(|page| unsafe {
             let opened = open_socket(DARWIN_AF_MULTIPATH, SOCK_STREAM, 0);
             assert_eq!(opened.err, 0);
             let sock = OwnedFd::from_raw_fd(opened.v0 as c_int);
@@ -5192,7 +5196,7 @@ mod tests {
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         // SAFETY: arguments and output buffers occupy distinct regions of the guest page.
-        with_guest_page(0x970000, |page| unsafe {
+        with_guest_page(|page| unsafe {
             let fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             assert!(fd >= 0);
             let socket = OwnedFd::from_raw_fd(fd);
@@ -5231,7 +5235,7 @@ mod tests {
     fn airplay_datagram_fragmentation_options_reach_linux() {
         use std::os::fd::AsRawFd;
         // SAFETY: both integers are in bounds and the host getsockopt has its own buffer.
-        with_guest_page(0x980000, |page| unsafe {
+        with_guest_page(|page| unsafe {
             let val = page.cast::<c_int>();
             let len = page.add(4).cast::<socklen_t>();
             for (addr, level, opt, linux_opt) in
@@ -5271,7 +5275,7 @@ mod tests {
         // A refused loopback connect leaves ECONNREFUSED pending (iDroid #2571).
         let port = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap().local_addr().unwrap().port();
         // SAFETY: the value and socklen_t occupy separate words of this mapped guest page.
-        with_guest_page(0xa50000, |page| unsafe {
+        with_guest_page(|page| unsafe {
             let fd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
             assert!(fd >= 0);
             let mut addr: sockaddr_in = zeroed();
@@ -5313,7 +5317,7 @@ mod tests {
         use std::os::fd::AsRawFd;
 
         // SAFETY: the value and socklen_t occupy separate words of this mapped guest page.
-        with_guest_page(0x990000, |page| unsafe {
+        with_guest_page(|page| unsafe {
             let value = page.cast::<c_int>();
             let len = page.add(8).cast::<socklen_t>();
             for addr in [IpAddr::V4(Ipv4Addr::LOCALHOST), IpAddr::V6(Ipv6Addr::LOCALHOST)] {
@@ -5382,7 +5386,7 @@ mod tests {
         let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
         let fd = client.as_raw_fd();
         // SAFETY: the option and length fit in the guest page.
-        with_guest_page(0x960000, |page| unsafe {
+        with_guest_page(|page| unsafe {
             let len = page.add(128).cast::<u32>();
             let get = [fd as u64, IPPROTO_TCP as u64, 0x106, page as u64, len as u64];
             len.write(128);
@@ -6384,7 +6388,7 @@ mod tests {
         assert_eq!(monitor.err, 0);
         let monitor = monitor.v0;
         // SAFETY: input, IDs, addresses and result occupy separate guest ranges.
-        with_guest_page(0xa10000, |page| unsafe {
+        with_guest_page(|page| unsafe {
             let client = page as u64;
             let req = client + 32;
             let flow = req + 16;
@@ -6481,7 +6485,7 @@ mod tests {
         let monitor = monitor.v0;
         // SAFETY: each guest structure occupies a separate region of this
         // page. All sockets and replacement targets belong to this test.
-        with_guest_page(0xa40000, |page| unsafe {
+        with_guest_page(|page| unsafe {
             let client = page as u64;
             let request = client + 32;
             let flow = request + 16;
@@ -6619,7 +6623,7 @@ mod tests {
         let monitor = monitor.v0;
         // SAFETY: only this test runs in this process. Set its guest name
         // before any guest workers start. All buffers are in the guest page.
-        with_guest_page(0xa30000, |page| unsafe {
+        with_guest_page(|page| unsafe {
             let name = b"/com.apple.WebKit.Networking\0";
             ptr::copy_nonoverlapping(name.as_ptr(), crate::g_exe_path.get().cast(), name.len());
             let action = |op, id, buf, size| necp_action(&[monitor, op, id, 16, buf, size]);
@@ -6689,7 +6693,7 @@ mod tests {
         let monitor = n.v0 as c_int;
         // SAFETY: a private monitor and two local sockets. The replacement
         // duplicates onto a test-owned descriptor only.
-        with_guest_page(0xa20000, |page| unsafe {
+        with_guest_page(|page| unsafe {
             let id = [6u8; 16];
             page.cast::<[u8; 16]>().write(id);
             let request = |get| {
