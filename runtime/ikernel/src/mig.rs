@@ -139,6 +139,17 @@ impl ReplySpec {
         self.append(p);
         self.pad();
     }
+    /// What io_connect_method and io_connect_async_method return: swaps and GPU calls come here every frame, so the
+    /// payload is allocated once, at its size, instead of growing a field at a time.
+    pub fn method_output(&mut self, inband: &[u8], scalars: &[u64], ool_written: u64) {
+        self.payload.reserve_exact(16 + inband.len().next_multiple_of(4) + size_of_val(scalars));
+        self.inband(inband);
+        self.u32(scalars.len() as u32);
+        for &v in scalars {
+            self.u64(v);
+        }
+        self.u64(ool_written);
+    }
 }
 
 const KERN_SUCCESS: i32 = 0;
@@ -1656,6 +1667,15 @@ mod tests {
         // SAFETY: deallocate reinstated the reservation.
         unsafe { libc::munmap(reservation, len as usize) };
         std::fs::remove_dir_all(&scratch).unwrap();
+    }
+
+    #[test]
+    fn a_method_reply_is_laid_out_in_one_allocation() {
+        let mut sp = ReplySpec::default();
+        sp.method_output(&[1, 2, 3, 4, 5], &[7, 8], 9);
+        let words: Vec<u32> = sp.payload.chunks_exact(4).map(|b| u32::from_ne_bytes(b.try_into().unwrap())).collect();
+        assert_eq!(words, [5, 0x0403_0201, 5, 2, 7, 0, 8, 0, 9, 0]);
+        assert_eq!(sp.payload.capacity(), sp.payload.len());
     }
 
     #[test]

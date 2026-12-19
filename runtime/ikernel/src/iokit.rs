@@ -7122,12 +7122,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     out.ret = r;
                     return true;
                 }
-                out.inband(&[]);
-                out.u32(scalar_out);
-                for &v in oscal.iter().take(scalar_out as usize) {
-                    out.u64(v);
-                }
-                out.u64(0); // ool_output_size
+                out.method_output(&[], &oscal[..scalar_out as usize], 0); // ool_output_size
                 return true;
             }
             let Some(cn) = conn else {
@@ -7212,12 +7207,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     obytes[..n].copy_from_slice(&resp.struct_out[..n]);
                     inband_out = n as u32;
                 }
-                out.inband(&obytes[..inband_out as usize]);
-                out.u32(scalar_out);
-                for &v in oscal.iter().take(scalar_out as usize) {
-                    out.u64(v);
-                }
-                out.u64(ool_written);
+                out.method_output(&obytes[..inband_out as usize], &oscal[..scalar_out as usize], ool_written);
                 return true;
             }
             let codec_handle = cn.codec_handle.load(Ordering::Acquire);
@@ -7243,12 +7233,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 let nsc = resp.scalars.len().min(oscal.len());
                 oscal[..nsc].copy_from_slice(&resp.scalars[..nsc]);
                 scalar_out = nsc as u32;
-                out.inband(&[]);
-                out.u32(scalar_out);
-                for &v in oscal.iter().take(scalar_out as usize) {
-                    out.u64(v);
-                }
-                out.u64(0);
+                out.method_output(&[], &oscal[..scalar_out as usize], 0);
                 return true;
             }
             if cls == b"IOHIDResource" {
@@ -7745,12 +7730,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.ret = kIOReturnUnsupported;
                 return true;
             }
-            out.inband(&obytes[..inband_out as usize]);
-            out.u32(scalar_out);
-            for &v in oscal.iter().take(scalar_out as usize) {
-                out.u64(v);
-            }
-            out.u64(ool_written); // ool_output_size
+            out.method_output(&obytes[..inband_out as usize], &oscal[..scalar_out as usize], ool_written); // ool_output_size
             true
         }
         _ => {
