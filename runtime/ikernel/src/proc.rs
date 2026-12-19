@@ -560,6 +560,14 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; kGuestEnvCap]) -> usize {
         out[n] = panel as *const c_char;
         n += 1;
     }
+    // The JDK's ZGC puts its heap at 4 TiB and up, where guest memory never is, so an app's JVM asked for it cannot
+    // start. The JVM reads _JAVA_OPTIONS after the app's options and takes G1 instead; one that does not know ZGC is
+    // told to ignore that. An app's own _JAVA_OPTIONS comes first and is the one used.
+    const _: () = assert!(vm::kGuestHi < 1 << 43);
+    if find(gpath.to_bytes(), b".app/").is_some() && n < out.len() {
+        out[n] = c"_JAVA_OPTIONS=-XX:+IgnoreUnrecognizedVMOptions -XX:-UseZGC".as_ptr();
+        n += 1;
+    }
     if crate::bt::is_bluetoothd(gpath) && crate::bt::is_available() && n < out.len() {
         out[n] = crate::bt::kBtEnv.as_ptr();
         n += 1;

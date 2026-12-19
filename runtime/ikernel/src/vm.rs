@@ -224,8 +224,9 @@ fn set_range(p: u64, n: u64, v: bool) {
         let new = if v { old | mask } else { old & !mask };
         if old != new {
             // Leave untouched bitmap pages shared across forks. The word-aligned
-            // commpage nesting reservation does not count as guest memory.
-            b[i] = new;
+            // commpage nesting reservation does not count as guest memory. Stored whole, for page_free_unlocked.
+            // SAFETY: an aligned word of the bitmap.
+            unsafe { AtomicU64::from_ptr(&mut b[i]) }.store(new, Ordering::Relaxed);
             let addr = kGuestLo + i as u64 * 64 * kPage;
             if !(kNestingStart..kNestingEnd).contains(&addr) {
                 changed += (old ^ new).count_ones() as u64;
@@ -411,6 +412,20 @@ pub fn is_free(addr: u64, len: u64) -> bool {
     let p = (addr - kGuestLo) / kPage;
     let n = round_up(len) / kPage;
     n == 0 || first_used_in_range(p, n) == u64::MAX
+}
+
+/// Whether a host SIGSEGV of `si_code` at `addr` is a protection failure (XNU's SIGBUS): one the host raised (above 0)
+/// on an allocated guest page, whatever its code. A free page is kept reserved (PROT_NONE) by the host, so the code
+/// cannot tell. For a signal handler: without the lock, whose holder it may have interrupted; a page being mapped or
+/// released meanwhile reads either way.
+pub fn fault_is_protection(si_code: c_int, addr: u64) -> bool {
+    if si_code <= 0 || !in_guest(addr) {
+        return false;
+    }
+    let p = (addr - kGuestLo) / kPage;
+    // SAFETY: an aligned word of the bitmap, which is only written whole.
+    let word = unsafe { AtomicU64::from_ptr((&raw mut (*g_bits.get())[(p >> 6) as usize]).cast()) };
+    word.load(Ordering::Relaxed) & (1 << (p & 63)) != 0
 }
 
 /// Checks that the page-aligned [addr, addr + round_up(len)) is free and marks it used, under one hold of the
@@ -939,7 +954,11 @@ mod tests {
     fn a_fixed_range_is_claimed_once() {
         let at = allocate(4 * kPage, 0x1400000000, kPage);
         assert!(!claim_if_free(at, kPage));
+        // A fault on it is the protection's; one sent by kill, outside the guest or on a free page is not.
+        assert!(fault_is_protection(1, at + 8) && fault_is_protection(2, at + 3 * kPage));
+        assert!(!fault_is_protection(0, at) && !fault_is_protection(2, 0) && !fault_is_protection(2, kGuestHi));
         mark(at, 4 * kPage, false);
+        assert!(!fault_is_protection(2, at));
         for _ in 0..200 {
             let claims = std::thread::scope(|s| {
                 let claim = || usize::from(claim_if_free(at, 4 * kPage));

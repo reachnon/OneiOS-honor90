@@ -11,6 +11,7 @@ use core::ptr::{self, null, null_mut};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::darwin as d;
+use crate::features::{self, Feature};
 use crate::global::{cbuf, Global};
 use crate::ipc::ThreadPort;
 use crate::lock::futex_call;
@@ -182,6 +183,11 @@ const kDeliverableDarwinSigs: [c_int; 21] = [
 
 fn is_deliverable_darwin_sig(dsig: c_int) -> bool {
     kDeliverableDarwinSigs.contains(&dsig)
+}
+
+/// SIGILL, SIGTRAP, SIGFPE, SIGBUS, SIGSEGV: what a guest instruction's fault raises.
+fn is_fault_darwin_sig(dsig: c_int) -> bool {
+    matches!(dsig, 4 | 5 | 8 | 10 | 11)
 }
 
 fn deliverable_linux_to_darwin(lsig: c_int) -> c_int {
@@ -748,7 +754,13 @@ fn deliver_guest_signal_frame(
 
         let mut frame = DarwinSigFrame::default();
         frame.si.signo = dsig;
-        if !lsi.is_null() {
+        let fault = !lsi.is_null() && is_fault_darwin_sig(dsig) && (*lsi).si_code > 0;
+        if fault {
+            // The host raised it (si_code above 0): the address, where Linux keeps it over a sender's pid and uid.
+            // One sent by kill or sigqueue keeps its sender's below.
+            frame.si.code = (*lsi).si_code;
+            frame.si.addr = (*lsi).si_addr() as u64;
+        } else if !lsi.is_null() {
             frame.si.err = if (*lsi).si_errno != 0 { d::err((*lsi).si_errno) } else { 0 };
             frame.si.code = (*lsi).si_code;
             frame.si.pid = sender_pid;
@@ -793,7 +805,15 @@ fn deliver_guest_signal_frame(
             }
         }
 
-        ptr::copy_nonoverlapping((&raw const frame).cast::<u8>(), frame_sp as *mut u8, size_of::<DarwinSigFrame>());
+        if fault {
+            // The stack may be what faulted (it ran into its guard page). Then there is no frame, as XNU's sendsig
+            // gives up, and the process ends.
+            if !crate::bsd_sysctl::copy_out(frame_sp, (&raw const frame).cast(), size_of::<DarwinSigFrame>()) {
+                return false;
+            }
+        } else {
+            ptr::copy_nonoverlapping((&raw const frame).cast::<u8>(), frame_sp as *mut u8, size_of::<DarwinSigFrame>());
+        }
 
         let mut new_dmask = saved_dmask | act.mask;
         if (act.flags & kDarwinSaNodefer) == 0 {
@@ -825,6 +845,45 @@ fn deliver_guest_signal_frame(
         m.pstate &= !0xf0000000u64;
         true
     }
+}
+
+/// A fault of guest code that the program catches (a crash reporter; a runtime's implicit null checks): a frame for
+/// its handler, which may go on elsewhere by changing the context it is given. Blocked, ignored or not caught, the
+/// fault ends the process, as on XNU. False: not delivered.
+fn deliver_guest_fault(sig: c_int, si: *const libc::siginfo_t, uc: *mut ucontext_t) -> bool {
+    // SAFETY: si is the live siginfo of this signal, plain data.
+    let mut info = unsafe { ptr::read(si) };
+    // SAFETY: a fault's address; for a sent signal unused.
+    let (sent, addr) = (info.si_code <= 0, unsafe { info.si_addr() } as u64);
+    let mut dsig = proc::linux_signal_to_darwin(sig);
+    if sig == libc::SIGSEGV && vm::fault_is_protection(info.si_code, addr) {
+        info.si_code = libc::BUS_ADRERR;
+        dsig = 10; // SIGBUS
+    }
+    let mut th = current_thread();
+    if th.is_null() {
+        th = tls_th();
+    }
+    if !is_fault_darwin_sig(dsig) || th.is_null() || !features::on(Feature::FaultHandlers) {
+        return false;
+    }
+    // SAFETY: this thread's live block.
+    let mask = unsafe { (*th).guest_sigmask };
+    if mask & (1 << (dsig - 1)) != 0 {
+        return false;
+    }
+    let act = {
+        let _h = SigActHold::new();
+        // SAFETY: guarded by g_sigact_lock, which guest code, where the fault was, never holds.
+        let slot = unsafe { &mut (*g_guest_actions.get())[dsig as usize] };
+        let act = *slot;
+        if act.handler > 1 && act.flags & kDarwinSaResethand != 0 {
+            *slot = kNoGuestSigAction;
+        }
+        act
+    };
+    let sender = if sent { translate_sender_pid(&info) } else { 0 };
+    deliver_guest_signal_frame(th, uc, dsig, &act, &info, sender, mask, true)
 }
 
 #[inline(never)]
@@ -2674,18 +2733,23 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
             if si_code == ILL_ILLOPC && unsafe { isa_compat::emulate(uc) } {
                 return;
             }
-            if emulate_sysreg(uc) {
+            if emulate_sysreg(uc) || deliver_guest_fault(sig, si, uc) {
                 return;
             }
             crash_report(sig, si, uc, c"illegal instruction");
         }
         libc::SIGTRAP => {
-            if probe_hit(uc) {
+            if probe_hit(uc) || deliver_guest_fault(sig, si, uc) {
                 return;
             }
             crash_report(sig, si, uc, c"breakpoint (brk)");
         }
-        _ => crash_report(sig, si, uc, c"fault"),
+        _ => {
+            if deliver_guest_fault(sig, si, uc) {
+                return;
+            }
+            crash_report(sig, si, uc, c"fault");
+        }
     }
     trap::guest_crashed(sig);
 }
@@ -2802,6 +2866,58 @@ mod tests {
 
         uc.uc_mcontext.pc = &raw const nop as u64;
         assert!(!emulate_sysreg(&raw mut uc));
+    }
+
+    #[test]
+    fn a_caught_guest_fault_gets_a_frame_with_its_address() {
+        let at = vm::allocate(4 * vm::kPage, 0x1300000000, vm::kPage);
+        // SAFETY: the pages just allocated; siginfo and contexts are plain data.
+        unsafe {
+            let sp = libc::mmap(
+                at as *mut c_void,
+                4 * vm::kPage as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            );
+            assert_eq!(sp as u64, at);
+            libc::mprotect(at as *mut c_void, vm::kPage as usize, libc::PROT_NONE);
+            let mut th: ThreadHost = core::mem::zeroed();
+            th.altstack_flags = kDarwinSsDisable;
+            let caught = GuestSigAction { handler: at + 0x100, tramp: at + 0x200, mask: 0, flags: kDarwinSaSiginfo };
+            // The faulting address, or a sender's pid and uid, is at offset 16 of a siginfo.
+            let info = |code: c_int, value: u64| {
+                let mut si: libc::siginfo_t = core::mem::zeroed();
+                si.si_code = code;
+                (&raw mut si).cast::<u8>().add(16).cast::<u64>().write(value);
+                si
+            };
+            let deliver = |th: &mut ThreadHost, dsig: c_int, si: &libc::siginfo_t, sp: u64| {
+                let mut uc: ucontext_t = core::mem::zeroed();
+                uc.uc_mcontext.sp = sp;
+                uc.uc_mcontext.pc = at + 0x40;
+                let ok = deliver_guest_signal_frame(th, &raw mut uc, dsig, &caught, si, 7, 0, true);
+                (ok, uc)
+            };
+            let (ok, uc) = deliver(&mut th, 10, &info(libc::BUS_ADRERR, at + 24), at + 4 * vm::kPage);
+            assert!(ok);
+            assert_eq!((uc.uc_mcontext.pc, uc.uc_mcontext.regs[0]), (caught.tramp, caught.handler));
+            let seen = (uc.uc_mcontext.regs[3] as *const DarwinSigInfo).read_unaligned();
+            assert_eq!((seen.signo, seen.code, seen.addr, seen.pid), (10, libc::BUS_ADRERR, at + 24, 0));
+            assert_eq!(th.guest_sigmask, 1 << 9);
+            // Sent by kill: the sender, no address.
+            let (ok, uc) = deliver(&mut th, 11, &info(0, 1234), at + 4 * vm::kPage);
+            let seen = (uc.uc_mcontext.regs[3] as *const DarwinSigInfo).read_unaligned();
+            assert!(ok);
+            assert_eq!((seen.signo, seen.code, seen.addr, seen.pid), (11, 0, 0, 7));
+            // A stack that ran into its guard page has no room for a frame: refused, not a second fault.
+            let (ok, uc) = deliver(&mut th, 10, &info(libc::BUS_ADRERR, at + 24), at + vm::kPage + 64);
+            assert!(!ok);
+            assert_eq!(uc.uc_mcontext.pc, at + 0x40);
+            libc::munmap(sp, 4 * vm::kPage as usize);
+        }
+        vm::mark(at, 4 * vm::kPage, false);
     }
 
     #[test]

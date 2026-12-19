@@ -11,9 +11,11 @@ use core::sync::atomic::{AtomicU32, Ordering};
 pub enum Feature {
     /// A Mach send to a port with 1024 messages waits for room or times out, as in XNU (iDroid #3310).
     PortLimit = 0,
+    /// A program's own handler gets its faults (SIGSEGV, SIGBUS, SIGILL, SIGTRAP, SIGFPE) (iDroid #3662).
+    FaultHandlers = 1,
 }
 
-const NAMES: &[(Feature, &str)] = &[(Feature::PortLimit, "port-limit")];
+const NAMES: &[(Feature, &str)] = &[(Feature::PortLimit, "port-limit"), (Feature::FaultHandlers, "fault-handlers")];
 
 const READ: u32 = 1 << 31;
 static STATE: AtomicU32 = AtomicU32::new(0);

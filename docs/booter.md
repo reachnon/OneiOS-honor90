@@ -3340,6 +3340,17 @@ With pacing enabled on that path, xnuhost also sets
 and wait for GPU completion before every window read. Without an
 environment override, `ikernel-swap-pacing=0` disables both changes.
 
+### iDroid features
+
+`ikernel-features=LIST` (xnuhost.conf) turns changes taken over from iDroid off (`-name`) or on (`name`), separated by
+commas. All are on unless the table says otherwise. xnuhost passes the list to ikernel in `IKERNEL_FEATURES`, after
+the phone's own defaults; the last word on a name counts. None of them was booted on a phone yet.
+
+| Name | What it does | iDroid |
+|---|---|---|
+| `port-limit` | A Mach send to a port with 1024 queued messages waits, or times out, instead of growing the queue | #3310 |
+| `fault-handlers` | A program's own signal handler gets its faults; without it a fault always ends the process | #3662 |
+
 During continuous contact with a confirmed interactive GPU floor, the
 native KGSL watchdog skips redundant `touch_wake` writes when both input
 and scanout were seen within 25 ms. It still checks the thermal floor at
