@@ -165,6 +165,7 @@ fn mid_watchdog_main() {
 /// `touch_wake` (waking GMU out of IFPC) and pre-arms the interactive Mid-tier floor + 500 ms touch hysteresis so the
 /// opening frames of a gesture are never cold-throttled and mid-swipe animations never drop to the governor.
 pub fn touch_activity(gesture_start: bool) {
+    crate::gpu3d_kgsl_vbo::touch_activity(gesture_start);
     if !OPENED.load(Ordering::Acquire) {
         return;
     }
@@ -193,6 +194,7 @@ pub fn touch_activity(gesture_start: bool) {
 /// and clears vCPU GPU boost immediately without blocking on renderer locks (safe on session teardown and
 /// display-helper disconnect).
 pub fn quiesce() {
+    crate::gpu3d_kgsl_vbo::quiesce();
     set_mid_floor(false);
     crate::cpu::clear_gpu_boost();
     if OPENED.load(Ordering::Acquire) {

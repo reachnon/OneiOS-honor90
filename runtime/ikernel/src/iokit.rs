@@ -228,6 +228,43 @@ fn prepare_registry() {
     }
 }
 
+/// Invalidates stale `com.apple.MobileGestalt.plist` when `--display-scale` changes between boots
+/// so `libMobileGestalt` re-reads `/chosen/display-scale` and `/product/artwork-scale-factor`.
+fn sync_display_scale_gestalt_cache(scale: u32) {
+    let mut marker_hp = [0u8; path::kMax];
+    if path::resolve(c"/private/var/oneios/display-scale", true, &mut marker_hp, None, None) != 0 {
+        return;
+    }
+    let marker = std::path::Path::new(cbuf(&marker_hp).to_str().unwrap_or(""));
+    let want = format!("{scale}\n");
+    let prev = std::fs::read_to_string(marker).ok();
+    let changed = match prev.as_deref() {
+        Some(p) => p != want,
+        None => scale != 3,
+    };
+    if !changed {
+        return;
+    }
+    if let Some(parent) = marker.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let _ = std::fs::write(marker, want.as_bytes());
+    let mut cache_hp = [0u8; path::kMax];
+    if path::resolve(
+        c"/private/var/containers/Shared/SystemGroup/systemgroup.com.apple.mobilegestaltcache/Library/Caches/com.apple.MobileGestalt.plist",
+        true,
+        &mut cache_hp,
+        None,
+        None,
+    ) == 0
+    {
+        // SAFETY: NUL-terminated host path inside the guest root.
+        if unsafe { libc::unlink(cache_hp.as_ptr().cast()) } == 0 {
+            logf!("ikernel: display scale: cleared MobileGestalt cache for @%ux", scale as c_uint);
+        }
+    }
+}
+
 // ---- the C++'s constants and helpers ----------------------------------------------------------
 
 use crate::mig::{Kobj, ReplySpec, Request};
@@ -1867,19 +1904,27 @@ fn build_registry() {
         fatal!("IOKit registry: bad file");
     }
     add_node(&root, -1);
-    // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go).
-    if identity::display_scale() != 3 {
+    // MobileGestalt reads the backing scale from IODeviceTree:/chosen (display-scale) and
+    // IODeviceTree:/product (artwork-scale-factor).
+    let scale = identity::display_scale();
+    if scale != 3 {
         for n in building_nodes().iter_mut() {
-            if n.name != b"chosen" {
-                continue;
-            }
-            for (key, v) in n.props.dict.iter_mut() {
-                if key == b"display-scale" && v.t == T::kData && v.s.len() == 4 {
-                    v.s[0] = identity::display_scale() as u8;
+            if n.name == b"chosen" {
+                for (key, v) in n.props.dict.iter_mut() {
+                    if key == b"display-scale" && v.t == T::kData && v.s.len() == 4 {
+                        v.s[0] = scale as u8;
+                    }
+                }
+            } else if n.name == b"product" {
+                for (key, v) in n.props.dict.iter_mut() {
+                    if key == b"artwork-scale-factor" && v.t == T::kData && v.s.len() == 4 {
+                        v.s[0] = scale as u8;
+                    }
                 }
             }
         }
     }
+    sync_display_scale_gestalt_cache(scale);
     sanitize_display_services(identity::get().machine().to_bytes());
     sanitize_camera_orientation();
     sync_display_timing();

@@ -84,7 +84,7 @@ mod main_cpp {
 
     fn usage() -> ! {
         let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... \
-[--phone-display WxH@SCALE] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... \
+[--phone-display WxH@SCALE] [--display-scale 2|3] [--panel-port N] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... \
 [--scratch DIR] [--battery-socket PATH] [--torch-socket PATH] \
 /guest/program [args...]\n       ikernel --root DIR --check-root\n";
         // SAFETY: plain system calls.
@@ -252,6 +252,12 @@ mod main_cpp {
                 } else if eq(a, c"--phone-display") && has {
                     i += 1;
                     display = arg(i);
+                } else if eq(a, c"--display-scale") && has {
+                    i += 1;
+                    let scale = atoi(arg(i)) as u32;
+                    if !identity::set_display_scale(scale) {
+                        usage();
+                    }
                 } else if eq(a, c"--panel-port") && has {
                     i += 1;
                     hostlink::g_port.store(atoi(arg(i)), Ordering::Relaxed);

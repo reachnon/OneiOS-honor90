@@ -529,6 +529,52 @@ pub const TABLE: &[HostDevice] = &[
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
     },
+    HostDevice {
+        name: "honor-90",
+        label: "HONOR 90 (REA-NX9 / HNREA, SM7450)",
+        models: &["REA-NX9", "REA-AN00", "REA-N39", "REA-N09", "REA-TN00"],
+        devices: &["HNREA"],
+        socs: &["SM7450"],
+        platforms: &[],
+        config: &[
+            "gpu=auto",
+            "panel-fallback=1200x2664@120",
+            "width=1200",
+            "height=2664",
+            "scale=3",
+            "artwork-subtype=2556",
+            "corner-radius=38",
+            "hz=120",
+            "session-mode=hosted",
+            "return-graceful-ms=4000",
+            "hw-backend=treble",
+            "hw-backend-fallback=1",
+            "encoder=auto",
+            "display-ack=send",
+            "clocks-top=oneui",
+            "gpu-level=deadline",
+            "gpu-anim-hold-ms=250",
+            "cpu-ui-hold-ms=100",
+            "ram-gpu-reserve=512M",
+            "ram-tasks=200",
+            "ram-tasks-awake=100",
+            "ram-task-cost=2M",
+            "ram-session-reserve=1280M",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=30000",
+            "sensors-hz=20",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.biomed,com.apple.modelcatalogd,com.apple.coreduetd,com.apple.momentsd,com.apple.photoanalysisd,com.apple.spotlightknowledged,com.apple.assistantd,com.apple.ospredictiond,com.apple.icloudmailagent,com.apple.syncdefaultsd,com.apple.remindd,com.apple.weatherd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-fault-around=8",
+        ],
+        env: &[
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_THERMAL_SKIN=38,40,42,44,46",
+            "ONEIOS_NO_ALS=1",
+            "ONEIOS_BRIGHT_MAX=4095",
+        ],
+        takeover: true,
+    },
 ];
 
 /// What was read (an empty string: not there).
@@ -823,6 +869,19 @@ mod tests {
                 assert!(found.is_none(), "unexpected host row for {model}/{device}/{soc}");
             }
         }
+    }
+
+    #[test]
+    fn honor_90_matches_and_keeps_s22_plus_separate() {
+        let f =
+            parse("ro.product.model=REA-NX9\nro.product.device=HNREA\nro.board.platform=taro\nro.soc.model=SM7450\n");
+        let (row, by) = matched(&f).expect("Honor 90 host row");
+        assert_eq!(row.name, "honor-90");
+        assert_eq!(by, "ro.product.model=REA-NX9");
+        assert!(row.takeover);
+        assert!(row.config.contains(&"session-mode=hosted"));
+        assert!(row.config.contains(&"hw-backend=treble"));
+        assert!(row.config.contains(&"ram-gpu-reserve=512M"));
     }
 
     #[test]

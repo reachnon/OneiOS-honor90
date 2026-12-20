@@ -962,3 +962,36 @@ fn detailed_load_requires_ultra_identity() {
     facts.device = "pa3q".into();
     assert!(is_s25_ultra(&facts));
 }
+
+#[test]
+fn treble_fallback_reads_honor_shell_skin_zones_without_samsung_thermistor() {
+    let _hw = crate::hw::settings_lock();
+    let saved = crate::hw::hw_current();
+    crate::hw::hw_configure(&crate::hw::HwSettings {
+        all: crate::hw::Backend::Treble,
+        fallback: Some(true),
+        ..crate::hw::HwSettings::default()
+    });
+    let b = Base::new("honor90-shell-skin");
+    b.zone(0, "cpu-1-7", 62_000);
+    b.zone(1, "gpuss-0", 54_000);
+    b.zone(2, "shell_frame", 41_500);
+    b.zone(3, "shell_front", 40_200);
+    b.zone(4, "shell_back", 39_100);
+    b.put("/sys/class/power_supply/battery/temp", "380\n");
+
+    let t = Thermal::open(&Options {
+        root: Some(b.0.clone()),
+        poll_ms: 20,
+        backend: crate::hw::Backend::Treble,
+        binder: Some("/nonexistent/binder".into()),
+        ..Options::default()
+    })
+    .expect("treble fallback should open via TrebleZones");
+    let st = t.get();
+    assert_eq!(st.raw.soc, 620);
+    assert_eq!(st.raw.skin, 415);
+    assert_eq!(st.raw.battery, 380);
+    t.close();
+    crate::hw::hw_configure(&saved);
+}

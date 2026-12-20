@@ -101,6 +101,8 @@ pub fn backend_by_name(name: Option<&str>) -> Option<Box<dyn Backend>> {
         "ndk" => Some(Box::new(crate::backend_ndk::NdkBackend::default())),
         #[cfg(target_os = "android")]
         "hal" => Some(Box::new(crate::backend_hal::HalBackend::default())),
+        #[cfg(target_os = "android")]
+        "hidl" => Some(Box::new(crate::backend_hidl::HidlBackend::default())),
         _ => None,
     }
 }
@@ -318,7 +320,11 @@ impl Backend for FallbackBackend {
 
 #[cfg(target_os = "android")]
 fn auto_backend() -> Box<dyn Backend> {
-    auto_with_hal(Box::new(crate::backend_hal::HalBackend::default()))
+    let hal_chain: Box<dyn Backend> = Box::new(FallbackBackend::new(
+        Box::new(crate::backend_hal::HalBackend::default()),
+        Box::new(crate::backend_hidl::HidlBackend::default()),
+    ));
+    auto_with_hal(hal_chain)
 }
 
 #[cfg(target_os = "android")]
@@ -357,9 +363,17 @@ fn enumerate(backend: &mut dyn Backend) -> Result<Vec<CamInfo>, i32> {
 pub(crate) fn inventory(name: &str) -> Result<Vec<CamInfo>, i32> {
     let mut backend: Box<dyn Backend> = match name {
         #[cfg(target_os = "android")]
-        "auto" => auto_with_hal(Box::new(crate::backend_hal::HalBackend::default().for_inventory())),
+        "auto" => {
+            let hal_chain: Box<dyn Backend> = Box::new(FallbackBackend::new(
+                Box::new(crate::backend_hal::HalBackend::default().for_inventory()),
+                Box::new(crate::backend_hidl::HidlBackend::default().for_inventory()),
+            ));
+            auto_with_hal(hal_chain)
+        }
         #[cfg(target_os = "android")]
         "hal" => Box::new(crate::backend_hal::HalBackend::default().for_inventory()),
+        #[cfg(target_os = "android")]
+        "hidl" => Box::new(crate::backend_hidl::HidlBackend::default().for_inventory()),
         // A host's default backend is synthetic. Require explicit opt-in for test records.
         "test" | "ndk" => backend_by_name(Some(name)).ok_or(libc::ENODEV)?,
         _ => return Err(libc::ENODEV),

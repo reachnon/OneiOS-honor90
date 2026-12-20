@@ -479,13 +479,50 @@ impl BssidPin {
 }
 
 /// What the looper's callbacks share with the calls.
-struct Shared {
+pub(super) struct Shared {
     state: Mutex<JoinState>,
     events: Option<EventFn>,
-    quiet: AtomicBool, // closing: no more events
+    pub(super) quiet: AtomicBool, // closing: no more events
 }
 
 impl Shared {
+    pub(super) fn look_only(&self) -> bool {
+        self.events.is_none()
+    }
+    pub(super) fn is_dead(&self) -> bool {
+        self.lock().dead
+    }
+    pub(super) fn mark_alive(&self) {
+        self.lock().dead = false;
+    }
+    pub(super) fn mark_leaving(&self) -> bool {
+        let mut s = self.lock();
+        s.joining = false;
+        s.joined = false;
+        s.dead
+    }
+    pub(super) fn start_join(&self, keyed: bool) {
+        let mut s = self.lock();
+        s.start_selection();
+        s.keyed = keyed;
+    }
+    pub(super) fn clear_joining(&self) {
+        self.lock().joining = false;
+    }
+    pub(super) fn can_reselect(&self) -> bool {
+        self.lock().can_reselect()
+    }
+    pub(super) fn restart_selection_if_allowed(&self) -> bool {
+        let mut s = self.lock();
+        if !s.can_reselect() {
+            return false;
+        }
+        s.start_selection();
+        true
+    }
+    pub(super) fn death_from_hidl(&self) {
+        self.death(DEATH_COOKIE);
+    }
     fn lock(&self) -> MutexGuard<'_, JoinState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -496,7 +533,7 @@ impl Shared {
     }
 
     /// A callback of the supplicant (the looper thread; one-way calls, in order).
-    fn callback(&self, e: &SupEvent) {
+    pub(super) fn callback(&self, e: &SupEvent) {
         const STATES: [&str; 10] = [
             "disconnected",
             "interface disabled",
@@ -674,7 +711,17 @@ pub struct Status {
     pub poll: [i32; 5],
 }
 
+enum SupBackend {
+    Aidl(AidlSupplicant),
+    Hidl(super::supplicant_hidl::HidlSupplicant),
+}
+
 pub struct Supplicant {
+    backend: SupBackend,
+    shared: Arc<Shared>,
+}
+
+struct AidlSupplicant {
     conn: Connection,
     shared: Arc<Shared>,
     ifname: String,
@@ -688,16 +735,89 @@ pub struct Supplicant {
 }
 
 impl Supplicant {
-    /// Finds the service (started by init on the first lookup: up to wait_ms), takes the station interface (adds it
-    /// when the supplicant has none of that name), registers the callback and removes the networks left in it.
-    /// `events` None: a look only (the tool beside One UI): nothing is added, registered or removed. None when any
-    /// step fails; the reason is logged.
+    /// Finds the service (AIDL `android.hardware.wifi.supplicant.ISupplicant/default` first, then HIDL
+    /// `android.hardware.wifi.supplicant@1.0..1.4::ISupplicant/default` over `/dev/hwbinder`), takes or adds the
+    /// station interface, registers the callback and removes leftover networks.
     pub fn open(ifname: &str, wait_ms: u32, events: Option<EventFn>) -> Option<Supplicant> {
         let shared = Arc::new(Shared {
             state: Mutex::new(JoinState { dead: true, ..Default::default() }),
             events,
             quiet: AtomicBool::new(false),
         });
+        let has_hwbinder =
+            std::path::Path::new("/dev/hwbinder").exists() || std::env::var_os("ONEIOS_HWBINDER").is_some();
+        let aidl_wait = if has_hwbinder { wait_ms.min(800) } else { wait_ms };
+        if let Some(aidl) = AidlSupplicant::open(ifname, aidl_wait, shared.clone()) {
+            return Some(Supplicant { backend: SupBackend::Aidl(aidl), shared });
+        }
+        if has_hwbinder {
+            // A failed AidlSupplicant::open() drops AidlSupplicant, whose Drop sets shared.quiet = true.
+            // Clear quiet before handing the same Shared state to HidlSupplicant so HIDL callbacks emit events.
+            shared.quiet.store(false, Ordering::Relaxed);
+            if let Some(hidl) = super::supplicant_hidl::HidlSupplicant::open(ifname, wait_ms, shared.clone()) {
+                return Some(Supplicant { backend: SupBackend::Hidl(hidl), shared });
+            }
+        }
+        None
+    }
+
+    pub fn version(&self) -> i32 {
+        match &self.backend {
+            SupBackend::Aidl(a) => a.version(),
+            SupBackend::Hidl(h) => h.version(),
+        }
+    }
+
+    pub fn leave(&mut self) -> Result<(), i32> {
+        match &mut self.backend {
+            SupBackend::Aidl(a) => a.leave(),
+            SupBackend::Hidl(h) => h.leave(),
+        }
+    }
+
+    pub fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32> {
+        self.join_network(join, ies, None)
+    }
+
+    pub fn join_selected(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32> {
+        self.join_network(join, ies, ies.map(|_| join.bssid))
+    }
+
+    pub fn release_bssid(&mut self) -> Result<(), i32> {
+        match &mut self.backend {
+            SupBackend::Aidl(a) => a.release_bssid(),
+            SupBackend::Hidl(h) => h.release_bssid(),
+        }
+    }
+
+    pub fn try_unpin_and_reselect(&mut self) -> bool {
+        match &mut self.backend {
+            SupBackend::Aidl(a) => a.try_unpin_and_reselect(),
+            SupBackend::Hidl(h) => h.try_unpin_and_reselect(),
+        }
+    }
+
+    fn join_network(&mut self, join: &OwJoin, ies: Option<&[u8]>, target: Option<[u8; 6]>) -> Result<(), i32> {
+        match &mut self.backend {
+            SupBackend::Aidl(a) => a.join_network(join, ies, target),
+            SupBackend::Hidl(h) => h.join_network(join, ies, target),
+        }
+    }
+
+    pub fn frequency(&self) -> u32 {
+        self.shared.lock().frequency.max(0) as u32
+    }
+
+    pub fn status(&self, max: usize) -> Result<Status, i32> {
+        match &self.backend {
+            SupBackend::Aidl(a) => a.status(max),
+            SupBackend::Hidl(h) => h.status(max),
+        }
+    }
+}
+
+impl AidlSupplicant {
+    fn open(ifname: &str, wait_ms: u32, shared: Arc<Shared>) -> Option<AidlSupplicant> {
         let (a, b) = (shared.clone(), shared.clone());
         let conn = Connection::open(
             None,
@@ -707,7 +827,7 @@ impl Supplicant {
         .inspect_err(|e| br_error!("wifi: supplicant: the binder device: {}", strerror(e.errno())))
         .ok()?;
         let name: String = if ifname.is_empty() { "wlan0".into() } else { ifname.chars().take(15).collect() };
-        let mut s = Supplicant {
+        let mut s = AidlSupplicant {
             conn,
             shared,
             ifname: name,
@@ -860,17 +980,6 @@ impl Supplicant {
         rc.map_err(|e| e.rc)
     }
 
-    /// One network: removes the last one, adds this, selects it. The result comes as an event.
-    pub fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32> {
-        self.join_network(join, ies, None)
-    }
-
-    /// Native join. The caller matches the AP and its security elements in
-    /// the same scan. Hidden and wildcard requests retain automatic selection.
-    pub fn join_selected(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32> {
-        self.join_network(join, ies, ies.map(|_| join.bssid))
-    }
-
     /// Called on the worker after Joined, before DHCP. Leave also releases
     /// a pending pin on cancellation or failure.
     pub fn release_bssid(&mut self) -> Result<(), i32> {
@@ -995,10 +1104,6 @@ impl Supplicant {
         Ok(())
     }
 
-    pub fn frequency(&self) -> u32 {
-        self.shared.lock().frequency.max(0) as u32
-    }
-
     /// The interface's address, its networks' ids (at most `max`) and the signal poll; for the tool.
     pub fn status(&self, max: usize) -> Result<Status, i32> {
         let iface = self.iface.ok_or(-libc::ENODEV)?;
@@ -1037,7 +1142,7 @@ impl Supplicant {
     }
 }
 
-impl Drop for Supplicant {
+impl Drop for AidlSupplicant {
     /// Leaves the network, removes the interface if open added it, and closes the binder (the supplicant drops a
     /// dead client's callback).
     fn drop(&mut self) {

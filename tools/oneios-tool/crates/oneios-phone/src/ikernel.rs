@@ -2775,7 +2775,11 @@ if [ ! -x "$ctl" ] || ! grep -aFq oneios-camera-v1 "$ctl"; then
     echo @@NO_INVENTORY
     exit 0
 fi
-exec toybox timeout -k 1 12 "$ctl" --backend hal inventory
+if out=$(toybox timeout -k 1 12 "$ctl" --backend hal inventory 2>/dev/null) && printf '%s\n' "$out" | grep -q '^oneios-camera-v1 '; then
+    printf '%s\n' "$out"
+    exit 0
+fi
+exec toybox timeout -k 1 12 "$ctl" --backend hidl inventory
 "#;
 
 fn camera_lens_map(
@@ -4109,7 +4113,8 @@ mod tests {
         let pair = "oneios-camera-v1 role=wide id_hex=30 parent_hex=- facing=back logical=1 orientation=90 still_w=4080 still_h=3060 min_focus_d=10 equiv35_mm=22 pixel_um=2.4 focal_mm=6.3 aperture=1.7\n\
                     oneios-camera-v1 role=front id_hex=31 parent_hex=- facing=front logical=0 orientation=270 still_w=4000 still_h=3000 min_focus_d=5 equiv35_mm=25 pixel_um=1.12 focal_mm=3.25 aperture=2.2";
         assert!(CAMERA_INVENTORY.contains("pidof xnuhost ikernel"));
-        assert!(CAMERA_INVENTORY.ends_with(" --backend hal inventory\n"));
+        assert!(CAMERA_INVENTORY.contains(" --backend hal inventory"));
+        assert!(CAMERA_INVENTORY.ends_with(" --backend hidl inventory\n"));
         assert_eq!(camera_lens_map("SM-S928B", CameraLenses::Auto, None).unwrap().len(), 4);
         assert!(camera_lens_map("SM-S928B", CameraLenses::Hal, None).is_err());
         assert!(camera_lens_map("SM-S928B", CameraLenses::Auto, Some(pair)).is_err());

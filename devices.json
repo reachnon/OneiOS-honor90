@@ -449,6 +449,30 @@
       "socs": [],
       "takeover": false,
       "tested": false
+    },
+    {
+      "devices": [
+        "HNREA"
+      ],
+      "images": [
+        "24B156",
+        "24A446"
+      ],
+      "label": "HONOR 90 (REA-NX9 / HNREA, SM7450)",
+      "models": [
+        "REA-NX9",
+        "REA-AN00",
+        "REA-N39",
+        "REA-N09",
+        "REA-TN00"
+      ],
+      "name": "honor-90",
+      "platforms": [],
+      "socs": [
+        "SM7450"
+      ],
+      "takeover": true,
+      "tested": false
     }
   ],
   "images": [

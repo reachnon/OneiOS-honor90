@@ -1424,6 +1424,22 @@ mod kms {
             .copied()
     }
 
+    /// Picks the largest mode matching `want_hz` when explicitly requested (e.g. `--set hz=60` on a 60/90/120 Hz
+    /// panel), falling back to [`pick_mode`] when `want_hz == 0` or no exact refresh match exists.
+    pub fn pick_mode_for_hz(modes: &[ModeInfo], want_hz: u32) -> Option<ModeInfo> {
+        if want_hz > 0 {
+            if let Some(exact) = modes
+                .iter()
+                .filter(|m| m.hdisplay != 0 && m.vdisplay != 0 && mode_hz(m) == want_hz)
+                .max_by_key(|m| (m.hdisplay as u32 * m.vdisplay as u32, (m.kind & MODE_TYPE_PREFERRED != 0) as u32))
+                .copied()
+            {
+                return Some(exact);
+            }
+        }
+        pick_mode(modes)
+    }
+
     /// Picks a same-resolution (`hdisplay x vdisplay`) mode with a different refresh rate than `target` for a 2-step
     /// atomic modeset bounce (`bounce -> target`) when a panel DDIC stayed at a lower VRR rate while DRM's cached CRTC
     /// mode already matched `target`. Prefers a rate that also differs from `avoid_hz` (the stuck VRR rate) and is as
@@ -1924,6 +1940,7 @@ mod kms {
     /// - dual-SSPP `LM_SPLIT` (`p.right.is_some()`): `p.left` across `0..w/2` and `p.right` across `w/2..w`, both
     ///   pointing at `fb` with normalized `zpos`/`alpha`/`blend_op`/`multirect_mode`/`rotation`.
     #[allow(clippy::too_many_arguments)]
+    #[allow(dead_code)]
     pub fn build_modeset_arrays(
         connector: u32,
         crtc: u32,
@@ -1933,6 +1950,20 @@ mod kms {
         w: u32,
         h: u32,
         src: (u32, u32),
+    ) -> ModesetArrays {
+        build_modeset_arrays_origin(connector, crtc, p, mode_blob_id, fb, w, h, src, true)
+    }
+
+    pub fn build_modeset_arrays_origin(
+        connector: u32,
+        crtc: u32,
+        p: &AtomicModesetProps,
+        mode_blob_id: u32,
+        fb: u32,
+        w: u32,
+        h: u32,
+        src: (u32, u32),
+        centered: bool,
     ) -> ModesetArrays {
         let mut objs = Vec::with_capacity(4);
         let mut count_props = Vec::with_capacity(4);
@@ -1955,7 +1986,7 @@ mod kms {
         values.extend_from_slice(&[1, mode_blob_id as u64]);
         count_props.push(2);
 
-        let (sx, sy) = ((w - src.0) / 2, (h - src.1) / 2);
+        let (sx, sy) = if centered { ((w - src.0) / 2, (h - src.1) / 2) } else { (0, 0) };
         if let Some(right) = p.right.as_ref() {
             let half = w / 2;
             let shalf = src.0 / 2;
@@ -2032,6 +2063,12 @@ mod kms {
         caps_key(caps, "xin_id")?.parse::<u32>().ok()
     }
 
+    /// True when a Qualcomm SDE plane `"capabilities"` blob advertises hardware upscaling (QSEED3 / VIG plane,
+    /// `max_upscale > 1`). DMA planes report `max_upscale=1` and reject scaled modesets.
+    pub fn caps_can_upscale(caps: &str) -> bool {
+        caps_key(caps, "max_upscale").and_then(|v| v.parse::<u32>().ok()).is_some_and(|n| n > 1)
+    }
+
     /// One discovered plane candidate for [`select_primary_plane`] and [`select_split_partners`].
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub struct PlaneCandidate {
@@ -2047,6 +2084,8 @@ mod kms {
         pub xin_id: Option<u32>,
         /// True when the plane advertises `DRM_FORMAT_XRGB8888` (or its format list was empty/unavailable).
         pub supports_xrgb8888: bool,
+        /// True when the plane advertises SDE hardware upscaling (`max_upscale > 1`, e.g. VIG/QSEED3).
+        pub can_upscale: bool,
     }
 
     /// Selects the primary plane for `crtc` (at `crtc_idx`):
@@ -2265,6 +2304,7 @@ mod kms {
             let is_virtual_smart_plane = caps.as_deref().is_some_and(caps_is_virtual_smart_plane);
             let xin_id = caps.as_deref().and_then(caps_xin_id);
             let supports_xrgb8888 = plane_supports_xrgb8888(raw, plane_id, gp.count_format_types);
+            let can_upscale = caps.as_deref().is_some_and(caps_can_upscale);
             candidates.push(PlaneCandidate {
                 plane_id,
                 crtc_id: gp.crtc_id,
@@ -2275,6 +2315,7 @@ mod kms {
                 is_virtual_smart_plane,
                 xin_id,
                 supports_xrgb8888,
+                can_upscale,
             });
             plane_props_list.push((plane_id, props));
         }
@@ -2578,9 +2619,9 @@ mod kms {
     }
 
     // SETCRTC also changes connector routing. Only allow it after verifying exclusive ownership.
-    pub fn recover_modeset<T>(
-        ownership: Result<u32, String>,
-        retry: impl FnOnce(u32) -> Result<T, String>,
+    pub fn recover_modeset<O, T>(
+        ownership: Result<O, String>,
+        retry: impl FnOnce(O) -> Result<T, String>,
     ) -> Recovery<T> {
         match ownership {
             Err(why) => Recovery::Unsafe(why),
@@ -2593,14 +2634,24 @@ mod kms {
 
     #[test]
     fn recovery_preserves_legacy_fallback_only_for_exclusive_crtc() {
-        let failed = recover_modeset::<()>(Ok(11), |_| Err("plane-only TEST_ONLY".into()));
+        let failed = recover_modeset::<_, ()>(Ok(11), |_| Err("plane-only TEST_ONLY".into()));
         assert!(matches!(failed, Recovery::Legacy(why) if why == "plane-only TEST_ONLY"));
-        let shared = recover_modeset::<()>(Err("shared".into()), |_| panic!("must not touch shared CRTC"));
+        let shared = recover_modeset::<u32, ()>(Err("shared".into()), |_| panic!("must not touch shared CRTC"));
         assert!(matches!(shared, Recovery::Unsafe(_)));
         assert!(matches!(recover_modeset(Ok(11), Ok), Recovery::Active(11)));
     }
 
-    pub fn exclusive_crtc_property(raw: RawFd, connector: u32, crtc: u32, connectors: &[u32]) -> Result<u32, String> {
+    /// DRM connector types for non-physical virtual/writeback (Qualcomm CWB) connectors that Android's composer may
+    /// leave attached to the primary CRTC after exit.
+    const CONNECTOR_VIRTUAL: u32 = 15;
+    const CONNECTOR_WRITEBACK: u32 = 18;
+
+    pub fn exclusive_crtc_property(
+        raw: RawFd,
+        connector: u32,
+        crtc: u32,
+        connectors: &[u32],
+    ) -> Result<(u32, Vec<(u32, u32)>), String> {
         enable_atomic_caps(raw)?;
 
         let conn_props = object_props(raw, connector, OBJECT_CONNECTOR);
@@ -2610,19 +2661,67 @@ mod kms {
             return Err("reset: connector belongs to another CRTC".into());
         }
 
+        let mut virtual_conns = Vec::new();
         for &other in connectors {
             if other == connector {
                 continue;
             }
 
             let props = object_props(raw, other, OBJECT_CONNECTOR);
-            let (_, bound) = find_prop_opt(&props, "CRTC_ID").ok_or("reset: cannot verify another connector")?;
+            let (other_crtc_prop, bound) =
+                find_prop_opt(&props, "CRTC_ID").ok_or("reset: cannot verify another connector")?;
 
             if bound == u64::from(crtc) {
-                return Err("reset: CRTC shared by another connector".into());
+                let mut info = Connector { connector_id: other, ..Default::default() };
+                if call(raw, GETCONNECTOR, &mut info)
+                    && matches!(info.connector_type, CONNECTOR_VIRTUAL | CONNECTOR_WRITEBACK)
+                {
+                    virtual_conns.push((other, other_crtc_prop));
+                } else {
+                    return Err("reset: CRTC shared by another connector".into());
+                }
             }
         }
-        Ok(conn_crtc)
+        Ok((conn_crtc, virtual_conns))
+    }
+
+    /// Qualcomm SDE `dest_scaler` UAPI (`sde_drm.h`): writing `0` to CRTC property `dest_scaler` is a no-op in
+    /// `sde_crtc_set_property`, so clearing MagicOS Smart Resolution's stale 1100x2442 layer-mixer bounds requires
+    /// committing a pointer to `SdeDestScalerData` with `SDE_DRM_DESTSCALER_SCALE_UPDATE` (`1 << 1`, ENABLE=0) and
+    /// `lm_width`/`lm_height` set to the target native mode.
+    const SDE_DRM_DESTSCALER_SCALE_UPDATE: u32 = 1 << 1;
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SdeDestScalerCfg {
+        flags: u32,
+        index: u32,
+        lm_width: u32,
+        lm_height: u32,
+        scaler_cfg: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct SdeDestScalerData {
+        num_dest_scaler: u32,
+        ds_cfg: [SdeDestScalerCfg; 4],
+    }
+
+    impl SdeDestScalerData {
+        fn disable_for_mode(lm_width: u32, lm_height: u32) -> Self {
+            let mut d = Self { num_dest_scaler: 2, ds_cfg: [SdeDestScalerCfg::default(); 4] };
+            for i in 0..2 {
+                d.ds_cfg[i] = SdeDestScalerCfg {
+                    flags: SDE_DRM_DESTSCALER_SCALE_UPDATE,
+                    index: i as u32,
+                    lm_width,
+                    lm_height,
+                    scaler_cfg: 0,
+                };
+            }
+            d
+        }
     }
 
     pub fn reset_crtc_for_modeset(
@@ -2631,6 +2730,8 @@ mod kms {
         crtc: u32,
         crtc_idx: usize,
         conn_crtc: u32,
+        virtual_conns: &[(u32, u32)],
+        lm_size: (u32, u32),
     ) -> Result<(), String> {
         let props = object_props(raw, crtc, OBJECT_CRTC);
         let active = find_prop(&props, "reset CRTC", "ACTIVE")?;
@@ -2654,6 +2755,48 @@ mod kms {
         }
 
         let mut a = crtc_reset_arrays(connector, crtc, (conn_crtc, active, mode), &planes);
+        // Clear stale Qualcomm SDE CRTC state left by Android's composer (`dim_layer_v1`, CWB `capture_mode`, and
+        // MagicOS Smart Resolution `dest_scaler` pinning layer-mixer bounds to 1100x2442).
+        for name in ["dim_layer_v1", "capture_mode"] {
+            if let Some((prop_id, cur_val)) = find_prop_opt(&props, name) {
+                if cur_val != 0 {
+                    let insert_at = (a.count_props[0] + a.count_props[1]) as usize;
+                    a.props.insert(insert_at, prop_id);
+                    a.values.insert(insert_at, 0);
+                    a.count_props[1] += 1;
+                }
+            }
+        }
+        let ds_clear = SdeDestScalerData::disable_for_mode(lm_size.0, lm_size.1);
+        if let Some((ds_prop_id, _)) = find_prop_opt(&props, "dest_scaler") {
+            let mut ds_objs = [crtc];
+            let mut ds_cprops = [1u32];
+            let mut ds_props = [ds_prop_id];
+            let mut ds_vals = [(&raw const ds_clear) as u64];
+            let mut ds_req = Atomic {
+                flags: ATOMIC_ALLOW_MODESET,
+                count_objs: 1,
+                objs_ptr: ds_objs.as_mut_ptr() as u64,
+                count_props_ptr: ds_cprops.as_mut_ptr() as u64,
+                props_ptr: ds_props.as_mut_ptr() as u64,
+                prop_values_ptr: ds_vals.as_mut_ptr() as u64,
+                reserved: 0,
+                user_data: 0,
+            };
+            if call(raw, ATOMIC, &mut ds_req) {
+                xh_core::logi!(
+                    "display: cleared Qualcomm SDE dest_scaler on CRTC {crtc} to {}x{}",
+                    lm_size.0,
+                    lm_size.1
+                );
+            }
+        }
+        for &(v_conn, v_crtc_prop) in virtual_conns {
+            a.objs.push(v_conn);
+            a.count_props.push(1);
+            a.props.push(v_crtc_prop);
+            a.values.push(0);
+        }
 
         if !test_modeset_arrays(raw, &mut a) {
             return Err(format!("reset TEST_ONLY: {}", std::io::Error::last_os_error()));
@@ -2686,6 +2829,20 @@ mod kms {
     }
 
     #[test]
+    fn sde_dest_scaler_data_matches_qcom_uapi_layout() {
+        assert_eq!(std::mem::size_of::<SdeDestScalerCfg>(), 24);
+        assert_eq!(std::mem::size_of::<SdeDestScalerData>(), 104);
+        assert_eq!(std::mem::offset_of!(SdeDestScalerData, ds_cfg), 8);
+        let d = SdeDestScalerData::disable_for_mode(1200, 2664);
+        assert_eq!(d.num_dest_scaler, 2);
+        assert_eq!(d.ds_cfg[0].flags, SDE_DRM_DESTSCALER_SCALE_UPDATE);
+        assert_eq!(d.ds_cfg[0].index, 0);
+        assert_eq!((d.ds_cfg[0].lm_width, d.ds_cfg[0].lm_height), (1200, 2664));
+        assert_eq!(d.ds_cfg[1].index, 1);
+        assert_eq!(d.ds_cfg[1].scaler_cfg, 0);
+    }
+
+    #[test]
     fn plane_attach_excludes_connector_and_crtc_properties() {
         let mut a = ModesetArrays {
             objs: vec![70, 210, 100, 161],
@@ -2710,9 +2867,19 @@ mod kms {
         mode: &ModeInfo,
         fb: u32,
         src: (u32, u32),
+        centered: bool,
     ) -> Result<(), (String, Option<i32>)> {
-        let mut arrays =
-            build_modeset_arrays(connector, crtc, p, 0, fb, mode.hdisplay as u32, mode.vdisplay as u32, src);
+        let mut arrays = build_modeset_arrays_origin(
+            connector,
+            crtc,
+            p,
+            0,
+            fb,
+            mode.hdisplay as u32,
+            mode.vdisplay as u32,
+            src,
+            centered,
+        );
 
         strip_modeset_objects(&mut arrays);
 
@@ -2765,8 +2932,9 @@ mod kms {
         mode: &ModeInfo,
         initial_fb: u32,
         src: (u32, u32),
+        centered: bool,
     ) -> Result<(AtomicModesetProps, PlaneProps, Option<String>), String> {
-        probe_atomic_modeset_path(raw, connector, (crtc, crtc_idx), mode, initial_fb, src, false)
+        probe_atomic_modeset_path(raw, connector, (crtc, crtc_idx), mode, initial_fb, src, false, centered)
     }
 
     pub fn probe_atomic_modeset_path(
@@ -2777,6 +2945,7 @@ mod kms {
         initial_fb: u32,
         src: (u32, u32),
         planes_only: bool,
+        centered: bool,
     ) -> Result<(AtomicModesetProps, PlaneProps, Option<String>), String> {
         enable_atomic_caps(raw)?;
         let conn_label = format!("connector {connector}");
@@ -2795,10 +2964,26 @@ mod kms {
             .is_some_and(|s| caps_has_src_split(&s));
         let fence = pick_atomic_fence(connector, &conn_props, crtc, &crtc_props, crtc_active);
 
+        let (w, h) = (mode.hdisplay as u32, mode.vdisplay as u32);
+        let scaling = src != (w, h);
         let (candidates, plane_props_list) = discover_planes(raw, crtc_idx)?;
-        let Some((primary_id, primary_fb_prop)) = select_primary_plane(&candidates, crtc, crtc_idx, 0) else {
+        let Some((mut primary_id, mut primary_fb_prop)) = select_primary_plane(&candidates, crtc, crtc_idx, 0) else {
             return Err(format!("no primary plane with FB_ID for CRTC {crtc} (idx {crtc_idx})"));
         };
+        if scaling && !candidates.iter().any(|c| c.plane_id == primary_id && c.can_upscale) {
+            let crtc_bit = 1u32 << (crtc_idx as u32);
+            if let Some(vig) = candidates.iter().find(|c| {
+                c.can_upscale
+                    && c.fb_prop.is_some()
+                    && !c.is_virtual_smart_plane
+                    && c.supports_xrgb8888
+                    && (c.possible_crtcs & crtc_bit) != 0
+                    && (c.crtc_id == 0 || c.crtc_id == crtc)
+            }) {
+                primary_id = vig.plane_id;
+                primary_fb_prop = vig.fb_prop.unwrap();
+            }
+        }
         let primary_xin = candidates.iter().find(|c| c.plane_id == primary_id).and_then(|c| c.xin_id);
         let primary_raw_props =
             plane_props_list.iter().find(|(id, _)| *id == primary_id).map(|(_, p)| p.as_slice()).unwrap_or(&[]);
@@ -2818,10 +3003,15 @@ mod kms {
         // On Qualcomm 2-LM panels (`has_src_split=1`, width >= 1024 and even), pair `primary` with a second physical
         // SSPP plane so each SSPP only fetches half the width (720 px on S24 Ultra -> ~4.4 ms @ 514 MHz instead of
         // 8.64 ms > 8.32 ms TE). Validated up front with `ATOMIC_TEST_ONLY | ATOMIC_ALLOW_MODESET`.
-        let (w, h) = (mode.hdisplay as u32, mode.vdisplay as u32);
         let mut split_note: Option<String> = None;
         if crtc_has_src_split && w >= 1024 && w % 2 == 0 && initial_fb != 0 {
-            let partners = select_split_partners(&candidates, primary_id, primary_xin, crtc, crtc_idx);
+            let mut partners = select_split_partners(&candidates, primary_id, primary_xin, crtc, crtc_idx);
+            if scaling {
+                partners.sort_by_key(|pid| {
+                    let up = candidates.iter().any(|c| c.plane_id == *pid && c.can_upscale);
+                    std::cmp::Reverse(up)
+                });
+            }
             let n_partners = partners.len();
             if partners.is_empty() {
                 split_note = Some(format!(
@@ -2854,8 +3044,17 @@ mod kms {
                             cand.target.plane = left_p.plane;
                             cand.target.fb_prop = left_p.fb_id;
                             cand.target.split_plane = Some((right_p.plane, right_p.fb_id));
-                            let mut arrays =
-                                build_modeset_arrays(connector, crtc, &cand, blob.blob_id, initial_fb, w, h, src);
+                            let mut arrays = build_modeset_arrays_origin(
+                                connector,
+                                crtc,
+                                &cand,
+                                blob.blob_id,
+                                initial_fb,
+                                w,
+                                h,
+                                src,
+                                centered,
+                            );
                             let valid = if planes_only {
                                 strip_modeset_objects(&mut arrays);
                                 submit_arrays(raw, &mut arrays, ATOMIC_TEST_ONLY)
@@ -2899,7 +3098,7 @@ mod kms {
         fb: u32,
         src: (u32, u32),
     ) -> Result<(), String> {
-        atomic_modeset_with_errno(raw, connector, crtc, p, mode, fb, src).map_err(|(message, _)| message)
+        atomic_modeset_with_errno(raw, connector, crtc, p, mode, fb, src, true).map_err(|(message, _)| message)
     }
 
     pub fn atomic_modeset_with_errno(
@@ -2910,6 +3109,7 @@ mod kms {
         mode: &ModeInfo,
         fb: u32,
         src: (u32, u32),
+        centered: bool,
     ) -> Result<(), (String, Option<i32>)> {
         let mut blob = CreateBlob {
             data: mode as *const ModeInfo as u64,
@@ -2919,8 +3119,17 @@ mod kms {
         if !call(raw, CREATEPROPBLOB, &mut blob) || blob.blob_id == 0 {
             return Err((format!("CREATEPROPBLOB('{}'): {}", mode_name(mode), std::io::Error::last_os_error()), None));
         }
-        let mut arrays =
-            build_modeset_arrays(connector, crtc, p, blob.blob_id, fb, mode.hdisplay as u32, mode.vdisplay as u32, src);
+        let mut arrays = build_modeset_arrays_origin(
+            connector,
+            crtc,
+            p,
+            blob.blob_id,
+            fb,
+            mode.hdisplay as u32,
+            mode.vdisplay as u32,
+            src,
+            centered,
+        );
         let mut req = Atomic {
             flags: ATOMIC_ALLOW_MODESET,
             count_objs: arrays.objs.len() as u32,
@@ -3917,7 +4126,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         {
             continue;
         }
-        let Some(mode) = kms::pick_mode(&modes[..conn.count_modes as usize]) else { continue };
+        let Some(mode) = kms::pick_mode_for_hz(&modes[..conn.count_modes as usize], c.hz) else { continue };
         let mut enc = kms::Encoder {
             encoder_id: if conn.encoder_id != 0 { conn.encoder_id } else { conn_encoders[0] },
             ..Default::default()
@@ -4022,13 +4231,16 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         // `SETCRTC` can leave the DDIC stuck at idle One UI's 30 Hz/60 Hz VRR rate instead of switching to 120 Hz.
         // On Qualcomm 2-LM panels (`has_src_split=1`), `probe_atomic_modeset` also pairs two independent physical
         // SSPP planes (`0..w/2` + `w/2..w`) so single-SSPP 514 MHz fetch does not exceed the 8.32 ms 120 Hz TE.
-        match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx, &mode, bufs[0].fb, src) {
+        // Hosted XNU copies scaled frames centered inside the full-panel dumb buffer; ikernel imports exact-sized
+        // zero-copy Vulkan dmabufs rooted at (0, 0).
+        let centered = c.engine != config::Engine::Ikernel;
+        match kms::probe_atomic_modeset(raw, *connector, crtc, crtc_idx, &mode, bufs[0].fb, src, centered) {
             Ok((mut ms_props, primary_plane, split_note)) => {
                 if let Some(ref note) = split_note {
                     logi!("display: KMS dual-SSPP split skipped ({note}); using single plane {}", primary_plane.plane);
                 }
                 let mut modeset_res =
-                    kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                    kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src, centered);
                 if let Err((ref why, _)) = modeset_res {
                     if ms_props.right.is_some() {
                         logi!(
@@ -4036,34 +4248,23 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                             primary_plane.plane
                         );
                         ms_props = ms_props.without_split(primary_plane);
-                        modeset_res =
-                            kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
+                        modeset_res = kms::atomic_modeset_with_errno(
+                            raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src, centered,
+                        );
                     }
                 }
-                // The SDE may refuse to scale a smaller frame up (or a driver without the scaler): the panel keeps its
-                // mode and the frame is centred in the buffer, exactly as before.
-                if modeset_res.is_err() && src != (mode.hdisplay as u32, mode.vdisplay as u32) {
-                    let why = modeset_res.as_ref().err().map(|(why, _)| why.clone()).unwrap_or_default();
-                    loge!(
-                        "display: the SDE refused to scale {}x{} to {}x{} ({why}); the frame is centred instead",
-                        src.0,
-                        src.1,
-                        mode.hdisplay,
-                        mode.vdisplay
-                    );
-                    src = (w, h);
-                    modeset_res =
-                        kms::atomic_modeset_with_errno(raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src);
-                }
-
-                // SM8850 may validate planes against a zero-sized adjusted
-                // CRTC mode after Android releases the display. Force one
-                // complete disable/re-enable cycle, then rediscover planes.
+                // SM8850 (zero-sized adjusted mode) and HONOR 90 SM7450 (MagicOS Smart Resolution 1100x2442 stale
+                // mixer left on the CRTC after Android releases the display) can reject planes with E2BIG before
+                // dest_scaler is reset. Run the CRTC reset while keeping the requested `src` (so scaled modes like
+                // 800x1776 -> 1200x2664 recover with hardware scaling + UBWC intact instead of prematurely centering).
                 if c.engine == config::Engine::Ikernel
-                    && c.host.as_ref().is_some_and(|h| h.0.name == "galaxy-s26-ultra")
+                    && c.host.as_ref().is_some_and(|h| matches!(h.0.name, "galaxy-s26-ultra" | "honor-90"))
                     && matches!(&modeset_res, Err((_, Some(libc::E2BIG))))
                 {
-                    logi!("display: SM8850 KMS E2BIG: resetting CRTC {crtc}");
+                    logi!(
+                        "display: KMS E2BIG ({}): resetting CRTC {crtc}",
+                        c.host.as_ref().map_or("unknown", |h| h.0.name)
+                    );
 
                     if res.count_connectors as usize > connectors.len() {
                         loge!("display: cannot safely reset: connector list truncated");
@@ -4076,9 +4277,23 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                         crtc,
                         &connectors[..res.count_connectors as usize],
                     );
-                    match kms::recover_modeset(ownership, |conn_crtc| {
-                        kms::reset_crtc_for_modeset(raw, *connector, crtc, crtc_idx, conn_crtc)?;
-                        logi!("display: SM8850 CRTC reset committed");
+                    match kms::recover_modeset(ownership, |(conn_crtc, virtual_conns)| {
+                        if !virtual_conns.is_empty() {
+                            logi!(
+                                "display: detaching {} virtual/writeback connector(s) from CRTC {crtc}",
+                                virtual_conns.len()
+                            );
+                        }
+                        kms::reset_crtc_for_modeset(
+                            raw,
+                            *connector,
+                            crtc,
+                            crtc_idx,
+                            conn_crtc,
+                            &virtual_conns,
+                            (mode.hdisplay as u32, mode.vdisplay as u32),
+                        )?;
+                        logi!("display: CRTC {crtc} reset committed");
                         let note = kms::prepare_active_crtc_mode(raw, *connector, crtc, &ms_props, &mode)?;
                         logi!("display: SM8850 mode-only committed: {note}");
                         let (props, _, note) = kms::probe_atomic_modeset_path(
@@ -4089,11 +4304,12 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                             bufs[0].fb,
                             src,
                             true,
+                            centered,
                         )?;
                         if let Some(note) = note {
                             logi!("display: post-reset split probe: {note}");
                         }
-                        kms::atomic_plane_attach(raw, *connector, crtc, &props, &mode, bufs[0].fb, src)
+                        kms::atomic_plane_attach(raw, *connector, crtc, &props, &mode, bufs[0].fb, src, centered)
                             .map_err(|(why, _)| why)?;
                         Ok(props)
                     }) {
@@ -4108,6 +4324,23 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
                             logi!("display: SM8850 V3 KMS recovery succeeded");
                         }
                     }
+                }
+
+                // The SDE may refuse to scale a smaller frame up (or a driver without the scaler): the panel keeps its
+                // mode and the frame is centred in the buffer, exactly as before.
+                if modeset_res.is_err() && src != (mode.hdisplay as u32, mode.vdisplay as u32) {
+                    let why = modeset_res.as_ref().err().map(|(why, _)| why.clone()).unwrap_or_default();
+                    loge!(
+                        "display: the SDE refused to scale {}x{} to {}x{} ({why}); the frame is centred instead",
+                        src.0,
+                        src.1,
+                        mode.hdisplay,
+                        mode.vdisplay
+                    );
+                    src = (w, h);
+                    modeset_res = kms::atomic_modeset_with_errno(
+                        raw, *connector, crtc, &ms_props, &mode, bufs[0].fb, src, centered,
+                    );
                 }
                 match modeset_res {
                     Ok(()) => {

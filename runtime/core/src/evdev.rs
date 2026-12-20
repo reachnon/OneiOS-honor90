@@ -19,6 +19,7 @@ pub mod codes {
     pub const EV_SW: u16 = 5;
     pub const EV_FF: u16 = 0x15;
     pub const SYN_REPORT: u16 = 0;
+    pub const SYN_MT_REPORT: u16 = 2;
     pub const SYN_DROPPED: u16 = 3;
     pub const MSC_TIMESTAMP: u16 = 5;
     pub const SW_PEN_INSERTED: u16 = 0x0f;

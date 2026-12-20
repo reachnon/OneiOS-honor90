@@ -1,0 +1,721 @@
+#!/system/bin/sh
+# On-device Honor 90 (REA-NX9 / HNREA, SM7450-AB) iOS <-> MagicOS switcher and hardware button monitor.
+#
+# Runs directly on the phone as root (temporary KernelSU) with zero PC/ADB dependency.
+# Uses xnuhost's read-only EVIOCGKEY polling (`xnuhost --volume-hold`, never EVIOCGRAB, never pmic_pwrkey):
+#   - In iOS:     hold Volume Up + Volume Down for 3.5 s -> cleanly stops iOS and returns to MagicOS.
+#   - In Android: when the hardware monitor is enabled, hold Volume Up + Volume Down for 3.5 s -> switches to iOS.
+#
+# Usage (as root on device):
+#   honor90_switch.sh launch         # detached start (safe to call from Android app)
+#   honor90_switch.sh start          # foreground start
+#   honor90_switch.sh stop
+#   honor90_switch.sh status
+#   honor90_switch.sh monitor start|stop|status
+#   honor90_switch.sh config [hz=60|120] [scale=2|3] [ubwc=0|1]
+#   honor90_switch.sh log [lines]
+set -eu
+
+STAGE=/data/local/tmp/oneios
+SELF="$STAGE/bin/honor90_switch.sh"
+CONF="$STAGE/config/honor90-switch.conf"
+SWITCH_LOG="$STAGE/logs/switch.log"
+KEY_SESSION="$STAGE/control/keys/session"
+LOCK_DIR="$STAGE/session/switch.lock"
+
+mkdir -p "$STAGE/bin" "$STAGE/config" "$STAGE/session" "$STAGE/logs" "$STAGE/control/keys"
+
+log_msg() {
+    ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "-")
+    printf '[%s] %s\n' "$ts" "$*" | tee -a "$SWITCH_LOG"
+}
+
+log_quiet() {
+    ts=$(date '+%Y-%m-%d %H:%M:%S' 2>/dev/null || echo "-")
+    printf '[%s] %s\n' "$ts" "$*" >> "$SWITCH_LOG"
+}
+
+load_conf() {
+    CFG_HZ=60
+    CFG_SCALE=2
+    CFG_UBWC=1
+    CFG_FB_PRIM=overlap
+    if [ -r "$CONF" ]; then
+        while IFS='=' read -r k v; do
+            case "$k" in
+                HONOR90_HZ) [ -n "$v" ] && CFG_HZ="$v" ;;
+                HONOR90_RENDER_SCALE) [ -n "$v" ] && CFG_SCALE="$v" ;;
+                HONOR90_SCANOUT_UBWC) [ -n "$v" ] && CFG_UBWC="$v" ;;
+                HONOR90_A6XX_FEEDBACK_PRIM_MODE) [ -n "$v" ] && CFG_FB_PRIM="$v" ;;
+            esac
+        done < "$CONF"
+    fi
+    PANEL_HZ="${HONOR90_HZ:-$CFG_HZ}"
+    RENDER_SCALE="${HONOR90_RENDER_SCALE:-$CFG_SCALE}"
+    SCANOUT_UBWC="${HONOR90_SCANOUT_UBWC:-$CFG_UBWC}"
+    FB_PRIM_MODE="${HONOR90_A6XX_FEEDBACK_PRIM_MODE:-$CFG_FB_PRIM}"
+}
+
+save_conf() {
+    cat > "$CONF.tmp" <<EOF
+HONOR90_HZ=$PANEL_HZ
+HONOR90_RENDER_SCALE=$RENDER_SCALE
+HONOR90_SCANOUT_UBWC=$SCANOUT_UBWC
+HONOR90_A6XX_FEEDBACK_PRIM_MODE=$FB_PRIM_MODE
+EOF
+    mv -f "$CONF.tmp" "$CONF"
+}
+
+is_xnuhost_running() {
+    pid=$(cat "$STAGE/session/xnuhost.pid" 2>/dev/null || true)
+    if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && grep -qa xnuhost "/proc/$pid/cmdline" 2>/dev/null; then
+        printf '%s' "$pid"
+        return 0
+    fi
+    return 1
+}
+
+is_monitor_running() {
+    mpid=$(cat "$STAGE/session/monitor.pid" 2>/dev/null || true)
+    if [ -n "$mpid" ] && kill -0 "$mpid" 2>/dev/null && grep -qa honor90_switch "/proc/$mpid/cmdline" 2>/dev/null; then
+        printf '%s' "$mpid"
+        return 0
+    fi
+    return 1
+}
+
+find_vol_devs() {
+    # Honor 90 (REA-NX9): event0 = gpio-keys (KEY_VOLUMEUP=115), event2 = pmic_resin (KEY_VOLUMEDOWN=114).
+    # Auto-detect by device name / key bitmap (ignoring Headset/Button Jack) with safe fallback.
+    devs=$(awk '
+        /^N: Name=/ {
+            name = $0
+            sub(/^N: Name="/, "", name)
+            sub(/"$/, "", name)
+            ev = ""
+            next
+        }
+        /^H: Handlers=/ {
+            for (i = 2; i <= NF; i++) {
+                tok = $i
+                sub(/^Handlers=/, "", tok)
+                if (tok ~ /^event[0-9]+$/) ev = tok
+            }
+            next
+        }
+        /^B: KEY=/ {
+            if (ev == "" || name ~ /Jack|Headset|fingersense|fingerprint|mt_wrapper/) next
+            if (name == "gpio-keys" || name == "pmic_resin" || name == "qpnp_pon") {
+                print "/dev/input/" ev
+            }
+        }
+    ' /proc/bus/input/devices 2>/dev/null | tr '\n' ' ' | sed 's/[[:space:]]*$//')
+    if [ -n "$devs" ]; then
+        printf '%s' "$devs"
+    else
+        printf '/dev/input/event0 /dev/input/event2'
+    fi
+}
+
+acquire_lock() {
+    if mkdir "$LOCK_DIR" 2>/dev/null; then
+        printf '%s\n' "$$" > "$LOCK_DIR/pid"
+        return 0
+    fi
+    lpid=$(cat "$LOCK_DIR/pid" 2>/dev/null || true)
+    if [ -n "$lpid" ] && kill -0 "$lpid" 2>/dev/null; then
+        return 1
+    fi
+    rm -rf "$LOCK_DIR"
+    mkdir "$LOCK_DIR" 2>/dev/null || return 1
+    printf '%s\n' "$$" > "$LOCK_DIR/pid"
+    return 0
+}
+
+release_lock() {
+    rm -rf "$LOCK_DIR" 2>/dev/null || true
+}
+
+escape_cgroup() {
+    # Move out of any Android app uid_* cgroup into the root cgroup so stopping zygote
+    # or closing the switcher app never kills the transition or hardware button monitor.
+    [ -w /sys/fs/cgroup/cgroup.procs ] && printf '%s\n' "$$" > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
+    [ -w /dev/cpuset/cgroup.procs ] && printf '%s\n' "$$" > /dev/cpuset/cgroup.procs 2>/dev/null || true
+}
+
+start_detached() {
+    (
+        trap '' HUP
+        escape_cgroup
+        if [ -x /data/adb/ksu/bin/busybox ]; then
+            /data/adb/ksu/bin/busybox setsid "$@" </dev/null >/dev/null 2>&1 &
+        else
+            nohup "$@" </dev/null >/dev/null 2>&1 &
+        fi
+    ) </dev/null >/dev/null 2>&1
+}
+
+do_status() {
+    load_conf
+    xpid=$(is_xnuhost_running || true)
+    mpid=$(is_monitor_running || true)
+    mon_en=$(cat "$STAGE/config/monitor.enabled" 2>/dev/null || echo 0)
+    ik_ready=0
+    [ -d "$STAGE/ikernel-root/System" ] && ik_ready=1
+    rt_ready=0
+    [ -x "$STAGE/runtime/bin/xnuhost" ] && [ -x "$STAGE/runtime/bin/ikernel" ] && rt_ready=1
+    mem_mib=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo 2>/dev/null || echo 0)
+    vdevs=$(find_vol_devs)
+    last_ev=$(tail -n 1 "$SWITCH_LOG" 2>/dev/null || true)
+    if [ -n "$xpid" ]; then
+        mode=ios
+    else
+        mode=android
+    fi
+    printf 'mode=%s\n' "$mode"
+    printf 'xnuhost_pid=%s\n' "$xpid"
+    printf 'monitor_enabled=%s\n' "$mon_en"
+    printf 'monitor_running=%s\n' "$([ -n "$mpid" ] && echo 1 || echo 0)"
+    printf 'monitor_pid=%s\n' "$mpid"
+    printf 'ikernel_ready=%s\n' "$ik_ready"
+    printf 'runtime_ready=%s\n' "$rt_ready"
+    printf 'panel_hz=%s\n' "$PANEL_HZ"
+    printf 'render_scale=%s\n' "$RENDER_SCALE"
+    printf 'scanout_ubwc=%s\n' "$SCANOUT_UBWC"
+    printf 'vol_devs=%s\n' "$vdevs"
+    printf 'zygote=%s\n' "$(getprop init.svc.zygote 2>/dev/null || true)"
+    printf 'surfaceflinger=%s\n' "$(getprop init.svc.surfaceflinger 2>/dev/null || true)"
+    printf 'mem_avail_mib=%s\n' "$mem_mib"
+    printf 'last_event=%s\n' "$last_ev"
+}
+
+do_config() {
+    load_conf
+    for arg in "$@"; do
+        case "$arg" in
+            hz=60|hz=120) PANEL_HZ="${arg#hz=}" ;;
+            scale=2|scale=3) RENDER_SCALE="${arg#scale=}" ;;
+            ubwc=0|ubwc=1) SCANOUT_UBWC="${arg#ubwc=}" ;;
+            fb_prim=overlap|fb_prim=off) FB_PRIM_MODE="${arg#fb_prim=}" ;;
+            *) echo "invalid config arg: $arg" >&2; exit 2 ;;
+        esac
+    done
+    save_conf
+    log_quiet "config updated: hz=$PANEL_HZ scale=$RENDER_SCALE ubwc=$SCANOUT_UBWC fb_prim=$FB_PRIM_MODE"
+    printf 'panel_hz=%s\nrender_scale=%s\nscanout_ubwc=%s\nfb_prim_mode=%s\n' "$PANEL_HZ" "$RENDER_SCALE" "$SCANOUT_UBWC" "$FB_PRIM_MODE"
+}
+
+do_stop() {
+    if ! acquire_lock; then
+        log_msg "stop: another switch transition is already running"
+        exit 1
+    fi
+    trap 'release_lock' EXIT
+
+    log_msg "stop: requesting clean return to MagicOS..."
+    echo "switch-stop" > "$STAGE/session/return.request" 2>/dev/null || true
+
+    # Disarm any active --volume-hold token first so readers exit cleanly.
+    rm -f "$KEY_SESSION" "$STAGE/session/chord.triggered"
+
+    # Stop session watcher if it is a different process than us.
+    wpid=$(cat "$STAGE/session/watch.pid" 2>/dev/null || true)
+    if [ -n "$wpid" ] && [ "$wpid" != "$$" ] && kill -0 "$wpid" 2>/dev/null; then
+        kill -TERM "$wpid" 2>/dev/null || true
+    fi
+    rm -f "$STAGE/session/watch.pid"
+
+    # Stop zero-polling zygote/SF stop-loop.
+    spid=$(cat "$STAGE/session/stoploop.pid" 2>/dev/null || true)
+    if [ -n "$spid" ] && kill -0 "$spid" 2>/dev/null; then
+        kill -TERM "$spid" 2>/dev/null || true
+    fi
+    rm -f "$STAGE/session/stoploop.pid"
+
+    # Stop xnuhost cleanly, then descendants.
+    xpid=$(is_xnuhost_running || true)
+    if [ -n "$xpid" ]; then
+        kill -TERM "$xpid" 2>/dev/null || true
+        for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+            kill -0 "$xpid" 2>/dev/null || break
+            sleep 1
+        done
+        kill -0 "$xpid" 2>/dev/null && kill -KILL "$xpid" 2>/dev/null || true
+    else
+        pkill -TERM -x xnuhost 2>/dev/null || true
+    fi
+    pkill -TERM -x ikernel-gpuhost 2>/dev/null || true
+    pkill -TERM -x ikernel 2>/dev/null || true
+
+    rm -f "$STAGE/session/xnuhost.pid" "$STAGE/session/ready" "$STAGE/session/return.request"
+
+    # Restore display composer + SurfaceFlinger first, then MagicOS zygote.
+    setprop ctl.start vendor.qti.hardware.display.composer 2>/dev/null || true
+    sleep 1
+    setprop ctl.start surfaceflinger 2>/dev/null || true
+    sleep 1
+    if [ -f "$STAGE/session/takeover.stopped" ]; then
+        for svc in $(cat "$STAGE/session/takeover.stopped"); do
+            setprop ctl.start "$svc" 2>/dev/null || true
+        done
+        rm -f "$STAGE/session/takeover.stopped"
+    fi
+    setprop ctl.start zygote 2>/dev/null || true
+    setprop ctl.start zygote_secondary 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        if [ "$(getprop init.svc.zygote)" = "running" ] \
+            && service check activity 2>/dev/null | grep -q "found" \
+            && ! service check activity 2>/dev/null | grep -q "not found"; then
+            break
+        fi
+        sleep 1
+    done
+
+    # Re-enable Honor kernel watchdogs and restore Qualcomm core_ctl, KGSL bus_split, aptouch_daemon, FAS, WALT.
+    [ -w /sys/kernel/hungtask/enable ] && echo on > /sys/kernel/hungtask/enable 2>/dev/null || true
+    [ -w /proc/hangdetect/userpet_disable ] && echo 0 > /proc/hangdetect/userpet_disable 2>/dev/null || true
+    if [ -f "$STAGE/session/prev_bus_split" ]; then
+        prev_bs=$(cat "$STAGE/session/prev_bus_split" 2>/dev/null || echo 1)
+        [ -w /sys/class/kgsl/kgsl-3d0/bus_split ] && echo "$prev_bs" > /sys/class/kgsl/kgsl-3d0/bus_split 2>/dev/null || true
+        rm -f "$STAGE/session/prev_bus_split"
+    fi
+    if [ -f "$STAGE/session/prev_aptouch_mask" ]; then
+        prev_am=$(cat "$STAGE/session/prev_aptouch_mask" 2>/dev/null || echo e)
+        ap=$(pidof aptouch_daemon 2>/dev/null || true)
+        [ -n "$ap" ] && taskset -ap "$prev_am" "$ap" >/dev/null 2>&1 || true
+        rm -f "$STAGE/session/prev_aptouch_mask"
+    fi
+    if [ -f "$STAGE/session/prev_core_ctl" ]; then
+        while read -r c oe om; do
+            p="/sys/devices/system/cpu/cpu$c/core_ctl"
+            [ -w "$p/min_cpus" ] && echo "$om" > "$p/min_cpus" 2>/dev/null || true
+            [ -w "$p/enable" ] && echo "$oe" > "$p/enable" 2>/dev/null || true
+        done < "$STAGE/session/prev_core_ctl"
+        rm -f "$STAGE/session/prev_core_ctl"
+    fi
+    if [ -f "$STAGE/session/prev_fas_max" ]; then
+        while read -r ci pol val; do
+            [ -w "/sys/kernel/fas/boost/cluster$ci/frame_freq_max_cluster" ] && echo "$val" > "/sys/kernel/fas/boost/cluster$ci/frame_freq_max_cluster" 2>/dev/null || true
+            [ -w "/sys/devices/system/cpu/cpufreq/policy$pol/scaling_max_freq" ] && echo "$val" > "/sys/devices/system/cpu/cpufreq/policy$pol/scaling_max_freq" 2>/dev/null || true
+        done < "$STAGE/session/prev_fas_max"
+        rm -f "$STAGE/session/prev_fas_max"
+    fi
+    if [ -f "$STAGE/session/prev_walt_uclamp" ]; then
+        prev_wu=$(cat "$STAGE/session/prev_walt_uclamp" 2>/dev/null || echo 0)
+        [ -w /proc/sys/walt/per_task_uclamp_enable ] && echo "$prev_wu" > /proc/sys/walt/per_task_uclamp_enable 2>/dev/null || true
+        rm -f "$STAGE/session/prev_walt_uclamp"
+    fi
+    if [ -f "$STAGE/session/prev_walt_boost" ]; then
+        while read -r pol val; do
+            [ -w "/sys/devices/system/cpu/cpufreq/policy$pol/walt/boost" ] && echo "$val" > "/sys/devices/system/cpu/cpufreq/policy$pol/walt/boost" 2>/dev/null || true
+        done < "$STAGE/session/prev_walt_boost"
+        rm -f "$STAGE/session/prev_walt_boost"
+    fi
+
+    # Wake MagicOS display so user sees Android immediately on return.
+    input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+    date +%s > "$STAGE/session/last_stop_ts" 2>/dev/null || true
+
+    log_msg "stop: returned to MagicOS cleanly (sf=$(getprop init.svc.surfaceflinger) zygote=$(getprop init.svc.zygote))"
+    release_lock
+    trap - EXIT
+}
+
+do_launch() {
+    [ -x "$STAGE/runtime/bin/xnuhost" ] || { echo "missing $STAGE/runtime/bin/xnuhost" >&2; exit 1; }
+    [ -x "$STAGE/runtime/bin/ikernel" ] || { echo "missing $STAGE/runtime/bin/ikernel" >&2; exit 1; }
+    [ -d "$STAGE/ikernel-root/System" ] || { echo "missing prepared $STAGE/ikernel-root" >&2; exit 1; }
+    xpid=$(is_xnuhost_running || true)
+    if [ -n "$xpid" ]; then
+        echo "xnuhost already running (pid $xpid)" >&2
+        exit 1
+    fi
+    log_quiet "launch: detached start requested (escaping app cgroup)"
+    start_detached /system/bin/sh "$SELF" start
+    echo "launching"
+}
+
+do_start() {
+    escape_cgroup
+    [ -x "$STAGE/runtime/bin/xnuhost" ] || { echo "missing $STAGE/runtime/bin/xnuhost" >&2; exit 1; }
+    [ -x "$STAGE/runtime/bin/ikernel" ] || { echo "missing $STAGE/runtime/bin/ikernel" >&2; exit 1; }
+    [ -d "$STAGE/ikernel-root/System" ] || { echo "missing prepared $STAGE/ikernel-root" >&2; exit 1; }
+
+    if ! acquire_lock; then
+        log_msg "start: another switch transition is already running"
+        exit 1
+    fi
+    trap 'release_lock' EXIT
+
+    xpid=$(is_xnuhost_running || true)
+    if [ -n "$xpid" ]; then
+        echo "xnuhost already running (pid $xpid); run stop first" >&2
+        exit 1
+    fi
+
+    load_conf
+    log_msg "start: switching to iOS (native iKernel @${RENDER_SCALE}x, DRM ${PANEL_HZ}Hz, UBWC=${SCANOUT_UBWC})..."
+
+    # Disarm Android-side volume-hold monitor immediately so it yields control cleanly.
+    printf 'switching-%s\n' "$$" > "$KEY_SESSION"
+
+    mkdir -p "$STAGE/data/ikernel-scratch" "$STAGE/session" "$STAGE/config" "$STAGE/logs"
+    rm -f "$STAGE/session/xnuhost.pid" "$STAGE/session/stoploop.pid" "$STAGE/session/watch.pid" \
+          "$STAGE/session/ready" "$STAGE/session/return.request" "$STAGE/session/chord.triggered"
+    [ -f "$STAGE/logs/xnuhost.log" ] && mv -f "$STAGE/logs/xnuhost.log" "$STAGE/logs/xnuhost.prev.log" || true
+
+    # Wake display before releasing SurfaceFlinger so the panel stays powered.
+    input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+    echo 2800 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
+
+    # Pause Honor kernel userspace watchdogs while zygote/system_server are stopped.
+    [ -w /proc/hangdetect/userpet_disable ] && echo 1 > /proc/hangdetect/userpet_disable 2>/dev/null || true
+    [ -w /sys/kernel/hungtask/enable ] && echo off > /sys/kernel/hungtask/enable 2>/dev/null || true
+
+    # Stop MagicOS userspace, SurfaceFlinger, and QTI display composer so xnuhost acquires DRM master.
+    stopped=""
+    for svc in mediaextractor media.tuner; do
+        if [ "$(getprop init.svc.$svc)" = "running" ]; then
+            setprop ctl.stop "$svc" 2>/dev/null || true
+            stopped="$stopped $svc"
+        fi
+    done
+    printf '%s\n' "$stopped" > "$STAGE/session/takeover.stopped"
+    setprop ctl.stop zygote_secondary 2>/dev/null || true
+    setprop ctl.stop zygote 2>/dev/null || true
+    setprop ctl.stop surfaceflinger 2>/dev/null || true
+    setprop ctl.stop vendor.qti.hardware.display.composer 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        if [ "$(getprop init.svc.zygote)" = "stopped" ] \
+            && [ "$(getprop init.svc.surfaceflinger)" = "stopped" ] \
+            && ! pidof vendor.qti.hardware.display.composer-service >/dev/null 2>&1; then
+            break
+        fi
+        sleep 1
+    done
+    sync 2>/dev/null || true
+    echo 3 > /proc/sys/vm/drop_caches 2>/dev/null || true
+    mem_after=$(awk '/^MemAvailable:/{printf "%d", $2/1024}' /proc/meminfo)
+    log_msg "start: MagicOS + SF + composer stopped; MemAvailable=${mem_after} MiB"
+
+    # Keep P/prime clusters online, widen aptouch_daemon to all CPUs, disable KGSL bus_split.
+    : > "$STAGE/session/prev_core_ctl"
+    for c in 4 7; do
+        p="/sys/devices/system/cpu/cpu$c/core_ctl"
+        if [ -w "$p/enable" ] && [ -w "$p/min_cpus" ]; then
+            oe=$(cat "$p/enable" 2>/dev/null || echo 1)
+            om=$(cat "$p/min_cpus" 2>/dev/null || echo 0)
+            ox=$(cat "$p/max_cpus" 2>/dev/null || echo 1)
+            printf '%s %s %s\n' "$c" "$oe" "$om" >> "$STAGE/session/prev_core_ctl"
+            echo "$ox" > "$p/min_cpus" 2>/dev/null || true
+            echo 0 > "$p/enable" 2>/dev/null || true
+        fi
+    done
+    if [ -w /sys/class/kgsl/kgsl-3d0/bus_split ]; then
+        cat /sys/class/kgsl/kgsl-3d0/bus_split > "$STAGE/session/prev_bus_split" 2>/dev/null || true
+        echo 0 > /sys/class/kgsl/kgsl-3d0/bus_split 2>/dev/null || true
+    fi
+    ap=$(pidof aptouch_daemon 2>/dev/null || true)
+    if [ -n "$ap" ]; then
+        awk '/^Cpus_allowed:/{print $2}' "/proc/$ap/status" > "$STAGE/session/prev_aptouch_mask" 2>/dev/null || true
+        taskset -ap ff "$ap" >/dev/null 2>&1 || true
+    fi
+
+    # Lift Honor FAS ceilings (kernel thermal cooling devices and thermal-daemon stay 100% active).
+    : > "$STAGE/session/prev_fas_max"
+    for pair in "0:0" "1:4" "2:7"; do
+        ci=${pair%%:*}
+        pol=${pair##*:}
+        fnode="/sys/kernel/fas/boost/cluster$ci/frame_freq_max_cluster"
+        pmax="/sys/devices/system/cpu/cpufreq/policy$pol/scaling_max_freq"
+        hwmax="/sys/devices/system/cpu/cpufreq/policy$pol/cpuinfo_max_freq"
+        if [ -w "$fnode" ] && [ -r "$hwmax" ]; then
+            cur=$(cat "$fnode" 2>/dev/null | tr -d '[:space:]')
+            hw=$(cat "$hwmax" 2>/dev/null | tr -d '[:space:]')
+            [ -n "$cur" ] && printf '%s %s %s\n' "$ci" "$pol" "$cur" >> "$STAGE/session/prev_fas_max"
+            if [ -n "$hw" ]; then
+                echo "$hw" > "$fnode" 2>/dev/null || true
+                [ -w "$pmax" ] && echo "$hw" > "$pmax" 2>/dev/null || true
+            fi
+        fi
+    done
+    if [ -w /proc/sys/walt/per_task_uclamp_enable ]; then
+        cat /proc/sys/walt/per_task_uclamp_enable > "$STAGE/session/prev_walt_uclamp" 2>/dev/null || true
+        echo 1 > /proc/sys/walt/per_task_uclamp_enable 2>/dev/null || true
+    fi
+    : > "$STAGE/session/prev_walt_boost"
+    for pol in 4 7; do
+        bnode="/sys/devices/system/cpu/cpufreq/policy$pol/walt/boost"
+        if [ -w "$bnode" ]; then
+            cur=$(cat "$bnode" 2>/dev/null | tr -d '[:space:]')
+            [ -n "$cur" ] && printf '%s %s\n' "$pol" "$cur" >> "$STAGE/session/prev_walt_boost"
+            echo 0 > "$bnode" 2>/dev/null || true
+        fi
+    done
+
+    # Zero-polling stop-loop so init does not revive zygote or surfaceflinger mid-session.
+    (
+        trap '' HUP
+        (
+            while [ -f "$STAGE/session/stoploop.pid" ]; do
+                out=$("$STAGE/runtime/bin/xnuhost" --prop-wait 60 init.svc.zygote=running init.svc.zygote_secondary=running init.svc.bootanim=running init.svc.surfaceflinger=running 2>/dev/null || true)
+                for item in $out; do
+                    name=${item#init.svc.}
+                    name=${name%=running}
+                    [ -n "$name" ] && setprop ctl.stop "$name" 2>/dev/null || true
+                done
+            done
+        ) </dev/null >/dev/null 2>&1 &
+        printf '%s\n' "$!" > "$STAGE/session/stoploop.pid"
+    ) </dev/null >/dev/null 2>&1
+
+    DISPLAY_SCALE_ENV=0
+    if [ "$RENDER_SCALE" = "2" ]; then
+        DISPLAY_SCALE_ENV=1
+        set -- \
+            --mode ikernel \
+            --image "$STAGE/image" \
+            --data "$STAGE/data" \
+            --session "$STAGE/session" \
+            --runtime "$STAGE/runtime" \
+            --display drm \
+            --set session-mode=takeover \
+            --set ikernel-root="$STAGE/ikernel-root" \
+            --set width=800 \
+            --set height=1776 \
+            --set hz="$PANEL_HZ" \
+            --set scale=2 \
+            --set ikernel-ppi=291 \
+            --set ikernel-display-scale=2 \
+            --set ikernel-scanout-ubwc="$SCANOUT_UBWC" \
+            --set gpu-level=hold \
+            --set gpu-anim-hold-ms=2500
+    else
+        set -- \
+            --mode ikernel \
+            --image "$STAGE/image" \
+            --data "$STAGE/data" \
+            --session "$STAGE/session" \
+            --runtime "$STAGE/runtime" \
+            --display drm \
+            --set session-mode=takeover \
+            --set ikernel-root="$STAGE/ikernel-root" \
+            --set hz="$PANEL_HZ" \
+            --set ikernel-ppi=436 \
+            --set ikernel-display-scale=3 \
+            --set ikernel-scanout-ubwc="$SCANOUT_UBWC" \
+            --set gpu-level=hold \
+            --set gpu-anim-hold-ms=2500
+    fi
+
+    # Ensure wpa_supplicant (HIDL ISupplicant@1.4 on Honor 90) is running; keep audioserver untouched.
+    setprop ctl.start wpa_supplicant 2>/dev/null || true
+
+    (
+        trap '' HUP
+        (
+            export ONEIOS_NO_ALS=1
+            export ONEIOS_BRIGHT_MAX=4095
+            export ONEIOS_DISPLAY_SCALE="$DISPLAY_SCALE_ENV"
+            export ONEIOS_AUDIO_MMAP="${HONOR90_AUDIO_MMAP:-off}"
+            export ONEIOS_AUDIO_LINGER_S="${HONOR90_AUDIO_LINGER_S:-600}"
+            export TU_DEBUG="${HONOR90_TU_DEBUG:-nocb}"
+            export ONEIOS_A6XX_FEEDBACK_PRIM_MODE="$FB_PRIM_MODE"
+            if [ -x /data/adb/ksu/bin/busybox ]; then
+                exec /data/adb/ksu/bin/busybox setsid "$STAGE/runtime/bin/xnuhost" "$@"
+            else
+                exec nohup "$STAGE/runtime/bin/xnuhost" "$@"
+            fi
+        ) </dev/null >"$STAGE/logs/xnuhost.log" 2>&1 &
+        printf '%s\n' "$!" > "$STAGE/session/xnuhost.pid"
+    ) </dev/null >/dev/null 2>&1
+
+    sleep 1
+    xp=$(cat "$STAGE/session/xnuhost.pid" 2>/dev/null || true)
+    log_msg "start: launched xnuhost (pid=$xp, @${RENDER_SCALE}x, DRM ${PANEL_HZ}Hz); arming Vol Up + Vol Down return chord"
+
+    release_lock
+    trap - EXIT
+
+    # Start detached session watcher (handles Vol Up + Vol Down 3.5s return chord, return.request, and crash auto-recovery).
+    if [ -n "$xp" ]; then
+        start_detached /system/bin/sh "$SELF" _session-watch "$xp"
+    fi
+}
+
+do_session_watch() {
+    escape_cgroup
+    xp="${1:-}"
+    [ -n "$xp" ] || exit 2
+    printf '%s\n' "$$" > "$STAGE/session/watch.pid"
+    vdevs=$(find_vol_devs)
+    token="ios-$xp"
+
+    # Cooldown so holding Vol Up + Vol Down slightly past an Android->iOS trigger cannot cancel boot.
+    sleep 5
+    printf '%s\n' "$token" > "$KEY_SESSION"
+    log_quiet "session-watch: armed Vol Up + Vol Down (3.5s) return chord on $vdevs for xnuhost pid=$xp"
+
+    rm -f "$STAGE/session/chord.triggered"
+    spawn_chord() {
+        (
+            set +e
+            # shellcheck disable=SC2086
+            "$STAGE/runtime/bin/xnuhost" --volume-hold "$token" $vdevs
+            rc=$?
+            if [ "$rc" -eq 42 ]; then
+                printf 'chord\n' > "$STAGE/session/chord.triggered"
+            fi
+        ) </dev/null >/dev/null 2>&1 &
+        CHORD_PID=$!
+    }
+    spawn_chord
+
+    while true; do
+        if [ -f "$STAGE/session/chord.triggered" ]; then
+            log_quiet "session-watch: Vol Up + Vol Down held 3.5s in iOS -> returning to MagicOS"
+            rm -f "$STAGE/session/watch.pid"
+            exec /system/bin/sh "$SELF" stop
+        fi
+        if [ -f "$STAGE/session/return.request" ]; then
+            log_quiet "session-watch: return.request detected -> returning to MagicOS"
+            rm -f "$STAGE/session/watch.pid"
+            exec /system/bin/sh "$SELF" stop
+        fi
+        if ! kill -0 "$xp" 2>/dev/null || ! grep -qa xnuhost "/proc/$xp/cmdline" 2>/dev/null; then
+            log_quiet "session-watch: xnuhost (pid=$xp) exited -> auto-returning to MagicOS"
+            rm -f "$STAGE/session/watch.pid"
+            exec /system/bin/sh "$SELF" stop
+        fi
+        if ! kill -0 "$CHORD_PID" 2>/dev/null; then
+            # Re-arm if --volume-hold exited unexpectedly without chord.triggered while session is still active.
+            cur_tok=$(cat "$KEY_SESSION" 2>/dev/null || true)
+            if [ "$cur_tok" = "$token" ] && [ ! -f "$STAGE/session/chord.triggered" ]; then
+                sleep 1
+                spawn_chord
+            fi
+        fi
+        sleep 1
+    done
+}
+
+do_monitor_loop() {
+    escape_cgroup
+    printf '%s\n' "$$" > "$STAGE/session/monitor.pid"
+    vdevs=$(find_vol_devs)
+    log_quiet "monitor: started bidirectional hardware button monitor (pid=$$, Vol Up + Vol Down 3.5s on $vdevs)"
+
+    while [ "$(cat "$STAGE/config/monitor.enabled" 2>/dev/null || echo 0)" = "1" ]; do
+        # While iOS is running or a switch is in flight, yield control to _session-watch.
+        if is_xnuhost_running >/dev/null 2>&1 || [ -d "$LOCK_DIR" ]; then
+            sleep 2
+            continue
+        fi
+
+        # Wait until MagicOS is fully back before arming Android->iOS chord.
+        if [ "$(getprop init.svc.zygote 2>/dev/null || true)" != "running" ]; then
+            sleep 2
+            continue
+        fi
+
+        # Cooldown after returning from iOS so holding the return chord slightly longer never re-triggers start.
+        if [ -f "$STAGE/session/last_stop_ts" ]; then
+            last_ts=$(cat "$STAGE/session/last_stop_ts" 2>/dev/null || echo 0)
+            now_ts=$(date +%s 2>/dev/null || echo 9999999999)
+            diff=$((now_ts - last_ts))
+            if [ "$diff" -ge 0 ] && [ "$diff" -lt 6 ]; then
+                sleep 2
+                continue
+            fi
+        fi
+
+        token="android-$$"
+        printf '%s\n' "$token" > "$KEY_SESSION"
+        set +e
+        # shellcheck disable=SC2086
+        "$STAGE/runtime/bin/xnuhost" --volume-hold "$token" $vdevs
+        rc=$?
+        set -e
+
+        if [ "$rc" -eq 42 ]; then
+            if [ "$(cat "$STAGE/config/monitor.enabled" 2>/dev/null || echo 0)" = "1" ] \
+                && ! is_xnuhost_running >/dev/null 2>&1 \
+                && [ ! -d "$LOCK_DIR" ]; then
+                log_quiet "monitor: Vol Up + Vol Down held 3.5s in Android -> switching to iOS"
+                /system/bin/sh "$SELF" start >> "$SWITCH_LOG" 2>&1 || true
+                sleep 6
+            fi
+        else
+            # Token changed (e.g., app triggered start or monitor stop) or transient error: pause briefly.
+            sleep 2
+        fi
+    done
+
+    log_quiet "monitor: stopped (pid=$$)"
+    rm -f "$STAGE/session/monitor.pid"
+}
+
+do_monitor() {
+    sub="${1:-status}"
+    case "$sub" in
+        start)
+            printf '1\n' > "$STAGE/config/monitor.enabled"
+            mpid=$(is_monitor_running || true)
+            if [ -n "$mpid" ]; then
+                echo "monitor already running (pid=$mpid)"
+                return 0
+            fi
+            start_detached /system/bin/sh "$SELF" _monitor-loop
+            sleep 1
+            mpid=$(is_monitor_running || true)
+            echo "monitor started (pid=${mpid:-starting})"
+            ;;
+        stop)
+            printf '0\n' > "$STAGE/config/monitor.enabled"
+            if ! is_xnuhost_running >/dev/null 2>&1; then
+                rm -f "$KEY_SESSION"
+            fi
+            mpid=$(is_monitor_running || true)
+            if [ -n "$mpid" ]; then
+                kill -TERM "$mpid" 2>/dev/null || true
+                sleep 1
+                kill -0 "$mpid" 2>/dev/null && kill -KILL "$mpid" 2>/dev/null || true
+            fi
+            rm -f "$STAGE/session/monitor.pid"
+            echo "monitor stopped"
+            ;;
+        status)
+            mpid=$(is_monitor_running || true)
+            en=$(cat "$STAGE/config/monitor.enabled" 2>/dev/null || echo 0)
+            printf 'monitor_enabled=%s\nmonitor_running=%s\nmonitor_pid=%s\nvol_devs=%s\n' \
+                "$en" "$([ -n "$mpid" ] && echo 1 || echo 0)" "$mpid" "$(find_vol_devs)"
+            ;;
+        *)
+            echo "usage: $0 monitor start|stop|status" >&2
+            exit 2
+            ;;
+    esac
+}
+
+CMD="${1:-}"
+[ -n "$CMD" ] || { echo "usage: $0 start|stop|status|monitor|config|log" >&2; exit 2; }
+shift
+
+case "$CMD" in
+    launch) do_launch "$@" ;;
+    start) do_start "$@" ;;
+    stop) do_stop "$@" ;;
+    status) do_status "$@" ;;
+    monitor) do_monitor "$@" ;;
+    config) do_config "$@" ;;
+    log)
+        n="${1:-80}"
+        tail -n "$n" "$SWITCH_LOG" 2>/dev/null || echo "no switch.log yet"
+        ;;
+    _session-watch) do_session_watch "$@" ;;
+    _monitor-loop) do_monitor_loop "$@" ;;
+    *)
+        echo "unknown command: $CMD (expected launch|start|stop|status|monitor|config|log)" >&2
+        exit 2
+        ;;
+esac

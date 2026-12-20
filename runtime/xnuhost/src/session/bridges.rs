@@ -3,8 +3,8 @@
 //! thermal steps, the network (the phone's Wi-Fi, a tap, the stand-in radio), sound, the camera, the video encoder.
 //! Each one whose Linux side is missing says so and is left out; nothing else changes.
 
-use std::sync::atomic::AtomicU32;
 use std::sync::atomic::Ordering::{AcqRel, Acquire, Relaxed, Release};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
@@ -94,6 +94,83 @@ fn vcpu_tid(vcpu: usize) -> i32 {
         cpu::vcpu(vcpu).tid.load(Relaxed)
     } else {
         0
+    }
+}
+
+/// Whether a thread's actual affinity mask was clipped by Qualcomm `core_ctl` relative to its planned mask `want`.
+/// On Qualcomm 5.10 WALT kernels (e.g. SM7450 / HONOR 90), `sched_setaffinity(tid, 0xf0)` called while idle P-cores
+/// are paused by `core_ctl` returns `0` while silently intersecting `p->cpus_mask` down to only the unpaused subset
+/// (e.g. `0x50` = CPUs 4,6), permanently stranding all 4 P-vCPUs on 2 physical cores even after `core_ctl` wakes
+/// CPUs 5 and 7.
+const fn core_ctl_clip_needs_repair(want: u64, actual: u64, core_ctl_mask: u64) -> bool {
+    want != 0 && (want & core_ctl_mask) != 0 && (actual & want) != want
+}
+
+static CORE_CTL_LAST_CHECK_MS: AtomicU64 = AtomicU64::new(0);
+static CORE_CTL_WAS_CLIPPED: AtomicBool = AtomicBool::new(false);
+
+/// Periodically checks vCPU threads whose planned affinity overlaps Qualcomm `core_ctl` and re-applies `want` if the
+/// kernel silently clipped paused CPUs out of `p->cpus_mask` at startup or after an idle valley. When any vCPU mask
+/// actually widens, bumps `task::PLACE_EPOCH` so cached iOS user threads also refresh their masks on next release.
+/// Touches only this process's own threads (no sysfs writes) and is a no-op when `core_ctl_mask == 0`.
+pub(super) fn core_ctl_affinity_tick(now_ms: u64) {
+    let Some(p) = PLACEMENT.get() else { return };
+    if p.core_ctl_mask == 0 {
+        return;
+    }
+    let interval_ms = if CORE_CTL_WAS_CLIPPED.load(Relaxed) { 1000 } else { 5000 };
+    let last = CORE_CTL_LAST_CHECK_MS.load(Relaxed);
+    if last != 0 && now_ms.saturating_sub(last) < interval_ms {
+        return;
+    }
+    CORE_CTL_LAST_CHECK_MS.store(now_ms, Relaxed);
+
+    let mut still_clipped = false;
+    let mut widened = false;
+    let mut sample_before = 0u64;
+    let mut sample_after = 0u64;
+    let mut sample_want = 0u64;
+    let mut restored_count = 0usize;
+
+    let n = p.plan.nvcpu().min(cpu::ncpu());
+    for i in 0..n {
+        let want = place_mask(p, i);
+        if want == 0 || (want & p.core_ctl_mask) == 0 {
+            continue;
+        }
+        let tid = vcpu_tid(i);
+        if tid <= 0 {
+            continue;
+        }
+        let Ok(before) = bcpu::get_affinity(tid) else {
+            continue;
+        };
+        if !core_ctl_clip_needs_repair(want, before, p.core_ctl_mask) {
+            continue;
+        }
+        let _ = bcpu::set_affinity(tid, want);
+        let after = bcpu::get_affinity(tid).unwrap_or(before);
+        if after.count_ones() > before.count_ones() {
+            widened = true;
+            restored_count += 1;
+            sample_before = before;
+            sample_after = after;
+            sample_want = want;
+        }
+        if core_ctl_clip_needs_repair(want, after, p.core_ctl_mask) {
+            still_clipped = true;
+        }
+    }
+    CORE_CTL_WAS_CLIPPED.store(still_clipped, Relaxed);
+    if widened {
+        task::PLACE_EPOCH.fetch_add(1, AcqRel);
+        logi!(
+            "cpu: Qualcomm core_ctl had clipped {} vCPU mask(s) ({:#x} -> {:#x}, want {:#x}); refreshed iOS thread placement",
+            restored_count,
+            sample_before,
+            sample_after,
+            sample_want
+        );
     }
 }
 
@@ -1573,6 +1650,21 @@ mod tests {
         facts.device = "m3q".into();
         facts.soc_model = "SM8750".into();
         assert!(!native_cellular_host("galaxy-s26-ultra", &facts));
+    }
+
+    #[test]
+    fn core_ctl_clip_repair_predicate() {
+        use super::core_ctl_clip_needs_repair;
+        // SM7450 / HONOR 90 case: want 0xf0 (CPUs 4-7), kernel clipped to 0x50 (CPUs 4,6) while CPUs 5,7 were paused.
+        assert!(core_ctl_clip_needs_repair(0xf0, 0x50, 0xf0));
+        // Partial wake: CPU 5 woke (0x70) while CPU 7 is still paused -> keep retrying until full 0xf0 holds.
+        assert!(core_ctl_clip_needs_repair(0xf0, 0x70, 0xf0));
+        // Full mask active -> no repair needed.
+        assert!(!core_ctl_clip_needs_repair(0xf0, 0xf0, 0xf0));
+        // E-core outside core_ctl_mask -> never touched.
+        assert!(!core_ctl_clip_needs_repair(0x01, 0x01, 0xf0));
+        // Non-core_ctl host -> never touched.
+        assert!(!core_ctl_clip_needs_repair(0xf0, 0x50, 0));
     }
 
     #[test]

@@ -987,6 +987,7 @@ fn run(config: &'static Config) -> i32 {
         }
         step(Step::PerfReport);
         perf::tick(); // "perf:" lines every perf-log seconds
+        bridges::core_ctl_affinity_tick(monotonic_ms()); // restore vCPU/iOS masks if Qualcomm core_ctl clipped paused CPUs
         step(Step::DiskReport);
         blk::tick(); // "disk NAME: 30 s:" lines (blk.rs)
         {

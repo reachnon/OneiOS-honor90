@@ -62,6 +62,7 @@ pub struct Paths {
     pub torch_mode: TorchMode,
     pub s24_ultra: bool,
     pub s25_ultra: bool,
+    pub honor_90: bool,
     pub touch_wake: WakePolicy,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
@@ -130,6 +131,7 @@ impl Default for Paths {
             torch_mode: TorchMode::SysfsFirst,
             s24_ultra: false,
             s25_ultra: false,
+            honor_90: false,
             touch_wake: WakePolicy::Disabled,
             haptic_socket: String::new(),
             camera_socket: String::new(),
@@ -217,6 +219,10 @@ impl Bridge {
 
     pub(super) fn is_s24_ultra(&self) -> bool {
         self.paths.s24_ultra
+    }
+
+    pub(super) fn is_honor_90(&self) -> bool {
+        self.paths.honor_90
     }
     pub fn new(cpus: usize, paths: Paths) -> Arc<Bridge> {
         Self::new_with_control(cpus, paths, None)
@@ -349,6 +355,9 @@ impl Bridge {
             }
         }
         let mut bo = bright::Options::from_env();
+        if self.paths.honor_90 && std::env::var_os("ONEIOS_NO_ALS").is_none() {
+            bo.no_als = true;
+        }
         bo.aot_enable &= self.paths.touch_wake != WakePolicy::Disabled;
         if self.paths.pen_enabled && PenReader::probe_present() {
             bo.pen_ic = true;
@@ -454,7 +463,8 @@ impl Bridge {
             }) as AlsCallback
         });
         let tcfg = ThermalConfig {
-            case_first: self.paths.s24_ultra && std::env::var_os("ONEIOS_THERMAL_SOC").is_none(),
+            case_first: (self.paths.s24_ultra || self.paths.honor_90)
+                && std::env::var_os("ONEIOS_THERMAL_SOC").is_none(),
             s25_ultra: self.paths.s25_ultra,
             pressure_file: (!self.paths.thermal_level_file.is_empty()).then(|| self.paths.thermal_level_file.clone()),
             guest_pressure_file: (!self.paths.guest_thermal_level_file.is_empty())

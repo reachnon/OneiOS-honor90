@@ -19,7 +19,7 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
@@ -254,12 +254,42 @@ fn read_i32_sysfs(path: &str) -> Option<i32> {
     String::from_utf8_lossy(&raw).trim().parse::<i32>().ok()
 }
 
+/// Treble enclosure skin thermal zone types (millidegrees C -> tenths of a degree C), probed once when Samsung's
+/// `CASE_TEMP_PATHS` are absent (e.g. Honor 90 `shell_front`/`shell_frame`).
+const TREBLE_CASE_ZONE_TYPES: [&str; 4] = ["shell_front", "shell_frame", "shell_back", "skin-msm-therm"];
+
+fn treble_case_temp_path() -> Option<&'static str> {
+    static PATH: OnceLock<Option<String>> = OnceLock::new();
+    PATH.get_or_init(|| {
+        let mut candidates: Vec<(usize, String)> = Vec::new();
+        let entries = std::fs::read_dir("/sys/class/thermal").ok()?;
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if !name.to_string_lossy().starts_with("thermal_zone") {
+                continue;
+            }
+            let dir = entry.path();
+            let Ok(ty) = std::fs::read_to_string(dir.join("type")) else { continue };
+            let ty = ty.trim();
+            if let Some(rank) = TREBLE_CASE_ZONE_TYPES.iter().position(|&want| want == ty) {
+                let temp_path = dir.join("temp");
+                if temp_path.exists() {
+                    candidates.push((rank, temp_path.to_string_lossy().into_owned()));
+                }
+            }
+        }
+        candidates.sort_by_key(|(rank, _)| *rank);
+        candidates.into_iter().next().map(|(_, p)| p)
+    })
+    .as_deref()
+}
+
 fn enclosure_sample() -> ThermalSample {
-    ThermalSample {
-        case_deci_c: CASE_TEMP_PATHS.iter().find_map(|p| read_i32_sysfs(p)),
-        batt_deci_c: read_i32_sysfs(BATT_TEMP_PATH),
-        ..ThermalSample::default()
-    }
+    let case_deci_c = CASE_TEMP_PATHS
+        .iter()
+        .find_map(|p| read_i32_sysfs(p))
+        .or_else(|| treble_case_temp_path().and_then(read_i32_sysfs).map(|mc| mc / 100));
+    ThermalSample { case_deci_c, batt_deci_c: read_i32_sysfs(BATT_TEMP_PATH), ..ThermalSample::default() }
 }
 
 struct RealSysfs {

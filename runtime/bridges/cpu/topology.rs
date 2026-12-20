@@ -626,6 +626,18 @@ pub(crate) fn cpu_set_of(mask: u64) -> libc::cpu_set_t {
     set
 }
 
+/// Extracts CPUs 0..64 from a Linux `cpu_set_t` into a bitmask.
+pub(crate) fn mask_of_cpu_set(set: &libc::cpu_set_t) -> u64 {
+    let mut mask = 0u64;
+    for cpu in 0..64usize {
+        // SAFETY: cpu < 64 < CPU_SETSIZE, inside the set.
+        if unsafe { libc::CPU_ISSET(cpu, set) } {
+            mask |= 1u64 << cpu;
+        }
+    }
+    mask
+}
+
 /// Sets Linux thread `tid`'s (0 = caller) affinity to the CPUs of `mask`.
 pub fn set_affinity(tid: i32, mask: u64) -> io::Result<()> {
     let set = cpu_set_of(mask);
@@ -634,6 +646,17 @@ pub fn set_affinity(tid: i32, mask: u64) -> io::Result<()> {
         return Err(io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Reads Linux thread `tid`'s (0 = caller) current affinity bitmask for CPUs 0..64.
+pub fn get_affinity(tid: i32) -> io::Result<u64> {
+    // SAFETY: an all-zero cpu_set_t is a valid initial buffer for sched_getaffinity.
+    let mut set: libc::cpu_set_t = unsafe { std::mem::zeroed() };
+    // SAFETY: a valid cpu_set_t of its size.
+    if unsafe { libc::sched_getaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mut set) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(mask_of_cpu_set(&set))
 }
 
 // ---- the virtual cpufreq device -----------------------------------------------------------------

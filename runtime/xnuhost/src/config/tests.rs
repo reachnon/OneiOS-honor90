@@ -2171,9 +2171,10 @@ fn session_mode() {
     let pixel = host_props(&dir, "mode-pixel", "Pixel 11 Pro", "Tensor G5");
     let find = |name| bhw::host_find(name).map(Host);
 
-    // The table: Snapdragon Galaxy S23/S24/S25/S26 flagships allow and default to takeover; Exynos/midrange/Treble stay false.
+    // The table: Snapdragon Galaxy S23/S24/S25/S26 flagships allow and default to takeover; Honor 90 allows opt-in takeover
+    // while keeping hosted as safe default unless explicitly requested; other Exynos/midrange/Treble rows stay false.
     for e in bhw::host_table() {
-        let want_takeover = matches!(
+        let want_takeover_default = matches!(
             e.name,
             "galaxy-s24-ultra"
                 | "galaxy-s25-ultra"
@@ -2183,8 +2184,9 @@ fn session_mode() {
                 | "galaxy-s26"
                 | "galaxy-s23"
         );
+        let want_takeover = want_takeover_default || e.name == "honor-90";
         assert_eq!(e.takeover, want_takeover, "{}", e.name);
-        assert_eq!(e.config.contains(&"session-mode=takeover"), want_takeover, "{}", e.name);
+        assert_eq!(e.config.contains(&"session-mode=takeover"), want_takeover_default, "{}", e.name);
     }
 
     // Unknown phone and non-takeover rows (A56, Mi A3): hosted is the default, and the same config as explicit hosted.

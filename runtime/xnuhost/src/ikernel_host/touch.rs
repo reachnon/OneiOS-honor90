@@ -24,6 +24,9 @@ use super::pen_link::{
 use super::wire::{self, Phase};
 
 pub const SLOTS: usize = 16;
+/// Linux `BTN_TOUCH` (`0x14a`): contact down/up indicator on MT Protocol A touchscreens (e.g. Honor 90
+/// `input_mt_wrapper`).
+pub const BTN_TOUCH: u16 = 0x14a;
 /// Linux `KEY_WAKEUP` (143): emitted by Samsung `sec_touchscreen` firmware on hardware double-tap to wake (DT2W)
 /// while the display is off (LPM with `aot_enable,1`), matching hosted `runtime/xnuhost/src/input.rs`.
 pub const KEY_WAKEUP: u16 = 143;
@@ -146,6 +149,8 @@ impl Default for Slot {
 }
 
 /// The touchscreen's state machine: evdev events in, panel-link records out (pure, for the tests).
+/// Supports both Linux MT Protocol B (`ABS_MT_SLOT`) and MT Protocol A (`SYN_MT_REPORT`, e.g. Honor 90
+/// `input_mt_wrapper`).
 pub struct Touch {
     pub ax: Axis,
     pub ay: Axis,
@@ -153,6 +158,14 @@ pub struct Touch {
     slots: [Slot; SLOTS],
     cur: usize,
     dropping: bool,
+    proto_a: bool,
+    pa_x: i32,
+    pa_y: i32,
+    pa_tid: Option<i32>,
+    pa_any_mt: bool,
+    pa_had_mt_report: bool,
+    pa_btn_touch: Option<bool>,
+    pa_seen: [bool; SLOTS],
     records: Vec<u8>,
 }
 
@@ -162,6 +175,10 @@ impl Touch {
     }
 
     pub fn with_rim(ax: Axis, ay: Axis, rim: Option<Rim>) -> Touch {
+        Self::with_rim_protocol(ax, ay, rim, false)
+    }
+
+    pub fn with_rim_protocol(ax: Axis, ay: Axis, rim: Option<Rim>, proto_a: bool) -> Touch {
         Touch {
             ax,
             ay,
@@ -169,9 +186,47 @@ impl Touch {
             slots: [Slot::default(); SLOTS],
             cur: 0,
             dropping: false,
+            proto_a,
+            pa_x: 0,
+            pa_y: 0,
+            pa_tid: None,
+            pa_any_mt: false,
+            pa_had_mt_report: false,
+            pa_btn_touch: None,
+            pa_seen: [false; SLOTS],
             // One time record and at most an up/down pair per slot.
             records: Vec::with_capacity((1 + 2 * SLOTS) * wire::time(0).len()),
         }
+    }
+
+    fn commit_proto_a_contact(&mut self) {
+        if !self.pa_any_mt {
+            self.pa_tid = None;
+            return;
+        }
+        let slot_idx = if let Some(tid) = self.pa_tid {
+            self.slots
+                .iter()
+                .position(|s| s.sent_id == tid && tid >= 0)
+                .or_else(|| self.pa_seen.iter().position(|&used| !used))
+        } else {
+            self.pa_seen.iter().position(|&used| !used)
+        };
+        if let Some(i) = slot_idx {
+            let tid = self.pa_tid.filter(|&v| v >= 0).unwrap_or_else(|| {
+                if self.slots[i].sent_id >= 0 {
+                    self.slots[i].sent_id
+                } else {
+                    (i as i32) + 1
+                }
+            });
+            self.slots[i].id = tid;
+            self.slots[i].x = self.pa_x;
+            self.slots[i].y = self.pa_y;
+            self.pa_seen[i] = true;
+        }
+        self.pa_any_mt = false;
+        self.pa_tid = None;
     }
 
     /// One event; at SYN_REPORT the records of the frame (empty when nothing changed). `resync` reads the device's
@@ -180,24 +235,92 @@ impl Touch {
         match (e.kind, e.code) {
             (EV_SYN, SYN_DROPPED) => {
                 self.dropping = true;
+                self.pa_any_mt = false;
+                self.pa_had_mt_report = false;
+                self.pa_btn_touch = None;
+                self.pa_tid = None;
+                self.pa_seen = [false; SLOTS];
+                return &[];
+            }
+            (EV_SYN, SYN_MT_REPORT) => {
+                if self.dropping {
+                    return &[];
+                }
+                self.proto_a = true;
+                self.pa_had_mt_report = true;
+                self.commit_proto_a_contact();
                 return &[];
             }
             (EV_SYN, SYN_REPORT) => {
                 if self.dropping {
                     self.dropping = false;
-                    if let Some(state) = resync() {
-                        for (s, (id, x, y)) in self.slots.iter_mut().zip(state) {
-                            (s.id, s.x, s.y) = (id, x, y);
+                    if !self.proto_a {
+                        if let Some(state) = resync() {
+                            for (s, (id, x, y)) in self.slots.iter_mut().zip(state) {
+                                (s.id, s.x, s.y) = (id, x, y);
+                            }
+                        }
+                    } else {
+                        for s in &mut self.slots {
+                            s.id = -1;
                         }
                     }
+                } else if self.proto_a {
+                    if self.pa_btn_touch == Some(false) {
+                        for s in &mut self.slots {
+                            s.id = -1;
+                        }
+                    } else if self.pa_had_mt_report || self.pa_any_mt {
+                        self.commit_proto_a_contact();
+                        for (i, s) in self.slots.iter_mut().enumerate() {
+                            if !self.pa_seen[i] {
+                                s.id = -1;
+                            }
+                        }
+                    }
+                    self.pa_seen = [false; SLOTS];
+                    self.pa_had_mt_report = false;
+                    self.pa_any_mt = false;
                 }
                 return self.frame(scan_ns(e));
             }
             _ if self.dropping => {}
-            (EV_ABS, ABS_MT_SLOT) => self.cur = (e.value.max(0) as usize).min(SLOTS - 1),
-            (EV_ABS, ABS_MT_TRACKING_ID) => self.slots[self.cur].id = e.value,
-            (EV_ABS, ABS_MT_POSITION_X) => self.slots[self.cur].x = e.value,
-            (EV_ABS, ABS_MT_POSITION_Y) => self.slots[self.cur].y = e.value,
+            (EV_KEY, BTN_TOUCH) if self.proto_a => {
+                self.pa_btn_touch = Some(e.value != 0);
+            }
+            (EV_ABS, ABS_MT_SLOT) => {
+                self.proto_a = false;
+                self.cur = (e.value.max(0) as usize).min(SLOTS - 1);
+            }
+            (EV_ABS, ABS_MT_TRACKING_ID) => {
+                if self.proto_a {
+                    self.pa_tid = Some(e.value);
+                    self.pa_any_mt = true;
+                } else {
+                    self.slots[self.cur].id = e.value;
+                }
+            }
+            (EV_ABS, ABS_MT_POSITION_X) => {
+                if self.proto_a {
+                    self.pa_x = e.value;
+                    self.pa_any_mt = true;
+                } else {
+                    self.slots[self.cur].x = e.value;
+                }
+            }
+            (EV_ABS, ABS_MT_POSITION_Y) => {
+                if self.proto_a {
+                    self.pa_y = e.value;
+                    self.pa_any_mt = true;
+                } else {
+                    self.slots[self.cur].y = e.value;
+                }
+            }
+            // Linux `input_handle_abs_event` deduplicates unchanged ABS_MT_POSITION_X/Y on single-finger holds;
+            // any other ABS_MT_* event (pressure, major, minor, orientation, blob) still marks an active contact.
+            (EV_ABS, 0x30..=0x3f) if self.proto_a => {
+                self.pa_any_mt = true;
+            }
             _ => {}
         }
         &[]
@@ -531,14 +654,16 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
             };
             have_touch = true;
             let (ax, ay) = (a(ABS_MT_POSITION_X), a(ABS_MT_POSITION_Y));
+            let proto_a = !evdev::bit(&abs, ABS_MT_SLOT as usize);
             logi!(
-                "ikernel: input {} \"{}\" touch (x {}..{}, y {}..{}), not grabbed",
+                "ikernel: input {} \"{}\" touch (x {}..{}, y {}..{}, protocol {}), not grabbed",
                 path,
                 name,
                 ax.min,
                 ax.max,
                 ay.min,
-                ay.max
+                ay.max,
+                if proto_a { "A" } else { "B" }
             );
             if wake_enabled {
                 logi!(
@@ -549,7 +674,7 @@ fn open_devices(policy: WakePolicy, rim: Option<Rim>) -> Vec<Device> {
             if let Some(rim) = rim {
                 logi!("ikernel: input: rim snap band {:.2}% of panel height at top and bottom", rim.band_y * 100.0);
             }
-            Some(Touch::with_rim(ax, ay, rim))
+            Some(Touch::with_rim_protocol(ax, ay, rim, proto_a))
         } else {
             logi!("ikernel: input {} \"{}\" keys, not grabbed", path, name);
             None
@@ -860,7 +985,7 @@ fn read_main(
             let raw = d.fd.as_raw_fd();
             while let Some(n) = evdev::read(raw, &mut events) {
                 for e in &events[..n] {
-                    let raw_tap = e.kind != EV_KEY;
+                    let raw_tap = e.kind != EV_KEY || e.code == BTN_TOUCH;
                     if raw_tap {
                         let Some(t) = d.touch.as_mut() else { continue };
                         if e.kind != EV_SYN || e.code != SYN_REPORT {
@@ -1484,5 +1609,80 @@ mod tests {
         assert!(!accept_touch_device("sec_e-pen", false, false, true));
         assert!(!accept_touch_device("sec_e-pen", false, false, false));
         assert!(!native_wake_source(true, false, "sec_e-pen", &keys));
+    }
+
+    #[test]
+    fn protocol_a_contacts_emit_down_move_up_frames() {
+        let mut t = Touch::with_rim_protocol(Axis { min: 0, max: 1200 }, Axis { min: 0, max: 2664 }, None, true);
+        let mut none = || None;
+        let ev = |kind, code, value| InputEvent { sec: 1, usec: 500, kind, code, value };
+
+        // Finger down via Protocol A (no ABS_MT_SLOT, uses SYN_MT_REPORT).
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 7), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 600), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 1332), &mut none);
+        t.event(&ev(EV_SYN, SYN_MT_REPORT, 0), &mut none);
+        let down = decode_panel_input_stream(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none)).unwrap();
+        assert_eq!(down.len(), 2);
+        assert_eq!(
+            down[1],
+            PanelInputRecord::Client(wire::ClientMsg::Touch { finger: 0, phase: Phase::Down as u32, x: 0.5, y: 0.5 })
+        );
+
+        // Move same finger.
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 7), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 900), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 1332), &mut none);
+        t.event(&ev(EV_SYN, SYN_MT_REPORT, 0), &mut none);
+        let mv = decode_panel_input_stream(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none)).unwrap();
+        assert_eq!(mv.len(), 2);
+        assert_eq!(
+            mv[1],
+            PanelInputRecord::Client(wire::ClientMsg::Touch { finger: 0, phase: Phase::Move as u32, x: 0.75, y: 0.5 })
+        );
+
+        // Lift finger (empty SYN_MT_REPORT + SYN_REPORT).
+        t.event(&ev(EV_SYN, SYN_MT_REPORT, 0), &mut none);
+        let up = decode_panel_input_stream(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none)).unwrap();
+        assert_eq!(up.len(), 2);
+        assert_eq!(
+            up[1],
+            PanelInputRecord::Client(wire::ClientMsg::Touch { finger: 0, phase: Phase::Up as u32, x: 0.75, y: 0.5 })
+        );
+    }
+
+    #[test]
+    fn protocol_a_preserves_contact_when_xy_deduplicated_and_on_non_mt_sync() {
+        let mut t = Touch::with_rim_protocol(Axis { min: 0, max: 1200 }, Axis { min: 0, max: 2664 }, None, true);
+        let mut none = || None;
+        let ev = |kind, code, value| InputEvent { sec: 2, usec: 100, kind, code, value };
+
+        // Finger down with BTN_TOUCH=1.
+        t.event(&ev(EV_KEY, BTN_TOUCH, 1), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 3), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 600), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 1332), &mut none);
+        t.event(&ev(EV_SYN, SYN_MT_REPORT, 0), &mut none);
+        let down = decode_panel_input_stream(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none)).unwrap();
+        assert_eq!(down.len(), 2);
+
+        // Next frame: Linux input.c deduplicates unchanged X/Y; only ABS_MT_PRESSURE (0x3a) arrives before SYN_MT_REPORT.
+        // Contact must stay down (empty delta, NO spurious Up/Down).
+        t.event(&ev(EV_ABS, 0x3a, 55), &mut none);
+        t.event(&ev(EV_SYN, SYN_MT_REPORT, 0), &mut none);
+        assert!(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none).is_empty(), "unchanged X/Y must not lift finger");
+
+        // Auxiliary non-MT frame while BTN_TOUCH=1 (no SYN_MT_REPORT): must not lift finger either.
+        t.event(&ev(EV_ABS, 0x00, 600), &mut none);
+        assert!(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none).is_empty(), "non-MT sync must not lift finger");
+
+        // BTN_TOUCH=0 cleanly lifts the finger.
+        t.event(&ev(EV_KEY, BTN_TOUCH, 0), &mut none);
+        let up = decode_panel_input_stream(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none)).unwrap();
+        assert_eq!(up.len(), 2);
+        assert_eq!(
+            up[1],
+            PanelInputRecord::Client(wire::ClientMsg::Touch { finger: 0, phase: Phase::Up as u32, x: 0.5, y: 0.5 })
+        );
     }
 }

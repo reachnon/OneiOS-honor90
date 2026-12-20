@@ -76,6 +76,7 @@ pub mod uapi {
     pub const TYPE_BINDER: u32 = 0x7362_2a85; // 's','b': an object of the sender
     pub const TYPE_HANDLE: u32 = 0x7368_2a85; // 's','h': a reference to someone's object
     pub const TYPE_PTR: u32 = 0x7074_2a85; // 'p','t': a scatter-gather buffer (HIDL)
+    pub const TYPE_FDA: u32 = 0x6664_6185; // 'f','d','a': file-descriptor array in a buffer (HIDL native_handle_t)
     pub const BUFFER_FLAG_HAS_PARENT: u32 = 0x01;
 }
 

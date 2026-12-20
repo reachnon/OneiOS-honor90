@@ -48,7 +48,8 @@ case "$MODEL" in
   SM-A356B) HOST=a35 WANT_DEVICE=a35x WANT_SOC=s5e8835 ;;
   SM-A556*) HOST=a55 WANT_DEVICE=a55x WANT_SOC=s5e8845 ;;
   "Mi A3"*) HOST=xiaomi-mi-a3 WANT_DEVICE=laurel_sprout WANT_SOC=SM6125 ;;
-  *) echo "verify-host: unsupported model (need SM-S928, SM-S938, SM-S931, SM-S936, SM-S948, SM-F741, SM-S911, SM-S906, SM-S942/SM-S941/SC-51G/SCG36, SM-A566, SM-A556, SM-A356B or Mi A3)" >&2; exit 2 ;;
+  REA-NX9*|REA-AN00*|REA-N39*|REA-N09*|REA-TN00*) HOST=honor-90 WANT_DEVICE=HNREA WANT_SOC=SM7450 ;;
+  *) echo "verify-host: unsupported model (need SM-S928, SM-S938, SM-S931, SM-S936, SM-S948, SM-F741, SM-S911, SM-S906, SM-S942/SM-S941/SC-51G/SCG36, SM-A566, SM-A556, SM-A356B, Mi A3, or REA-NX9/REA-AN00)" >&2; exit 2 ;;
 esac
 if [ "$HOST" = xiaomi-mi-a3 ]; then
   case "$SOC:$BOARD" in
@@ -65,6 +66,9 @@ echo "verify-host: profile ok ($HOST)"
 if [ -r "$R/sys/class/kgsl/kgsl-3d0/device/chipid" ]; then
   printf 'kgsl chipid: '
   cat "$R/sys/class/kgsl/kgsl-3d0/device/chipid" 2>/dev/null || true
+elif [ -r "$R/sys/class/kgsl/kgsl-3d0/gpu_model" ]; then
+  printf 'kgsl gpu_model: '
+  cat "$R/sys/class/kgsl/kgsl-3d0/gpu_model" 2>/dev/null || true
 elif [ "$HOST" = a56 ] || [ "$HOST" = a55 ]; then
   # Xclipse (sgpu, the amdgpu UAPI): the render node the A56's fork opened and xnuhost's gpu3d_amdgpu serves when
   # the session asks for 3D. On the A55 the host row keeps gpu=2d (docs/a55.md).

@@ -138,12 +138,28 @@ pub fn kgsl_open(
             .to_owned()
     };
     if std::path::Path::new("/dev/kgsl-3d0").exists() {
-        match crate::gpu3d_kgsl_svm::open(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, log) {
+        let vbo_err = match crate::gpu3d_kgsl_vbo::open(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, log)
+        {
             Ok(renderer) => {
-                log(1, &format!("gpu: drm2kgsl unavailable ({d2k_err}); using KGSL SVM (USE_CPU_MAP) 3D renderer"));
+                log(
+                    1,
+                    &format!("gpu: drm2kgsl unavailable ({d2k_err}); using zero-copy KGSL VBO (USERADDR) 3D renderer"),
+                );
                 return Ok(renderer);
             }
-            Err(svm_err) => return Err(format!("{d2k_err}; kgsl-svm fallback: {svm_err}")),
+            Err(e) => e,
+        };
+        match crate::gpu3d_kgsl_svm::open(ram_fd, ram_phys, ram_size, pool_host, pool_pa, pool_size, log) {
+            Ok(renderer) => {
+                log(
+                    1,
+                    &format!(
+                        "gpu: drm2kgsl unavailable ({d2k_err}); kgsl-vbo unavailable ({vbo_err}); using KGSL SVM (USE_CPU_MAP) 3D renderer"
+                    ),
+                );
+                return Ok(renderer);
+            }
+            Err(svm_err) => return Err(format!("{d2k_err}; kgsl-vbo: {vbo_err}; kgsl-svm fallback: {svm_err}")),
         }
     }
     Err(d2k_err)

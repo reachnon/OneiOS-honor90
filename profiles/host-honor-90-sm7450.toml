@@ -1,0 +1,107 @@
+# Host profile for OneiOS on the HONOR 90 (REA-NX9 / REA-AN00, HNREA, Qualcomm SM7450-AB / Snapdragon 7 Gen 1 Accelerated Edition / diwali).
+# Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently on this phone
+# comes from its row in runtime/bridges/hw/host_device.rs (honor-90, the source of truth).
+#
+# Marks: [F] read/verified on the live REA-NX9 (2026-12-18 to 2026-12-20), [I] inferred from SM7450 / Android 15 Treble conventions.
+
+[host]
+name = "honor-90"
+label = "HONOR 90 (REA-NX9 / HNREA, SM7450)"
+models = ["REA-NX9", "REA-AN00", "REA-N39", "REA-N09", "REA-TN00"] # [F] REA-NX9 verified live; ODM VINTF lists N39/N09/AN00/TN00
+devices = ["HNREA"]                                                 # [F] ro.product.device
+socs = ["SM7450"]                                                   # [F] ro.soc.model (Snapdragon 7 Gen 1 Accelerated Edition)
+platforms = ["taro"]                                                # [F] ro.board.platform (not matched alone in host_device.rs to avoid colliding with SM8450)
+takeover = true                                                     # [F] Native iKernel DRM takeover + clean return to MagicOS verified live
+form = "bar"
+android_os = "Android 15 / MagicOS 9.0 (REA-N39 9.0.0.211(C431E9R2P1))" # [F]
+kernel = "5.10.236-android12-9-00006-g71f3aedc8b92-ab14427738"      # [F] GKI 5.10 without /dev/udmabuf
+bootloader = "locked (verifiedbootstate=green, flash.locked=1), temporary KernelSU root" # [F]
+
+[cpu]
+# [F] Qualcomm SM7450-AB (Snapdragon 7 Gen 1 Accelerated Edition, diwali):
+#   policy0 (cpus 0-3): 4x Cortex-A510 (implementer 0x41, part 0xd46, rev 3), 614.4 - 1804.8 MHz, walt
+#   policy4 (cpus 4-6): 3x Cortex-A710 (implementer 0x41, part 0xd47, rev 0), 652.8 - 2361.6 MHz, walt
+#   policy7 (cpu 7):    1x Cortex-A710 prime (implementer 0x41, part 0xd47), 768.0 - 2515.2 MHz, walt
+#   /proc/cpuinfo Features include: paca pacg atomics fphp asimdhp lrcpc ilrcpc bti i8mm
+#   Full ARMv9 hardware PAC/LSE/FP16/RCpc -> native arm64e iOS 27 execution (non-pac-emu stays off).
+topology = "a710-1p-3b + a510-4e"
+nvcpu_default = 8
+isa = "armv9.0"
+pac = true
+lse = true
+rcpc = true
+
+[memory]
+# [F] 8 GB LPDDR5 (MemTotal 7488076 kB / ~7.14 GiB; ~5.7-6.2 GiB MemAvailable in native iKernel takeover).
+# [F] Native iKernel uses ram=all (shared directly with host kernel). Hosted fallback sweet spot: --ram 2048M.
+mem_total_kb = 7488076
+ram = "all (ikernel) / 2048M (hosted)"
+ram-gpu-reserve = "1024M"
+ram-tasks = 200
+ram-tasks-awake = 100
+ram-task-cost = "2M"
+ram-session-reserve = "768M"
+
+[gpu]
+# [F] Adreno 644 v1 (/sys/class/kgsl/kgsl-3d0/gpu_model = Adreno644v1, /dev/kgsl-3d0, /dev/dri/card0+renderD128,
+#     /dev/dma_heap/system present, /dev/udmabuf absent).
+# [F] Exact KGSL/FDT chip ID is 0x06060201 (gpu_id 662, cache iocoherent). Mesa Turnip FD644 matches 0x06060201.
+# [F] Honor's 5.10 msm_kgsl.ko panics (AP_S_PANIC in get_mem_data+0x44) if /sys/class/kgsl/kgsl/proc/<pid>/gpumem_debug
+#     is read; ramfix.rs uses an explicit allowlist of safe KGSL proc counters.
+# [F] Native iKernel GPU: ikernel-gpuhost + reims-vgpu + metal2vulkan + Turnip FD644 (TU_DEBUG=nocb, UBWC scanout
+#     modifier 0x0500000000000001): locked 60.0 FPS (0 dropped, 0 unshown, consistent colors including App Switcher).
+chip_name = "Adreno644v1"
+chip_id = "0x06060201"
+kgsl_device = "/dev/kgsl-3d0"
+dri_device = "/dev/dri/card0+renderD128"
+udmabuf = "[F] absent on 5.10.236-android12-9 -> ikernel-gpuhost Vulkan/Turnip (native) or KGSL-SVM (hosted)"
+backend = "ikernel-gpuhost (native) / auto (hosted)"
+
+[panel]
+# [F] Built-in Screen (port 130): physical 1200x2664 @ 60/90/120 Hz, 435.4x436.6 dpi, density 524 (@3x),
+#     HDR10+, rounded corners radius 114-116 px (~38 pt at @3x), panel0-backlight under ae00000.qcom,mdss_mdp.
+# [F] Native iKernel default: KMS atomic modeset 1200x2664x60cmd (60 Hz locked) with @2x render (800x1776, exact
+#     400x888 pt UI) hardware-upscaled by QSEED3 VIG split planes (L=81 + R=110) with UBWC scanout.
+native_resolution = "1200x2664"
+refresh_hz = 60
+modes_hz = "60/90/120"
+density_dpi = 524
+scale = 2
+fallback = "1200x2664@60"
+guest_width = 800
+guest_height = 1776
+artwork_subtype = 2556
+corner_radius_pt = 38
+backlight_node = "/sys/class/backlight/panel0-backlight"
+
+[input]
+# [F] /dev/input/event6 "input_mt_wrapper" (x 0..9599, y 0..21311, 10 contacts) speaks Linux MT Protocol A
+#     (SYN_MT_REPORT, no ABS_MT_SLOT). Translated in ikernel_host/touch.rs and input.rs.
+# [F] Side keys: gpio-keys (Vol Up, event0), pmic_pwrkey (Power), pmic_resin (Vol Down, event2/event3 dynamically
+#     detected by honor90-switch.sh); read-only EVIOCGKEY polling via xnuhost --volume-hold (never EVIOCGRAB).
+touch = "[F] /dev/input/event6 input_mt_wrapper (MT Protocol A -> B/IDTM translation)"
+side_keys = "[F] gpio-keys + pmic_resin read-only EVIOCGKEY chord (Vol Up + Vol Down 3.5s) via honor90-switch.sh"
+
+[peripherals]
+# [F] Verified live across Boots #4-#29 on REA-NX9:
+wifi_bt = "[F] Qualcomm WCN6750: HIDL ISupplicant@1.4 (+ Honor @4.0 chain & StaNetwork@1.3/@1.4) 5 GHz (468 Mb/s) & 2.4 GHz (78 Mb/s) Wi-Fi + DHCP + Safari + Location; HIDL IBluetoothHci@1.0 paired live"
+audio = "[F] AAudio fastMixer 48 kHz stereo PCM (ONEIOS_AUDIO_MMAP=off, ONEIOS_AUDIO_LINGER_S=600; keep audioserver running in takeover); live speaker playback verified"
+video_codec = "[F] Codec2 HEVC via oneencoder (encoder-10bit=nv12 default; SM7450 rejects P010 on 96x96 widget tiles)"
+camera = "[F] Pure-Rust HIDL ICameraProvider@2.4 + configureStreams_3_5: rear wide (1920x1080@30) & front (1920x1080@30) verified live in iOS Camera app; ultrawide (1280x720@30) verified via camctl; Panorama hits upstream cameracaptured limit"
+sensors = "[F] QRTR SSC (lsm6dso accel/gyro, ak0991x mag, proximity): auto-rotate & 6-DOF DeviceMotion (~1,180 frames/60s, 0 dropped) + Location work; Compass app needs upstream locationd heading; under-OLED tsl2510 ALS disabled"
+charger = "[F] USB / bk_battery / ucsi-source-psy (/sys/class/power_supply/*)"
+vibrator = "[F] QTI AIDL IVibrator/default v2 (4/4 live effects played, 0 HAL failures)"
+thermal = "[F] 17 sysfs thermal zones; Honor FAS ceilings lifted/restored cleanly while kernel thermal safeguards stay 100% active (~36.9 C CPU / 32.0 C battery at locked 60 Hz)"
+
+[treble]
+hw_backend = "treble"
+hw_backend_fallback = 1
+return_graceful_ms = 4000
+vintf_mode = "android15-qti-diwali"
+
+[switch]
+stage = "/data/local/tmp/oneios"
+session_abi = 1
+app = "tools/honor90-switcher (com.honor90.iosswitcher)"
+script = "scripts/phone/honor90-switch.sh"
+guest_return = "OneiOS.app -> Return to MagicOS (userland/OneiOSApp/LinuxUIKit/main.m)"

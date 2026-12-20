@@ -1,0 +1,10 @@
+[package]
+name = "h90ios"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Unified debug and bring-up CLI for the HONOR 90 (REA-NX9 / HNREA) iOS port, wrapping oneios-tool and op10tool."
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive"] }

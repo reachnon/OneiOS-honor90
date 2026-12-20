@@ -349,12 +349,21 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path) -> Result<()> {
     let model = product.as_str();
     let camctl = stage.join("runtime/bin/camctl");
     regular(&camctl)?;
-    let inventory = Command::new("/system/bin/toybox")
+    let mut inventory = Command::new("/system/bin/toybox")
         .args(["timeout", "-k", "1", "12"])
-        .arg(camctl)
+        .arg(&camctl)
         .args(["--backend", "hal", "inventory"])
         .output()?;
-    ensure!(inventory.status.success(), "camera HAL inventory unavailable");
+    if !inventory.status.success()
+        || !std::str::from_utf8(&inventory.stdout).unwrap_or("").contains("oneios-camera-v1 ")
+    {
+        inventory = Command::new("/system/bin/toybox")
+            .args(["timeout", "-k", "1", "12"])
+            .arg(&camctl)
+            .args(["--backend", "hidl", "inventory"])
+            .output()?;
+    }
+    ensure!(inventory.status.success(), "camera HAL/HIDL inventory unavailable");
     let lenses = camera_lens_map(model, CameraLenses::Auto, Some(std::str::from_utf8(&inventory.stdout)?))?;
     let saved = optional(&root.join(CAM_ORIG))?.is_some();
     let source = root.join(if saved { CAM_ORIG } else { CAM });

@@ -165,6 +165,16 @@ pub fn display_scale() -> u32 {
     SCALE.load(Ordering::Relaxed)
 }
 
+/// Overrides the reported IODeviceTree/QuartzCore backing scale (`2` or `3`) for this boot.
+pub fn set_display_scale(scale: u32) -> bool {
+    if scale == 2 || scale == 3 {
+        SCALE.store(scale, Ordering::Relaxed);
+        true
+    } else {
+        false
+    }
+}
+
 /// Applies one of the app's phone display layouts for this boot.
 ///
 /// # Safety

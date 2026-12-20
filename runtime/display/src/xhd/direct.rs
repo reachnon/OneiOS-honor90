@@ -225,6 +225,7 @@ impl Direct {
 }
 
 /// A cursor over a slot's segments, for rows that only go forward.
+#[derive(Clone, Copy)]
 pub(crate) struct Walk<'a> {
     ram: &'a [u8],
     segs: &'a [u8],
@@ -234,6 +235,14 @@ pub(crate) struct Walk<'a> {
 }
 
 impl<'a> Walk<'a> {
+    pub(crate) fn parts(&self) -> (&'a [u8], &'a [u8], Slot) {
+        (self.ram, self.segs, self.s)
+    }
+
+    pub(crate) fn from_parts(ram: &'a [u8], segs: &'a [u8], s: Slot) -> Self {
+        Self { ram, segs, s, at: 0, start: 0 }
+    }
+
     fn seg(&self, i: u32) -> Seg {
         Seg::decode(&self.segs[i as usize * Seg::BYTES..][..Seg::BYTES])
     }

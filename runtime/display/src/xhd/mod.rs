@@ -174,6 +174,31 @@ pub fn copy(
         (i, Some(o)) => (i, o),
     };
     let w = r.w as usize;
+    if format == FORMAT_BGRX && buffer == BUFFER_BGRA_8888 && r.h >= 512 && w >= 512 {
+        let mid = r.h as usize / 2;
+        let row_bytes = w * 4;
+        let x_off = r.x as usize * 4;
+        let y0 = r.y as usize;
+        let y_mid = y0 + mid;
+        let y1 = y0 + r.h as usize;
+        let split_byte = y_mid * dst_stride;
+        let (dst_top, dst_bot) = dst.split_at_mut(split_byte);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                for row in y_mid..y1 {
+                    let s = &src[row * src_stride + x_off..][..row_bytes];
+                    let d = &mut dst_bot[(row - y_mid) * dst_stride + x_off..][..row_bytes];
+                    d.copy_from_slice(s);
+                }
+            });
+            for row in y0..y_mid {
+                let s = &src[row * src_stride + x_off..][..row_bytes];
+                let d = &mut dst_top[row * dst_stride + x_off..][..row_bytes];
+                d.copy_from_slice(s);
+            }
+        });
+        return Ok(());
+    }
     for row in r.y as usize..r.y as usize + r.h as usize {
         let s = &src[row * src_stride + r.x as usize * input..][..w * input];
         let d = &mut dst[row * dst_stride + r.x as usize * output..][..w * output];

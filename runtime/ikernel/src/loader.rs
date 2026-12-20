@@ -478,6 +478,45 @@ fn restore_metal_compositor(ro: &[vm::Range]) {
     }
 }
 
+// Reverts the 24B156 -[CADisplayMode preferredScale] @3x patch back to Apple's original @2x
+// instructions in this process's copy of the mapped shared cache when --display-scale 2 is active.
+fn restore_display_scale_2x(ro: &[vm::Range]) {
+    struct Word {
+        addr: u64,
+        patched_3x: u32,
+        original_2x: u32,
+    }
+    const kWords: [Word; 3] = [
+        Word { addr: 0x1_8439_d744, patched_3x: 0x5280_0069, original_2x: 0x5280_0049 }, // mov w9, #3 -> mov w9, #2
+        Word { addr: 0x1_8439_d758, patched_3x: 0x5280_0068, original_2x: 0x5280_0028 }, // mov w8, #3 -> mov w8, #1
+        Word { addr: 0x1_8439_d75c, patched_3x: 0xd503_201f, original_2x: 0x9a88_9508 }, // nop -> cinc x8, x8, hi
+    ];
+    for w in &kWords {
+        if !ro.iter().any(|r| r.lo <= w.addr && r.hi >= w.addr + 4) {
+            return;
+        }
+        // SAFETY: w.addr is an aligned address in the mapped shared cache.
+        let cur = unsafe { *(w.addr as *const u32) };
+        if cur != w.patched_3x && cur != w.original_2x {
+            return;
+        }
+    }
+    let mut restored = false;
+    for w in &kWords {
+        // SAFETY: as above.
+        let cur = unsafe { *(w.addr as *const u32) };
+        if cur != w.original_2x {
+            if !vm::write_code(w.addr, (&raw const w.original_2x).cast(), 4) {
+                fatal!("cache code at %#llx: %s", w.addr as c_ulonglong, errstr());
+            }
+            restored = true;
+        }
+    }
+    if restored {
+        logf!("ikernel: display scale: restored 24B156 -[CADisplayMode preferredScale] to @2x in memory");
+    }
+}
+
 // The same for a cache whose patches fwprep keeps a list of its own for (a watch's: the
 // window server's two, and the face gallery left empty): fwprep wrote what its patches
 // replaced into a file beside the cache when it prepared this firmware (restoreFile in
@@ -1032,6 +1071,13 @@ pub fn map_shared_cache(guest_dir: &CStr) {
                 // SAFETY: the ranges remain immutable until cache finalization below.
                 let ro = unsafe { &(&*g_ro_ranges.get())[..*g_nro_ranges.get()] };
                 restore_metal_compositor(ro);
+                if identity::display_scale() == 2 {
+                    restore_display_scale_2x(ro);
+                }
+            } else if identity::display_scale() == 2 {
+                // SAFETY: the ranges remain immutable until cache finalization below.
+                let ro = unsafe { &(&*g_ro_ranges.get())[..*g_nro_ranges.get()] };
+                restore_display_scale_2x(ro);
             }
         } else if !identity::mac() {
             restore_replaced_words(host);

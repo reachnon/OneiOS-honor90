@@ -282,10 +282,14 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
             .rfind(|&(k, _)| k == key)
             .is_some_and(|(_, value)| value == "1")
     };
+    let honor_90 = config.host.as_ref().is_some_and(|h| h.0.name == "honor-90");
     (config.sensors != crate::config::Sensors::Off).then(|| onebridges::sensors::Options {
         hz: config.sensors_hz,
         light_index: config.sensors_light.map(|index| index as usize),
         coalesce_motion: config.coalesce_motion(),
+        // Honor 90's lsm6dso runs at 832 Hz physical ODR under MagicOS's shared SSC hub; 50 ms FIFO batching
+        // cuts QRTR wakeups ~40x while preserving 20 Hz motion/orientation responsiveness.
+        batch_ms: if honor_90 && config.coalesce_motion() { 50 } else { 0 },
         pressure: enabled("oneios-baro"),
         proximity: enabled("oneios-prox"),
         ..onebridges::sensors::Options::default()
@@ -416,6 +420,7 @@ pub fn main(config: &Config) -> i32 {
         torch_mode: TorchMode::select(&model, &std::env::var("ONEIOS_TORCH_BACKEND").unwrap_or_default()),
         s24_ultra: model.starts_with("SM-S928"),
         s25_ultra,
+        honor_90: config.host.as_ref().is_some_and(|h| h.0.name == "honor-90") || model.starts_with("REA-"),
         touch_wake: super::touch::WakePolicy::for_host(
             config.touch_wake_gesture && super::touch::wake_gesture_policy_from_env(),
             &model,
@@ -553,13 +558,14 @@ fn run_children(
         let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
             std::path::Path::new(d).is_dir()
         });
-        if bridge.is_s24_ultra() && gpu_driver.is_some() {
+        let turnip_paced = bridge.is_s24_ultra() || bridge.is_honor_90();
+        if turnip_paced && gpu_driver.is_some() {
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
             if s.swap_pacing && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_QUEUE_DISPLAY=")) {
                 gpu_env.push("IKERNEL_QUEUE_DISPLAY=1".into());
             }
         }
-        if bridge.is_s24_ultra()
+        if turnip_paced
             && gpu_driver.is_some()
             && s.scanout_ubwc
             && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_SCANOUT_UBWC="))
@@ -598,7 +604,7 @@ fn run_children(
     let argv = options::argv(s, panel);
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
-    swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra());
+    swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra() || bridge.is_honor_90());
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());

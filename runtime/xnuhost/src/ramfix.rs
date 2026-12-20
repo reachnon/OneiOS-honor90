@@ -587,22 +587,37 @@ pub fn oom_score() -> (Option<i64>, Option<i64>) {
     (num("/proc/self/oom_score"), num("/proc/self/oom_score_adj"))
 }
 
-/// KGSL's per-process memory files of `pid` (/sys/class/kgsl/kgsl/proc/PID: "name value, ..." as KGSL prints
-/// them), at most 12; "" where there is no KGSL.
-pub fn kgsl_memory(pid: i32) -> String {
-    let dir = format!("/sys/class/kgsl/kgsl/proc/{pid}");
-    let Ok(entries) = std::fs::read_dir(&dir) else { return String::new() };
+/// Safe numeric per-process KGSL counter files under `/sys/class/kgsl/kgsl/proc/<pid>/`.
+///
+/// Never iterate `read_dir` blindly: vendor KGSL kernels (e.g. HONOR 90 / SM7450 Linux 5.10 `msm_kgsl.ko`) expose
+/// custom debug attributes such as `gpumem_debug` whose `gpumem_debug_show -> get_mem_data` NULL-dereferences and
+/// panics the host kernel (`AP_S_PANIC`) when read on a process with KGSL SVM/mem entries.
+const KGSL_PROC_COUNTERS: &[&str] = &[
+    "gpumem_mapped",
+    "gpumem_unmapped",
+    "imported_mem",
+    "kernel",
+    "kernel_max",
+    "user",
+    "user_max",
+    "gpumem_mapped_max",
+    "gpumem_unmapped_max",
+    "imported_mem_max",
+    "sharedmem",
+    "sharedmem_max",
+];
+
+fn kgsl_memory_in(dir: &std::path::Path) -> String {
+    if !dir.is_dir() {
+        return String::new();
+    }
     let mut out = String::new();
     let mut shown = 0;
-    for e in entries.flatten() {
+    for &name in KGSL_PROC_COUNTERS {
         if shown == 12 {
             break;
         }
-        let name = e.file_name().to_string_lossy().into_owned();
-        if name.starts_with('.') {
-            continue;
-        }
-        let Some(value) = read_line(format!("{dir}/{name}")) else { continue };
+        let Some(value) = read_line(dir.join(name)) else { continue };
         // one number each, as KGSL prints them
         let digits = value.bytes().take_while(u8::is_ascii_digit).count();
         if digits == 0 || !(value.len() == digits || value.as_bytes()[digits] == b' ') {
@@ -613,6 +628,12 @@ pub fn kgsl_memory(pid: i32) -> String {
         shown += 1;
     }
     out
+}
+
+/// KGSL's per-process memory files of `pid` (/sys/class/kgsl/kgsl/proc/PID: "name value, ..." as KGSL prints
+/// them), at most 12; "" where there is no KGSL.
+pub fn kgsl_memory(pid: i32) -> String {
+    kgsl_memory_in(std::path::Path::new(&format!("/sys/class/kgsl/kgsl/proc/{pid}")))
 }
 
 #[cfg(test)]
@@ -913,6 +934,20 @@ mod tests {
         assert_eq!(pmd_mapped_self().is_some(), std::path::Path::new("/proc/self/smaps_rollup").exists());
         assert_eq!(kgsl_memory(std::process::id() as i32), ""); // no KGSL here: ""
         let _ = can_lock();
+    }
+
+    #[test]
+    fn kgsl_memory_skips_vendor_debug_attrs() {
+        let dir = std::env::temp_dir().join(format!("xnuhost-kgsl-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("gpumem_mapped"), "123456\n").unwrap();
+        std::fs::write(dir.join("kernel"), "65536\n").unwrap();
+        std::fs::write(dir.join("gpumem_debug"), "999999\n").unwrap();
+        std::fs::write(dir.join("gpumem_statistics"), "888888\n").unwrap();
+        let got = kgsl_memory_in(&dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, "gpumem_mapped 123456, kernel 65536");
     }
 
     #[test]

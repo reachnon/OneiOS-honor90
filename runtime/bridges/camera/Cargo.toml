@@ -37,6 +37,7 @@ path = "tests/headers.rs"
 
 [dependencies]
 libc.workspace = true
+onebridges.workspace = true
 xh-core.workspace = true
 
 [lints]

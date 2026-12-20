@@ -59,6 +59,12 @@ pub const KGSL_CACHEMODE_WRITEBACK: u32 = 3 << 26;
 pub const KGSL_MEMFLAGS_GPUREADONLY: u32 = 1 << 24;
 pub const KGSL_MEMFLAGS_USE_CPU_MAP: u32 = 1 << 28;
 pub const KGSL_MEMFLAGS_IOCOHERENT: u64 = 1u64 << 31;
+pub const KGSL_MEMFLAGS_VBO: u64 = 1u64 << 34;
+pub const KGSL_MEMFLAGS_VBO_NO_MAP_ZERO: u64 = 1u64 << 35;
+
+pub const KGSL_USER_MEM_TYPE_ADDR: u32 = 2;
+pub const KGSL_GPUMEM_RANGE_OP_BIND: u32 = 1;
+pub const KGSL_GPUMEM_RANGE_OP_UNBIND: u32 = 2;
 
 pub const KGSL_GPUMEM_CACHE_TO_GPU: u32 = 1 << 0;
 pub const KGSL_GPUMEM_CACHE_FROM_GPU: u32 = 1 << 1;
@@ -144,6 +150,28 @@ struct KgslGpumemGetInfo {
 
 #[repr(C)]
 #[derive(Default)]
+struct KgslGpuobjAlloc {
+    size: u64,
+    flags: u64,
+    va_len: u64,
+    mmapsize: u64,
+    id: u32,
+    metadata_len: u32,
+    metadata: u64,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpuobjFree {
+    flags: u64,
+    priv_ptr: u64,
+    id: u32,
+    kind: u32,
+    len: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
 struct KgslGpuobjInfo {
     gpuaddr: u64,
     flags: u64,
@@ -151,6 +179,44 @@ struct KgslGpuobjInfo {
     va_len: u64,
     va_addr: u64,
     id: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpuobjImport {
+    priv_ptr: u64,
+    priv_len: u64,
+    flags: u64,
+    kind: u32,
+    id: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpuobjImportUseraddr {
+    virtaddr: u64,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+pub struct VboBindRange {
+    pub child_offset: u64,
+    pub target_offset: u64,
+    pub length: u64,
+    pub child_id: u32,
+    pub op: u32,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct KgslGpumemBindRanges {
+    ranges: u64,
+    ranges_nents: u32,
+    ranges_size: u32,
+    id: u32,
+    flags: u32,
+    fence_id: i32,
+    padding: u32,
 }
 
 #[repr(C)]
@@ -220,8 +286,12 @@ const IOCTL_KGSL_GPUMEM_ALLOC_ID: u32 = iowr(KGSL_IOC_TYPE, 0x34, size_of::<Kgsl
 const IOCTL_KGSL_GPUMEM_FREE_ID: u32 = iowr(KGSL_IOC_TYPE, 0x35, size_of::<KgslGpumemFreeId>());
 const IOCTL_KGSL_GPUMEM_GET_INFO: u32 = iowr(KGSL_IOC_TYPE, 0x36, size_of::<KgslGpumemGetInfo>());
 const IOCTL_KGSL_GPUMEM_SYNC_CACHE: u32 = iow(KGSL_IOC_TYPE, 0x37, size_of::<KgslGpumemSyncCache>());
+const IOCTL_KGSL_GPUOBJ_ALLOC: u32 = iowr(KGSL_IOC_TYPE, 0x45, size_of::<KgslGpuobjAlloc>());
+const IOCTL_KGSL_GPUOBJ_FREE: u32 = iow(KGSL_IOC_TYPE, 0x46, size_of::<KgslGpuobjFree>());
 const IOCTL_KGSL_GPUOBJ_INFO: u32 = iowr(KGSL_IOC_TYPE, 0x47, size_of::<KgslGpuobjInfo>());
+const IOCTL_KGSL_GPUOBJ_IMPORT: u32 = iowr(KGSL_IOC_TYPE, 0x48, size_of::<KgslGpuobjImport>());
 const IOCTL_KGSL_GPU_COMMAND: u32 = iowr(KGSL_IOC_TYPE, 0x4a, size_of::<KgslGpuCommand>());
+const IOCTL_KGSL_GPUMEM_BIND_RANGES: u32 = iowr(KGSL_IOC_TYPE, 0x56, size_of::<KgslGpumemBindRanges>());
 
 // ---- MSM CCMD & DRM/MSM wire protocol constants (msm_proto.h, msm_drm.h) ---------------------------------------------
 pub const MSM_CCMD_NOP: u32 = 1;
@@ -307,6 +377,17 @@ pub struct ProbeInfo {
 
 impl ProbeInfo {
     /// Serializes this device's MSM capset into `struct virgl_renderer_capset_drm` wire bytes.
+    /// Chip ID advertised to Turnip in both the MSM capset and `MSM_PARAM_CHIP_ID`.
+    /// Turnip matches FD644 (Adreno 644, `0x0606_0201`) and FD730 (`0x0703_0001`) by their exact revision
+    /// (`chip_id_mask = 0`), not by the `& !0xff` base or a numeric GPU ID. Keep the masked identity on all other chips.
+    pub fn capset_chip_id(&self) -> u64 {
+        if matches!(self.raw_chip_id, 0x0606_0201 | 0x0703_0001) {
+            self.raw_chip_id
+        } else {
+            self.chip_id
+        }
+    }
+
     pub fn encode_capset(&self, priorities: u32) -> [u8; CAPSET_SIZE] {
         let mut out = [0u8; CAPSET_SIZE];
         le::put_u32(&mut out, cap::WIRE_FORMAT_VERSION, 2);
@@ -323,10 +404,7 @@ impl ProbeInfo {
         le::put_u32(&mut out, cap::GPU_ID, self.gpu_id);
         le::put_u32(&mut out, cap::GMEM_SIZE, self.gmem_size);
         le::put_u64(&mut out, cap::GMEM_BASE, self.gmem_base);
-        // Turnip matches FD730 by its exact revision, not a numeric GPU ID.
-        // Keep the existing capset identity on all other chips.
-        let capset_chip_id = if self.raw_chip_id == 0x0703_0001 { self.raw_chip_id } else { self.chip_id };
-        le::put_u64(&mut out, cap::CHIP_ID, capset_chip_id);
+        le::put_u64(&mut out, cap::CHIP_ID, self.capset_chip_id());
         le::put_u32(&mut out, cap::MAX_FREQ, 0);
         le::put_u32(&mut out, cap::HIGHEST_BANK_BIT, self.highest_bank_bit);
         le::put_u64(&mut out, cap::UBWC_SWIZZLE, 0);
@@ -374,6 +452,29 @@ pub trait KgslDev: Send + Sync {
     fn host_available(&self) -> Option<u64> {
         let text = std::fs::read_to_string("/proc/meminfo").ok()?;
         crate::hostmem::parse_meminfo(&text).into_iter().find(|(k, _)| k == "MemAvailable").map(|(_, v)| v)
+    }
+
+    // ---- Optional KGSL VBO + USERADDR zero-copy operations (Linux 5.4+ KGSL) -----------------------------------------
+    /// Probes Adreno hardware identity/geometry without probing SVM bounds.
+    fn probe_devinfo(&self) -> Result<ProbeInfo, String> {
+        self.probe()
+    }
+    /// Allocates a KGSL VBO (`IOCTL_KGSL_GPUOBJ_ALLOC`) and returns `(id, gpuaddr)`.
+    fn alloc_vbo(&self, _size: u64, _flags: u64) -> Result<(u32, u64), Errno> {
+        Err(Errno(libc::ENOTSUP))
+    }
+    /// Frees a KGSL GPU object (`IOCTL_KGSL_GPUOBJ_FREE`).
+    fn free_gpuobj(&self, id: u32) {
+        self.free_id(id);
+    }
+    /// Imports a page-aligned userland VA range (`KGSL_USER_MEM_TYPE_ADDR`) zero-copy via `get_user_pages`.
+    /// Returns `(id, effective_flags)` read back from `IOCTL_KGSL_GPUOBJ_INFO`.
+    fn import_useraddr(&self, _virtaddr: u64, _len: u64, _flags: u64) -> Result<(u32, u64), Errno> {
+        Err(Errno(libc::ENOTSUP))
+    }
+    /// Synchronously binds or unbinds ranges inside `vbo_id` (`IOCTL_KGSL_GPUMEM_BIND_RANGES`).
+    fn bind_ranges(&self, _vbo_id: u32, _ranges: &[VboBindRange]) -> Result<(), Errno> {
+        Err(Errno(libc::ENOTSUP))
     }
 }
 
@@ -795,6 +896,99 @@ impl KgslDev for RealKgsl {
         self.getprop(KGSL_PROP_GPU_RESET_STAT, &mut status)?;
         Ok(status)
     }
+
+    fn probe_devinfo(&self) -> Result<ProbeInfo, String> {
+        let mut devinfo = KgslDevinfo::default();
+        self.getprop(KGSL_PROP_DEVICE_INFO, &mut devinfo).map_err(|e| format!("KGSL_PROP_DEVICE_INFO failed: {e}"))?;
+
+        let raw_chip_id = devinfo.chip_id as u64;
+        let chip_id = raw_chip_id & !0xff;
+        let mut gpu_id = devinfo.gpu_id;
+        if gpu_id == 0 {
+            gpu_id = ((devinfo.chip_id >> 24) & 0xff) * 100
+                + ((devinfo.chip_id >> 16) & 0xff) * 10
+                + ((devinfo.chip_id >> 8) & 0xff);
+        }
+        let gmem_size = devinfo.gmem_sizebytes as u32;
+
+        let mut gmem_base: u64 = 0;
+        let _ = self.getprop(KGSL_PROP_UCHE_GMEM_VADDR, &mut gmem_base);
+
+        let mut highest_bank_bit: u32 = 0;
+        let _ = self.getprop(KGSL_PROP_HIGHEST_BANK_BIT, &mut highest_bank_bit);
+
+        let mut uche_trap_base: u64 = 0;
+        if self.getprop(KGSL_PROP_UCHE_TRAP_BASE, &mut uche_trap_base).is_err() {
+            uche_trap_base = FALLBACK_UCHE_TRAP_BASE;
+        }
+
+        Ok(ProbeInfo {
+            chip_id,
+            raw_chip_id,
+            gpu_id,
+            gmem_size,
+            gmem_base,
+            highest_bank_bit,
+            uche_trap_base,
+            va_start: 0,
+            va_size: 0,
+            use_writeback: true,
+            use_iocoherent: false,
+        })
+    }
+
+    fn alloc_vbo(&self, size: u64, flags: u64) -> Result<(u32, u64), Errno> {
+        let mut req = KgslGpuobjAlloc { size, flags: KGSL_MEMFLAGS_VBO | flags, ..KgslGpuobjAlloc::default() };
+        self.ioctl(IOCTL_KGSL_GPUOBJ_ALLOC, &mut req)?;
+        let mut info = KgslGpuobjInfo { id: req.id, ..KgslGpuobjInfo::default() };
+        if let Err(e) = self.ioctl(IOCTL_KGSL_GPUOBJ_INFO, &mut info) {
+            self.free_gpuobj(req.id);
+            return Err(e);
+        }
+        Ok((req.id, info.gpuaddr))
+    }
+
+    fn free_gpuobj(&self, id: u32) {
+        let mut req = KgslGpuobjFree { id, ..KgslGpuobjFree::default() };
+        if self.ioctl(IOCTL_KGSL_GPUOBJ_FREE, &mut req).is_err() {
+            self.free_id(id);
+        }
+    }
+
+    fn import_useraddr(&self, virtaddr: u64, len: u64, flags: u64) -> Result<(u32, u64), Errno> {
+        let ua = KgslGpuobjImportUseraddr { virtaddr };
+        let mut req = KgslGpuobjImport {
+            priv_ptr: (&ua as *const KgslGpuobjImportUseraddr) as u64,
+            priv_len: len,
+            flags,
+            kind: KGSL_USER_MEM_TYPE_ADDR,
+            id: 0,
+        };
+        self.ioctl(IOCTL_KGSL_GPUOBJ_IMPORT, &mut req)?;
+        let mut info = KgslGpuobjInfo { id: req.id, ..KgslGpuobjInfo::default() };
+        let eff_flags = match self.ioctl(IOCTL_KGSL_GPUOBJ_INFO, &mut info) {
+            Ok(()) => info.flags,
+            Err(_) => req.flags,
+        };
+        Ok((req.id, eff_flags))
+    }
+
+    fn bind_ranges(&self, vbo_id: u32, ranges: &[VboBindRange]) -> Result<(), Errno> {
+        if ranges.is_empty() {
+            return Ok(());
+        }
+        let nents = u32::try_from(ranges.len()).map_err(|_| Errno(libc::EINVAL))?;
+        let mut req = KgslGpumemBindRanges {
+            ranges: ranges.as_ptr() as u64,
+            ranges_nents: nents,
+            ranges_size: size_of::<VboBindRange>() as u32,
+            id: vbo_id,
+            flags: 0,
+            fence_id: 0,
+            padding: 0,
+        };
+        self.ioctl(IOCTL_KGSL_GPUMEM_BIND_RANGES, &mut req)
+    }
 }
 
 #[cfg(test)]
@@ -814,8 +1008,17 @@ mod tests {
         assert_eq!(IOCTL_KGSL_GPUMEM_GET_INFO, 0xc048_0936);
         assert_eq!(size_of::<KgslGpumemSyncCache>(), 32);
         assert_eq!(IOCTL_KGSL_GPUMEM_SYNC_CACHE, 0x4020_0937);
+        assert_eq!(size_of::<KgslGpuobjAlloc>(), 48);
+        assert_eq!(IOCTL_KGSL_GPUOBJ_ALLOC, 0xc030_0945);
+        assert_eq!(size_of::<KgslGpuobjFree>(), 32);
+        assert_eq!(IOCTL_KGSL_GPUOBJ_FREE, 0x4020_0946);
         assert_eq!(size_of::<KgslGpuobjInfo>(), 48);
         assert_eq!(IOCTL_KGSL_GPUOBJ_INFO, 0xc030_0947);
+        assert_eq!(size_of::<KgslGpuobjImport>(), 32);
+        assert_eq!(IOCTL_KGSL_GPUOBJ_IMPORT, 0xc020_0948);
+        assert_eq!(size_of::<VboBindRange>(), 32);
+        assert_eq!(size_of::<KgslGpumemBindRanges>(), 32);
+        assert_eq!(IOCTL_KGSL_GPUMEM_BIND_RANGES, 0xc020_0956);
         assert_eq!(size_of::<KgslDrawctxtCreate>(), 8);
         assert_eq!(IOCTL_KGSL_DRAWCTXT_CREATE, 0xc008_0913);
         assert_eq!(size_of::<KgslDrawctxtDestroy>(), 4);
@@ -830,6 +1033,8 @@ mod tests {
     #[test]
     fn capset_preserves_only_the_known_fd730_revision() {
         for (gpu_id, chip_id, raw_chip_id, advertised) in [
+            (662, 0x0606_0200, 0x0606_0201, 0x0606_0201),
+            (662, 0x0606_0200, 0x0606_0202, 0x0606_0200),
             (730, 0x0703_0000, 0x0703_0001, 0x0703_0001),
             (730, 0x0703_0000, 0x0703_0002, 0x0703_0000),
             (750, 0x4305_1400, 0x4305_1401, 0x4305_1400),

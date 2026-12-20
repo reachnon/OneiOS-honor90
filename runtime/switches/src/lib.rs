@@ -1000,6 +1000,7 @@ pub const KEYS: &[Key] = &[
     path("ikernel-gpu-driver"),
     int("ikernel-panel-port", 1024, 65534),
     int("ikernel-ppi", 120, 1000),
+    key("ikernel-display-scale", Kind::Choice(&["0", "2", "3"])),
     flag("ikernel-realtime"),
     flag("ikernel-vsync"),
     flag("ikernel-swap-release"),

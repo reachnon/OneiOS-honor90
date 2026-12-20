@@ -1488,7 +1488,7 @@ pub fn open_with_dev(
         &format!(
             "gpu: kgsl-svm on {KGSL_DEVICE_NODE}: chip 0x{:x} (gpu id {}), SVM 0x{:x} + {:.2} GiB ({nslices} x {} MiB slices), \
              cache {cache_mode}; pool {} MiB",
-            probe.chip_id,
+            probe.capset_chip_id(),
             probe.gpu_id,
             probe.va_start,
             va_gib,
@@ -1796,11 +1796,26 @@ impl KgslSvm {
 
         let ptr = match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
             Ok(p) => p,
-            Err(Errno(libc::EEXIST)) => {
-                // Flush any remaining in-flight submits / retired mappings on this context and retry once.
+            Err(Errno(libc::EEXIST)) | Err(Errno(libc::ENOMEM)) => {
+                // Qualcomm 5.10 KGSL `_get_svm_area` returns -ENOMEM (-12) instead of -EEXIST (-17) when
+                // `[iova, iova + mmapsize)` collides with a still-retiring mapping (for example while the
+                // fence-waiter thread is between `munmap` and `IOCTL_KGSL_GPUMEM_FREE_ID` in `on_done`).
+                // Flush this context's in-flight submits first; if a sibling/recently-closed context still
+                // holds the VA on the waiter thread, flush everything and retry once more.
                 self.flush_ctx(ctx_id);
                 match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
                     Ok(p) => p,
+                    Err(Errno(libc::EEXIST)) | Err(Errno(libc::ENOMEM)) => {
+                        self.flush_everything();
+                        match self.dev.mmap_svm(alloc.id, iova, mmapsize) {
+                            Ok(p) => p,
+                            Err(e) => {
+                                self.log_mmap_conflict(ctx_id, iova, mmapsize, e);
+                                self.dev.free_id(alloc.id);
+                                return Err(e);
+                            }
+                        }
+                    }
                     Err(e) => {
                         self.dev.free_id(alloc.id);
                         return Err(e);
@@ -1830,6 +1845,43 @@ impl KgslSvm {
             live: self.live_bytes.clone(),
             hashes: (0..alloc_size.div_ceil(PAGE_SIZE)).map(|_| AtomicU64::new(0)).collect(),
         }))
+    }
+
+    /// Logs any live, retired, guard, or quarantined SVM mapping overlapping `[iova, iova + len)` when
+    /// `mmap_svm` still fails after flushing, so VA collisions vs genuine host OOM are immediately distinguishable.
+    fn log_mmap_conflict(&self, ctx_id: u32, iova: u64, len: u64, e: Errno) {
+        let st = self.st();
+        let mut hits = Vec::new();
+        for (&cid, c) in &st.ctx {
+            for (&rid, bo) in &c.objects {
+                if let Some(m) = &bo.svm {
+                    if ranges_overlap(m.iova, m.mmapsize, iova, len) {
+                        hits.push(format!("ctx {cid} ({}) res {rid} [0x{:x}+{}K]", c.name, m.iova, m.mmapsize >> 10));
+                    }
+                }
+            }
+            for m in &c.retired_mappings {
+                if ranges_overlap(m.iova, m.mmapsize, iova, len) {
+                    hits.push(format!("ctx {cid} retired id {} [0x{:x}+{}K]", m.id, m.iova, m.mmapsize >> 10));
+                }
+            }
+        }
+        for m in &st.guards {
+            if ranges_overlap(m.iova, m.mmapsize, iova, len) {
+                hits.push(format!("guard id {} [0x{:x}+{}K]", m.id, m.iova, m.mmapsize >> 10));
+            }
+        }
+        for m in st.quarantine.values() {
+            if ranges_overlap(m.iova, m.mmapsize, iova, len) {
+                hits.push(format!("quarantine id {} [0x{:x}+{}K]", m.id, m.iova, m.mmapsize >> 10));
+            }
+        }
+        let detail = if hits.is_empty() { "no tracked VA overlap".to_string() } else { hits.join(", ") };
+        err!(
+            self,
+            "gpu: kgsl-svm: context {ctx_id}: mmap_svm [0x{iova:x}, +{} KiB) failed after flush ({e}; {detail})",
+            len >> 10
+        );
     }
 
     /// Maps a guard at each [`KNOWN_FAULT_VAS`] address that neither a guard nor a BO covers (real devices only: the
@@ -1884,18 +1936,43 @@ impl KgslSvm {
         }
     }
 
-    /// Ensures no retired (or idle) mapping in `ctx_id` overlaps `[iova, iova + len)`. Must be called WITHOUT holding `self.st`.
+    /// Ensures no retired or stale active mapping in `ctx_id` overlaps `[iova, iova + len)`.
+    ///
+    /// Turnip's userspace VMA allocator can reuse `[iova, iova + len)` for a new BO before the prior BO's
+    /// virtio-gpu `CTX_DETACH_RESOURCE` / `RESOURCE_UNREF` reaches the host (leaving the old `SvmMapping`
+    /// inside `c.objects`). Evict any overlapping `c.objects` mapping here (ending its `BoLife` and flushing
+    /// if GPU work is in flight) so `mmap_svm` does not collide (`EEXIST` on 6.x, `ENOMEM` on Qualcomm 5.10
+    /// `_get_svm_area`) and kill `backboardd`. Must be called WITHOUT holding `self.st`.
     fn clear_overlapping_va(&self, ctx_id: u32, iova: u64, len: u64) {
-        let (need_flush, drop_now) = {
+        let (need_flush, drop_now, ended) = {
             let mut st = self.st();
             let Some(c) = st.ctx.get_mut(&ctx_id) else { return };
+            let busy = c.has_busy_work();
             let mut drop_now = Vec::new();
-            if !c.has_busy_work() {
+            let mut ended = Vec::new();
+            if !busy {
                 drop_now.append(&mut c.retired_mappings);
             }
+            for bo in c.objects.values_mut() {
+                if bo.svm.as_ref().is_some_and(|m| ranges_overlap(m.iova, m.mmapsize, iova, len)) {
+                    if let Some(m) = bo.svm.take() {
+                        if busy {
+                            c.retired_mappings.push(m);
+                        } else {
+                            drop_now.push(m);
+                        }
+                    }
+                    bo.iova = 0;
+                    bo.uploaded_once = false;
+                    ended.push(std::mem::replace(&mut bo.life, BoLife::new()));
+                }
+            }
             let overlaps_retired = c.retired_mappings.iter().any(|m| ranges_overlap(m.iova, m.mmapsize, iova, len));
-            (overlaps_retired, drop_now)
+            (overlaps_retired, drop_now, ended)
         };
+        for life in ended {
+            life.end();
+        }
         drop(drop_now);
         if need_flush {
             self.flush_ctx(ctx_id);
@@ -1956,7 +2033,7 @@ impl KgslSvm {
     fn msm_param(&self, c: &mut Context, param: u32) -> u64 {
         match param {
             MSM_PARAM_GPU_ID => u64::from(self.probe.gpu_id),
-            MSM_PARAM_CHIP_ID => self.probe.chip_id,
+            MSM_PARAM_CHIP_ID => self.probe.capset_chip_id(),
             MSM_PARAM_GMEM_SIZE => u64::from(self.probe.gmem_size),
             MSM_PARAM_GMEM_BASE => self.probe.gmem_base,
             MSM_PARAM_VA_START => c.va_slice_base,
@@ -3292,6 +3369,8 @@ mod tests {
         submits: Vec<(u32, u32, Vec<CmdIb>)>,
         /// Optional hook executed during `gpu_command`: receives `(cmds, &mut allocs)` to simulate GPU shader writes.
         on_submit: Option<SubmitHook>,
+        /// Error returned by `mmap_svm` on VA overlap (0 => EEXIST; set to ENOMEM to simulate Qualcomm 5.10 `_get_svm_area`).
+        overlap_errno: i32,
     }
 
     impl MockKgsl {
@@ -3372,7 +3451,8 @@ mod tests {
         fn mmap_svm(&self, id: u32, iova: u64, mmapsize: u64) -> Result<*mut u8, Errno> {
             let mut g = self.inner.lock().unwrap();
             if g.mapped_vas.iter().any(|&(_, a, l)| ranges_overlap(a, l, iova, mmapsize)) {
-                return Err(Errno(libc::EEXIST));
+                let code = if g.overlap_errno != 0 { g.overlap_errno } else { libc::EEXIST };
+                return Err(Errno(code));
             }
             let alloc = g.allocs.get_mut(&id).ok_or(Errno(libc::ENOENT))?;
             if mmapsize > alloc.mmapsize {
@@ -5001,5 +5081,126 @@ mod tests {
              ({gb_s:.2} GB/s, {ms_per_iter:.2} ms/iter)",
             (ITERS as u64 * SIZE) as f64 / (1024.0 * 1024.0)
         );
+    }
+
+    #[test]
+    fn va_reuse_retries_on_kgsl_510_enomem_overlap() {
+        // Qualcomm 5.10 KGSL `_get_svm_area` returns -ENOMEM (-12) instead of -EEXIST (-17) on SVM VA collisions
+        // (verified on HONOR 90 SM7450 Linux 5.10). `alloc_and_map_svm` must flush in-flight submits and retry.
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let dev = MockKgsl::with_gate(Some(gate.clone()));
+        dev.inner.lock().unwrap().overlap_errno = libc::ENOMEM;
+        let mut h = Harness::new(dev.clone());
+        let sh = h.open_ctx(1, 10);
+        let va_start = h.get_param(1, sh, 1, MSM_PARAM_VA_START);
+        let q = h.submitqueue_new(1, sh, 2);
+
+        let reuse_va = va_start + 0x50000;
+        h.gem_new(1, 3, reuse_va, 4096, MSM_BO_CACHED_COHERENT, 1);
+        h.gpu
+            .create_blob(
+                1,
+                11,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                1,
+                4096,
+                &[Entry::new(TEST_RAM_PHYS + 0x50000, 4096)],
+            )
+            .expect("create BO 1");
+        h.gem_submit(1, 4, q, 1, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 1).expect("submit_fence");
+
+        // Detach/unmap BO 11 while the submit is still in-flight (waiter holds its Arc<SvmMapping>).
+        h.gem_set_iova(1, 5, 11, 0);
+        // Simulate the race where `retired_mappings` was already drained (e.g. waiter in `on_done` between
+        // `munmap` and `free_id`) while `keep_alive` still holds the KGSL VA until the waiter finishes.
+        h.gpu.st().ctx.get_mut(&1).unwrap().retired_mappings.clear();
+
+        let gate2 = gate.clone();
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut g = gate2.0.lock().unwrap();
+            *g = true;
+            gate2.1.notify_all();
+        });
+
+        h.gem_new(1, 6, reuse_va, 4096, MSM_BO_CACHED_COHERENT, 2);
+        h.gpu
+            .create_blob(
+                1,
+                12,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                2,
+                4096,
+                &[Entry::new(TEST_RAM_PHYS + 0x60000, 4096)],
+            )
+            .expect("VA reuse must flush and succeed when KGSL 5.10 returns ENOMEM on overlap");
+        unblocker.join().expect("unblocker join");
+        assert_eq!(h.gpu.st().ctx[&1].objects[&12].iova, reuse_va);
+        assert!(h.gpu.st().ctx[&1].unbacked.is_empty());
+    }
+
+    #[test]
+    fn stale_active_bo_va_is_evicted_on_reuse() {
+        // Reproduces Boot #15 on HONOR 90 (res 137 / res 472 in backboardd): Turnip reused a GPU VA range for
+        // a new blob while the old BO was still in `c.objects` (before its virtio-gpu unref arrived).
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let dev = MockKgsl::with_gate(Some(gate.clone()));
+        dev.inner.lock().unwrap().overlap_errno = libc::ENOMEM;
+        let mut h = Harness::new(dev.clone());
+        let sh = h.open_ctx(1, 10);
+        let va_start = h.get_param(1, sh, 1, MSM_PARAM_VA_START);
+        let q = h.submitqueue_new(1, sh, 2);
+
+        // Old BO res 11 occupies [va + 0x80000, +16 KiB) and has an in-flight submit.
+        let old_va = va_start + 0x80000;
+        h.gem_new(1, 3, old_va, 16384, MSM_BO_CACHED_COHERENT, 1);
+        h.gpu
+            .create_blob(
+                1,
+                11,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                1,
+                16384,
+                &[Entry::new(TEST_RAM_PHYS + 0x80000, 16384)],
+            )
+            .expect("create old BO 11");
+        h.gem_submit(1, 4, q, 1, &[(MSM_SUBMIT_BO_READ, 11)], &[(0, 0, 16)]);
+        h.gpu.submit_fence(1, 1, 1).expect("submit_fence");
+
+        // Without sending GEM_SET_IOVA(0) or RESOURCE_UNREF for res 11, guest creates new blob res 12
+        // overlapping res 11 at [old_va - 4096, +8192).
+        let gate2 = gate.clone();
+        let unblocker = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            let mut g = gate2.0.lock().unwrap();
+            *g = true;
+            gate2.1.notify_all();
+        });
+
+        let new_va = old_va - 4096;
+        h.gem_new(1, 5, new_va, 8192, MSM_BO_CACHED_COHERENT, 2);
+        h.gpu
+            .create_blob(
+                1,
+                12,
+                gpu3d::BLOB_HOST3D_GUEST,
+                gpu3d::BLOB_FLAG_MAPPABLE,
+                2,
+                8192,
+                &[Entry::new(TEST_RAM_PHYS + 0x90000, 8192)],
+            )
+            .expect("overlapping stale active BO must be evicted, flushed, and replaced cleanly");
+        unblocker.join().expect("unblocker join");
+
+        let st = h.gpu.st();
+        assert_eq!(st.ctx[&1].objects[&11].iova, 0);
+        assert!(st.ctx[&1].objects[&11].svm.is_none());
+        assert_eq!(st.ctx[&1].objects[&12].iova, new_va);
+        assert!(st.ctx[&1].objects[&12].svm.is_some());
+        assert!(st.ctx[&1].unbacked.is_empty());
     }
 }

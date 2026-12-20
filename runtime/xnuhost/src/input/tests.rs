@@ -84,6 +84,8 @@ fn which_touchscreen() {
     assert!(!accept_touch(Some("generic touchscreen"), false, false, false));
     // The bench SHM exclusive grab cannot silently select a wearable or pointer.
     assert!(exclusive_touch_allowed(Some("sec_touchscreen"), true, false));
+    assert!(exclusive_touch_allowed(Some("input_mt_wrapper"), true, false));
+    assert!(!exclusive_touch_allowed(Some("input_mt_wrapper"), false, false));
     assert!(!exclusive_touch_allowed(Some("HUAWEI Band 11-F88"), true, false));
     assert!(!exclusive_touch_allowed(Some("sec_touchpad"), true, false));
     assert!(!exclusive_touch_allowed(Some("sec_touchscreen"), false, false));
@@ -368,4 +370,51 @@ fn input_stop_wakes_indefinite_poll_with_no_events() {
     signal_stop(&stop).unwrap();
     assert!(done.recv_timeout(std::time::Duration::from_secs(2)).unwrap());
     reader.join().unwrap();
+}
+
+#[test]
+fn proto_a_touch_translates_multitouch_and_clean_lift() {
+    struct Log(std::cell::RefCell<Vec<(u16, u16, i32)>>);
+    impl EventSink for Log {
+        fn event(&self, kind: u16, code: u16, value: i32) {
+            self.0.borrow_mut().push((kind, code, value));
+        }
+    }
+    let cap = Log(std::cell::RefCell::new(Vec::new()));
+    let mut s = Source::new(&cap, "touch", true);
+    s.mt_proto_a = true;
+    // Frame 1: finger id=0 down at (4800, 10655), Protocol A (SYN_MT_REPORT, no ABS_MT_SLOT).
+    s.feed(
+        &[
+            Event::new(10_000_000, EV_ABS, ABS_MT_TRACKING_ID, 0),
+            Event::new(10_000_000, EV_ABS, ABS_MT_POSITION_X, 4800),
+            Event::new(10_000_000, EV_ABS, ABS_MT_POSITION_Y, 10655),
+            Event::new(10_000_000, EV_SYN, SYN_MT_REPORT, 0),
+            Event::new(10_000_000, EV_KEY, BTN_TOUCH, 1),
+            Event::new(10_000_000, EV_SYN, SYN_REPORT, 0),
+        ],
+        10_000_000,
+        1_000_000,
+        24_000_000,
+    );
+    assert_eq!(s.contacts(), 1);
+    assert_eq!(s.sent_id[0], 0);
+    // Frame 2: finger lifts (empty SYN_MT_REPORT + BTN_TOUCH 0 + SYN_REPORT, no ABS_MT_TRACKING_ID -1).
+    s.feed(
+        &[
+            Event::new(20_000_000, EV_SYN, SYN_MT_REPORT, 0),
+            Event::new(20_000_000, EV_KEY, BTN_TOUCH, 0),
+            Event::new(20_000_000, EV_SYN, SYN_REPORT, 0),
+        ],
+        20_000_000,
+        1_240_000,
+        24_000_000,
+    );
+    assert_eq!(s.contacts(), 0);
+    assert_eq!(s.sent_id[0], -1);
+    let evs = cap.0.into_inner();
+    assert!(evs.contains(&(EV_ABS, ABS_MT_TRACKING_ID, 0)));
+    assert!(evs.contains(&(EV_ABS, ABS_MT_TRACKING_ID, -1)));
+    assert!(evs.contains(&(EV_KEY, BTN_TOUCH, 1)));
+    assert!(evs.contains(&(EV_KEY, BTN_TOUCH, 0)));
 }

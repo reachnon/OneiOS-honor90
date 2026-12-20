@@ -1075,6 +1075,7 @@ fn kms_atomic_select_primary_plane_ranking() {
         is_virtual_smart_plane: false,
         xin_id: None,
         supports_xrgb8888: true,
+        can_upscale: true,
     };
     let planes = [
         // Overlay on CRTC 0 (bit 0) -> never selected
@@ -1392,6 +1393,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
             is_virtual_smart_plane: false,
             xin_id: Some(0),
             supports_xrgb8888: true,
+            can_upscale: true,
         },
         // SmartDMA virtual slave of plane 93 -> MUST skip!
         PlaneCandidate {
@@ -1404,6 +1406,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
             is_virtual_smart_plane: true,
             xin_id: Some(0),
             supports_xrgb8888: true,
+            can_upscale: true,
         },
         // Same xin_id as primary -> MUST skip!
         PlaneCandidate {
@@ -1416,6 +1419,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
             is_virtual_smart_plane: false,
             xin_id: Some(0),
             supports_xrgb8888: true,
+            can_upscale: true,
         },
         // Bound to another CRTC (202) -> MUST skip!
         PlaneCandidate {
@@ -1428,6 +1432,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
             is_virtual_smart_plane: false,
             xin_id: Some(1),
             supports_xrgb8888: true,
+            can_upscale: true,
         },
         // Cursor plane (type 2) -> MUST skip!
         PlaneCandidate {
@@ -1440,6 +1445,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
             is_virtual_smart_plane: false,
             xin_id: Some(2),
             supports_xrgb8888: true,
+            can_upscale: true,
         },
         // Missing XRGB8888 -> MUST skip!
         PlaneCandidate {
@@ -1452,6 +1458,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
             is_virtual_smart_plane: false,
             xin_id: Some(3),
             supports_xrgb8888: false,
+            can_upscale: true,
         },
         // Unused PRIMARY of another CRTC -> valid fallback (#2)
         PlaneCandidate {
@@ -1464,6 +1471,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
             is_virtual_smart_plane: false,
             xin_id: Some(4),
             supports_xrgb8888: true,
+            can_upscale: true,
         },
         // Unused independent physical OVERLAY -> preferred (#1!)
         PlaneCandidate {
@@ -1476,6 +1484,7 @@ fn kms_atomic_modeset_arrays_and_mode_name() {
             is_virtual_smart_plane: false,
             xin_id: Some(5),
             supports_xrgb8888: true,
+            can_upscale: true,
         },
     ];
     assert_eq!(select_split_partners(&split_cands, 93, Some(0), 201, 0), vec![100, 99]);
@@ -2023,4 +2032,23 @@ fn sparse_tile_damage_does_not_arm_motion_bypass() {
     assert_eq!(changed_area, 9 * u64::from(DAMAGE_TILE).pow(2));
     track.note_diff(gap, changed_area);
     assert!(track.begin_frame(1_016_666).0, "sparse damage must keep hashing");
+}
+
+#[test]
+fn kms_pick_mode_for_hz_selects_requested_refresh() {
+    let mk = |w: u16, h: u16, hz: u32, pref: bool| {
+        let mut m = kms::ModeInfo::default();
+        m.hdisplay = w;
+        m.vdisplay = h;
+        m.vrefresh = hz;
+        if pref {
+            m.kind = 1 << 3;
+        }
+        m
+    };
+    let modes = [mk(1200, 2664, 60, false), mk(1200, 2664, 90, false), mk(1200, 2664, 120, true)];
+    assert_eq!(kms::pick_mode_for_hz(&modes, 60).map(|m| m.vrefresh), Some(60));
+    assert_eq!(kms::pick_mode_for_hz(&modes, 90).map(|m| m.vrefresh), Some(90));
+    assert_eq!(kms::pick_mode_for_hz(&modes, 0).map(|m| m.vrefresh), Some(120));
+    assert_eq!(kms::pick_mode_for_hz(&modes, 75).map(|m| m.vrefresh), Some(120));
 }

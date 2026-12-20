@@ -317,3 +317,13 @@ fn mixed_topology_uses_spare_e_cores_before_sharing_p_cores() {
     assert_eq!((shared.n_e, shared.n_p), (2, 6));
     assert_eq!(shared.pin_mask(&shared, 2), small.mask_of(P));
 }
+
+#[test]
+fn affinity_mask_roundtrip_and_self_read() {
+    for mask in [0x01u64, 0x50, 0xf0, 0xff, (1u64 << 63) | 1] {
+        let set = super::topology::cpu_set_of(mask);
+        assert_eq!(super::topology::mask_of_cpu_set(&set), mask);
+    }
+    let cur = super::get_affinity(0).expect("sched_getaffinity(0)");
+    assert_ne!(cur, 0);
+}

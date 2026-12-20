@@ -2532,6 +2532,30 @@ impl Config {
                 BOOT_ARGS_SIZE - 1
             )));
         }
+        // HONOR 90 (SM7450 / Adreno 644, Linux 5.10 without /dev/udmabuf) uses kgsl-svm; bound backboardd's pooled
+        // Metal block size, reserve window, and BO cache so per-submit host sync scans stay small (measured Boot #6
+        // scanned 42.9 GB/10s at default 32 MiB blocks; Boot #9 dropped to 32 MiB/submit and hit 59.0 FPS). Adreno 644
+        // supports full Vulkan 1.3 multiview, so no TU_DEBUG noconform override is needed. Also default:
+        // - `encoder-10bit=nv12`: SM7450 MediaCodec rejects P010 on 96x96 widget HEVC tiles (`step 83 value 101`).
+        // - `oneios-als-spu=0`: Honor 90's `tsl2510` ALS sits under the OLED panel without MagicOS's display
+        //   compensation, so raw lux jumps 0 <-> 278 lux with screen brightness and caused 6,000+ backboardd
+        //   brightness-oscillation requests in Boot #9; manual Control Center / Settings brightness still works.
+        if self.host.is_some_and(|h| h.0.name == "honor-90") {
+            if !self.given("encoder-10bit") && !image.given("encoder-10bit") && !device.given("encoder-10bit") {
+                self.encoder_10bit = Encoder10::Nv12;
+            }
+            let honor_args = if self.gpu != Gpu::TwoD {
+                "oneios-bb-block-mib=4 oneios-bb-reserve-ms=5000 oneios-bb-bo-cache-mb=16 oneios-als-spu=0"
+            } else {
+                "oneios-als-spu=0"
+            };
+            if add_boot_args(&mut self.boot_args, BOOT_ARGS_SIZE, honor_args).is_err() {
+                return Err(ConfigError::new(format!(
+                    "device boot-args-add does not fit beside the guest boot args ({} bytes at most)",
+                    BOOT_ARGS_SIZE - 1
+                )));
+            }
+        }
         // Xiaomi Mi A3, any gpu=: default-class (non-UI) and user-initiated threads start on the P cluster (the four
         // Kryo 260 Gold, A73) instead of the four Silver (A53, capacity 572 of 1024), hosted 0115. In the session of
         // 2026-11-30 lsd's first-boot LaunchServices seeding (a default-class thread) ran on the A53s for 2.3 h without
@@ -2587,9 +2611,14 @@ impl Config {
         if self.display != DisplayBackend::Drm {
             return Err(ConfigError::new("engine=ikernel shows iOS by DRM takeover: it needs display=drm"));
         }
-        // iOS draws at the panel's own size: the frame is the panel's mode (display::init reads it from KMS).
-        self.width = 0;
-        self.height = 0;
+        // iOS normally draws at the panel's own size (display::init reads it from KMS), unless the caller
+        // explicitly requested SDE hardware scaling (`ONEIOS_DISPLAY_SCALE=1`) with non-zero `width` and `height`.
+        let explicit_scale =
+            self.width != 0 && self.height != 0 && std::env::var_os("ONEIOS_DISPLAY_SCALE").is_some_and(|v| v == "1");
+        if !explicit_scale {
+            self.width = 0;
+            self.height = 0;
+        }
         self.ram_bytes = 0;
         self.ram_lock_expected = false;
         self.ram_lock_fit = 0;
@@ -2898,8 +2927,9 @@ impl Config {
         }
         self.confirmed_s24_ultra_b = entry.name == "galaxy-s24-ultra" && facts.model.eq_ignore_ascii_case("SM-S928B");
         self.native_touch_wake_host = native_touch_wake_host(entry, &facts);
-        self.s24_motion_coalesce_host = entry.name == "galaxy-s24-ultra"
-            && ["SM-S928B", "SM-S928U"].iter().any(|model| facts.model.eq_ignore_ascii_case(model));
+        self.s24_motion_coalesce_host = (entry.name == "galaxy-s24-ultra"
+            && ["SM-S928B", "SM-S928U"].iter().any(|model| facts.model.eq_ignore_ascii_case(model)))
+            || entry.name == "honor-90";
         self.motion_coalesce_candidate_host = (entry.name == "galaxy-s23"
             && facts.model.eq_ignore_ascii_case("SM-S911B"))
             || (entry.name == "galaxy-s26-ultra" && facts.model.eq_ignore_ascii_case("SM-S948B"));

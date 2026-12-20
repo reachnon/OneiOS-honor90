@@ -337,7 +337,21 @@ static BOOL oneios_send_control_socket(NSData *jsonLine, NSString **replyOut) {
     return YES;
 }
 
-static NSString *oneios_trigger_return_to_oneui(void) {
+static NSString *oneios_host_os_name(NSDictionary *snap) {
+    if ([snap isKindOfClass:[NSDictionary class]]) {
+        id dev = snap[@"device"];
+        if ([dev isKindOfClass:[NSString class]]) {
+            NSString *upper = [(NSString *)dev uppercaseString];
+            if ([upper containsString:@"HONOR"] || [upper containsString:@"REA-"]) {
+                return @"MagicOS";
+            }
+        }
+    }
+    return @"One UI";
+}
+
+static NSString *oneios_trigger_return_to_oneui(NSString *hostOsName) {
+    NSString *osName = hostOsName.length ? hostOsName : @"One UI";
     NSString *json = @"{\"action\":\"return_to_android\",\"reason\":\"user requested return from OneiOS app\",\"source\":\"org.oneios.ControlCenter\",\"version\":1}\n";
     NSString *sockReply = nil;
     BOOL sentSock = oneios_send_control_socket([json dataUsingEncoding:NSUTF8StringEncoding], &sockReply);
@@ -350,10 +364,10 @@ static NSString *oneios_trigger_return_to_oneui(void) {
                                               [marker dataUsingEncoding:NSUTF8StringEncoding],
                                               &fileErr);
     if (sentSock && wroteFile) {
-        return @"Return signal sent over control.sock and return.request.";
+        return [NSString stringWithFormat:@"Return signal sent. Returning cleanly to %@.", osName];
     }
     if (wroteFile) {
-        return [NSString stringWithFormat:@"Wrote %@. Returning to One UI.", reqPath];
+        return [NSString stringWithFormat:@"Wrote %@. Returning to %@.", reqPath, osName];
     }
     if (sentSock) {
         return sockReply.length ? sockReply : @"Return request accepted by control.sock.";
@@ -1180,7 +1194,8 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
     }
     if (indexPath.row == 0) {
-        cell.textLabel.text = @"Return to One UI";
+        NSString *hostOs = oneios_host_os_name([OneiOSTelemetryStore sharedStore].snapshot);
+        cell.textLabel.text = [NSString stringWithFormat:@"Return to %@", hostOs];
         cell.textLabel.textColor = UIColor.systemRedColor;
         cell.imageView.image = oneios_symbol(@"arrow.uturn.backward.circle.fill", UIImageSymbolScaleMedium);
         cell.imageView.tintColor = UIColor.systemRedColor;
@@ -1413,18 +1428,21 @@ static NSString *oneios_trigger_privacy_display(NSNumber *enable, NSNumber *leve
 }
 
 - (void)promptReturnToOneUI {
+    NSString *hostOs = oneios_host_os_name([OneiOSTelemetryStore sharedStore].snapshot);
+    NSString *title = [NSString stringWithFormat:@"Return to %@", hostOs];
+    NSString *message = [NSString stringWithFormat:@"End the active iOS display takeover and return cleanly to Android (%@)?", hostOs];
     UIAlertController *alert = [UIAlertController
-        alertControllerWithTitle:@"Return to One UI"
-                         message:@"End the active iOS display takeover and return cleanly to Android (One UI)?"
+        alertControllerWithTitle:title
+                         message:message
                   preferredStyle:UIAlertControllerStyleAlert];
     [alert addAction:[UIAlertAction actionWithTitle:@"Cancel" style:UIAlertActionStyleCancel handler:nil]];
     __weak typeof(self) weakSelf = self;
-    [alert addAction:[UIAlertAction actionWithTitle:@"Return to One UI"
+    [alert addAction:[UIAlertAction actionWithTitle:title
                                               style:UIAlertActionStyleDestructive
                                             handler:^(UIAlertAction *action) {
                                                 (void)action;
                                                 dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-                                                    NSString *msg = oneios_trigger_return_to_oneui();
+                                                    NSString *msg = oneios_trigger_return_to_oneui(hostOs);
                                                     dispatch_async(dispatch_get_main_queue(), ^{
                                                         [weakSelf updateActionFooter:msg];
                                                     });

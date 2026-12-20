@@ -86,7 +86,7 @@ const NONE: &[&str] = &[];
 //     here. Marks as in docs/s25.md: [F] read from the source named, [I] inferred, [U] unknown until a phone shows it.
 // Match strings: the model prefixes and codenames are the phone gates' (scripts/port/verify-host.sh, docs/a56-oneos-fork.md);
 // a SoC or platform match alone means "this SoC's entry" (the S24 and S24+ on SM8650 get the S24 Ultra's: pen=auto finds no pen there).
-static TABLE: [HostDevice; 21] = [
+static TABLE: [HostDevice; 22] = [
     // The home device. [F] SM-S928*, e3q, SM8650 (verify-host.sh, the OneOS fork's gate); platform pineapple [F] (the
     // stock device tree, qcom/pineapple-v2.dts, docs/hardware.md). Defaults: pen=auto, encoder=auto (below).
     // The model prefix takes every S24 Ultra model number (docs/hardware.md 7h, "The S24 Ultra's models"; the record
@@ -832,6 +832,71 @@ static TABLE: [HostDevice; 21] = [
         ],
         env: &["ONEIOS_CPU_FAST_FIRST=1", "ONEIOS_CPU_PIN_CORE_CTL=1"],
         takeover: false,
+    },
+    // Honor 90 (REA-NX9 / REA-AN00, HNREA, SM7450-AB / Snapdragon 7 Gen 1 Accelerated Edition / diwali;
+    // docs/honor-90.md, profiles/host-honor-90-sm7450.toml). [F] live ADB probe 2026-12-18 (REA-NX9, HNREA, SM7450,
+    // board platform taro, Android 15 / MagicOS 9.0 9.0.0.211, kernel 5.10.236-android12-9, KernelSU temp root):
+    // - CPU: 4x Cortex-A510 (0xd46, 1.80 GHz) + 3x Cortex-A710 (0xd47, 2.36 GHz) + 1x Cortex-A710 prime (2.52 GHz),
+    //   ARMv9 with hardware PAC/LSE/FP16/RCpc (non-pac-emu stays off).
+    // - Memory: 8 GB LPDDR5 (MemTotal 7488076 kB). ram-gpu-reserve=512M leaves ample headroom for KGSL pagetables/sg
+    //   tables under zero-copy KGSL VBO (USERADDR) while giving iOS ~3.3 GiB of locked 2 MiB-THP guest RAM.
+    // - GPU: Adreno 644 v1 (/dev/kgsl-3d0, /dev/dri/card0+renderD128, no /dev/udmabuf on 5.10 -> gpu=auto uses the
+    //   pure-Rust zero-copy KGSL VBO + USERADDR renderer gpu3d_kgsl_vbo.rs, with gpu3d_kgsl_svm.rs as fallback).
+    // - Display: 1200x2664@60/90/120 Hz AMOLED, rounded corners 114-116 px (~38 pt at @3x), panel0-backlight; guest
+    //   runs native 1200x2664 @3x (artwork-subtype=2556) at 120 Hz ProMotion (SurfaceFlinger mode id=1 in takeover).
+    // - Thermals & power: gpu-level=deadline + 250 ms touch boost (thermal-guarded at 43 C skin), cpu-ui-hold-ms=100,
+    //   clocks-top=oneui (respects vendor thermal caps), early skin thresholds 38..46 C, and 17 measured background
+    //   CPU hogs disabled (keeping analyticsd/navd/duetexpertd/maild enabled per daemons.toml [keep]).
+    // - Project Treble: hw-backend=treble + hw-backend-fallback=1, encoder=auto (Codec2 HEVC in c2_manifest_vendor.xml),
+    //   platforms stays empty so bare ro.board.platform=taro does not steal SM8450 devices.
+    HostDevice {
+        name: "honor-90",
+        label: "HONOR 90 (REA-NX9 / HNREA, SM7450)",
+        models: &["REA-NX9", "REA-AN00", "REA-N39", "REA-N09", "REA-TN00"],
+        devices: &["HNREA"],
+        socs: &["SM7450"],
+        platforms: &[],
+        config: &[
+            "gpu=auto",
+            "panel-fallback=1200x2664@120",
+            "width=1200",
+            "height=2664",
+            "scale=3",
+            "artwork-subtype=2556",
+            "corner-radius=38",
+            "hz=120",
+            "session-mode=hosted",
+            "return-graceful-ms=4000",
+            "hw-backend=treble",
+            "hw-backend-fallback=1",
+            "encoder=auto",
+            "display-ack=send",
+            "clocks-top=oneui",
+            "gpu-level=deadline",
+            "gpu-anim-hold-ms=250",
+            "cpu-ui-hold-ms=100",
+            "ram-gpu-reserve=512M",
+            "ram-tasks=200",
+            "ram-tasks-awake=100",
+            "ram-task-cost=2M",
+            "ram-session-reserve=1280M",
+            "thermal-cap-uclamp-max=448",
+            "thermal-cap-dwell-ms=30000",
+            "sensors-hz=20",
+            "boot-args-add=oneios-cpufreq-classes=0x3c8 oneios-malloc-reclaim=backboardd,SpringBoard oneios-icons-generation=8 oneios-disable-jobs-add=com.apple.PerfPowerServices,com.apple.mediaanalysisd,com.apple.mediaanalysisd.service,com.apple.intelligenceflowd,com.apple.intelligenceplatformd,com.apple.biomed,com.apple.modelcatalogd,com.apple.coreduetd,com.apple.momentsd,com.apple.photoanalysisd,com.apple.spotlightknowledged,com.apple.assistantd,com.apple.ospredictiond,com.apple.icloudmailagent,com.apple.syncdefaultsd,com.apple.remindd,com.apple.weatherd oneios-airfair-deadline=1 oneios-gpu-role=1 oneios-prewarm=1 oneios-prewarm-archive=1 oneios-fault-around=8",
+        ],
+        env: &[
+            "ONEIOS_CPU_FAST_FIRST=1",
+            "ONEIOS_THERMAL_SOC_TRIPS=1",
+            "ONEIOS_THERMAL_SOC_SAMPLES=3",
+            "ONEIOS_THERMAL_SKIN=38,40,42,44,46",
+            // Honor 90's under-display tsl2510 ALS lacks MagicOS display-luminance compensation during takeover,
+            // causing an Auto-Brightness oscillation loop; manual brightness still works cleanly. Cap 13-bit
+            // panel0-backlight (0..8191) at standard SDR 500-nit ceiling (4095) instead of 1600-nit HBM (8191).
+            "ONEIOS_NO_ALS=1",
+            "ONEIOS_BRIGHT_MAX=4095",
+        ],
+        takeover: true,
     },
 ];
 

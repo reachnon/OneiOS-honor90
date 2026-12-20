@@ -243,3 +243,11 @@ the owner. The `/track` skill (`.claude/skills/track/SKILL.md`) has the commands
   run. No email address, no personal detail, no Apple file in anything sent to the tracker.
 - Not signed in on this machine (`whoami` gives 401): skip the update and tell the owner to run `/track` once.
 - A contributor who ports a phone (CONTRIBUTING.md "Add a device") is pointed at `/track` for their own fork and phone.
+
+## Honor 90 (`REA-NX9` / `HNREA`) port: iOSOnAnd tracker & crate-import rules
+
+- **Fork and target device:** repo `reachnon/OneiOS-honor90`; HONOR 90 (`HNREA`, `REA-NX9` / `REA-AN00`, Snapdragon 7 Gen 1 Accelerated Edition `SM7450-AB`, Adreno 644v1), tracker page https://hackios.appaiproxy.com/device/honor-90.
+- **Tracker skill:** `.claude/skills/iosonand-tracker/SKILL.md` (canonical copy at https://hackios.appaiproxy.com/SKILL.md); keep `cli.mjs` outside the repo (`~/.local/share/iosonand/cli.mjs`) and verify its `sha256` before running.
+- **User preferences (`~/.config/iosonand/agent-prefs.json`):** `updates: "auto"`, `posts: "auto"` (deferred until GitHub repo publication after phases are running on device). Always ask and show the file(s) and caption before uploading any image or video (`--photo`, `media-upload`, `update` with files), even with `auto`.
+- **Languages & crate-import rules:** Prefer `crates.io` libraries (`clap`, `plist`, `object`, `gimli`, `addr2line`, `lzfse_rust`, `flate2`, `zip`, `android-sparse`, `macos-unifiedlogs`, etc.) and existing `akshaynexus/OneiOS` workspace/git crates (`oneios-*`, `xh-core`, `onebridges`, `onecamera`, `oneencoder`, `oneios-display`, `oneios-switches`, `xnuhost`, `drm2kgsl-sys`) plus installed CLIs (`oneios-tool`, `op10tool` wrapped by `tools/h90ios`). Write new Rust code only where uncovered; use C/C++ only for XNU, IOKit C++ interfaces, and vendor ABIs. No Python on device.
+

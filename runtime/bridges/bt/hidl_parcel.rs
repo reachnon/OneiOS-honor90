@@ -216,7 +216,7 @@ mod tests {
         // A parcel too large for its buffer says so instead of writing past it.
         let big = [0u8; 10];
         let mut p = HidlParcel::new();
-        for _ in 0..20 {
+        for _ in 0..40 {
             p.put_bytes(&big);
         }
         assert!(p.is_overflow());

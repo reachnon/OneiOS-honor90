@@ -163,14 +163,15 @@ fn env_opt_bool(name: &str) -> Option<bool> {
 }
 
 impl Options {
-    /// The phone's paths, with ONEIOS_BRIGHT_MAX, _MIN, _NITS, _START, ONEIOS_ALS_SCALE, ONEIOS_TSP_OFF, ONEIOS_PEN_IC,
-    /// ONEIOS_BRIGHTNESS_HOLD_OFF, ONEIOS_AOD, ONEIOS_AOD_DIM_LEVEL.
+    /// The phone's paths, with ONEIOS_BRIGHT_MAX, _MIN, _NITS, _START, ONEIOS_ALS_SCALE, ONEIOS_NO_ALS, ONEIOS_TSP_OFF,
+    /// ONEIOS_PEN_IC, ONEIOS_BRIGHTNESS_HOLD_OFF, ONEIOS_AOD, ONEIOS_AOD_DIM_LEVEL.
     pub fn from_env() -> Options {
         Options {
             ceiling: env_u32("ONEIOS_BRIGHT_MAX", 0),
             floor: env_u32("ONEIOS_BRIGHT_MIN", 0),
             max_nits: env_u32("ONEIOS_BRIGHT_NITS", 0),
             als_millilux_per_count: env_u32("ONEIOS_ALS_SCALE", 0),
+            no_als: env_u32("ONEIOS_NO_ALS", 0) == 1,
             start_percent: env_u32("ONEIOS_BRIGHT_START", 0),
             no_touch_off: env_u32("ONEIOS_TSP_OFF", 1) == 0,
             aot_enable: env_u32("ONEIOS_TOUCH_WAKE_GESTURE", 1) != 0,

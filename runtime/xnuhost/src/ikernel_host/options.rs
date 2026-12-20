@@ -56,6 +56,8 @@ pub struct Settings {
     pub panel_port: u16,
     /// ikernel-ppi=N: the panel density iOS is told
     pub ppi: u32,
+    /// ikernel-display-scale=0|2|3 (0 = default/omit flag): optional backing scale passed to `ikernel --display-scale`
+    pub display_scale: u32,
     /// ikernel-realtime=0|1 (1): the realtime band for the threads iOS marks realtime (realtime.rs)
     pub realtime: bool,
     /// ikernel-log=MASK: ikernel's own --log mask ("" none: it logs only its links and its faults)
@@ -95,6 +97,7 @@ const KEYS: &[&str] = &[
     "ikernel-gpu-driver",
     "ikernel-panel-port",
     "ikernel-ppi",
+    "ikernel-display-scale",
     "ikernel-realtime",
     "ikernel-log",
     "ikernel-vsync",
@@ -123,6 +126,7 @@ impl Default for Settings {
             gpu_driver: "auto".to_owned(),
             panel_port: DEFAULT_PANEL_PORT,
             ppi: DEFAULT_PPI,
+            display_scale: 0,
             realtime: true,
             log: String::new(),
             vsync: true,
@@ -193,6 +197,9 @@ impl Settings {
                 self.panel_port = value.parse().ok().filter(|p| (1024..65535).contains(p)).ok_or(KeyError::Bad)?;
             }
             "ikernel-ppi" => self.ppi = value.parse().ok().filter(|p| (120..=1000).contains(p)).ok_or(KeyError::Bad)?,
+            "ikernel-display-scale" => {
+                self.display_scale = value.parse().ok().filter(|&s| s == 0 || s == 2 || s == 3).ok_or(KeyError::Bad)?;
+            }
             "ikernel-realtime" => self.realtime = parse_bool(value)?,
             "ikernel-log" => {
                 if !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b',') || value.len() > 128 {
@@ -249,6 +256,7 @@ impl Settings {
                 "ikernel-gpu-driver" => self.gpu_driver.clone_from(&lower.gpu_driver),
                 "ikernel-panel-port" => self.panel_port = lower.panel_port,
                 "ikernel-ppi" => self.ppi = lower.ppi,
+                "ikernel-display-scale" => self.display_scale = lower.display_scale,
                 "ikernel-realtime" => self.realtime = lower.realtime,
                 "ikernel-log" => self.log.clone_from(&lower.log),
                 "ikernel-vsync" => self.vsync = lower.vsync,
@@ -411,6 +419,12 @@ pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
         format!("{}x{}@{}", panel.width, panel.height, s.ppi),
         "--refresh".into(),
         panel.hz.to_string(),
+    ];
+    if s.display_scale == 2 || s.display_scale == 3 {
+        a.push("--display-scale".into());
+        a.push(s.display_scale.to_string());
+    }
+    a.extend([
         "--battery-socket".into(),
         s.battery_socket(),
         "--torch-socket".into(),
@@ -425,7 +439,7 @@ pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
         s.baseband_socket(),
         "--codec-socket".into(),
         s.codec_socket(),
-    ];
+    ]);
     if s.carplay {
         a.push("--carplay-socket".into());
         a.push(s.carplay_socket());
@@ -513,6 +527,9 @@ mod tests {
         s.set("ikernel-panel-port", "28000").unwrap();
         s.set("ikernel-realtime", "0").unwrap();
         s.set("ikernel-gpu-driver", "off").unwrap();
+        assert_eq!(s.set("ikernel-display-scale", "4"), Err(KeyError::Bad));
+        s.set("ikernel-display-scale", "2").unwrap();
+        assert_eq!(s.display_scale, 2);
         let mut lower = Settings::default();
         lower.set("ikernel-panel-port", "29000").unwrap();
         lower.set("ikernel-root", "/x/root").unwrap();

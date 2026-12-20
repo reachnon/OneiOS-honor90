@@ -133,11 +133,70 @@ pub struct Timing {
 /// A device's state read again after SYN_DROPPED (None: it could not be).
 pub type ReadState<S> = fn(&Source<S>) -> Option<State>;
 
+/// Linux MT Protocol A (`SYN_MT_REPORT`, no `ABS_MT_SLOT`, e.g. Honor/Huawei `input_mt_wrapper`) per-frame contact.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ProtoAContact {
+    id: i32,
+    x: i32,
+    y: i32,
+    pressure: Option<i32>,
+    major: Option<i32>,
+}
+
+/// Accumulator that translates Linux MT Protocol A (`SYN_MT_REPORT`) frames into Protocol B (`ABS_MT_SLOT` +
+/// `ABS_MT_TRACKING_ID = -1` on lift) before handing them to the guest virtio-input sink.
+#[derive(Clone, Copy, Debug, Default)]
+struct ProtoAState {
+    cur_has_contact: bool,
+    cur_id: Option<i32>,
+    cur_x: Option<i32>,
+    cur_y: Option<i32>,
+    cur_pressure: Option<i32>,
+    cur_major: Option<i32>,
+    frame: [ProtoAContact; SLOTS],
+    frame_len: usize,
+    btn_down: bool,
+}
+
+impl ProtoAState {
+    fn push_current(&mut self) {
+        if self.cur_has_contact && self.frame_len < SLOTS {
+            if let (Some(x), Some(y)) = (self.cur_x, self.cur_y) {
+                let id = self.cur_id.unwrap_or(self.frame_len as i32);
+                if id >= 0 {
+                    self.frame[self.frame_len] =
+                        ProtoAContact { id, x, y, pressure: self.cur_pressure, major: self.cur_major };
+                    self.frame_len += 1;
+                }
+            }
+        }
+        self.cur_has_contact = false;
+        self.cur_id = None;
+        self.cur_x = None;
+        self.cur_y = None;
+        self.cur_pressure = None;
+        self.cur_major = None;
+    }
+
+    fn clear(&mut self) {
+        self.cur_has_contact = false;
+        self.cur_id = None;
+        self.cur_x = None;
+        self.cur_y = None;
+        self.cur_pressure = None;
+        self.cur_major = None;
+        self.frame_len = 0;
+    }
+}
+
 /// One reader's filter: a device's events to the guest.
 pub struct Source<S> {
     pub sink: S,
     pub name: String,
     pub touch: bool,
+    /// True for Linux MT Protocol A touchscreens (no `ABS_MT_SLOT`, contacts separated by `SYN_MT_REPORT`).
+    pub mt_proto_a: bool,
+    proto_a: ProtoAState,
     wake_gesture: bool,
     last_wake_ns: Option<i64>,
     /// after SYN_DROPPED, until the next SYN_REPORT
@@ -224,10 +283,10 @@ fn native_wake_source(policy: bool, touch: bool, exclusive: bool, read_keys: boo
     policy && touch && exclusive && read_keys && name == "sec_touchscreen" && evdev::bit(keys, KEY_WAKEUP as usize)
 }
 
-/// The exclusive grab (a bench+SHM preview, session-mode=takeover) admits only the native sec_touchscreen: it never
-/// falls back to a wearable or a secondary pointer.
+/// The exclusive grab (a bench+SHM preview, session-mode=takeover) admits only verified native touchscreens
+/// (`sec_touchscreen` on Samsung, `input_mt_wrapper` on HONOR 90): it never falls back to a wearable or pointer.
 pub fn exclusive_touch_allowed(name: Option<&str>, direct: bool, have_touch: bool) -> bool {
-    direct && !have_touch && name == Some("sec_touchscreen")
+    direct && !have_touch && matches!(name, Some("sec_touchscreen" | "input_mt_wrapper"))
 }
 
 /// The frame's scan time as the guest's counter: the counter now, less the time since the scan.
@@ -262,6 +321,8 @@ impl<S: EventSink> Source<S> {
             sink,
             name: clip(name, 23), // C's char name[24]
             touch,
+            mt_proto_a: false,
+            proto_a: ProtoAState::default(),
             wake_gesture: false,
             last_wake_ns: None,
             dropping: false,
@@ -401,9 +462,89 @@ impl<S: EventSink> Source<S> {
         }
     }
 
+    /// Flushes a buffered Linux MT Protocol A frame as Protocol B slot updates + lifts.
+    fn flush_proto_a(&mut self, scan_ns: i64, now_ns: i64, now_counter: u64, hz: u64) {
+        self.proto_a.push_current();
+        let n = self.proto_a.frame_len;
+        let contacts = self.proto_a.frame;
+        self.proto_a.frame_len = 0;
+
+        let mut matched_slot = [None::<usize>; SLOTS];
+        let mut slot_used = [false; SLOTS];
+        // First pass: keep existing contacts in their current slots so iOS tracking IDs stay stable.
+        for i in 0..n {
+            if let Some(s) = self.sent_id.iter().position(|&sid| sid == contacts[i].id) {
+                if !slot_used[s] {
+                    matched_slot[i] = Some(s);
+                    slot_used[s] = true;
+                }
+            }
+        }
+        // Second pass: allocate free slots (or slots about to be lifted) for new contacts.
+        for i in 0..n {
+            if matched_slot[i].is_some() {
+                continue;
+            }
+            let free = (0..SLOTS)
+                .find(|&s| !slot_used[s] && self.sent_id[s] < 0)
+                .or_else(|| (0..SLOTS).find(|&s| !slot_used[s]));
+            if let Some(s) = free {
+                matched_slot[i] = Some(s);
+                slot_used[s] = true;
+            }
+        }
+        // Lift any previously active slot not present in this frame.
+        for s in 0..SLOTS {
+            if self.sent_id[s] >= 0 && !slot_used[s] {
+                self.send(EV_ABS, ABS_MT_SLOT, s as i32);
+                self.send(EV_ABS, ABS_MT_TRACKING_ID, -1);
+            }
+        }
+        // Emit active contacts for this frame.
+        for i in 0..n {
+            let Some(s) = matched_slot[i] else { continue };
+            let c = contacts[i];
+            self.send(EV_ABS, ABS_MT_SLOT, s as i32);
+            if self.sent_id[s] != c.id {
+                self.send(EV_ABS, ABS_MT_TRACKING_ID, c.id);
+            }
+            self.send(EV_ABS, ABS_MT_POSITION_X, c.x);
+            self.send(EV_ABS, ABS_MT_POSITION_Y, c.y);
+            if let Some(p) = c.pressure {
+                self.send(EV_ABS, ABS_MT_PRESSURE, p);
+            }
+            if let Some(m) = c.major {
+                self.send(EV_ABS, ABS_MT_TOUCH_MAJOR, m);
+            }
+        }
+        let down = self.contacts() > 0;
+        if down != self.proto_a.btn_down {
+            self.proto_a.btn_down = down;
+            self.send(EV_KEY, BTN_TOUCH, i32::from(down));
+        }
+        self.end_frame(scan_ns, now_ns, now_counter, hz);
+    }
+
     /// After SYN_DROPPED: what the device holds now, against what the guest was sent.
     fn resync(&mut self, now_ns: i64, now_counter: u64, hz: u64) {
         self.drops += 1;
+        if self.touch && self.mt_proto_a {
+            self.proto_a.clear();
+            let mut lifted = false;
+            for i in 0..SLOTS {
+                if self.sent_id[i] >= 0 {
+                    self.send(EV_ABS, ABS_MT_SLOT, i as i32);
+                    self.send(EV_ABS, ABS_MT_TRACKING_ID, -1);
+                    lifted = true;
+                }
+            }
+            if lifted || self.proto_a.btn_down {
+                self.proto_a.btn_down = false;
+                self.send(EV_KEY, BTN_TOUCH, 0);
+                self.end_frame(now_ns, now_ns, now_counter, hz);
+            }
+            return;
+        }
         let Some(st) = self.read_state.and_then(|f| f(self)) else {
             logi!(
                 "input: {}: events dropped by the kernel (the reader was too slow); the device's state could not be read again",
@@ -477,7 +618,14 @@ impl<S: EventSink> Source<S> {
             match v.kind {
                 EV_SYN => match v.code {
                     SYN_DROPPED => self.dropping = true,
-                    SYN_REPORT => self.end_frame(v.time_ns, now_ns, now_counter, hz),
+                    SYN_MT_REPORT if self.touch && self.mt_proto_a => self.proto_a.push_current(),
+                    SYN_REPORT => {
+                        if self.touch && self.mt_proto_a {
+                            self.flush_proto_a(v.time_ns, now_ns, now_counter, hz);
+                        } else {
+                            self.end_frame(v.time_ns, now_ns, now_counter, hz);
+                        }
+                    }
                     _ => {}
                 },
                 EV_KEY => {
@@ -505,7 +653,7 @@ impl<S: EventSink> Source<S> {
                     // The side keys, and the two the guest also takes from a host that has them (OneiOSSideKeys.inc):
                     // Home, the ringer.
                     let side = matches!(v.code, KEY_VOLUMEDOWN | KEY_VOLUMEUP | KEY_POWER | KEY_MUTE | KEY_HOMEPAGE);
-                    if side || (self.touch && v.code == BTN_TOUCH) {
+                    if side || (self.touch && !self.mt_proto_a && v.code == BTN_TOUCH) {
                         self.send(EV_KEY, v.code, v.value);
                     }
                     if v.code == KEY_POWER && v.value == 1 {
@@ -513,7 +661,27 @@ impl<S: EventSink> Source<S> {
                     }
                 }
                 EV_ABS if self.touch => {
-                    if matches!(
+                    if self.mt_proto_a {
+                        match v.code {
+                            ABS_MT_TRACKING_ID => {
+                                self.proto_a.cur_id = Some(v.value);
+                                if v.value >= 0 {
+                                    self.proto_a.cur_has_contact = true;
+                                }
+                            }
+                            ABS_MT_POSITION_X => {
+                                self.proto_a.cur_x = Some(v.value);
+                                self.proto_a.cur_has_contact = true;
+                            }
+                            ABS_MT_POSITION_Y => {
+                                self.proto_a.cur_y = Some(v.value);
+                                self.proto_a.cur_has_contact = true;
+                            }
+                            ABS_MT_PRESSURE => self.proto_a.cur_pressure = Some(v.value),
+                            ABS_MT_TOUCH_MAJOR => self.proto_a.cur_major = Some(v.value),
+                            _ => {}
+                        }
+                    } else if matches!(
                         v.code,
                         ABS_MT_SLOT
                             | ABS_MT_TRACKING_ID
@@ -815,6 +983,7 @@ pub fn start(
         // the device): the scan times the guest gets are taken from them.
         let monotonic = evdev::clock_monotonic(raw);
         let mut ranges = String::new();
+        let mut mt_proto_a = false;
         if touch {
             if touch_exclusive {
                 if !evdev::grab(raw, true) {
@@ -848,14 +1017,21 @@ pub fn start(
                 virtio_input::set_abs(dev, axis as u32, info.minimum, info.maximum, info.resolution);
                 got[a] = info;
             }
+            if !evdev::bit(&abs, ABS_MT_SLOT as usize) {
+                mt_proto_a = true;
+                let max_slot = (SLOTS.min(10) - 1) as i32;
+                virtio_input::set_abs(dev, ABS_MT_SLOT as u32, 0, max_slot, 0);
+                got[0].maximum = max_slot;
+            }
             let [slots, _, x, y, pressure, major] = got;
             ranges = format!(
-                " (x {}..{}, y {}..{}, {} slots, major 0..{}, pressure 0..{}{})",
+                " (x {}..{}, y {}..{}, {} slots{}, major 0..{}, pressure 0..{}{})",
                 x.minimum,
                 x.maximum,
                 y.minimum,
                 y.maximum,
                 slots.maximum + 1,
+                if mt_proto_a { " [protocol A->B]" } else { "" },
                 major.maximum,
                 pressure.maximum,
                 if monotonic { "" } else { "; event times not on CLOCK_MONOTONIC" }
@@ -870,6 +1046,7 @@ pub fn start(
             if keys { " keys" } else { "" }
         );
         let mut s = Source::new(dev.clone(), if touch { "touch" } else { &name }, touch);
+        s.mt_proto_a = mt_proto_a;
         s.wake_gesture = native_wake_source(wake_gesture, touch, touch_exclusive, read_keys, &name, &key);
         if s.wake_gesture {
             logi!("input: native touchscreen supports hardware wake (guest display off only)");

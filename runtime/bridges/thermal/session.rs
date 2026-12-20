@@ -411,10 +411,11 @@ impl Thermal {
             }
             None => {
                 let samsung = Sensors::find(&root);
+                // Only treat the Samsung sysfs backend as device-specific when Samsung's own board/case thermistors
+                // (`lrp` or `sec-ap-thermistor`) are present. Non-Samsung Qualcomm/Exynos Treble phones (such as
+                // Honor 90 with `cpu-*` + `shell_frame`/`shell_front`/`shell_back`) have generic SoC zones that match
+                // `Sensors::find`, so preferring `TrebleZones` when `want_treble` preserves real skin telemetry.
                 let samsung_specific = samsung.as_ref().is_some_and(|s| {
-                    if !s.zones.is_empty() {
-                        return true;
-                    }
                     let r = s.read();
                     r.lrp != UNKNOWN || r.ap != UNKNOWN
                 });

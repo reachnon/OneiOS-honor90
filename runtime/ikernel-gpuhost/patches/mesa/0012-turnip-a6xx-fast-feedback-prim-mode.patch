@@ -1,0 +1,136 @@
+From ac68fdc692722cab622d07d41f495a06de88b798 Mon Sep 17 00:00:00 2001
+From: OneiOS <oneios@localhost>
+Date: Sat, 19 Dec 2026 04:13:38 +0100
+Subject: [PATCH] turnip: a6xx UBWC-safe fast feedback prim mode
+ (ONEIOS_A6XX_FEEDBACK_PRIM_MODE)
+
+---
+ src/freedreno/vulkan/tu_pipeline.cc | 63 ++++++++++++++++++++++++++---
+ 1 file changed, 57 insertions(+), 6 deletions(-)
+
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 0b58e9a..c2e4f87 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -3823,12 +3823,45 @@ static const enum mesa_vk_dynamic_graphics_state tu_prim_mode_sysmem_state[] = {
+    MESA_VK_DYNAMIC_ATTACHMENT_FEEDBACK_LOOP_ENABLE,
+ };
+ 
++static int
++tu6_a6xx_fast_feedback_prim_mode(void)
++{
++   static int fast_mode = -1;
++   if (fast_mode < 0) {
++      const char *env = debug_get_option("ONEIOS_A6XX_FEEDBACK_PRIM_MODE", NULL);
++      if (env && strcmp(env, "overlap") == 0)
++         fast_mode = 1;
++      else if (env && strcmp(env, "no_flush") == 0)
++         fast_mode = 2;
++      else
++         fast_mode = 0;
++   }
++   return fast_mode;
++}
++
++static bool
++tu6_rp_has_ubwc_attachment(const struct tu_cmd_buffer *cmd)
++{
++   if (!cmd->state.pass || !cmd->state.attachments)
++      return true;
++   for (uint32_t i = 0; i < cmd->state.pass->attachment_count; i++) {
++      const struct tu_image_view *iview = cmd->state.attachments[i];
++      if (!iview)
++         continue;
++      if (iview->view.ubwc_enabled ||
++          (iview->view_depth && iview->view_depth->ubwc_enabled))
++         return true;
++   }
++   return false;
++}
++
+ template <chip CHIP>
+ static unsigned
+ tu6_prim_mode_sysmem_size(struct tu_device *dev,
+                           struct tu_shader *fs,
+                           bool raster_order_attachment_access,
+                           VkImageAspectFlags feedback_loops,
++                          bool rp_has_ubwc,
+                           bool *sysmem_single_prim_mode)
+ {
+    return 2;
+@@ -3840,6 +3873,7 @@ tu6_emit_prim_mode_sysmem(struct tu_cs *cs,
+                           struct tu_shader *fs,
+                           bool raster_order_attachment_access,
+                           VkImageAspectFlags feedback_loops,
++                          bool rp_has_ubwc,
+                           bool *sysmem_single_prim_mode)
+ {
+    /* VK_EXT_rasterization_order_attachment_access:
+@@ -3857,11 +3891,21 @@ tu6_emit_prim_mode_sysmem(struct tu_cs *cs,
+     * buffer can get out-of-sync if only one is flushed. We fix this by
+     * setting the SINGLE_PRIM_MODE field to the same value that the blob does
+     * for advanced_blend in sysmem mode if a feedback loop is detected.
++    *
++    * Opt-in ONEIOS_A6XX_FEEDBACK_PRIM_MODE=overlap|no_flush allows Adreno 6xx
++    * ports to avoid the 3.5x OVERWRITE stall (e.g. Adreno 644); unset or "off"
++    * keeps stock FLUSH_PER_OVERLAP_AND_OVERWRITE.
+     */
++   (void)rp_has_ubwc;
++   int fast_mode = tu6_a6xx_fast_feedback_prim_mode();
++   enum a6xx_single_prim_mode feedback_prim =
++      fast_mode == 1 ? FLUSH_PER_OVERLAP :
++      fast_mode == 2 ? NO_FLUSH :
++      FLUSH_PER_OVERLAP_AND_OVERWRITE;
+    enum a6xx_single_prim_mode sysmem_prim_mode =
+       (raster_order_attachment_access || feedback_loops ||
+-       fs->fs.dynamic_input_attachments_used) ?
+-      FLUSH_PER_OVERLAP_AND_OVERWRITE : NO_FLUSH;
++       (fs && fs->fs.dynamic_input_attachments_used)) ?
++      feedback_prim : NO_FLUSH;
+ 
+    if (sysmem_prim_mode == FLUSH_PER_OVERLAP_AND_OVERWRITE)
+       *sysmem_single_prim_mode = true;
+@@ -4149,13 +4193,16 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
+           VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);
+    }
+    if (!builder->device->physical_device->info->props.has_coherent_ubwc_flag_caches) {
++      bool static_prim_mode =
++         has_raster_order_state && (tu6_a6xx_fast_feedback_prim_mode() == 0);
+       DRAW_STATE_COND(prim_mode_sysmem,
+                       TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM,
+-                      has_raster_order_state,
++                      static_prim_mode,
+                       pipeline->shaders[MESA_SHADER_FRAGMENT],
+                       pipeline->output.raster_order_attachment_access ||
+                       pipeline->ds.raster_order_attachment_access,
+                       vk_pipeline_flags_feedback_loops(builder->graphics_state.pipeline_flags),
++                      true,
+                       &pipeline->prim_order.sysmem_single_prim_mode);
+    }
+ 
+@@ -4413,15 +4460,19 @@ tu_emit_draw_state(struct tu_cmd_buffer *cmd)
+                    cmd->state.program,
+                    cmd->vk.dynamic_graphics_state.ts.patch_control_points);
+    if (!cmd->device->physical_device->info->props.has_coherent_ubwc_flag_caches) {
++      int fast_mode = tu6_a6xx_fast_feedback_prim_mode();
++      uint32_t prim_dirty = TU_CMD_DIRTY_RAST_ORDER |
++                            TU_CMD_DIRTY_FEEDBACK_LOOPS |
++                            TU_CMD_DIRTY_FS |
++                            (fast_mode > 0 ? (TU_CMD_DIRTY_SUBPASS | TU_CMD_DIRTY_DRAW_STATE) : 0);
+       DRAW_STATE_COND(prim_mode_sysmem,
+                       TU_DYNAMIC_STATE_PRIM_MODE_SYSMEM,
+-                      cmd->state.dirty & (TU_CMD_DIRTY_RAST_ORDER |
+-                                          TU_CMD_DIRTY_FEEDBACK_LOOPS |
+-                                          TU_CMD_DIRTY_FS),
++                      cmd->state.dirty & prim_dirty,
+                       cmd->state.shaders[MESA_SHADER_FRAGMENT],
+                       cmd->state.raster_order_attachment_access,
+                       cmd->vk.dynamic_graphics_state.feedback_loops |
+                       cmd->state.pipeline_feedback_loops,
++                      fast_mode > 0 ? tu6_rp_has_ubwc_attachment(cmd) : true,
+                       &cmd->state.rp.sysmem_single_prim_mode);
+    }
+ #undef DRAW_STATE
+-- 
+2.53.0
+
