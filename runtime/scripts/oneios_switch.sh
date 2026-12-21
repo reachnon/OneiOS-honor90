@@ -1164,7 +1164,9 @@ soc_gpu_write() { # cap the S26 GPU clock nodes to SOC_PCT% of their saved top
     for node in /sys/kernel/gpu/gpu_max_clock /sys/class/kgsl/kgsl-3d0/max_gpuclk; do
         top=$(awk -v n="$node" '$1 == n { print $3; exit }' "$CTL/base/clocks")
         case "$top" in ''|*[!0-9]*) gpu_ok=0; out="$out $node:unsaved"; continue ;; esac
-        want=$(gpu_freq_pick "$node" "$((top * SOC_PCT / 100))")
+        # Android's /system/bin/sh (mksh) arithmetic is 32-bit: multiplying a Hz clock by 100 overflows
+        # (1.3 GHz * 100 wraps to 11.5 MHz), and gpu_freq_pick then falls back to the lowest OPP (160 MHz).
+        want=$(gpu_freq_pick "$node" "$((top / 100 * SOC_PCT))")
         case "$want" in ''|*[!0-9]*) gpu_ok=0; out="$out $node:no-opp"; continue ;; esac
         if [ "$want" -le 0 ] || [ "$want" -gt "$top" ]; then
             gpu_ok=0; out="$out $node:invalid-opp"; continue

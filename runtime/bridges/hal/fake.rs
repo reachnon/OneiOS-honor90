@@ -205,6 +205,19 @@ impl Fake {
                     );
                 }
             }
+            // The haptic router's composed transient: one CompositeEffect, no callback. Logged like perform().
+            VIB_COMPOSE => {
+                let n = r.i32();
+                let body = r.parcelable();
+                let (delay, primitive, scale) = (r.i32(), r.i32(), r.f32());
+                let callback = matches!(r.binder(), Object::Handle(_));
+                if r.is_bad() || n != 1 || body.is_none() || callback || ![1, 7].contains(&primitive) || delay != 0 {
+                    reply.put_service_error(1);
+                    return Ok(reply);
+                }
+                self.note(&format!("compose {primitive} {}", two_places(scale)));
+                reply.put_ok();
+            }
             VIB_OFF => {
                 self.note("off");
                 reply.put_ok();

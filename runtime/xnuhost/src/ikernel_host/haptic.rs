@@ -4,7 +4,9 @@
 //! `ikernel`'s `/dev/idroid-haptic` (opened by `audiomxd` through `iDroidAudio.driver`) streams 48 kHz mono 16-bit
 //! little-endian PCM actuator waveforms. [`HapticDetector`] (ported from iDroid's `HapticDetector.java`) extracts
 //! discrete taps and sustained vibrations and drives OneiOS's [`onebridges::haptics::Haptic`] (the Galaxy S24 Ultra's
-//! Cirrus CS40L26A LRA on `/dev/input/event8 "sec_vibrator_inputff"`).
+//! Cirrus CS40L26A LRA on `/dev/input/event8 "sec_vibrator_inputff"`) through its haptic router: each tap keeps
+//! iOS's intensity and a sharpness from the waveform's pitch, and a sustained vibration starts once and is then
+//! re-levelled in place (docs/hardware.md 5, "The haptic router").
 
 use std::ffi::CString;
 use std::io;
@@ -12,14 +14,17 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread::JoinHandle;
+use std::time::Instant;
 
-use onebridges::haptics::Haptic;
+use onebridges::haptics::{router, Haptic};
 use xh_core::{loge, logi};
 
 const RATE: i64 = 48_000;
 const STOPPED_MS: i32 = 100;
-const TAP_MS: u32 = 18;
-const SUSTAIN_MS: u32 = 1_200;
+/// A continuous event's length: the detector re-tells a sustain at least every second, and the sink re-arms it after
+/// [`REARM_MS`]; the detector's end (100 ms of silence) stops it before that.
+const SUSTAIN_MS: u32 = 3_000;
+const REARM_MS: u128 = 1_500;
 
 /// Receiver of detected haptic events.
 pub trait Sink {
@@ -228,28 +233,44 @@ impl<S: Sink> HapticDetector<S> {
     }
 }
 
+/// The detector's events onto the haptic router (onebridges::haptics::router): a tap keeps iOS's intensity and its
+/// sharpness (from the waveform's pitch); a sustain starts once and is then re-levelled in place.
 struct BridgeSink {
     haptic: Arc<Haptic>,
+    /// when the continuous event that plays was started (None: none)
+    sustaining: Option<Instant>,
+}
+
+impl BridgeSink {
+    fn new(haptic: Arc<Haptic>) -> Self {
+        Self { haptic, sustaining: None }
+    }
 }
 
 impl Sink for BridgeSink {
     fn tap(&mut self, strength: f32, hz: f32) {
-        let intensity = (strength.clamp(0.0, 1.0) * 1000.0).round() as u32;
-        let freq = if hz > 0.0 { hz.round() as u32 } else { 0 };
-        if intensity > 0 {
-            self.haptic.vib(TAP_MS, intensity, freq);
+        if strength > 0.0 {
+            self.haptic.transient(strength, router::sharpness_from_hz(hz));
+            self.sustaining = None; // a tap replaces the continuous event
         }
     }
 
     fn sustain(&mut self, strength: f32, hz: f32) {
-        let intensity = (strength.clamp(0.0, 1.0) * 1000.0).round() as u32;
-        let freq = if hz > 0.0 { hz.round() as u32 } else { 0 };
-        if intensity > 0 {
-            self.haptic.vib(SUSTAIN_MS, intensity, freq);
+        if strength <= 0.0 {
+            return;
+        }
+        let sharpness = router::sharpness_from_hz(hz);
+        match self.sustaining {
+            Some(t) if t.elapsed().as_millis() < REARM_MS => self.haptic.level(strength, sharpness),
+            _ => {
+                self.haptic.sustain(strength, sharpness, SUSTAIN_MS);
+                self.sustaining = Some(Instant::now());
+            }
         }
     }
 
     fn sustain_end(&mut self) {
+        self.sustaining = None;
         self.haptic.stop();
     }
 }
@@ -396,7 +417,7 @@ fn serve_loop(listener: OwnedFd, stop: OwnedFd, stopped: Arc<AtomicBool>, haptic
 }
 
 fn play_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, haptic: Arc<Haptic>) {
-    let mut detector = HapticDetector::new(RATE, BridgeSink { haptic });
+    let mut detector = HapticDetector::new(RATE, BridgeSink::new(haptic));
     let mut buf = vec![0u8; 1 << 14];
     while !stopped.load(Ordering::Acquire) {
         let timeout = if detector.active() { STOPPED_MS } else { -1 };
@@ -479,6 +500,36 @@ mod tests {
         assert!(rec.taps.len() >= 2);
         assert!(!rec.sustains.is_empty());
         assert_eq!(rec.ends, 1);
+    }
+
+    /// The router through the sink: a crisp and a dull tap stay taps; a 600 ms swelling vibration starts one
+    /// continuous event and is re-levelled, not restarted per change.
+    #[test]
+    fn sink_routes_taps_and_relevels_a_sustain() {
+        let haptic = Arc::new(Haptic::open_sim().unwrap());
+        let mut det = HapticDetector::new(RATE, BridgeSink::new(haptic.clone()));
+        det.feed(&sine_pcm(220.0, 20_000.0, 8));
+        det.feed(&vec![0u8; (RATE as usize * 15 / 1000) * 2]);
+        det.feed(&sine_pcm(90.0, 20_000.0, 12));
+        det.feed(&vec![0u8; (RATE as usize * 15 / 1000) * 2]);
+        haptic.flush();
+        let taps = haptic.stats().played;
+        assert!(taps >= 2, "{:?}", haptic.stats());
+        // 600 ms at 150 Hz, the level rising from 30 % to 90 %.
+        let n = RATE as usize * 600 / 1000;
+        let mut swell = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let amp = 7_200.0 + 14_400.0 * i as f32 / n as f32;
+            let s = (2.0 * std::f32::consts::PI * 150.0 * (i as f32) / (RATE as f32)).sin() * amp;
+            swell.extend_from_slice(&(s as i16).to_le_bytes());
+        }
+        det.feed(&swell);
+        det.end();
+        haptic.flush();
+        let st = haptic.stats();
+        assert!(st.levels >= 2, "re-levelled in place: {st:?}");
+        assert!(st.played - taps <= 2, "not restarted per change: {st:?}");
+        assert!(st.stop >= 1, "the end stops it: {st:?}");
     }
 
     #[test]

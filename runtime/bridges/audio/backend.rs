@@ -424,8 +424,16 @@ mod tests {
         assert_eq!(tx.write_native_packet(&[0; AU_MAX_FRAMES as usize * 2 + 2]), Err(libc::EINVAL));
         tx.start(true, 48_000, 2).unwrap();
         assert_eq!(rx.recv(&mut buf).unwrap().unwrap().0.reserved, 0);
+        // Shut the receiving end down before closing it: a test that forks at the same moment (hal::test_c, the audio
+        // helper tests) holds a copy of this descriptor until its exec, and a plain close left the peer open, so the
+        // send below could still succeed (CI run 50392275097). Shutdown acts on the socket, not the descriptor.
+        // The forked child's copy, held across the check (the race made deterministic).
+        let child_copy = rx.fd.try_clone().unwrap();
+        // SAFETY: an open socket of ours.
+        assert_eq!(unsafe { libc::shutdown(rx.fd.as_raw_fd(), libc::SHUT_RDWR) }, 0);
         drop(rx);
         assert_eq!(tx.write_native_packet(&pcm), Err(libc::EPIPE));
+        drop(child_copy);
     }
 
     #[test]

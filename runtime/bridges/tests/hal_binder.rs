@@ -306,6 +306,35 @@ fn test_haptics(v: &Values, log: &Capture) {
         drop(h);
         check!(v.vib_log().is_empty()); // no unconditional off() after an impact
     }
+    // The haptic router on a HAL that composes (the fake's CLICK and LIGHT_TICK): a sharp light tap is LIGHT_TICK, a
+    // soft heavy one falls back to CLICK; a continuous event starts once and is re-levelled with setAmplitude only.
+    haptics::set_native_impacts(None);
+    let h = open();
+    check!(log.has("haptics: router: transients as composed primitives (CLICK, LIGHT_TICK)"));
+    if let Some(h) = h {
+        h.transient(0.3, 0.9);
+        h.flush();
+        check!(v.vib_log() == "compose 7 0.38\n");
+        ms(30); // LIGHT_TICK's 9 ms ran out
+        h.transient(0.9, 0.1);
+        h.flush();
+        check!(v.vib_log() == "compose 1 0.92\n");
+        ms(40);
+        h.sustain(0.5, 0.5, 3000);
+        h.flush();
+        check!(v.vib_log() == "on 3000\namplitude 0.69\n");
+        h.level(1.0, 0.5);
+        h.flush();
+        check!(v.vib_log() == "amplitude 1.00\n"); // no second on(): the motor keeps running
+        h.stop();
+        h.flush();
+        check!(v.vib_log() == "off\n");
+        let st = h.stats();
+        check!(st.played == 3 && st.levels == 1 && st.failed == 0);
+        drop(h);
+        v.vib_log();
+    }
+    haptics::set_native_impacts(Some(true));
     v.put("vibrator_effects_no_heavy_click", "1\n");
     let h = open();
     check!(h.as_ref().is_some_and(|h| !h.impacts_available()));

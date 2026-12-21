@@ -178,6 +178,14 @@ const FORCED_COMMON_DISABLED_BOOLS: &[&str] = &[
     "ActionModeSupported",
     "SpatialOverCaptureSupported",
     "StereoVideoCaptureSupported",
+    "CenterStageSupported",
+    "CinematicFramingSupported",
+    "SmartFramingSupported",
+    "ProResSupported",
+    "AppleLogSupportedForProRes",
+    "AppleLog2SupportedForProRes",
+    "DICOMCaptureSupported",
+    "TeleAutoVideoFrameRateAllows24FPS",
 ];
 
 const FORCED_COMMON_ZEROED_VERSIONS: &[&str] = &[
@@ -739,6 +747,7 @@ pub fn configure_camera_profile(source: &[u8], lenses: &HashMap<String, CameraLe
         profile.insert("AVCaptureDeviceCommonSettings".into(), dict([]));
     }
     if let Some(common) = profile.get_mut("AVCaptureDeviceCommonSettings").and_then(PlistValue::as_dictionary_mut) {
+        common.remove("DepthDataDeliveryConfigurations");
         common.insert(
             "initialMemoryPoolSizeDistributionsMB".into(),
             dict([("Default", int(8)), ("RealTime", int(24)), ("WriteCombine", int(4))]),

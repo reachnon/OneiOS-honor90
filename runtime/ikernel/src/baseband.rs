@@ -952,17 +952,20 @@ fn sync_cellular_jobs(root: &Path, avail: bool, v54: bool) -> bool {
     let marker = root.join(RADIO_MANAGER_MARKER);
     let previous_override = marker.is_file();
     let mut changed = sync_radio_manager(root, &mut text, v54 && !avail);
-    for label in COMMCENTER_LABELS.into_iter().filter(|_| avail) {
+    // On with the bridge, off without it. CommCenter on a V54 guest with no modem dereferences its null PDP helper at
+    // every start, so a session with cellular must not leave it on for the next one without (report #423).
+    let (from, to) = if avail { ("<true/>", "<false/>") } else { ("<false/>", "<true/>") };
+    for label in COMMCENTER_LABELS.into_iter().filter(|_| avail || v54) {
         let needle = format!("<key>{label}</key>");
         let mut search_from = 0;
         while let Some(rel) = text[search_from..].find(&needle) {
             let key_end = search_from + rel + needle.len();
             let ws_len = text[key_end..].bytes().take_while(|b| b.is_ascii_whitespace()).count();
             let val_pos = key_end + ws_len;
-            if text[val_pos..].starts_with("<true/>") {
-                text.replace_range(val_pos..val_pos + "<true/>".len(), "<false/>");
+            if text[val_pos..].starts_with(from) {
+                text.replace_range(val_pos..val_pos + from.len(), to);
                 changed = true;
-                search_from = val_pos + "<false/>".len();
+                search_from = val_pos + to.len();
             } else {
                 search_from = key_end;
             }
@@ -993,7 +996,7 @@ fn shared() -> &'static SharedState {
 
 /// Allocates cross-process shared baseband state in `shm`, loads `V54AP` baseband identity defaults,
 /// invalidates stale `com.apple.MobileGestalt.plist` caches when baseband availability or identity
-/// changes, and un-disables `CommCenter` in XML `disabled.plist` when `baseband.sock` is available.
+/// changes, and lets `CommCenter` in XML `disabled.plist` follow `baseband.sock`.
 /// Call once in `main()` after `path::set_root()` and before the first fork.
 pub fn init() {
     let p = shm::alloc(size_of::<SharedState>()).cast::<SharedState>();
@@ -4045,15 +4048,24 @@ mod tests {
         assert!(updated.contains("<key>com.apple.nfcd</key>\n\t<true/>"));
         // Idempotent second call.
         assert!(!sync_cellular_jobs(&root, true, true));
+        // Cellular off again (report #423): none of the three may start without a modem.
         assert!(sync_cellular_jobs(&root, false, true));
+        let off_again = std::fs::read_to_string(&plist).unwrap();
+        for label in COMMCENTER_LABELS {
+            assert!(off_again.contains(&format!("<key>{label}</key>\n\t<true/>")), "{label}");
+        }
+        assert!(!sync_cellular_jobs(&root, false, true));
         assert!(sync_cellular_jobs(&root, false, false));
+        assert_eq!(std::fs::read_to_string(&plist).unwrap(), xml);
+        assert!(sync_cellular_jobs(&root, true, true));
         assert_eq!(std::fs::read_to_string(&plist).unwrap(), updated);
         for value in ["<true/>", "<false/>"] {
             let explicit =
                 updated.replace("</dict>", &format!("<key>com.apple.WirelessRadioManager</key>{value}</dict>"));
             std::fs::write(&plist, &explicit).unwrap();
-            assert!(!sync_cellular_jobs(&root, false, true));
-            assert!(!sync_cellular_jobs(&root, true, true));
+            assert!(sync_cellular_jobs(&root, false, true));
+            assert!(std::fs::read_to_string(&plist).unwrap().contains(&format!("WirelessRadioManager</key>{value}")));
+            assert!(sync_cellular_jobs(&root, true, true));
             assert_eq!(std::fs::read_to_string(&plist).unwrap(), explicit);
         }
 

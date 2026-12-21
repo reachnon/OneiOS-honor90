@@ -79,7 +79,8 @@
 //! row take nothing (600 ms: the stream never started, so AAudio holds nothing) or AAudio holds frames the server has
 //! not read for 1 s (it stopped; the receive loop closes the stream and opens the mixer track while the guest's stream
 //! stays up: a gap of the ring's fill). Native playback uses a shorter 300 ms stall budget and reserves
-//! room for carried PCM on reopen. The fallback is logged; after it no open asks for MMAP again.
+//! room for carried PCM on reopen. The fallback is logged; after it no open asks for MMAP again. An MMAP stream whose
+//! requestStart fails (a HAL without a route for it) is opened again on 3 at once, in the same way.
 //!
 //! And a guard: every thread of the process is checked after each start and every 10 s, and one found SCHED_FIFO or
 //! SCHED_RR is set back to SCHED_OTHER (logged).
@@ -1406,7 +1407,7 @@ impl Helper {
         let mut why = String::new();
         let mut asked;
         if self.mmap_dead.load(Ordering::Relaxed) {
-            why = "an earlier MMAP stream's server took no frames".to_owned();
+            why = "an earlier MMAP stream did not start or its server took no frames".to_owned();
         } else if s.perf_mode == PERF_LOW_LATENCY && s.mmap_want != MmapWant::Off {
             // Without AAudio_setMMapPolicy the system's aaudio.mmap_policy decides (2, AUTO, on the phone).
             let _ = self.mmap_policy(POLICY_AUTO);
@@ -1558,6 +1559,16 @@ impl Helper {
                 self.aaudio.result_text(rc)
             );
             stream.close();
+            if output && out_path != OutPath::Legacy {
+                // The HAL opened the MMAP stream but could not route it (Z Fold5, issue 416: PAL has no MMAP playback
+                // graph for the device, AAUDIO_ERROR_DISCONNECTED). It fails the same way each time: the mixer track.
+                eprintln!(
+                    "oneios-audio: speaker: {} did not start: opened again as a mixer track",
+                    path_name(out_path)
+                );
+                self.mmap_dead.store(true, Ordering::Relaxed);
+                return self.open_stream(output, rate, channels, false);
+            }
             return None;
         }
         Some(stream)

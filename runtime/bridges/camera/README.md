@@ -108,7 +108,11 @@ The HAL tries full-resolution RAW_SENSOR when the camera advertises the
 size and RAW capability and has usable Bayer calibration. It checks buffer
 allocation and CPU access before accepting the stream. An unsupported
 combination takes the existing YUV ladder. `ONEIOS_CAMERA_RAW=0` in the
-xnuhost environment selects the previous processed still path.
+xnuhost environment selects the previous processed still path. The S26 Ultra
+and the Galaxy Z Fold5 use that path unless `ONEIOS_CAMERA_RAW=1` is set: on the
+Fold5 the rear camera never finished opening when RAW16 was asked for (#416).
+On any model, when an open that asked for RAW16 times out, later opens in the
+session do not ask for it (`YUV stills from now on in this session`).
 
 Format 2 in the separate native still lane carries 128 bytes of calibration
 and tightly packed 16-bit little-endian sensor samples. The four black levels

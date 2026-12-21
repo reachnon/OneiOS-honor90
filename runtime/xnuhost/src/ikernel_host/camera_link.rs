@@ -1030,9 +1030,20 @@ impl SharedCamera {
         slot.camera.clone()
     }
 
+    /// Closes and reaps `camera` while serializing against `acquire()` so a concurrent flashlight command cannot
+    /// spawn a competing `oneios-camera` helper before the recycled process exits cleanly.
+    fn recycle(&self, camera: &Arc<Camera>) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let matches = slot.camera.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, camera));
+        camera.close();
+        if matches {
+            slot.camera = None;
+        }
+    }
+
     fn close(&self) {
-        let camera = self.0.lock().unwrap_or_else(|e| e.into_inner()).camera.take();
-        if let Some(camera) = camera {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(camera) = slot.camera.take() {
             camera.close();
         }
     }
@@ -1185,9 +1196,11 @@ fn serve_loop(
     // or crashed helper is killed and reaped immediately via `Camera::close()`.
     let mut helper: Option<HelperSession> = None;
     let mut incoming = Incoming { listener, pending: None };
+    // A start with RAW stills hung once: no later one asks for them.
+    let mut raw_hung = false;
     while !stopped.load(Ordering::Acquire) {
         if let Some(peer) = incoming.pending.take() {
-            stream_peer(peer, &mut incoming, &stop, &stopped, &source, timeouts, &mut helper);
+            stream_peer(peer, &mut incoming, &stop, &stopped, &source, timeouts, &mut helper, &mut raw_hung);
             continue;
         }
         let mut fds = [
@@ -1308,17 +1321,33 @@ fn wait_stop_ack(
     !camera.is_gone() && !camera.is_running() && notify.state_seq.load(Ordering::Acquire) >= target_seq
 }
 
-fn close_helper(helper: &mut Option<HelperSession>) {
+fn close_helper(helper: &mut Option<HelperSession>, source: &SharedCamera) {
     if let Some(h) = helper.take() {
         h.camera.listen(None);
-        h.camera.close();
+        source.recycle(&h.camera);
     }
 }
 
-fn raw_camera_allowed(setting: Option<&std::ffi::OsStr>, is_s26: bool) -> bool {
+/// The models whose stills are YUV unless `ONEIOS_CAMERA_RAW` asks for RAW16: the S26 Ultra, and the Z Fold5, whose
+/// HAL does not return from the rear camera's start with a RAW16 stream (#416).
+const YUV_STILL_MODELS: [&str; 2] = ["SM-S948", "SM-F946"];
+
+fn yuv_still_model(model: &str) -> bool {
+    YUV_STILL_MODELS.iter().any(|m| model.starts_with(m))
+}
+
+fn raw_camera_allowed(setting: Option<&std::ffi::OsStr>, yuv_default: bool) -> bool {
     match setting {
         Some(value) => value != std::ffi::OsStr::new("0"),
-        None => !is_s26,
+        None => !yuv_default,
+    }
+}
+
+/// After a start that never answered: if it had asked for RAW stills, the next one opens the lens without them.
+fn note_raw_hang(raw_still: bool, raw_hung: &mut bool) {
+    if raw_still && !*raw_hung {
+        *raw_hung = true;
+        logi!("ikernel: camera: that start asked for RAW16 stills: YUV stills from now on in this session");
     }
 }
 
@@ -1330,6 +1359,7 @@ fn stream_peer(
     source: &SharedCamera,
     timeouts: ServerTimeouts,
     helper: &mut Option<HelperSession>,
+    raw_hung: &mut bool,
 ) {
     set_send_buffer_size(peer.as_raw_fd(), PEER_SNDBUF_BYTES);
     // Read the 1-byte stream selector (5 = back, 7 = front).
@@ -1338,15 +1368,15 @@ fn stream_peer(
     };
     let opened = Instant::now();
     // Native iKernel does not run the hosted session's host_env_apply. Detect the
-    // physical S26 when no override is supplied; other devices keep RAW by default.
+    // physical model when no override is supplied; other devices keep RAW by default.
     let raw_setting = std::env::var_os("ONEIOS_CAMERA_RAW");
-    let is_s26 = raw_setting.is_none()
-        && onebridges::hw::host_read("", "").is_ok_and(|facts| facts.model.starts_with("SM-S948"));
-    let raw_allowed = raw_camera_allowed(raw_setting.as_deref(), is_s26);
+    let yuv_default =
+        raw_setting.is_none() && onebridges::hw::host_read("", "").is_ok_and(|facts| yuv_still_model(&facts.model));
+    let raw_allowed = raw_camera_allowed(raw_setting.as_deref(), yuv_default) && !*raw_hung;
 
     if helper.as_ref().is_some_and(|h| h.camera.is_gone()) {
         logi!("ikernel: camera: previous helper exited; respawning");
-        close_helper(helper);
+        close_helper(helper, source);
     }
     if helper.is_none() {
         let Some(camera) = source.acquire() else {
@@ -1356,12 +1386,12 @@ fn stream_peer(
         let cameras = camera.list(8, Duration::from_secs(3));
         if camera.is_gone() {
             loge!("ikernel: camera: helper exited before listing cameras");
-            camera.close();
+            source.recycle(&camera);
             return;
         }
         if cameras.is_empty() {
             loge!("ikernel: camera: helper pid {} listed 0 cameras; recycling helper", camera.pid());
-            camera.close();
+            source.recycle(&camera);
             return;
         }
         *helper = Some(HelperSession { camera, cameras });
@@ -1455,7 +1485,7 @@ fn stream_peer(
     );
     if let Err(e) = session.camera.start_with_raw_still(role, req_w, req_h, DEFAULT_FPS, still_req, raw_still) {
         loge!("ikernel: camera: start role {} failed (errno {}); recycling helper", role, e);
-        close_helper(helper);
+        close_helper(helper, source);
         return;
     }
     // As with a live lens switch, queue controls behind Start so they reach
@@ -1534,6 +1564,7 @@ fn stream_peer(
                     timeouts.start_ack_ms,
                     session.camera.pid()
                 );
+                note_raw_hang(tx.raw_still, raw_hung);
                 recycle_helper = true;
                 break;
             }
@@ -1580,6 +1611,7 @@ fn stream_peer(
                     timeouts.start_ack_ms,
                     session.camera.pid()
                 );
+                note_raw_hang(tx.raw_still, raw_hung);
                 recycle_helper = true;
                 break;
             }
@@ -1857,7 +1889,7 @@ fn stream_peer(
     // HAL/NDK releases the device cleanly before a Back <-> Front switch or return to One UI. If the helper
     // is wedged (timed out on start or stop) or gone, kill and reap it immediately so HAL sessions never leak.
     if recycle_helper || session.camera.is_gone() {
-        close_helper(helper);
+        close_helper(helper, source);
         return;
     }
     let before_stop = notify.state_seq.load(Ordering::Acquire);
@@ -1870,7 +1902,7 @@ fn stream_peer(
     session.camera.listen(None);
     if !stop_ok {
         loge!("ikernel: camera: helper pid {} did not acknowledge stop cleanly; killing and reaping", pid);
-        close_helper(helper);
+        close_helper(helper, source);
     }
 }
 
@@ -2021,6 +2053,13 @@ mod tests {
         assert!(raw_camera_allowed(None, false));
         assert!(raw_camera_allowed(Some(OsStr::new("1")), true));
         assert!(!raw_camera_allowed(Some(OsStr::new("0")), false));
+        assert!(yuv_still_model("SM-S948B") && yuv_still_model("SM-F946B"));
+        assert!(!yuv_still_model("SM-S928B") && !yuv_still_model(""));
+        let mut hung = false;
+        note_raw_hang(false, &mut hung);
+        assert!(!hung, "a hang without RAW says nothing about RAW");
+        note_raw_hang(true, &mut hung);
+        assert!(hung);
     }
 
     #[test]

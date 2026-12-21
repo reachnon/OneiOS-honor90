@@ -915,7 +915,7 @@ static int answer(bool set, apple80211req &rq) {
     case kPower: { uint32_t w[6] = { 1, 1, power ? 1u : 0u, 0, 0, 0 }; return copy_out(rq, w, sizeof w); }
     case kState: return answer_value(rq, static_cast<uint32_t>(map_state(state)));
     case kOpMode: return answer_value(rq, 1);   // station
-    case kAuthType: { uint32_t w[4] = { 1, 1, keyed && state >= kStaAuth ? 0x10u : 0u, 0 }; return copy_out(rq, w, sizeof w); }   // {version, lower: open system, upper: WPA2 personal or none, extension}
+    case kAuthType: { uint32_t w[4] = { 1, 1, keyed && state >= kStaAuth ? 0x8u : 0u, 0 }; return copy_out(rq, w, sizeof w); }   // {version, lower: open system, upper: WPA2 PSK (1 << 3; 0x10 is FT PSK) or none, extension}
     case kPowerSave: return answer_value(rq, 0);
     case kCardCaps: {   // a bitmap, bit n in byte n / 8: AES, AES-CCM, power management, short slot and preamble, WPA2, WME, short guard interval
         static const uint8_t has[] = { 2, 3, 6, 9, 10, 14, 17, 19 };

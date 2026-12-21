@@ -443,6 +443,108 @@ pub fn phy_mode_of(freq_mhz: u32, ies: &[u8]) -> u32 {
     mode
 }
 
+// apple80211_authtype_upper (apple80211_var.h). 0x10 is FT_PSK there, not WPA2 personal.
+pub const AUTH_WPA_PSK: u32 = 1 << 1;
+pub const AUTH_WPA2_PSK: u32 = 1 << 3;
+pub const AUTH_SHA256_PSK: u32 = 1 << 10;
+pub const AUTH_WPA3_SAE: u32 = 1 << 12;
+// apple80211_cipher_type. 4 is AES-OCB. CCMP is AES-CCM.
+pub const CIPHER_TKIP: u32 = 3;
+pub const CIPHER_AES_CCM: u32 = 5;
+pub const CIPHER_AES_GCM: u32 = 11;
+pub const CIPHER_AES_GCM256: u32 = 12;
+
+/// An RSN element for WPA2 personal with CCMP: version 1, group and pairwise 00-0F-AC:4, AKM 00-0F-AC:2.
+pub const RSN_WPA2_PSK_CCMP: [u8; 22] =
+    [48, 20, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 2, 0, 0];
+
+/// The personal security of a keyed network, as the guest reports it: (upper auth type, pairwise cipher).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Security {
+    pub auth: u32,
+    pub cipher: u32,
+}
+
+/// A keyed network with no usable element is WPA2 personal with CCMP: the host joins only with a PMK or a
+/// passphrase, so it is never WEP.
+pub const WPA2_PERSONAL: Security = Security { auth: AUTH_WPA2_PSK, cipher: CIPHER_AES_CCM };
+
+fn suite_cipher(suite: &[u8]) -> Option<u32> {
+    match suite {
+        [0x00, 0x0f, 0xac, 2] | [0x00, 0x50, 0xf2, 2] => Some(CIPHER_TKIP),
+        [0x00, 0x0f, 0xac, 4] | [0x00, 0x50, 0xf2, 4] => Some(CIPHER_AES_CCM),
+        [0x00, 0x0f, 0xac, 8] => Some(CIPHER_AES_GCM),
+        [0x00, 0x0f, 0xac, 9] => Some(CIPHER_AES_GCM256),
+        _ => None,
+    }
+}
+
+/// The best pairwise cipher and the AKM suite types of an RSN (48) or WPA (221, 00-50-F2:1) body.
+fn rsn_body(body: &[u8], wpa: bool) -> Option<(u32, Vec<u8>)> {
+    let oui: &[u8] = if wpa { &[0x00, 0x50, 0xf2] } else { &[0x00, 0x0f, 0xac] };
+    // version (2), group suite (4), pairwise count (2) and suites, AKM count (2) and suites
+    let mut at = 6;
+    let count = usize::from(u16::from_le_bytes(body.get(at..at + 2)?.try_into().ok()?));
+    at += 2;
+    let mut cipher = None;
+    for suite in body.get(at..at + count * 4)?.chunks_exact(4) {
+        let c = suite_cipher(suite);
+        // Prefer the strongest: GCMP-256, GCMP, CCMP, then TKIP.
+        if c.is_some_and(|c| cipher.is_none_or(|best| rank(c) > rank(best))) {
+            cipher = c;
+        }
+    }
+    at += count * 4;
+    let count = usize::from(u16::from_le_bytes(body.get(at..at + 2)?.try_into().ok()?));
+    at += 2;
+    let akms = body.get(at..at + count * 4)?.chunks_exact(4).filter(|s| &s[..3] == oui).map(|s| s[3]).collect();
+    // An unknown pairwise suite is still a protected network.
+    Some((cipher.unwrap_or(if wpa { CIPHER_TKIP } else { CIPHER_AES_CCM }), akms))
+}
+
+fn rank(cipher: u32) -> u8 {
+    match cipher {
+        CIPHER_AES_GCM256 => 4,
+        CIPHER_AES_GCM => 3,
+        CIPHER_AES_CCM => 2,
+        _ => 1,
+    }
+}
+
+/// The security a keyed station uses with a network, from its beacon elements. RSN wins over WPA. SAE counts as
+/// WPA3 only when the network offers no PSK AKM: in transition mode the host may have joined with either.
+pub fn security_of(ies: &[u8]) -> Option<Security> {
+    let (mut rsn, mut wpa) = (None, None);
+    let mut i = 0;
+    while i + 2 <= ies.len() {
+        let (id, len) = (ies[i], usize::from(ies[i + 1]));
+        if i + 2 + len > ies.len() {
+            break;
+        }
+        let body = &ies[i + 2..i + 2 + len];
+        if id == 48 && rsn.is_none() {
+            rsn = rsn_body(body, false);
+        } else if id == 221 && wpa.is_none() && body.starts_with(&[0x00, 0x50, 0xf2, 1]) {
+            wpa = rsn_body(&body[4..], true);
+        }
+        i += 2 + len;
+    }
+    if let Some((cipher, akms)) = rsn {
+        let has = |t: u8| akms.contains(&t);
+        let auth = if has(2) || has(4) {
+            AUTH_WPA2_PSK
+        } else if has(8) || has(9) || has(24) || has(25) {
+            AUTH_WPA3_SAE
+        } else if has(6) {
+            AUTH_SHA256_PSK
+        } else {
+            return Some(WPA2_PERSONAL);
+        };
+        return Some(Security { auth, cipher });
+    }
+    wpa.map(|(cipher, _)| Security { auth: AUTH_WPA_PSK, cipher })
+}
+
 /// The host includes time in its cache up to GET_SCAN. Anchor each page on receipt so slow readers
 /// advance AGE without moving TIMESTAMP or charging the host's cache time twice.
 fn scan_record(e: &ScanEntry, received_ns: u64, now_ns: u64) -> Vec<u8> {
@@ -494,6 +596,12 @@ pub fn current_network_record(st: &WifiState, seen: Option<&ScanEntry>, now_ns: 
         ies: vec![1, 8, 0x8c, 0x12, 0x98, 0x24, 0xb0, 0x48, 0x60, 0x6c],
         ..ScanEntry::default()
     });
+    // The privacy bit with no RSN or WPA element is how a beacon says WEP. iOS then shows the joined network
+    // as WEP with weak security. A keyed host join is WPA2 personal or stronger, so describe it as one.
+    if st.keyed && security_of(&e.ies).is_none() {
+        e.capability |= 0x0010;
+        e.ies.extend_from_slice(&RSN_WPA2_PSK_CCMP);
+    }
     if st.freq_mhz != 0 {
         e.freq_mhz = st.freq_mhz.min(u32::from(u16::MAX)) as u16;
     }
@@ -570,18 +678,7 @@ pub fn answer_get(ty: i32, st: &WifiState) -> Answer {
         IOC_POWER => Answer::Out(u32s(&[1, 1, u32::from(st.powered), 0, 0, 0])),
         IOC_STATE => Answer::Value(st.apple_state()),
         IOC_OP_MODE => Answer::Value(1), // station
-        IOC_AUTH_TYPE => {
-            // {version, lower: open system, upper: WPA2 personal or none, extension}
-            Answer::Out(u32s(&[1, 1, if st.keyed && st.powered && st.link >= LINK_AUTH { 0x10 } else { 0 }, 0]))
-        }
-        IOC_CIPHER_KEY => {
-            let mut key = vec![0u8; 96];
-            put_ne(&mut key, 0, &1u32.to_ne_bytes());
-            if up && st.keyed {
-                put_ne(&mut key, 8, &4u32.to_ne_bytes()); // CCMP
-            }
-            Answer::Out(key)
-        }
+        IOC_AUTH_TYPE | IOC_CIPHER_KEY => security_answer(ty, st, WPA2_PERSONAL),
         IOC_POWERSAVE => Answer::Value(0),
         IOC_PROTMODE => Answer::Value(0),
         IOC_TXPOWER => Answer::Value(15),
@@ -665,6 +762,22 @@ pub fn answer_get(ty: i32, st: &WifiState) -> Answer {
         | IOC_AWDL_OPER_MODE => Answer::Err(d::EOPNOTSUPP_),
         _ => Answer::Err(d::EOPNOTSUPP_),
     }
+}
+
+/// AUTH_TYPE and CIPHER_KEY for the joined network's security `sec`.
+fn security_answer(ty: i32, st: &WifiState, sec: Security) -> Answer {
+    if ty == IOC_AUTH_TYPE {
+        // {version, lower: open system, upper auth type, extension}
+        let upper = if st.keyed && st.powered && st.link >= LINK_AUTH { sec.auth } else { 0 };
+        return Answer::Out(u32s(&[1, 1, upper, 0]));
+    }
+    // apple80211_key: {version, key_len, key_cipher_type, ...}
+    let mut key = vec![0u8; 96];
+    put_ne(&mut key, 0, &1u32.to_ne_bytes());
+    if st.up() && st.keyed {
+        put_ne(&mut key, 8, &sec.cipher.to_ne_bytes());
+    }
+    Answer::Out(key)
 }
 
 /// Whether `ty` is a get this module answers (the rest are logged once as unhandled).
@@ -1216,6 +1329,10 @@ pub fn get(ty: i32, st: &WifiState) -> Answer {
                 None => Answer::Err(d::EIO_), // after the last record
             }
         }
+        IOC_AUTH_TYPE | IOC_CIPHER_KEY if st.keyed && st.powered && st.link >= LINK_AUTH => {
+            let sec = scan_entry_of(st).and_then(|e| security_of(&e.ies)).unwrap_or(WPA2_PERSONAL);
+            security_answer(ty, st, sec)
+        }
         IOC_CURRENT_NETWORK => {
             if !(st.powered && st.link >= LINK_ASSOC) {
                 return Answer::Err(d::ENOENT_);
@@ -1671,7 +1788,7 @@ mod tests {
         assert_eq!(answer_get(IOC_BSSID, &st), Answer::Bytes(vec![1, 2, 3, 4, 5, 6]));
         assert_eq!(answer_get(IOC_CHANNEL, &st), Answer::Out(u32s(&[1, 1, 36, 0x12])));
         assert_eq!(answer_get(IOC_RATE, &st), Answer::Value(1201));
-        assert_eq!(answer_get(IOC_AUTH_TYPE, &st), Answer::Out(u32s(&[1, 1, 0x10, 0])));
+        assert_eq!(answer_get(IOC_AUTH_TYPE, &st), Answer::Out(u32s(&[1, 1, AUTH_WPA2_PSK, 0])));
         assert_eq!(answer_get(IOC_ASSOCIATE_RESULT, &st), Answer::Value(1));
         assert_eq!(answer_get(IOC_COUNTRY_CODE, &st), Answer::Bytes(b"IN\0".to_vec()));
         assert_eq!(answer_get(IOC_STATUS_DEV_NAME, &st), Answer::Bytes(b"en0\0".to_vec()));
@@ -1733,6 +1850,51 @@ mod tests {
     }
 
     #[test]
+    fn security_follows_the_network_elements_and_never_reports_wep_for_a_keyed_join() {
+        let rsn = |pairwise: &[u8], akms: &[u8]| {
+            let mut b = vec![1, 0, 0x00, 0x0f, 0xac, 4, pairwise.len() as u8, 0];
+            for &c in pairwise {
+                b.extend_from_slice(&[0x00, 0x0f, 0xac, c]);
+            }
+            b.extend_from_slice(&[akms.len() as u8, 0]);
+            for &a in akms {
+                b.extend_from_slice(&[0x00, 0x0f, 0xac, a]);
+            }
+            b.extend_from_slice(&[0, 0]);
+            let mut ie = vec![48, b.len() as u8];
+            ie.extend(b);
+            ie
+        };
+        assert_eq!(security_of(&RSN_WPA2_PSK_CCMP), Some(WPA2_PERSONAL));
+        assert_eq!(security_of(&rsn(&[4], &[8])), Some(Security { auth: AUTH_WPA3_SAE, cipher: CIPHER_AES_CCM }));
+        // Transition mode keeps WPA2 personal, which the host may have used.
+        assert_eq!(security_of(&rsn(&[4], &[2, 8])), Some(WPA2_PERSONAL));
+        assert_eq!(security_of(&rsn(&[2, 4], &[6])), Some(Security { auth: AUTH_SHA256_PSK, cipher: CIPHER_AES_CCM }));
+        assert_eq!(security_of(&rsn(&[9, 4], &[8])), Some(Security { auth: AUTH_WPA3_SAE, cipher: CIPHER_AES_GCM256 }));
+        // WPA1 alone is TKIP personal. With RSN beside it, RSN wins.
+        let wpa = [
+            221, 22, 0x00, 0x50, 0xf2, 1, 1, 0, 0x00, 0x50, 0xf2, 2, 1, 0, 0x00, 0x50, 0xf2, 2, 1, 0, 0x00, 0x50, 0xf2,
+            2,
+        ];
+        assert_eq!(security_of(&wpa), Some(Security { auth: AUTH_WPA_PSK, cipher: CIPHER_TKIP }));
+        let both = [&wpa[..], &RSN_WPA2_PSK_CCMP[..]].concat();
+        assert_eq!(security_of(&both), Some(WPA2_PERSONAL));
+        // No element (open or WEP) and a cut element give nothing.
+        assert_eq!(security_of(&[1, 2, 0x82, 0x84]), None);
+        assert_eq!(security_of(&RSN_WPA2_PSK_CCMP[..10]), None);
+
+        let st = WifiState { powered: true, link: LINK_UP, keyed: true, ..WifiState::default() };
+        let sae = Security { auth: AUTH_WPA3_SAE, cipher: CIPHER_AES_GCM };
+        assert_eq!(security_answer(IOC_AUTH_TYPE, &st, sae), Answer::Out(u32s(&[1, 1, AUTH_WPA3_SAE, 0])));
+        let Answer::Out(key) = answer_get(IOC_CIPHER_KEY, &st) else { panic!() };
+        assert_eq!(words(&key[..12]), vec![1, 0, CIPHER_AES_CCM]);
+        let open = WifiState { keyed: false, ..st.clone() };
+        assert_eq!(answer_get(IOC_AUTH_TYPE, &open), Answer::Out(u32s(&[1, 1, 0, 0])));
+        let Answer::Out(key) = answer_get(IOC_CIPHER_KEY, &open) else { panic!() };
+        assert_eq!(words(&key[..12]), vec![1, 0, 0]);
+    }
+
+    #[test]
     fn scan_records_and_pages_have_the_24a446_layout() {
         // An HT + VHT + HE 5 GHz network with OFDM rates.
         let ies = vec![0, 4, b'C', b'a', b'f', b'e', 1, 4, 0x8c, 0x12, 0x98, 0x24, 45, 1, 0, 191, 1, 0, 255, 2, 35, 0];
@@ -1783,6 +1945,14 @@ mod tests {
         assert_eq!(u64::from_ne_bytes(cur[0x8d0..0x8d8].try_into().unwrap()), 5_000);
         let bare = current_network_record(&st, None, 5_000);
         assert_eq!((bare[0x60], bare[34]), (4, 8), "without a scan entry: the name and an OFDM rate set");
+        // A keyed join without its scan entry is not described as WEP: privacy plus an RSN element.
+        let len = usize::from(u16::from_ne_bytes([bare[138], bare[139]]));
+        assert_eq!(u16::from_ne_bytes([bare[26], bare[27]]) & 0x0010, 0x0010);
+        assert_eq!(security_of(&bare[140..140 + len]), Some(WPA2_PERSONAL));
+        let open = WifiState { keyed: false, ..st.clone() };
+        let open = current_network_record(&open, None, 5_000);
+        let len = usize::from(u16::from_ne_bytes([open[138], open[139]]));
+        assert_eq!((u16::from_ne_bytes([open[26], open[27]]) & 0x0010, security_of(&open[140..140 + len])), (0, None));
 
         // A GET_SCAN page as xnuhost encodes it.
         let mut page = Vec::new();

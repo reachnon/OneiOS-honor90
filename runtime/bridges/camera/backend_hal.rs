@@ -1990,6 +1990,8 @@ pub use ffi::{restore_cameraserver, HalBackend};
 #[cfg(not(target_os = "android"))]
 pub fn restore_cameraserver() {}
 
+pub(crate) mod hidl_sensor;
+
 #[cfg(target_os = "android")]
 mod ffi;
 

@@ -816,6 +816,9 @@ mod android_impl {
             if self.provider.is_some() {
                 return Ok(());
             }
+            if !self.inventory_only {
+                crate::backend_hal::hidl_sensor::stand_in_if_missing();
+            }
             let path = Binder::path_from_env("ONEIOS_HWBINDER", "/dev/hwbinder");
             let binder = Arc::new(Binder::open(std::path::Path::new(&path)).map_err(|e| e.errno().abs().max(1))?);
             let handler = Arc::new(CamHidlHandler { shared: self.shared.clone() });
@@ -870,6 +873,23 @@ mod android_impl {
             self._looper = Some(looper);
             self.provider = Some(provider);
             Ok(())
+        }
+
+        fn drop_provider(&mut self) {
+            if let Some(binder) = self.binder.as_ref() {
+                for (_, h) in self.devices.drain() {
+                    Self::release(binder, h);
+                }
+                if let Some(p) = self.provider.take() {
+                    Self::release(binder, p);
+                }
+            } else {
+                self.devices.clear();
+                self.provider = None;
+            }
+            self._looper = None;
+            self.handler = None;
+            self.binder = None;
         }
 
         fn device_handle(&mut self, short_id: &str) -> Result<u32, i32> {
@@ -968,11 +988,11 @@ mod android_impl {
             let binder = self.binder.as_ref().ok_or(libc::ENODEV)?.clone();
             let handler = self.handler.as_ref().ok_or(libc::ENODEV)?.clone();
 
-            // 1. ICameraDevice@3.2::open(callback)
+            // 1. ICameraDevice@3.2::open(callback); reconnect once if the HIDL provider restarted.
             let mut op = HidlParcel::new();
             op.put_token(CAM_DEVICE_3_2);
             op.put_binder(DEVICE_CB_OBJ, DEVICE_CB_OBJ);
-            let session = Self::call(&binder, &handler, dev, DEV_OPEN, &op, |r| {
+            let open_res = Self::call(&binder, &handler, dev, DEV_OPEN, &op, |r| {
                 let st = r.u32();
                 if st != STATUS_OK {
                     cam_log!("hidl: open({}) failed: status={st}", camera.id);
@@ -984,7 +1004,36 @@ mod android_impl {
                 }
                 let h = r.handle().ok_or(libc::EIO)?;
                 Self::acquire(&binder, h)
-            })?;
+            });
+            let (binder, handler, session) = match open_res {
+                Ok(h) => (binder, handler, h),
+                Err(e) if e == libc::EPIPE || e == libc::ENODEV => {
+                    cam_log!("hidl: provider lost during open({}) (err={e}); reconnecting once", camera.id);
+                    self.drop_provider();
+                    self.ensure_provider()?;
+                    let dev2 = self.device_handle(&camera.id)?;
+                    let binder2 = self.binder.as_ref().ok_or(libc::ENODEV)?.clone();
+                    let handler2 = self.handler.as_ref().ok_or(libc::ENODEV)?.clone();
+                    let mut op2 = HidlParcel::new();
+                    op2.put_token(CAM_DEVICE_3_2);
+                    op2.put_binder(DEVICE_CB_OBJ, DEVICE_CB_OBJ);
+                    let h = Self::call(&binder2, &handler2, dev2, DEV_OPEN, &op2, |r| {
+                        let st = r.u32();
+                        if st != STATUS_OK {
+                            cam_log!("hidl: open({}) retry failed: status={st}", camera.id);
+                            return Err(match st {
+                                STATUS_CAMERA_IN_USE | STATUS_MAX_CAMERAS_IN_USE => libc::EBUSY,
+                                STATUS_CAMERA_DISCONNECTED => libc::ENODEV,
+                                _ => libc::EIO,
+                            });
+                        }
+                        let h = r.handle().ok_or(libc::EIO)?;
+                        Self::acquire(&binder2, h)
+                    })?;
+                    (binder2, handler2, h)
+                }
+                Err(e) => return Err(e),
+            };
             self.session = Some(session);
 
             // 1b. Query request/result metadata queues (matching AOSP Camera3Device & backend_hal).
@@ -1277,6 +1326,12 @@ mod android_impl {
                     Err(libc::EIO)
                 }
             })
+        }
+
+        fn set_control(&mut self, _control: crate::msg::CameraControl) -> Result<(), i32> {
+            // Live AF/AE/zoom overrides are not yet wired into HIDL CaptureRequest metadata;
+            // accept cleanly so iOS ramp events do not spam stderr at 60 Hz.
+            Ok(())
         }
     }
 

@@ -59,6 +59,7 @@ pub const VIB_SUPPORTED_PRIMITIVES: u32 = 10; // getSupportedPrimitives(): Compo
 pub const VIB_PRIMITIVE_DURATION: u32 = 11; // getPrimitiveDuration(CompositePrimitive): int (read only)
 pub const VIB_CAP_AMPLITUDE: i32 = 4; // IVibrator.CAP_AMPLITUDE_CONTROL
 pub const VIB_CAP_COMPOSE: i32 = 32; // IVibrator.CAP_COMPOSE_EFFECTS
+pub const VIB_COMPOSE: u32 = 12; // compose(in CompositeEffect[] composite, IVibratorCallback callback): callback null here
 
 /// A call's parcel: the interface token.
 pub fn parcel(descriptor: &str) -> Parcel {

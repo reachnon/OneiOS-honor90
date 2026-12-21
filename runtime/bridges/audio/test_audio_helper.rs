@@ -82,6 +82,8 @@ struct Knobs {
     /// An MMAP stream whose reader never takes a frame (the DSP did not start: the S25's HAL now and then); set while
     /// a run is going and that stream's server stops taking too (what the S25's dead stream did: nothing).
     dead_mmap: bool,
+    /// `request_start` of an MMAP stream fails (Z Fold5: the HAL has no MMAP route to the speaker).
+    mmap_start_fails: bool,
     /// Causes the next `FakeStream::write` to return `AAUDIO_ERROR_DISCONNECTED` once (audio route / server switch).
     disconnect_once: bool,
     /// Stop the DSP after its first pull containing media, leaving both read and unread guest frames.
@@ -129,6 +131,7 @@ impl Knobs {
             mmap_capacity: 3072,
             mmap_below: 240,
             dead_mmap: false,
+            mmap_start_fails: false,
             disconnect_once: false,
             stall_on_pcm: false,
             mixer_gate: None,
@@ -322,6 +325,9 @@ impl FakeStream {
 
 impl AStream for FakeStream {
     fn request_start(&self) -> i32 {
+        if self.mmap && self.fake.k().mmap_start_fails {
+            return AAUDIO_ERROR_DISCONNECTED;
+        }
         self.st().t0 = time::monotonic_s();
         0
     }
@@ -1457,6 +1463,28 @@ fn audio_helper() {
 
 /// Exercise the socket, ring and blocking writer. Pace the producer by server reads. Compare across
 /// write and pull boundaries, including full scale, independent L/R, quiet samples, silence and ring wrap.
+#[test]
+fn an_mmap_stream_that_does_not_start_becomes_a_mixer_track() {
+    let _env = env_lock();
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    let knobs = Knobs { hal: Hal::MmapExclusive, mmap_start_fails: true, ..Knobs::base() };
+    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+    let run = Run::up(&fake, "60");
+    // Native first: the MMAP stream, then the mixer track. Another kind of stream then opens the mixer track at once.
+    for (reserved, opens) in [(AU_START_PASSTHROUGH, 2), (0, 3)] {
+        let start = AuHeader { kind: AU_START, output: 1, channels: 2, reserved, value: RATE };
+        send(run.guest.as_raw_fd(), &start.to_bytes());
+        let t0 = time::monotonic_s();
+        while time::monotonic_s() - t0 < 5.0 && !(fake.k().out_opens >= opens && run.helper.ring().playing()) {
+            nap_s(0.01);
+        }
+        assert_eq!(fake.k().out_opens, opens);
+        assert!(run.helper.ring().playing() && !fake.last_out().mmap);
+        assert!(run.helper.ring().out_path == OutPath::Legacy);
+    }
+    run.down();
+}
+
 #[test]
 fn native_passthrough() {
     let _env = env_lock();

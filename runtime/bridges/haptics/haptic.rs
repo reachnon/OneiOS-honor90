@@ -14,6 +14,7 @@
 //! android.hardware.vibrator.IVibrator/default through servicemanager: on(ms), setAmplitude (when the HAL has amplitude
 //! control), off(). The same worker, mapping and counters drive both.
 
+use super::router::{self, Mode};
 use crate::hw::{self, Backend, Bridge};
 use std::os::fd::{AsRawFd, OwnedFd};
 use std::sync::atomic::{AtomicI8, AtomicU32, AtomicU64, Ordering};
@@ -32,6 +33,29 @@ pub const LEVEL_MAX: u32 = 255; // CS40L26_BUZZGEN_LEVEL_MAX
 /// Below this an LRA does not move enough to feel.
 pub const LEVEL_FLOOR: u32 = 40;
 pub const LENGTH_MAX_MS: u32 = 10000;
+/// Composed transients that may fail before the router plays transients as sine shapes for the rest of the session.
+const COMPOSE_TRIES: u32 = 3;
+/// The legacy mapping's tap and sustain (ONEIOS_HAPTIC_ROUTER=legacy: what xnuhost's iKernel link played before).
+const LEGACY_TAP_MS: u32 = 18;
+const LEGACY_SUSTAIN_MS: u32 = 1200;
+
+/// 0..1 as 0..1000 (not a number: 0).
+fn permille(v: f32) -> u32 {
+    if v.is_finite() {
+        (v.clamp(0.0, 1.0) * 1000.0).round() as u32
+    } else {
+        0
+    }
+}
+
+/// The legacy mapping's frequency for a sharpness: the pitch it came from, 0 (resonance) for the middle.
+fn legacy_hz(sharpness: f32) -> u32 {
+    if !sharpness.is_finite() || (sharpness - 0.5).abs() < f32::EPSILON {
+        return 0;
+    }
+    let s = sharpness.clamp(0.0, 1.0);
+    (router::SOFT_HZ * (router::SHARP_HZ / router::SOFT_HZ).powf(s)).round() as u32
+}
 
 /// The mapping: iOS intensity (0..1000) and frequency (0 = resonance) to the effect's period (ms) and magnitude.
 pub fn map(intensity: u32, frequency_hz: u32) -> (u32, u32) {
@@ -85,6 +109,22 @@ pub trait HapticBackend: Send {
     fn impact(&mut self, _kind: Impact) -> Result<u32, Errno> {
         Err(libc::EOPNOTSUPP)
     }
+    /// The composition primitives it plays (bit n: android.hardware.vibrator.CompositePrimitive n); 0: none.
+    fn primitives(&self) -> u32 {
+        0
+    }
+    /// One composed primitive at `scale` (0..1), the router's transient; its duration_ms. It ends by itself.
+    fn compose(&mut self, _primitive: i32, _scale: f32) -> Result<u32, Errno> {
+        Err(libc::EOPNOTSUPP)
+    }
+    /// Whether [`HapticBackend::amplitude`] changes the level without restarting the effect.
+    fn has_amplitude(&self) -> bool {
+        false
+    }
+    /// The level (0..255) of the effect uploaded or playing, without restarting it (the router's continuous events).
+    fn amplitude(&mut self, _magnitude: u32) -> Result<(), Errno> {
+        Err(libc::EOPNOTSUPP)
+    }
 }
 
 /// What reached this side: requests from the guest (vibrate, stop, and those a newer one replaced before the worker
@@ -98,6 +138,8 @@ pub struct HapticStats {
     pub stopped: u64,
     pub failed: u64,
     pub impacts: u64,
+    /// the router's re-levels of a continuous event
+    pub levels: u64,
 }
 
 // Native impacts (docs/hardware.md 5): -1, ONEIOS_HAPTIC_NATIVE_IMPACTS decides (bridgectl, a manual run); 0 or 1,
@@ -154,6 +196,12 @@ enum Request {
     Vib,
     Stop,
     Impact,
+    /// The router's: one tap of an intensity and a sharpness.
+    Transient,
+    /// The router's: a continuous event (on_ms long), then only re-levelled.
+    Sustain,
+    /// The router's: a new level for the continuous event that plays.
+    Level,
 }
 
 struct State {
@@ -163,6 +211,8 @@ struct State {
     on_ms: u32,
     intensity: u32,
     frequency_hz: u32,
+    /// the router's sharpness, 0..1000
+    sharpness: u32,
     impact_kind: u32,
     request: Request,
     stats: HapticStats,
@@ -187,7 +237,7 @@ impl Shared {
         let s = self.lock().stats;
         crate::br_info!(
             "haptics: counters: {} requests from the guest ({} vibrate, {} stop; {} replaced before they started), {} \
-             effects played, {} stopped, {} failed on {} ({} discrete impacts)",
+             effects played, {} stopped, {} failed on {} ({} discrete impacts, {} re-levels)",
             s.vib + s.stop + s.impacts,
             s.vib,
             s.stop,
@@ -196,7 +246,8 @@ impl Shared {
             s.stopped,
             s.failed,
             self.name,
-            s.impacts
+            s.impacts,
+            s.levels
         );
     }
 }
@@ -211,6 +262,8 @@ struct Device {
     /// bound off(): never cancel an already-finished native tick
     impact_until: Instant,
     failures: u32,
+    /// composed transients that failed (COMPOSE_TRIES: the sine shapes from then on)
+    compose_failures: u32,
 }
 
 impl Device {
@@ -238,13 +291,31 @@ fn worker(shared: Arc<Shared>, mut dev: Device) {
         if st.quit && !st.pending {
             break;
         }
-        let (on_ms, intensity, frequency, request, kind) =
-            (st.on_ms, st.intensity, st.frequency_hz, st.request, st.impact_kind);
+        let (on_ms, intensity, frequency, sharpness, request, kind) =
+            (st.on_ms, st.intensity, st.frequency_hz, st.sharpness, st.request, st.impact_kind);
         st.pending = false;
         st.busy = true;
         drop(st);
 
-        let (period, magnitude) = map(intensity, frequency);
+        // The router's requests carry iOS's intensity and sharpness (0..1000); a plain vibrate its frequency.
+        let (i, s) = (intensity.min(1000) as f32 / 1000.0, sharpness.min(1000) as f32 / 1000.0);
+        let (length, period, magnitude) = match request {
+            Request::Transient => {
+                let t = router::transient(i, s);
+                (t.length_ms, t.period_ms, t.magnitude)
+            }
+            Request::Sustain | Request::Level => (on_ms.min(LENGTH_MAX_MS), router::period_ms(s), router::level(i)),
+            _ => {
+                let (p, m) = map(intensity, frequency);
+                (on_ms.min(LENGTH_MAX_MS), p, m)
+            }
+        };
+        // A transient plays the HAL's matching primitive when it composes, until it failed 3 times.
+        let composed = if request == Request::Transient && dev.compose_failures < COMPOSE_TRIES {
+            router::primitive(i, s, dev.backend.primitives())
+        } else {
+            None
+        };
         let mut duration = 0;
         let mut step = "stop";
         let mut effect_id = dev.effect;
@@ -255,9 +326,9 @@ fn worker(shared: Arc<Shared>, mut dev: Device) {
             dev.playing = false;
             dev.active = None;
         }
-        let length = on_ms.min(LENGTH_MAX_MS);
         let rc: Result<(), Errno> = if request == Request::Stop
             || (request == Request::Vib && (on_ms == 0 || magnitude == 0))
+            || (matches!(request, Request::Transient | Request::Sustain) && magnitude == 0)
         {
             let rc =
                 if dev.playing { dev.backend.play(dev.effect_id(), false).map(|()| stopped = true) } else { Ok(()) };
@@ -283,6 +354,40 @@ fn worker(shared: Arc<Shared>, mut dev: Device) {
                 dev.impact_until = Instant::now() + Duration::from_millis(duration.into());
                 Ok(())
             })()
+        } else if request == Request::Level {
+            step = "level";
+            // Only a continuous event that plays is re-levelled, in place; with nothing playing there is nothing to do.
+            if dev.playing && dev.active == Some(Request::Vib) && dev.backend.has_amplitude() {
+                dev.backend.amplitude(magnitude)
+            } else {
+                Ok(())
+            }
+        } else if let Some((primitive, scale)) = composed {
+            step = "composed transient";
+            let rc = (|| {
+                if dev.playing && dev.active == Some(Request::Vib) {
+                    stopped = dev.stop()?;
+                }
+                duration = dev.backend.compose(primitive, scale)?;
+                if !(1..=1000).contains(&duration) {
+                    return Err(libc::EPROTO);
+                }
+                dev.playing = true;
+                played = true;
+                // It ends by itself, as a native impact does: no off() after its duration.
+                dev.active = Some(Request::Impact);
+                dev.impact_until = Instant::now() + Duration::from_millis(duration.into());
+                Ok(())
+            })();
+            if rc.is_err() {
+                dev.compose_failures += 1;
+                if dev.compose_failures == COMPOSE_TRIES {
+                    crate::br_error!(
+                        "haptics: composition failed {COMPOSE_TRIES} times: transients play as sine shapes from now on"
+                    );
+                }
+            }
+            rc
         } else {
             step = "effect upload";
             (|| {
@@ -291,9 +396,17 @@ fn worker(shared: Arc<Shared>, mut dev: Device) {
                 if dev.playing && dev.active == Some(Request::Impact) {
                     stopped = dev.stop()?;
                 }
-                let id = dev.backend.upload(dev.effect, length, period, magnitude)?;
+                // A continuous event of the router starts at full scale and takes its level from amplitude(), so a
+                // later level only re-levels it and never restarts the motor.
+                let by_amplitude = request == Request::Sustain && dev.backend.has_amplitude();
+                let id =
+                    dev.backend.upload(dev.effect, length, period, if by_amplitude { LEVEL_MAX } else { magnitude })?;
                 dev.effect = id;
                 effect_id = id;
+                if by_amplitude {
+                    step = "level";
+                    dev.backend.amplitude(magnitude)?;
+                }
                 step = "effect play";
                 let rc = dev.backend.play(id, true);
                 dev.playing = rc.is_ok();
@@ -321,15 +434,22 @@ fn worker(shared: Arc<Shared>, mut dev: Device) {
         };
         let notable = n <= 8 || n.is_power_of_two();
         if played && notable {
-            if request == Request::Impact {
+            if let Some((primitive, scale)) = composed {
+                crate::br_info!(
+                    "haptics: transient {n} played on {}: {} at scale {scale:.2}, {duration} ms (intensity {intensity}, 
+                     sharpness {sharpness})",
+                    shared.name,
+                    router::primitive_name(primitive)
+                );
+            } else if request == Request::Impact {
                 crate::br_info!(
                     "haptics: native impact {kind} played on {}: HAL duration {duration} ms (effect {n})",
                     shared.name
                 );
             } else {
                 crate::br_info!(
-                    "haptics: effect {n} played on {}: {length} ms, period {period} ms, level {magnitude} (intensity \
-                     {intensity}, {frequency} Hz asked)",
+                    "haptics: effect {n} played on {}: {length} ms, period {period} ms, level {magnitude} ({request:?}: intensity \
+                     {intensity}, {frequency} Hz asked, sharpness {sharpness})",
                     shared.name
                 );
             }
@@ -381,6 +501,7 @@ impl Haptic {
                 on_ms: 0,
                 intensity: 0,
                 frequency_hz: 0,
+                sharpness: 500,
                 impact_kind: 0,
                 request: Request::Stop,
                 stats: HapticStats::default(),
@@ -390,8 +511,15 @@ impl Haptic {
             name: name.to_owned(),
             impact_enabled,
         });
-        let dev =
-            Device { backend, effect: -1, playing: false, active: None, impact_until: Instant::now(), failures: 0 };
+        let dev = Device {
+            backend,
+            effect: -1,
+            playing: false,
+            active: None,
+            impact_until: Instant::now(),
+            failures: 0,
+            compose_failures: 0,
+        };
         let for_worker = Arc::clone(&shared);
         let thread = std::thread::Builder::new().name("haptics".into()).spawn(move || worker(for_worker, dev)).ok()?;
         Some(Haptic {
@@ -477,6 +605,52 @@ impl Haptic {
 
     pub fn stop(&self) {
         self.vib(0, 0, 0);
+    }
+
+    /// The router (router.rs): one iOS tap of `intensity` and `sharpness` (Core Haptics' 0..1). A composed primitive
+    /// where the HAL composes, else a sine shaped by both. Never blocks; the newest request wins.
+    pub fn transient(&self, intensity: f32, sharpness: f32) {
+        let (i, s) = (permille(intensity), permille(sharpness));
+        if router::mode() == Mode::Legacy {
+            return self.vib(LEGACY_TAP_MS, i, legacy_hz(sharpness));
+        }
+        self.routed(Request::Transient, 0, i, s);
+    }
+
+    /// The router: a continuous event of `intensity` and `sharpness` for up to `on_ms`. Follow it with
+    /// [`Haptic::level`] for a new intensity (no restart) and [`Haptic::stop`] at its end.
+    pub fn sustain(&self, intensity: f32, sharpness: f32, on_ms: u32) {
+        let (i, s) = (permille(intensity), permille(sharpness));
+        if router::mode() == Mode::Legacy {
+            return self.vib(LEGACY_SUSTAIN_MS, i, legacy_hz(sharpness));
+        }
+        self.routed(Request::Sustain, on_ms, i, s);
+    }
+
+    /// The router: a new intensity for the continuous event that plays, in place (evdev FF_GAIN, HAL setAmplitude).
+    pub fn level(&self, intensity: f32, sharpness: f32) {
+        let (i, s) = (permille(intensity), permille(sharpness));
+        if router::mode() == Mode::Legacy {
+            return self.vib(LEGACY_SUSTAIN_MS, i, legacy_hz(sharpness));
+        }
+        self.routed(Request::Level, 0, i, s);
+    }
+
+    fn routed(&self, request: Request, on_ms: u32, intensity: u32, sharpness: u32) {
+        if request != Request::Level && under_floor(self.min_intensity.load(Ordering::Relaxed), 1, intensity) {
+            self.shared.lock().stats.vib += 1;
+            self.under_floor.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        self.ask(|st| {
+            if request == Request::Level {
+                st.stats.levels += 1;
+            } else {
+                st.stats.vib += 1;
+            }
+            (st.on_ms, st.intensity, st.sharpness, st.frequency_hz) = (on_ms, intensity, sharpness, 0);
+            st.request = request;
+        });
     }
 
     /// Vibrate requests dropped so far by the intensity floor (ONEIOS_HAPTIC_MIN_INTENSITY).
@@ -567,6 +741,12 @@ impl HapticBackend for SimBackend {
     fn play(&mut self, _id: i32, _on: bool) -> Result<(), Errno> {
         Ok(())
     }
+    fn has_amplitude(&self) -> bool {
+        true
+    }
+    fn amplitude(&mut self, _magnitude: u32) -> Result<(), Errno> {
+        Ok(())
+    }
 }
 
 // ---- the evdev force-feedback back end ----------------------------------------------------------
@@ -616,6 +796,10 @@ pub fn find(dev_dir: Option<&str>) -> Option<String> {
 
 struct EvdevBackend {
     fd: OwnedFd, // closing it erases the file's effects
+    /// the level the effect was uploaded at (amplitude() scales it down with FF_GAIN)
+    base: u32,
+    /// the FF_GAIN last set (10000: none)
+    gain: u32,
 }
 
 impl EvdevBackend {
@@ -627,6 +811,12 @@ impl EvdevBackend {
 
 impl HapticBackend for EvdevBackend {
     fn upload(&mut self, id: i32, length_ms: u32, period_ms: u32, magnitude: u32) -> Result<i32, Errno> {
+        // A new effect plays at its own level: undo a router's re-level of the last one.
+        if self.gain != 10000 {
+            self.event(FF_GAIN, 10000)?;
+            self.gain = 10000;
+        }
+        self.base = magnitude;
         let mut effect = FfEffect {
             kind: FF_PERIODIC,
             id: id as i16,
@@ -643,7 +833,23 @@ impl HapticBackend for EvdevBackend {
         self.event(id as u16, i32::from(on))
     }
     fn gain(&mut self, gain: u32) -> Result<(), Errno> {
-        self.event(FF_GAIN, gain as i32)
+        self.event(FF_GAIN, gain as i32)?;
+        self.gain = gain;
+        Ok(())
+    }
+    fn has_amplitude(&self) -> bool {
+        true
+    }
+    /// FF_GAIN (0..10000) scales the uploaded level without a new upload: the LRA keeps running.
+    fn amplitude(&mut self, magnitude: u32) -> Result<(), Errno> {
+        if self.base == 0 {
+            return Err(libc::EINVAL);
+        }
+        let gain = (u64::from(magnitude.min(self.base)) * 10000 / u64::from(self.base)) as u32;
+        if gain != self.gain {
+            self.gain(gain)?;
+        }
+        Ok(())
     }
 }
 
@@ -662,7 +868,7 @@ fn open_evdev(dev_dir: Option<&str>) -> Option<Haptic> {
             return None;
         }
     };
-    let h = Haptic::start(Box::new(EvdevBackend { fd }), &node, false)?;
+    let h = Haptic::start(Box::new(EvdevBackend { fd, base: 0, gain: 10000 }), &node, false)?;
     crate::br_info!(
         "haptics: on: {node} (sine effects, period {PERIOD_MIN_MS}..{PERIOD_MAX_MS} ms, level {LEVEL_FLOOR}..{LEVEL_MAX})"
     );
