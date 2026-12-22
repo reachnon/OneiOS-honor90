@@ -275,6 +275,7 @@ impl Panel {
                     (self.on_power)(on, refresh_hz);
                 }
                 PanelMsg::SensorRate { sensor, interval_us } => (self.on_rate)(sensor, interval_us),
+                PanelMsg::ColorMatrix { .. } => {}
             }
         }
         let mut out = self.out.lock().unwrap_or_else(|e| e.into_inner());

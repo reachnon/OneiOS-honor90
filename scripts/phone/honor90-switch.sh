@@ -246,6 +246,14 @@ do_stop() {
     fi
     pkill -TERM -x ikernel-gpuhost 2>/dev/null || true
     pkill -TERM -x ikernel 2>/dev/null || true
+    sleep 1
+    # Guest processes rename comm via prctl(PR_SET_NAME) while keeping "ikernel --root ..." in cmdline.
+    # Reap any stragglers that ignored SIGTERM so they never burn CPU or hold locks into the next boot.
+    pkill -KILL -f "ikernel --root $STAGE" 2>/dev/null || true
+    pkill -KILL -f "$STAGE/runtime/bin/ikernel-gpuhost" 2>/dev/null || true
+    pkill -KILL -f "$STAGE/runtime/bin/oneios-audio" 2>/dev/null || true
+    pkill -KILL -f "$STAGE/runtime/bin/oneios-camera" 2>/dev/null || true
+    pkill -KILL -f "$STAGE/runtime/bin/oneios-encoder" 2>/dev/null || true
 
     rm -f "$STAGE/session/xnuhost.pid" "$STAGE/session/ready" "$STAGE/session/return.request"
 
@@ -363,6 +371,29 @@ do_start() {
     rm -f "$STAGE/session/xnuhost.pid" "$STAGE/session/stoploop.pid" "$STAGE/session/watch.pid" \
           "$STAGE/session/ready" "$STAGE/session/return.request" "$STAGE/session/chord.triggered"
     [ -f "$STAGE/logs/xnuhost.log" ] && mv -f "$STAGE/logs/xnuhost.log" "$STAGE/logs/xnuhost.prev.log" || true
+
+    # Prime AudioFlinger's FastMixer HAL write path while system_server (scheduling_policy) is still up.
+    # A fresh audioserver has not yet called StreamOutHalHidl::prepareForWriting -> android::requestPriority();
+    # if its first write happens after zygote stops, FastMixer loops forever in sleep(1) waiting for
+    # scheduling_policy, silencing speaker playback and breaking duplex recording (Voice Memos).
+    if [ -x "$STAGE/runtime/bin/bridgectl" ] && [ -x "$STAGE/runtime/bin/oneios-audio" ]; then
+        fm_written=$(dumpsys media.audio_flinger 2>/dev/null | awk '
+            /FastMixer thread/ {
+                for (i = 1; i <= NF; i++) {
+                    if ($i ~ /^framesWritten=/) {
+                        sub(/^framesWritten=/, "", $i)
+                        if ($i + 0 > max) max = $i + 0
+                    }
+                }
+            }
+            END { print max + 0 }
+        ')
+        if [ "${fm_written:-0}" -le 0 ]; then
+            log_quiet "start: priming AudioFlinger FastMixer (framesWritten=${fm_written:-0}) before stopping zygote..."
+            ONEIOS_AUDIO_MMAP=off ONEIOS_AUDIO_PERF=none \
+                "$STAGE/runtime/bin/bridgectl" audio "$STAGE/runtime/bin/oneios-audio" 1 >/dev/null 2>&1 || true
+        fi
+    fi
 
     # Wake display before releasing SurfaceFlinger so the panel stays powered.
     input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
@@ -518,6 +549,7 @@ do_start() {
             export ONEIOS_BRIGHT_MAX=4095
             export ONEIOS_DISPLAY_SCALE="$DISPLAY_SCALE_ENV"
             export ONEIOS_AUDIO_MMAP="${HONOR90_AUDIO_MMAP:-off}"
+            export ONEIOS_AUDIO_PERF="${HONOR90_AUDIO_PERF:-none}"
             export ONEIOS_AUDIO_LINGER_S="${HONOR90_AUDIO_LINGER_S:-600}"
             export TU_DEBUG="${HONOR90_TU_DEBUG:-nocb}"
             export ONEIOS_A6XX_FEEDBACK_PRIM_MODE="$FB_PRIM_MODE"

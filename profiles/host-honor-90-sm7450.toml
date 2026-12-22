@@ -2,7 +2,7 @@
 # Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently on this phone
 # comes from its row in runtime/bridges/hw/host_device.rs (honor-90, the source of truth).
 #
-# Marks: [F] read/verified on the live REA-NX9 (2026-12-18 to 2026-12-20), [I] inferred from SM7450 / Android 15 Treble conventions.
+# Marks: [F] read/verified on the live REA-NX9 (2026-12-18 to 2026-12-22), [I] inferred from SM7450 / Android 15 Treble conventions.
 
 [host]
 name = "honor-90"
@@ -83,12 +83,12 @@ touch = "[F] /dev/input/event6 input_mt_wrapper (MT Protocol A -> B/IDTM transla
 side_keys = "[F] gpio-keys + pmic_resin read-only EVIOCGKEY chord (Vol Up + Vol Down 3.5s) via honor90-switch.sh"
 
 [peripherals]
-# [F] Verified live across Boots #4-#29 on REA-NX9:
-wifi_bt = "[F] Qualcomm WCN6750: HIDL ISupplicant@1.4 (+ Honor @4.0 chain & StaNetwork@1.3/@1.4) 5 GHz (468 Mb/s) & 2.4 GHz (78 Mb/s) Wi-Fi + DHCP + Safari + Location; HIDL IBluetoothHci@1.0 paired live"
-audio = "[F] AAudio fastMixer 48 kHz stereo PCM (ONEIOS_AUDIO_MMAP=off, ONEIOS_AUDIO_LINGER_S=600; keep audioserver running in takeover); live speaker playback verified"
-video_codec = "[F] Codec2 HEVC via oneencoder (encoder-10bit=nv12 default; SM7450 rejects P010 on 96x96 widget tiles)"
-camera = "[F] Pure-Rust HIDL ICameraProvider@2.4 + configureStreams_3_5: rear wide (1920x1080@30) & front (1920x1080@30) verified live in iOS Camera app; ultrawide (1280x720@30) verified via camctl; Panorama hits upstream cameracaptured limit"
-sensors = "[F] QRTR SSC (lsm6dso accel/gyro, ak0991x mag, proximity): auto-rotate & 6-DOF DeviceMotion (~1,180 frames/60s, 0 dropped) + Location work; Compass app needs upstream locationd heading; under-OLED tsl2510 ALS disabled"
+# [F] Verified live across Boots #4-#36 on REA-NX9:
+wifi_bt = "[F] Qualcomm WCN6750: HIDL ISupplicant@1.4 (+ Honor @4.0 chain, StaNetwork@1.3/@1.4, live IOC_CARD_CAPABILITIES, TKIP/WPA2 mixed-mode & PMF joins) 5 GHz (468 Mb/s), 2.4 GHz hotspot, and WPA/WPA2-PSK home router + DHCP + Safari + Location; HIDL IBluetoothHci@1.0 paired live"
+audio = "[F] AAudio fastMixer 48 kHz stereo PCM (ONEIOS_AUDIO_MMAP=off, ONEIOS_AUDIO_PERF=none, ONEIOS_AUDIO_LINGER_S=600, FastMixer pre-takeover prime, automatic MagicOS speaker volume handoff/restore); live speaker playback verified"
+video_codec = "[F] Codec2 HEVC & H.264 via oneencoder (encoder-10bit=nv12, Android 15 fallback_coded_size <128->128x128 for 96x96 HEIC tiles, MediaCodec csd-0/csd-1 header fallback); live H.264 1920x1440/1920x1080 encode & decode verified (on-device Photos playback hits v0.1.93 metal2vulkan rt-unbuilt-iosurface-texture)"
+camera = "[F] Pure-Rust HIDL ICameraProvider@2.4 + configureStreams_3_5 + 2-lens V54 plist + v0.1.114 ISP.mediacapture: fast launch, rear wide & front photo, panorama + recovery, and hardware H.264 video encode verified live; live Photo<->Video rear preview switch & in-iOS video playback remain partial"
+sensors = "[F] QRTR SSC (lsm6dso accel/gyro 50ms FIFO batched, ak0991x mag + mag_cal, proximity): auto-rotate, 6-DOF DeviceMotion (~1,180 frames/60s, 0 dropped), 9-DOF Compass (IDCM), and network Location all verified live; under-OLED tsl2510 ALS disabled"
 charger = "[F] USB / bk_battery / ucsi-source-psy (/sys/class/power_supply/*)"
 vibrator = "[F] QTI AIDL IVibrator/default v2 (4/4 live effects played, 0 HAL failures)"
 thermal = "[F] 17 sysfs thermal zones; Honor FAS ceilings lifted/restored cleanly while kernel thermal safeguards stay 100% active (~36.9 C CPU / 32.0 C battery at locked 60 Hz)"

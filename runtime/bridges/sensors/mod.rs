@@ -18,6 +18,7 @@
 //! change. The legacy path offers one guest motion frame per accelerometer sample. The coalesced path bounds
 //! attempts at the configured cadence even if the hub delivers more samples.
 
+pub mod compass;
 mod motion_handoff;
 mod motion_source;
 pub mod pb;
@@ -51,9 +52,12 @@ pub enum Kind {
     Light,
     Pressure,
     Proximity,
+    /// The hub's own calibration of the magnetometer, when it changes
+    MagCal,
 }
 
-pub const KINDS: [Kind; 6] = [Kind::Accel, Kind::Gyro, Kind::Mag, Kind::Light, Kind::Pressure, Kind::Proximity];
+pub const KINDS: [Kind; 7] =
+    [Kind::Accel, Kind::Gyro, Kind::Mag, Kind::Light, Kind::Pressure, Kind::Proximity, Kind::MagCal];
 
 impl Kind {
     /// The SEE data type (redfin sensor.c's table plus barometer and proximity).
@@ -65,6 +69,7 @@ impl Kind {
             Kind::Light => "ambient_light",
             Kind::Pressure => "pressure",
             Kind::Proximity => "proximity",
+            Kind::MagCal => "mag_cal",
         }
     }
     pub fn name(self) -> &'static str {
@@ -75,6 +80,7 @@ impl Kind {
             Kind::Light => "light",
             Kind::Pressure => "barometer",
             Kind::Proximity => "proximity",
+            Kind::MagCal => "magnetometer calibration",
         }
     }
     fn index(self) -> usize {
@@ -90,6 +96,8 @@ pub struct Options {
     /// Which ambient_light SUID (the lookup's order); None: the first whose name and vendor do not say "rear"
     pub light_index: Option<usize>,
     pub motion: bool,
+    /// The magnetometer's calibration too ([`Motion::mag_cal`]), for a heading
+    pub mag_cal: bool,
     /// Bound delivery to hz, keeping the latest accelerometer sample while guest buffers are busy.
     pub coalesce_motion: bool,
     /// The motion sensors' batch period in ms (0: none, a report a sample, as before): the hub sends a stream's samples
@@ -108,6 +116,7 @@ impl Default for Options {
             hz: 50,
             light_index: None,
             motion: true,
+            mag_cal: false,
             coalesce_motion: false,
             batch_ms: 0,
             light: true,
@@ -127,6 +136,8 @@ pub struct Motion {
     pub mag: [f32; 3],
     pub have_gyro: bool,
     pub have_mag: bool,
+    /// What the hub last said of the magnetometer's calibration (with [`Options::mag_cal`])
+    pub mag_cal: Option<compass::MagCal>,
 }
 
 /// Keep one pending frame instead of posting every SSC event when the hub oversamples. The
@@ -455,7 +466,7 @@ impl Sensor {
 /// The counters of the stats line.
 #[derive(Default)]
 struct Counts {
-    samples: [AtomicU64; 6],
+    samples: [AtomicU64; KINDS.len()],
     frames: AtomicU64,
     dropped: AtomicU64,
     last_millilux: AtomicU64,
@@ -464,8 +475,8 @@ struct Counts {
     last_prox_raw: AtomicU64,
     refused: AtomicU64,
     coalesced: AtomicU64,
-    requested_rate: [AtomicU64; 6],
-    physical_rate: [AtomicU64; 6],
+    requested_rate: [AtomicU64; KINDS.len()],
+    physical_rate: [AtomicU64; KINDS.len()],
 }
 
 /// What the open found, for the log and for xnuhost.
@@ -598,6 +609,7 @@ impl Hub {
                 Kind::Light => o.light,
                 Kind::Pressure => o.pressure,
                 Kind::Proximity => o.proximity,
+                Kind::MagCal => o.motion && o.mag_cal,
             })
             .collect();
         for kind in kinds {
@@ -681,7 +693,7 @@ impl Hub {
             };
             s.txn = 1;
             s.suid = suid;
-            s.on_change = matches!(kind, Kind::Light | Kind::Proximity)
+            s.on_change = matches!(kind, Kind::Light | Kind::Proximity | Kind::MagCal)
                 || attrs.as_ref().is_some_and(|a| a.stream_type == Some(sns::STREAM_ON_CHANGE));
             found.sensors.push((kind, suid, attrs.as_ref().map_or_else(|| "(no attributes)".to_string(), describe)));
             s.attrs = attrs;
@@ -830,7 +842,7 @@ impl Hub {
     fn worker(&self, listeners: Listeners, raw_motion: Option<RawMotionFn>) {
         let mut sensors = std::mem::take(&mut *lock(&self.sensors));
         sensors.retain(|sensor| match sensor.kind {
-            Kind::Light if raw_motion.is_some() => false,
+            Kind::Light | Kind::MagCal if raw_motion.is_some() => false,
             Kind::Pressure => listeners.pressure.is_some(),
             Kind::Proximity => listeners.proximity.is_some(),
             _ => true,
@@ -1029,6 +1041,24 @@ impl Hub {
                         }
                         continue;
                     }
+                    if kind == Kind::MagCal {
+                        if e.msg_id == compass::MSG_CAL_EVENT {
+                            if let Some(cal) = compass::parse_cal_event(e.payload) {
+                                self.counts.samples[kind.index()].fetch_add(1, Relaxed);
+                                if m.mag_cal.map(|c| c.status) != Some(cal.status) {
+                                    br_info!(
+                                        "sensors: magnetometer calibration status {} of 3, bias ({:.1}, {:.1}, {:.1}) uT",
+                                        cal.status,
+                                        cal.bias[0],
+                                        cal.bias[1],
+                                        cal.bias[2]
+                                    );
+                                }
+                                m.mag_cal = Some(cal);
+                            }
+                        }
+                        continue;
+                    }
                     if kind == Kind::Proximity && e.msg_id == sns::MSG_PROXIMITY_EVENT {
                         let Some(pe) = sns::proximity_event(e.payload) else { continue };
                         self.counts.samples[kind.index()].fetch_add(1, Relaxed);
@@ -1107,6 +1137,7 @@ impl Hub {
                                 f(near, raw);
                             }
                         }
+                        Kind::MagCal => {}
                     }
                 }
             }

@@ -139,6 +139,64 @@ struct LatestMotion {
 }
 static g_latest_motion: Global<*mut LatestMotion> = Global::new(core::ptr::null_mut());
 
+// The compass's device motion, version 2: what locationd takes its heading from. The layout is
+// iDroid's (#3721), found by what locationd accepts.
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+struct CompassMotionReport {
+    version: u8,
+    calibration_level: i8, // 0..5
+    status: u16,           // kCompass*
+    source_id: u64,
+    cal_score: f32, // level / 5, -1 without one
+    mag_raw: [f32; 3],
+    attitude: [f32; 4], // x to magnetic north, y west, z up: x, y, z, w
+    rotation_rate: [f32; 3],
+    user_acceleration: [f32; 3],
+    heading_deg: f32,
+    heading_accuracy_deg: f32,
+    mag_bias: [f32; 3],
+    mag_bias_var: [f32; 3],
+    mount_angle_deg: f32, // -1: not turned in its mount
+    trailer: u32,
+}
+const _: () = assert!(core::mem::size_of::<CompassMotionReport>() == 108);
+const _: () = assert!(core::mem::offset_of!(CompassMotionReport, heading_deg) == 0x44);
+// Initialized, with gravity, yaw and the field's bias at work.
+const kCompassRunning: u16 = 0x011C;
+const kCompassGyro: u16 = 0x0200;
+// The compass is calibrated and north is valid.
+const kCompassNorth: u16 = 0x2400;
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+struct HidCompassMotionEvent {
+    h: HidEventHeader,
+    size: u32,
+    type_: u32,
+    options: u32,
+    depth: u8,
+    reserved: [u8; 3],
+    usage_page: u16,
+    usage: u16,
+    version: u32,
+    length: u32,
+    report: CompassMotionReport,
+}
+const _: () = assert!(core::mem::size_of::<HidCompassMotionEvent>() == 164);
+
+// The same for the compass, and what each of its two services' clients ask: the host runs at
+// the faster of them, and stopping one does not stop the other.
+#[repr(C)]
+struct LatestCompassMotion {
+    lock: shm::Lock,
+    time_ns: u64,
+    rate_us: [u32; 2], // by kCompassUsages
+    rate_set: [bool; 2],
+    event: HidCompassMotionEvent,
+}
+static g_latest_compass: Global<*mut LatestCompassMotion> = Global::new(core::ptr::null_mut());
+
 // User devices and the event system live in different guest processes. Deliver reports
 // in order to the process that owns the consumer service's IODataQueue and Mach port.
 #[repr(C)]
@@ -176,7 +234,10 @@ pub fn init_input() {
 /// samples (backboardd) writes and the FastPath clients of every process (locationd) read.
 pub fn init() {
     // SAFETY: start-up, one thread.
-    unsafe { *g_latest_motion.get() = shm::make::<LatestMotion>(1) };
+    unsafe {
+        *g_latest_motion.get() = shm::make::<LatestMotion>(1);
+        *g_latest_compass.get() = shm::make::<LatestCompassMotion>(1);
+    }
     crate::bsd_fs::storage::init();
     prepare_registry();
 }
@@ -1946,6 +2007,7 @@ fn build_registry() {
     add_haptics();
     add_bluetooth();
     add_environmental_sensors();
+    add_compass_motion();
     add_stylus();
     add_backlight();
     add_gnss();
@@ -2364,6 +2426,44 @@ fn add_environmental_sensors() {
     }
 }
 
+// The compass's two services, beside the device motion service and like it but for their usages: a
+// registry made before iDroid #3721 has neither.
+fn add_compass_motion() {
+    let Some(motion) = g_nodes().iter().position(|n| {
+        n.props.get(b"PrimaryUsagePage").is_some_and(|v| v.num == u64::from(kUsagePageAppleVendorMotion))
+            && n.props.get(b"PrimaryUsage").is_some_and(|v| v.num == u64::from(kUsageDeviceMotion))
+    }) else {
+        return;
+    };
+    let services: [(&[u8], &[u8]); 2] =
+        [(b"compassmotion", b"Compass Device Motion"), (b"compassmotionaccessory", b"Accessory Compass Device Motion")];
+    for ((name, product), usage) in services.into_iter().zip(kCompassUsages) {
+        if g_nodes().iter().any(|n| n.name == name) {
+            continue;
+        }
+        let mut n = g_nodes()[motion].clone();
+        n.name = name.to_vec();
+        n.id = g_nodes().iter().map(|n| n.id).max().unwrap_or(0) + 1;
+        n.children.clear();
+        set_prop(&mut n.props, b"Product", vstr(product));
+        set_prop(&mut n.props, b"PrimaryUsage", make_num(u64::from(usage), 64));
+        let pair = Value {
+            t: T::kDict,
+            dict: kvs(vec![
+                (b"DeviceUsagePage", make_num(u64::from(kUsagePageAppleVendorMotion), 64)),
+                (b"DeviceUsage", make_num(u64::from(usage), 64)),
+            ]),
+            ..Value::default()
+        };
+        set_prop(&mut n.props, b"DeviceUsagePairs", Value { t: T::kArray, arr: vec![pair], ..Value::default() });
+        let (parent, at) = (n.parent, g_nodes().len() as c_int);
+        if parent >= 0 {
+            building_nodes()[parent as usize].children.push(at);
+        }
+        building_nodes().push(n);
+    }
+}
+
 fn add_stylus() {
     if !g_pen_enabled.load(Ordering::Relaxed) {
         return;
@@ -2547,6 +2647,22 @@ fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
     if g_nodes()[node as usize].cls == b"AppleBasebandPCIControl" {
         *snapshot = props.clone();
         set_prop(snapshot, b"bootstage", make_num(u64::from(crate::baseband::bootstage()), 32));
+        return snapshot;
+    }
+    let hid = g_nodes()[node as usize].cls == b"IOHIDEventDriver";
+    if let Some(m) = hid.then(|| motion_sensor_of_node(node)).flatten() {
+        // What iOS set is what it reads, and a reader of the latest event sizes its ring by the queue's.
+        let rate = motion_interval_of(m);
+        if rate.is_none() && !m.fast_path() {
+            return props;
+        }
+        *snapshot = props.clone();
+        if let Some(us) = rate {
+            set_prop(snapshot, b"ReportInterval", make_num(u64::from(us), 64));
+        }
+        if m.fast_path() {
+            set_prop(snapshot, b"QueueSize", make_num(u64::from(kHidQueueSize), 32));
+        }
         return snapshot;
     }
     if node != reg().g_battery {
@@ -4536,6 +4652,8 @@ const kUsageAccel: u32 = 0x03;
 const kUsageGyro: u32 = 0x09;
 const kUsageCompass: u32 = 0x0A;
 const kUsageDeviceMotion: u32 = 0x05;
+// The compass, and the one a phone with MagSafe uses.
+const kCompassUsages: [u32; 2] = [0x04, 0x08];
 const kUsageDeviceOrientation: u32 = 0x8A;
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
@@ -4607,6 +4725,8 @@ struct HidState {
     motion_sequence: u32,
     device_motion_floor: u64,
     device_motion_node: Option<c_int>,
+    compass_floor: u64,
+    compass_nodes: Option<[c_int; 2]>, // by kCompassUsages
     button_reader: libc::pid_t,
     environment_reader: libc::pid_t,
 }
@@ -4635,6 +4755,8 @@ static g_hid_lock: Mutex<HidState> = Mutex::new(HidState {
     motion_sequence: 0,
     device_motion_floor: 0,
     device_motion_node: None,
+    compass_floor: 0,
+    compass_nodes: None,
     button_reader: 0,
     environment_reader: 0,
 });
@@ -5358,7 +5480,123 @@ fn orientation_from_host(d: &mut HidService, orientation: u32, time_ns: u64) {
     hid_enqueue(d, as_bytes(&q));
 }
 
-fn device_motion_from_host(st: &mut HidState, node: c_int, m: &[f32; 10], time_ns: u64) {
+// When a sample happened, for how fresh it is: the host's word, unless it is none or ahead of now.
+fn sample_time(time_ns: u64) -> u64 {
+    let now = now_ns();
+    if time_ns != 0 && time_ns <= now {
+        time_ns
+    } else {
+        now
+    }
+}
+
+// The compass's sample, as iOS's report of one of its two services.
+fn compass_event(m: &[f32; 18], flags: u32, timestamp: u64) -> HidCompassMotionEvent {
+    let level = (flags & 0xff).min(5);
+    let part = |from: usize| [m[from], m[from + 1], m[from + 2]];
+    let report = CompassMotionReport {
+        version: 2,
+        calibration_level: level as i8,
+        status: kCompassRunning
+            | if flags & 0x100 != 0 { kCompassGyro } else { 0 }
+            | if level > 0 { kCompassNorth } else { 0 },
+        cal_score: if level > 0 { level as f32 / 5.0 } else { -1.0 },
+        mag_raw: part(10),
+        attitude: [m[0], m[1], m[2], m[3]],
+        rotation_rate: part(4),
+        user_acceleration: part(7),
+        heading_deg: m[16],
+        heading_accuracy_deg: m[17],
+        mag_bias: part(13),
+        mag_bias_var: [1.0; 3],
+        mount_angle_deg: -1.0,
+        ..Default::default()
+    };
+    HidCompassMotionEvent {
+        h: HidEventHeader { timestamp, sender: 0, options: 1, attribute_length: 0, event_count: 1 },
+        size: (core::mem::size_of::<HidCompassMotionEvent>() - core::mem::size_of::<HidEventHeader>()) as u32,
+        type_: 1, // kIOHIDEventTypeVendorDefined
+        options: 1,
+        usage_page: kUsagePageAppleVendorMotion as u16,
+        length: core::mem::size_of::<CompassMotionReport>() as u32,
+        report,
+        ..Default::default()
+    }
+}
+
+impl HidCompassMotionEvent {
+    /// The event as the service of `node` reports it.
+    fn from_service(mut self, node: c_int, usage: u32) -> Self {
+        self.h.sender = g_nodes()[node as usize].id;
+        self.usage = usage as u16;
+        self
+    }
+}
+
+fn compass_motion_from_host(st: &mut HidState, m: &[f32; 18], flags: u32, time_ns: u64) {
+    let nodes = *st
+        .compass_nodes
+        .get_or_insert_with(|| kCompassUsages.map(|usage| hid_node_of(kUsagePageAppleVendorMotion, usage)));
+    if nodes == [-1; 2] {
+        return;
+    }
+    let e = compass_event(m, flags, mach_time_of(&mut st.compass_floor, time_ns));
+    // SAFETY: allocated in shared memory by init() before the first fork.
+    unsafe {
+        let latest = *g_latest_compass.get();
+        let _hold = shm::Hold::new(&(*latest).lock);
+        (*latest).time_ns = sample_time(time_ns);
+        (*latest).event = e;
+    }
+    for (node, usage) in nodes.into_iter().zip(kCompassUsages) {
+        if node < 0 {
+            continue;
+        }
+        let e = e.from_service(node, usage);
+        for h in st.hid.iter().filter(|h| h.node == node) {
+            hid_enqueue(h, as_bytes(&e));
+        }
+    }
+}
+
+// How old the latest event may be to count: two samples and a bit at a slow rate, at least a
+// quarter of a second, at most two seconds.
+fn motion_window_ns(interval_us: Option<u32>) -> u64 {
+    (u64::from(interval_us.unwrap_or(0)) * 2000 + 50_000_000).clamp(250_000_000, 2_000_000_000)
+}
+
+// The latest event of a FastPath client's service, as its mapping holds it: the size, then the event.
+fn copy_latest_motion(cn_node: c_int, fast_path: *mut u32) {
+    let Some(m) = motion_sensor_of_node(cn_node) else { return };
+    let now = now_ns();
+    let window = motion_window_ns(hostlink::sensor_interval_of(m.sensor));
+    let fresh = |at: u64| at != 0 && now.saturating_sub(at) < window;
+    let put = |event: Option<&[u8]>| {
+        // SAFETY: the caller retains the kFastPathBytes mapping; both events are far smaller.
+        unsafe {
+            if let Some(e) = event {
+                core::ptr::copy_nonoverlapping(e.as_ptr(), fast_path.add(1).cast::<u8>(), e.len());
+            }
+            (*(fast_path as *const AtomicU32)).store(event.map_or(0, |e| e.len() as u32), Ordering::Release);
+        }
+    };
+    // SAFETY: both are allocated in shared memory by init() before the first fork.
+    unsafe {
+        if m.sensor == hostlink::kCompassMotion {
+            let latest = *g_latest_compass.get();
+            let _hold = shm::Hold::new(&(*latest).lock);
+            let event = fresh((*latest).time_ns).then(|| (*latest).event.from_service(cn_node, m.usage));
+            put(event.as_ref().map(|e| as_bytes(e)));
+        } else {
+            let latest = *g_latest_motion.get();
+            let _hold = shm::Hold::new(&(*latest).lock);
+            let event = fresh((*latest).time_ns).then_some((*latest).event);
+            put(event.as_ref().map(|e| as_bytes(e)));
+        }
+    }
+}
+
+fn device_motion_from_host(st: &mut HidState, node: c_int, m: &[f32; 18], time_ns: u64) {
     let ts = mach_time_of(&mut st.device_motion_floor, time_ns);
     let mut report = DeviceMotionReport { version: 3, status_high: 1, ..Default::default() };
     report.attitude.copy_from_slice(&m[0..4]);
@@ -5387,7 +5625,7 @@ fn device_motion_from_host(st: &mut HidState, node: c_int, m: &[f32; 10], time_n
     unsafe {
         let lm = *g_latest_motion.get();
         let _hold = shm::Hold::new(&(*lm).lock);
-        (*lm).time_ns = if time_ns != 0 { time_ns } else { now_ns() };
+        (*lm).time_ns = sample_time(time_ns);
         (*lm).event = e;
     }
     for h in &st.hid {
@@ -5405,7 +5643,13 @@ struct MotionSensor {
     usage: u32,
     event_type: u32,
 }
-const kMotionSensors: [MotionSensor; 5] = [
+impl MotionSensor {
+    /// Whether its service has clients of IOHIDLib's FastPath.
+    fn fast_path(&self) -> bool {
+        matches!(self.sensor, hostlink::kDeviceMotion | hostlink::kCompassMotion)
+    }
+}
+const kMotionSensors: [MotionSensor; 7] = [
     MotionSensor { sensor: hostlink::kAccelerometer, page: kUsagePageAppleVendor, usage: kUsageAccel, event_type: 13 },
     MotionSensor { sensor: hostlink::kGyro, page: kUsagePageAppleVendor, usage: kUsageGyro, event_type: 20 },
     MotionSensor { sensor: hostlink::kMagnetometer, page: kUsagePageAppleVendor, usage: kUsageCompass, event_type: 21 },
@@ -5420,6 +5664,18 @@ const kMotionSensors: [MotionSensor; 5] = [
         page: kUsagePageSensor,
         usage: kUsageDeviceOrientation,
         event_type: 10,
+    },
+    MotionSensor {
+        sensor: hostlink::kCompassMotion,
+        page: kUsagePageAppleVendorMotion,
+        usage: kCompassUsages[0],
+        event_type: 1,
+    },
+    MotionSensor {
+        sensor: hostlink::kCompassMotion,
+        page: kUsagePageAppleVendorMotion,
+        usage: kCompassUsages[1],
+        event_type: 1,
     },
 ];
 
@@ -5446,6 +5702,42 @@ fn motion_sensor_of_node(node: c_int) -> Option<&'static MotionSensor> {
     let page = props.get(b"PrimaryUsagePage")?;
     let usage = props.get(b"PrimaryUsage")?;
     motion_sensor_of_usage(page.num as u32, usage.num as u32)
+}
+
+// Sets how often a motion service's clients want samples, and says how often its sensor then runs.
+fn set_motion_interval(m: &MotionSensor, us: u32) -> u32 {
+    let Some(i) = kCompassUsages.iter().position(|&u| u == m.usage && m.sensor == hostlink::kCompassMotion) else {
+        hostlink::sensor_interval(m.sensor, us);
+        return us;
+    };
+    // SAFETY: allocated in shared memory by init() before the first fork.
+    unsafe {
+        let latest = *g_latest_compass.get();
+        let _hold = shm::Hold::new(&(*latest).lock);
+        (*latest).rate_us[i] = us;
+        (*latest).rate_set[i] = true;
+        let us = (*latest).rate_us.into_iter().filter(|&us| us != 0).min().unwrap_or(0);
+        // Under the lock: a stop of one service must not come after a start of the other.
+        hostlink::sensor_interval(m.sensor, us);
+        us
+    }
+}
+
+// What a motion service's clients last asked for, if they did.
+fn motion_interval_of(m: &MotionSensor) -> Option<u32> {
+    if m.sensor != hostlink::kCompassMotion {
+        return hostlink::sensor_interval_of(m.sensor);
+    }
+    let i = kCompassUsages.iter().position(|&u| u == m.usage)?;
+    // SAFETY: allocated in shared memory by init() before the first fork (null in a test that has not).
+    unsafe {
+        let latest = *g_latest_compass.get();
+        if latest.is_null() {
+            return None;
+        }
+        let _hold = shm::Hold::new(&(*latest).lock);
+        (*latest).rate_set[i].then_some((*latest).rate_us[i])
+    }
 }
 
 // Properties the HID event system sets on a service (io_registry_entry_set_properties or
@@ -5484,9 +5776,9 @@ fn motion_properties(node: c_int, rq: &Request) {
         return;
     }
     let Some(m) = motion_sensor_of_node(node) else { return };
-    let us = interval.integer();
-    ilog!(kMissing, "motion sensor %d: every %llu us", m.sensor as c_int, us as c_ulonglong);
-    hostlink::sensor_interval(m.sensor, us as u32);
+    let us = interval.integer() as u32;
+    let runs = set_motion_interval(m, us);
+    ilog!(kMissing, "motion sensor %d (usage %#x): every %u us (runs at %u us)", m.sensor as c_int, m.usage, us, runs);
 }
 
 fn pointer_from_host(d: &mut HidService, dx: f64, dy: f64, button_mask: u32, time_ns: u64) {
@@ -5729,6 +6021,8 @@ fn input_from_host(in_: &hostlink::Input) {
         if node >= 0 {
             device_motion_from_host(&mut st, node, &in_.motion, in_.time_ns);
         }
+    } else if in_.kind == hostlink::input::kCompassMotion {
+        compass_motion_from_host(&mut st, &in_.motion, in_.b, in_.time_ns);
     } else if in_.kind == hostlink::input::kPen {
         let Some(sample) = environment_hid::StylusSample::decode(
             in_.a,
@@ -7011,7 +7305,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             if conforms(&g_nodes()[node as usize], b"IOHIDEventService") && type_ == kHidFastPathClientType {
                 let m = motion_sensor_of_node(node);
-                if !matches!(m, Some(m) if m.sensor == hostlink::kDeviceMotion) {
+                if !m.is_some_and(MotionSensor::fast_path) {
                     out.ret = kIOReturnUnsupported;
                     return true;
                 }
@@ -7321,24 +7615,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 let state = cn.state();
                 let fast_path = state.fast_path as *mut u32;
                 if selector == 2 && !fast_path.is_null() {
-                    // SAFETY: g_latest_motion is in shared memory and state retains the kFastPathBytes mapping.
-                    unsafe {
-                        let lm = *g_latest_motion.get();
-                        let _hold = shm::Hold::new(&(*lm).lock);
-                        let now = now_ns();
-                        let size_slot = &*(fast_path as *const AtomicU32);
-                        if (*lm).time_ns != 0 && now.wrapping_sub((*lm).time_ns) < 250_000_000 {
-                            let ev_size = core::mem::size_of::<HidDeviceMotionEvent>();
-                            core::ptr::copy_nonoverlapping(
-                                (&(*lm).event as *const HidDeviceMotionEvent).cast::<u8>(),
-                                fast_path.add(1).cast::<u8>(),
-                                ev_size,
-                            );
-                            size_slot.store(ev_size as u32, Ordering::Release);
-                        } else {
-                            size_slot.store(0, Ordering::Release);
-                        }
-                    }
+                    copy_latest_motion(cn.node, fast_path);
                 }
             } else if conforms(&g_nodes()[cn.node as usize], gpu::kServiceClass.to_bytes()) {
                 let mut so = Vec::new();

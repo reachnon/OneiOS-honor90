@@ -114,6 +114,7 @@ const NL80211_BSS_CAPABILITY: u16 = 5;
 const NL80211_BSS_INFORMATION_ELEMENTS: u16 = 6;
 const NL80211_BSS_SIGNAL_MBM: u16 = 7;
 const NL80211_BSS_SEEN_MS_AGO: u16 = 10;
+const NL80211_BSS_BEACON_IES: u16 = 11;
 const NL80211_STA_INFO_SIGNAL: u16 = 7;
 const NL80211_STA_INFO_TX_BITRATE: u16 = 8;
 const NL80211_RATE_INFO_BITRATE: u16 = 1;
@@ -2024,6 +2025,70 @@ fn nl80211_get_link_info(ifindex: u32) -> NlLinkInfo {
     info
 }
 
+fn extract_ssid_from_ies(ies: &[u8]) -> Option<String> {
+    let mut i = 0;
+    while i + 2 <= ies.len() {
+        let (id, len) = (ies[i], ies[i + 1] as usize);
+        if i + 2 + len > ies.len() {
+            break;
+        }
+        if id == 0 && len > 0 && len <= 32 {
+            let bytes = &ies[i + 2..i + 2 + len];
+            if bytes.iter().any(|&b| b != 0) {
+                return Some(String::from_utf8_lossy(bytes).into_owned());
+            }
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+/// Chooses the BSS's information elements and non-empty SSID, falling back from
+/// `NL80211_BSS_INFORMATION_ELEMENTS` to `NL80211_BSS_BEACON_IES` when the primary IEs are empty
+/// or omit a usable SSID element while `beacon_ies` carry one.
+fn select_bss_ies<'a>(ies: &'a [u8], beacon_ies: &'a [u8]) -> Option<(&'a [u8], String)> {
+    if !ies.is_empty() {
+        if let Some(ssid) = extract_ssid_from_ies(ies) {
+            return Some((ies, ssid));
+        }
+    }
+    if !beacon_ies.is_empty() {
+        if let Some(ssid) = extract_ssid_from_ies(beacon_ies) {
+            return Some((beacon_ies, ssid));
+        }
+    }
+    None
+}
+
+/// Compact, PII-free band and security summary of a scan result list (never logs SSID or BSSID).
+pub fn scan_summary(list: &[ScannedBss]) -> String {
+    let (mut b24, mut b5, mut b6) = (0usize, 0usize, 0usize);
+    let (mut open, mut wpa2, mut wpa3, mut trans, mut pmf) = (0usize, 0usize, 0usize, 0usize, 0usize);
+    for b in list {
+        if b.freq_mhz >= 5925 {
+            b6 += 1;
+        } else if b.freq_mhz >= 4900 {
+            b5 += 1;
+        } else if b.freq_mhz > 0 {
+            b24 += 1;
+        }
+        let s = security_parse(&b.ies);
+        if s.pmf_required {
+            pmf += 1;
+        }
+        if (!s.rsn && !s.wpa) || (s.owe && !s.psk && !s.psk_sha256 && !s.sae && !s.eap) {
+            open += 1;
+        } else if s.sae && (s.psk || s.psk_sha256) {
+            trans += 1;
+        } else if s.sae {
+            wpa3 += 1;
+        } else if s.psk || s.psk_sha256 {
+            wpa2 += 1;
+        }
+    }
+    format!("2.4G:{b24} 5G:{b5} 6G:{b6}; open:{open} wpa2:{wpa2} wpa3:{wpa3} trans:{trans} pmf:{pmf}")
+}
+
 fn nl80211_dump_scan(g: &mut Genl, ifindex: u32) -> Vec<ScannedBss> {
     let mut w = nl::Writer::new(16);
     w.u32(NL80211_ATTR_IFINDEX, ifindex);
@@ -2032,6 +2097,7 @@ fn nl80211_dump_scan(g: &mut Genl, ifindex: u32) -> Vec<ScannedBss> {
     let _ = g.call(NL80211_CMD_GET_SCAN, NLM_F_DUMP, attrs, |a| {
         for (_, bss) in nl::attrs(a).filter(|(k, _)| *k == NL80211_ATTR_BSS) {
             let mut ies: &[u8] = &[];
+            let mut beacon_ies: &[u8] = &[];
             let mut rssi_dbm = -100i32;
             let mut freq_mhz = 0u32;
             let mut age_ms = u32::MAX;
@@ -2046,31 +2112,22 @@ fn nl80211_dump_scan(g: &mut Genl, ifindex: u32) -> Vec<ScannedBss> {
                     NL80211_BSS_SIGNAL_MBM => rssi_dbm = nl::u32_of(v).map_or(rssi_dbm, |m| m as i32 / 100),
                     NL80211_BSS_SEEN_MS_AGO => age_ms = nl::u32_of(v).unwrap_or(age_ms),
                     NL80211_BSS_INFORMATION_ELEMENTS => ies = v,
+                    NL80211_BSS_BEACON_IES => beacon_ies = v,
                     _ => {}
                 }
             }
             let Some(bssid) = bssid else { continue };
-            let mut i = 0;
-            while i + 2 <= ies.len() {
-                let (id, len) = (ies[i], ies[i + 1] as usize);
-                if i + 2 + len > ies.len() {
-                    break;
-                }
-                if id == 0 && len > 0 && len <= 32 {
-                    let ssid = String::from_utf8_lossy(&ies[i + 2..i + 2 + len]).into_owned();
-                    found.push(ScannedBss {
-                        ssid,
-                        bssid,
-                        rssi_dbm,
-                        freq_mhz,
-                        age_ms,
-                        ies: ies.to_vec(),
-                        beacon_interval,
-                        capability,
-                    });
-                    break;
-                }
-                i += 2 + len;
+            if let Some((chosen_ies, ssid)) = select_bss_ies(ies, beacon_ies) {
+                found.push(ScannedBss {
+                    ssid,
+                    bssid,
+                    rssi_dbm,
+                    freq_mhz,
+                    age_ms,
+                    ies: chosen_ies.to_vec(),
+                    beacon_interval,
+                    capability,
+                });
             }
         }
     });
@@ -3183,16 +3240,19 @@ impl Worker {
                 l.link = LINK_IDLE;
             }
         });
-        let (n, err) = match result {
-            Ok(list) => (self.store_scan(list, true), 0),
+        let (n, summary, err) = match result {
+            Ok(list) => {
+                let summary = scan_summary(&list);
+                (self.store_scan(list, true), summary, 0)
+            }
             Err(e) => {
                 self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).busy = false;
-                (0, e)
+                (0, scan_summary(&[]), e)
             }
         };
         static SHOWN: AtomicU32 = AtomicU32::new(0);
         if SHOWN.fetch_add(1, Ordering::Relaxed) < 20 {
-            logi!("ikernel: wifi control: scan done: {} networks (errno {})", n, -err);
+            logi!("ikernel: wifi control: scan done: {} networks ({}; errno {})", n, summary, -err);
         }
         self.ctl.post_80211(APPLE80211_M_SCAN_DONE, &[]);
     }
@@ -4761,6 +4821,49 @@ mod tests {
         worker.power(true);
         assert_eq!(ctl.live_snapshot().link, LINK_IDLE);
         assert_eq!(*log.lock().unwrap(), ["power 0", "power 1", "scan 0", "power 0", "power 1"]);
+    }
+
+    #[test]
+    fn scan_summary_and_beacon_ie_fallback_are_pii_free_and_complete() {
+        let rsn = |akms: &[u8], caps: u16| {
+            let mut body = vec![1, 0, 0x00, 0x0f, 0xac, 4, 1, 0, 0x00, 0x0f, 0xac, 4, akms.len() as u8, 0];
+            for &a in akms {
+                body.extend_from_slice(&[0x00, 0x0f, 0xac, a]);
+            }
+            body.extend_from_slice(&caps.to_le_bytes());
+            let mut ie = vec![48, body.len() as u8];
+            ie.extend(body);
+            ie
+        };
+        let bss = |ssid: &str, freq_mhz: u32, ies: Vec<u8>| ScannedBss {
+            ssid: ssid.into(),
+            bssid: [0xde, 0xad, 0xbe, 0xef, 0x00, 0x01],
+            freq_mhz,
+            ies,
+            ..Default::default()
+        };
+        let list = vec![
+            bss("OpenCafe", 2412, vec![0, 8, b'O', b'p', b'e', b'n', b'C', b'a', b'f', b'e']),
+            bss("Home24", 2437, rsn(&[2], 0x000c)),
+            bss("HomeSha256", 5180, rsn(&[6], 0x00cc)),
+            bss("Trans5", 5220, rsn(&[2, 8], 0x008c)),
+            bss("Wpa3Only6G", 5955, rsn(&[8], 0x00cc)),
+        ];
+        let summary = scan_summary(&list);
+        assert_eq!(summary, "2.4G:2 5G:2 6G:1; open:1 wpa2:2 wpa3:1 trans:1 pmf:2");
+        assert!(!summary.contains("Home") && !summary.contains("OpenCafe") && !summary.contains("dead"));
+        assert_eq!(scan_summary(&[]), "2.4G:0 5G:0 6G:0; open:0 wpa2:0 wpa3:0 trans:0 pmf:0");
+
+        // Fallback to NL80211_BSS_BEACON_IES when primary IEs are empty or lack an SSID element.
+        let beacon_ies = vec![0, 4, b'H', b'o', b'm', b'e', 1, 2, 0x82, 0x84];
+        let no_ssid_ies = vec![1, 2, 0x82, 0x84];
+        let nul_ssid_ies = vec![0, 4, 0, 0, 0, 0, 1, 2, 0x82, 0x84];
+        let probe_ies = vec![0, 5, b'P', b'r', b'o', b'b', b'e'];
+        assert_eq!(select_bss_ies(&[], &beacon_ies), Some((beacon_ies.as_slice(), "Home".into())));
+        assert_eq!(select_bss_ies(&no_ssid_ies, &beacon_ies), Some((beacon_ies.as_slice(), "Home".into())));
+        assert_eq!(select_bss_ies(&nul_ssid_ies, &beacon_ies), Some((beacon_ies.as_slice(), "Home".into())));
+        assert_eq!(select_bss_ies(&probe_ies, &beacon_ies), Some((probe_ies.as_slice(), "Probe".into())));
+        assert_eq!(select_bss_ies(&no_ssid_ies, &[]), None);
     }
 
     fn connect_ctl(path: &str) -> OwnedFd {

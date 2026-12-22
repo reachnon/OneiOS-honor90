@@ -1547,6 +1547,9 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
         }
         2 | 3 => {
             // lock / unlock (id, options, seed*): writers change the seed
+            if p[2] != 0 && !vm::range_in_guest(p[2], 4) {
+                return kIOReturnBadArgument as u32 as u64;
+            }
             let mut l = Local::default();
             if !local(id, &mut l) {
                 return not_found;
@@ -2569,12 +2572,32 @@ mod tests {
         assert_eq!(trap(1, &[id as u64, 0, 0]), 0);
         assert_eq!(uc.load(Ordering::SeqCst), 0);
 
-        // Writable unlock bumps seed; read-only unlock does not.
-        let mut seed_out = 0u32;
-        assert_eq!(trap(3, &[id as u64, 1 /* read_only */, &mut seed_out as *mut u32 as u64]), 0);
-        assert_eq!(seed_out, 0);
-        assert_eq!(trap(3, &[id as u64, 0 /* write */, &mut seed_out as *mut u32 as u64]), 0);
-        assert_eq!(seed_out, 1);
+        // Out-of-guest seed* must be rejected BEFORE mutating kStSeed (iDroid #4276).
+        let seed_word = unsafe { &*((base + kStSeed) as *const AtomicU32) };
+        assert_eq!(trap(3, &[id as u64, 0, vm::kGuestHi - 2]), kIOReturnBadArgument as u32 as u64);
+        assert_eq!(seed_word.load(Ordering::SeqCst), 0);
+
+        // Writable unlock bumps seed; read-only unlock does not (using a guest-range seed* page).
+        let seed_page = vm::allocate(vm::kPage, vm::kAllocHint, vm::kPage);
+        assert_ne!(seed_page, 0);
+        let mapped = unsafe {
+            libc::mmap(
+                seed_page as *mut libc::c_void,
+                vm::kPage as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        assert_eq!(mapped as u64, seed_page);
+        let seed_ptr = seed_page as *mut u32;
+        assert_eq!(trap(3, &[id as u64, 1 /* read_only */, seed_page]), 0);
+        assert_eq!(unsafe { seed_ptr.read_unaligned() }, 0);
+        assert_eq!(trap(3, &[id as u64, 0 /* write */, seed_page]), 0);
+        assert_eq!(unsafe { seed_ptr.read_unaligned() }, 1);
+        unsafe { libc::munmap(mapped, vm::kPage as usize) };
+        vm::release(seed_page, vm::kPage);
 
         {
             let _hold = local_hold();

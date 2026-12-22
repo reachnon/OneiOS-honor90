@@ -71,6 +71,7 @@ const DISABLED_BOOL_SETTINGS: &[&str] = &[
     "livePhotoVitalityScoringSupported",
     "objectDetectionSupported",
     "faceTrackingSupported",
+    "visionDataDeliverySupported",
     "SmartStyleRenderingSupported",
     "SmartStyleReversibilitySupported",
     "SmartStyleLearningSupported",

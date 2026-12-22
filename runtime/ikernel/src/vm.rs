@@ -68,6 +68,9 @@ static g_bits: Global<[u64; kWords]> = Global::new([0; kWords]); // 1 = used
 
 // Only the bitmap writer updates this count. Mach queries avoid walking the bitmap.
 static g_mapped_pages: AtomicU64 = AtomicU64::new(0);
+// Written under the allocator lock or at single-threaded exec. Fork inherits
+// this upper bound. Only exec knows every surviving range and can lower it.
+static CLEAR_END: AtomicU64 = AtomicU64::new(kGuestLo);
 // Match xnuhost's ram-session-reserve default when launched by an older runtime.
 static RETURN_RESERVE: AtomicU64 = AtomicU64::new(1792 << 20);
 static g_lock: AtomicBool = AtomicBool::new(false);
@@ -207,6 +210,12 @@ fn set_range(p: u64, n: u64, v: bool) {
     if n == 0 {
         return;
     }
+    if v {
+        let end = kGuestLo + (p + n) * kPage;
+        if end > CLEAR_END.load(Ordering::Relaxed) && (end > kNestingEnd || kGuestLo + p * kPage < kNestingStart) {
+            CLEAR_END.store(end, Ordering::Relaxed);
+        }
+    }
     let b = bits();
     let mut changed = 0u64;
     let mut apply = |i: usize, mask: u64| {
@@ -248,6 +257,10 @@ fn set_range(p: u64, n: u64, v: bool) {
 /// Clears allocator bits in [lo, hi) while leaving [kNestingStart, kNestingEnd) marked used,
 /// keeping the nesting range's bitmap pages untouched and shared across forks.
 fn clear_outside_nesting(lo: u64, hi: u64) {
+    let hi = hi.min(CLEAR_END.load(Ordering::Relaxed));
+    if lo >= hi {
+        return;
+    }
     if lo < kNestingStart {
         let end = if hi < kNestingStart { hi } else { kNestingStart };
         set_range((lo - kGuestLo) / kPage, (end - lo) / kPage, false);
@@ -312,10 +325,7 @@ pub fn reset() {
     map_none_fixed(kGuestLo, kGuestHi - kGuestLo);
     // (Not memset: untouched pages of the map stay shared with the parent.)
     clear_outside_nesting(kGuestLo, kGuestHi);
-    set_range((kNestingStart - kGuestLo) / kPage, (kNestingEnd - kNestingStart) / kPage, true);
-    g_alloc_cur.store(0, Ordering::Relaxed);
-    g_heap_cur.store(0, Ordering::Relaxed);
-    g_lock.store(false, Ordering::Relaxed);
+    reset_bitmap(&[]);
 }
 
 /// Drops every guest mapping except the sorted, non-overlapping `kept` ranges (inherited
@@ -340,6 +350,11 @@ pub fn reset_keeping(kept: &[Range]) {
         }
         clear_outside_nesting(cur, kGuestHi);
     }
+    reset_bitmap(kept);
+}
+
+fn reset_bitmap(kept: &[Range]) {
+    CLEAR_END.store(kGuestLo, Ordering::Relaxed);
     g_alloc_cur.store(0, Ordering::Relaxed);
     g_heap_cur.store(0, Ordering::Relaxed);
     g_lock.store(false, Ordering::Relaxed);
@@ -817,6 +832,29 @@ mod tests {
         mark(first + kPage, 130 * kPage, true);
         assert_eq!(mapped_bytes(), 130 * kPage);
         mark(first, 131 * kPage, false);
+        assert_eq!(mapped_bytes(), 0);
+
+        // Only touch the bitmap here. No fixed mapping may overlap the test process.
+        clear_outside_nesting(kGuestLo, kGuestHi);
+        reset_bitmap(&[]);
+        assert_eq!(CLEAR_END.load(Ordering::Relaxed), kGuestLo);
+        let kept = Range { lo: kGuestLo + 33 * kPage, hi: kGuestLo + 81 * kPage };
+        mark(kept.lo, kept.hi - kept.lo, true);
+        let upper = kNestingEnd + 27 * kPage;
+        mark(upper, kPage, true);
+        mark(upper + kPage, kPage, true);
+        mark(upper + kPage, kPage, false);
+        assert_eq!(CLEAR_END.load(Ordering::Relaxed), upper + 2 * kPage);
+        clear_outside_nesting(kGuestLo, kept.lo);
+        clear_outside_nesting(kept.hi, kGuestHi);
+        reset_bitmap(&[kept]);
+        assert_eq!(CLEAR_END.load(Ordering::Relaxed), kept.hi);
+        assert!(!is_free(kNestingStart, kPage));
+        assert!(is_free(upper, kPage));
+        assert_eq!(mapped_bytes(), kept.hi - kept.lo);
+        clear_outside_nesting(kNestingEnd, kGuestHi); // empty after clipping
+        clear_outside_nesting(kGuestLo, kGuestHi);
+        reset_bitmap(&[]);
         assert_eq!(mapped_bytes(), 0);
 
         // SAFETY: lower only this child's soft limit and restore it before checking the result.

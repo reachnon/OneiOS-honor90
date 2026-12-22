@@ -286,6 +286,7 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
     (config.sensors != crate::config::Sensors::Off).then(|| onebridges::sensors::Options {
         hz: config.sensors_hz,
         light_index: config.sensors_light.map(|index| index as usize),
+        mag_cal: true,
         coalesce_motion: config.coalesce_motion(),
         // Honor 90's lsm6dso runs at 832 Hz physical ODR under MagicOS's shared SSC hub; 50 ms FIFO batching
         // cuts QRTR wakeups ~40x while preserving 20 Hz motion/orientation responsiveness.
@@ -701,7 +702,7 @@ mod tests {
         config.sensors_light = Some(1);
         config.boot_args = "oneios-baro=1 oneios-prox=1 oneios-prox=0".into();
         let options = sensor_hub_options(&config).unwrap();
-        assert!(options.light && options.motion && options.pressure);
+        assert!(options.light && options.motion && options.mag_cal && options.pressure);
         assert!(!options.proximity);
         assert_eq!(options.hz, 25);
         assert_eq!(options.light_index, Some(1));

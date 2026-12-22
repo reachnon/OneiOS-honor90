@@ -278,7 +278,7 @@ impl OutLayout {
 /// Finds the index of the next `00 00 01` Annex-B start code at or after `i` using a 3-byte skip whenever `data[i + 2]`
 /// cannot participate in a start code starting at `i`, `i + 1`, or `i + 2`.
 #[inline]
-fn find_start_code(data: &[u8], mut i: usize) -> Option<usize> {
+pub(crate) fn find_start_code(data: &[u8], mut i: usize) -> Option<usize> {
     let len = data.len();
     while i + 3 <= len {
         let b2 = data[i + 2];
@@ -328,7 +328,7 @@ impl<'a> Iterator for NalUnits<'a> {
 }
 
 /// The NAL units of an Annex-B access unit, without their start codes (zero-allocation iterator).
-fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
+pub(crate) fn nal_units(data: &[u8]) -> impl Iterator<Item = &[u8]> {
     NalUnits { data, next_start: find_start_code(data, 0).map(|p| p + 3) }
 }
 

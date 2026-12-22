@@ -1623,7 +1623,6 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
             }
         }
         let k = kn(i);
-        k.kev.udata = c.udata;
         // EVFILT_USER is edge or level triggered for the lifetime of the registration.
         let keep = if c.filter == EVFILT_USER { EV_CLEAR } else { 0 };
         k.kev.flags = (k.kev.flags & (EV_EOF | keep)) | (c.flags & !keep);
@@ -1665,6 +1664,10 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
             epoll_arm(i);
         }
     }
+    let k = kn(i);
+    if k.kev.flags & EV_UDATA_SPECIFIC == 0 {
+        k.kev.udata = c.udata;
+    }
     if c.filter == EVFILT_USER {
         let ctrl = c.fflags & 0xc0000000;
         let ff = c.fflags & 0x00ffffff;
@@ -1675,6 +1678,7 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
         } else if ctrl == 0xc0000000 {
             k.kev.fflags = ff; // NOTE_FFCOPY
         }
+        k.kev.data = c.data;
         if c.fflags & NOTE_TRIGGER != 0 {
             activate(i);
         }
@@ -1767,6 +1771,7 @@ fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64
             k.active = false;
         }
         EVFILT_USER => {
+            out.data = k.kev.data;
             if k.kev.flags & EV_CLEAR != 0 {
                 k.active = false;
             }
@@ -3862,6 +3867,87 @@ mod tests {
         assert_eq!(kevent_call(fd, &[], &mut ev, 500), Sys::ok(1));
         assert_eq!((ev[0].udata, ev[0].fflags, buf[5]), (22, 0, 43));
         assert!(!ipc::peek(port, &mut 0, None));
+    }
+
+    #[test]
+    fn kevent_updates_udata_on_touch_and_delivers_evfilt_user_data() {
+        if !isolated_kevent_test() {
+            return;
+        }
+        test_ensure_epoll();
+        let queue = kqueue_create();
+        assert_eq!(queue.err, 0);
+        let fd = queue.v0 as c_int;
+        let mut ev = [Kev::ZERO; 1];
+
+        // EVFILT_USER registered with udata=0, then triggered via flags=0 NOTE_TRIGGER with new udata/data.
+        let reg = Kev { ident: 301, filter: EVFILT_USER, flags: EV_ADD | EV_ENABLE | EV_CLEAR, ..Kev::ZERO };
+        assert_eq!(kevent_call(fd, &[reg], &mut [], 0), Sys::ok(0));
+        let trig1 = Kev {
+            ident: 301,
+            filter: EVFILT_USER,
+            flags: 0,
+            fflags: NOTE_TRIGGER,
+            data: 42,
+            udata: 0x1234,
+            ..Kev::ZERO
+        };
+        assert_eq!(kevent_call(fd, &[trig1], &mut ev, 0), Sys::ok(1));
+        assert_eq!((ev[0].ident, ev[0].udata, ev[0].data), (301, 0x1234, 42));
+        let trig2 = Kev {
+            ident: 301,
+            filter: EVFILT_USER,
+            flags: 0,
+            fflags: NOTE_TRIGGER,
+            data: -7,
+            udata: 0x5678,
+            ..Kev::ZERO
+        };
+        assert_eq!(kevent_call(fd, &[trig2], &mut ev, 0), Sys::ok(1));
+        assert_eq!((ev[0].ident, ev[0].udata, ev[0].data), (301, 0x5678, -7));
+
+        // EV_UDATA_SPECIFIC keeps its udata key immutable on touch and distinguishes sibling knotes.
+        let spec_a = Kev {
+            ident: 303,
+            filter: EVFILT_USER,
+            flags: EV_ADD | EV_CLEAR | EV_UDATA_SPECIFIC,
+            udata: 0xbeef,
+            ..Kev::ZERO
+        };
+        let spec_b = Kev {
+            ident: 303,
+            filter: EVFILT_USER,
+            flags: EV_ADD | EV_CLEAR | EV_UDATA_SPECIFIC,
+            udata: 0xcafe,
+            ..Kev::ZERO
+        };
+        assert_eq!(kevent_call(fd, &[spec_a, spec_b], &mut [], 0), Sys::ok(0));
+        let spec_ta = Kev {
+            ident: 303,
+            filter: EVFILT_USER,
+            flags: EV_UDATA_SPECIFIC,
+            fflags: NOTE_TRIGGER,
+            data: 11,
+            udata: 0xbeef,
+            ..Kev::ZERO
+        };
+        assert_eq!(kevent_call(fd, &[spec_ta], &mut ev, 0), Sys::ok(1));
+        assert_eq!((ev[0].udata, ev[0].data), (0xbeef, 11));
+        let spec_tb = Kev {
+            ident: 303,
+            filter: EVFILT_USER,
+            flags: EV_UDATA_SPECIFIC,
+            fflags: NOTE_TRIGGER,
+            data: 22,
+            udata: 0xcafe,
+            ..Kev::ZERO
+        };
+        assert_eq!(kevent_call(fd, &[spec_tb], &mut ev, 0), Sys::ok(1));
+        assert_eq!((ev[0].udata, ev[0].data), (0xcafe, 22));
+
+        assert_eq!(fd_closed(fd), 0);
+        // SAFETY: test-owned kqueue descriptor.
+        unsafe { libc::close(fd) };
     }
 
     #[test]

@@ -22,8 +22,8 @@
 
 use super::aaudio_helper::*;
 use super::proto::{
-    au_message, AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_PCM, AU_PROBE, AU_START, AU_START_PASSTHROUGH,
-    AU_STOP, AU_TOLD,
+    au_message, AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_NATIVE_LEVEL_PCM, AU_PCM, AU_PROBE, AU_START,
+    AU_START_PASSTHROUGH, AU_STOP, AU_TOLD,
 };
 use crate::hw::testdir::env_lock;
 use crate::proto::Wire;
@@ -94,8 +94,6 @@ struct Knobs {
     capture: Option<mpsc::Sender<(bool, Vec<i16>)>>,
     /// The audio policy's media index on the speaker (fix-audio-volume).
     media_index: i32,
-    /// Hold the first read-only AudioSystem query, independently of the server and the PCM stream.
-    volume_gate: Option<mpsc::Sender<mpsc::Sender<()>>>,
     media_sets: u32,
     media_bad: u32,
     /// The media range's maximum: -1 is a policy no AudioService initialized (fix-audio-silent-policy).
@@ -137,7 +135,6 @@ impl Knobs {
             mixer_gate: None,
             capture: None,
             media_index: 7,
-            volume_gate: None,
             media_sets: 0,
             media_bad: 0,
             media_max: 15,
@@ -573,13 +570,6 @@ impl AAudio for FakeAAudio {
         VolumeCalls { get: true, max: true, set: false, set_muted: true, init: true }
     }
     fn volume_index(&self) -> (i32, i32) {
-        let gate = self.0.k().volume_gate.take();
-        if let Some(entered) = gate {
-            let (resume, release) = mpsc::channel();
-            if entered.send(resume).is_ok() {
-                let _ = release.recv_timeout(std::time::Duration::from_secs(5));
-            }
-        }
         (0, self.0.k().media_index)
     }
     fn volume_max(&self) -> (i32, i32) {
@@ -1563,9 +1553,11 @@ fn native_passthrough() {
         };
         play(&expected, 8 * 1024);
         assert_eq!(run.stats().underruns, 1);
+        let original = if dead { 0 } else { 10 };
         {
             let k = fake.k();
-            assert_eq!((k.media_index, k.media_sets, k.media_inits), (if dead { 0 } else { 10 }, 0, 0));
+            // Takeover raises One UI's speaker index (including 0/15 muted) to full scale so iOS's volume is sole gain.
+            assert_eq!((k.media_index, k.media_sets, k.media_inits), (15, 1, 0));
         }
         // A 170 ms burst after priming exceeds the hosted drift controller's soft backlog limit.
         play(&expected[..8192 * 2], 8192 * 2);
@@ -1583,55 +1575,179 @@ fn native_passthrough() {
         assert_eq!(stats.played, stats.r#in);
         assert_eq!(fake.last_out().mmap, hal == Hal::MmapExclusive && !dead && !stall);
         assert_eq!(fake.k().out_opens, if dead || stall { 2 } else { 1 });
-        fake.k().media_index = 4; // A later user change must survive helper shutdown.
         run.down();
         let k = fake.k();
-        assert_eq!((k.media_index, k.media_sets, k.media_bad), (4, 0, 0));
+        assert_eq!((k.media_index, k.media_sets, k.media_bad), (original, 2, 0));
     }
     std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
     std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
 }
 
-/// The speaker index is for the report only. An AudioSystem call that's still waiting for
-/// policy must leave the helper free to receive, write and play stereo PCM.
+/// Issue #463 / Report #60: in iKernel Android takeover (including Android 16/17 `set_muted` and the
+/// `ONEIOS_MODE=ikernel` + `ONEIOS_AUDIO_HOST_VOLUME=ios` + `ONEIOS_IKERNEL_SPEAKER` environment exported by
+/// `oneios_switch.sh`), native stereo PCM must pin Android's live speaker index to max (from e.g. 4/15 or 0/15
+/// muted, or after an `audioserver` restart with `max <= 0`), apply iOS's `IDVL` gain once with no double
+/// attenuation, restore One UI's exact original index on exit, and leave One UI untouched under
+/// `ONEIOS_AUDIO_HOST_VOLUME=keep` or `system_server_up()`.
 #[test]
-fn native_passthrough_while_volume_query_waits() {
+fn native_passthrough_takeover_pins_and_restores_host_volume() {
     let _env = env_lock();
-    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
-    let (tx, rx) = mpsc::channel();
-    let (gate, entered) = mpsc::channel();
-    let knobs =
-        Knobs { hal: Hal::MmapExclusive, mmap_burst: 96, capture: Some(tx), volume_gate: Some(gate), ..Knobs::base() };
-    let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
-    let run = Run::up(&fake, "60");
-    let start = AuHeader { kind: AU_START, output: 1, channels: 2, reserved: AU_START_PASSTHROUGH, value: RATE };
-    send(run.guest.as_raw_fd(), &start.to_bytes());
-    let resume = entered.recv_timeout(std::time::Duration::from_secs(2)).expect("expected speaker index read");
-    let pcm: Vec<_> = (1..=512i16).flat_map(|f| [f, -f]).collect();
-    let h = AuHeader { kind: AU_PCM, value: 512, reserved: 0, ..start };
-    send(run.guest.as_raw_fd(), &au_message(h, &pcm));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-    let mut played = Vec::new();
-    while played.len() < pcm.len() {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            break;
+    let clear_env = || {
+        for v in [
+            "ONEIOS_MODE",
+            "ONEIOS_AUDIO_HOST_VOLUME",
+            "ONEIOS_IKERNEL_SPEAKER",
+            "ONEIOS_AUDIO_SYSTEM_SERVER",
+            "ONEIOS_AUDIO_LINGER_S",
+        ] {
+            std::env::remove_var(v);
         }
-        let Ok((true, pulled)) = rx.recv_timeout(remaining) else { break };
-        for pair in pulled.as_chunks::<2>().0 {
-            if *pair != [0, 0] || (!played.is_empty() && played.len() < pcm.len()) {
-                played.extend_from_slice(pair);
+    };
+    clear_env();
+
+    // 1. Report #60 scenario (4/15 -> 15/15 -> 4/15) and muted One UI scenario (0/15 -> 15/15 -> 0/15)
+    //    with AU_NATIVE_LEVEL_PCM scaling applied cleanly once (no double attenuation).
+    for original in [4, 0] {
+        std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+        std::env::set_var("ONEIOS_MODE", "ikernel");
+        std::env::set_var("ONEIOS_AUDIO_HOST_VOLUME", "ios");
+        std::env::set_var("ONEIOS_IKERNEL_SPEAKER", format!("42:speaker:unmuted:3:{original}:15"));
+        let (tx, rx) = mpsc::channel();
+        let knobs = Knobs {
+            hal: Hal::MmapExclusive,
+            mmap_burst: 96,
+            media_index: original,
+            capture: Some(tx),
+            ..Knobs::base()
+        };
+        let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+        let run = Run::up(&fake, "60");
+        let start = AuHeader { kind: AU_START, output: 1, channels: 2, reserved: AU_START_PASSTHROUGH, value: RATE };
+        send(run.guest.as_raw_fd(), &start.to_bytes());
+        // Raw unscaled stereo PCM sent with AU_NATIVE_LEVEL_PCM: 0.5 -> half amplitude, 1.0 -> full, 0.0 -> silence.
+        let raw_half: Vec<i16> = (0..256).flat_map(|_| [20000i16, -10000i16]).collect();
+        let raw_full: Vec<i16> = (0..256).flat_map(|_| [24000i16, -12000i16]).collect();
+        let raw_zero: Vec<i16> = (0..256).flat_map(|_| [30000i16, -30000i16]).collect();
+        let h_half = AuHeader { kind: AU_NATIVE_LEVEL_PCM, value: 0.5f32.to_bits(), reserved: 0, ..start };
+        let h_full = AuHeader { kind: AU_NATIVE_LEVEL_PCM, value: 1.0f32.to_bits(), reserved: 0, ..start };
+        let h_zero = AuHeader { kind: AU_NATIVE_LEVEL_PCM, value: 0.0f32.to_bits(), reserved: 0, ..start };
+        send(run.guest.as_raw_fd(), &au_message(h_half, &raw_half));
+        send(run.guest.as_raw_fd(), &au_message(h_full, &raw_full));
+        send(run.guest.as_raw_fd(), &au_message(h_zero, &raw_zero));
+
+        let mut expected = Vec::with_capacity(raw_half.len() + raw_full.len());
+        expected.extend((0..256).flat_map(|_| [10000i16, -5000i16]));
+        expected.extend_from_slice(&raw_full);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        let mut played = Vec::new();
+        while played.len() < expected.len() {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let Ok((true, pulled)) = rx.recv_timeout(rem) else { break };
+            for &pair in pulled.as_chunks::<2>().0 {
+                if pair != [0, 0] || !played.is_empty() {
+                    if played.len() < expected.len() {
+                        played.extend_from_slice(&pair);
+                    } else {
+                        assert_eq!(pair, [0, 0], "0.0 level packet must be digital silence");
+                    }
+                }
             }
         }
+        assert_eq!(played, expected);
+        {
+            let k = fake.k();
+            assert_eq!(
+                (k.media_index, k.media_sets, k.media_inits, k.media_bad),
+                (15, 1, 0, 0),
+                "native takeover must pin One UI {original}/15 to 15/15"
+            );
+        }
+        run.down();
+        {
+            let k = fake.k();
+            assert_eq!(
+                (k.media_index, k.media_sets, k.media_bad),
+                (original, 2, 0),
+                "native takeover shutdown must restore exact original {original}/15"
+            );
+        }
     }
-    run.down();
-    resume.send(()).expect("stream shutdown must also complete before the query timeout");
-    std::env::remove_var("ONEIOS_AUDIO_SYSTEM_SERVER");
-    std::env::remove_var("ONEIOS_AUDIO_LINGER_S");
-    assert_eq!(played.len(), pcm.len(), "the MMAP server must receive all frames before policy replies");
-    assert_eq!(played, pcm);
-    let k = fake.k();
-    assert_eq!((k.media_index, k.media_sets, k.media_inits), (7, 0, 0));
+
+    // 2. audioserver restarted without system_server (index 0, max -1): initStreamVolume initializes range and pins
+    //    to 15/15, without restoring the synthetic policy on exit.
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    std::env::set_var("ONEIOS_MODE", "ikernel");
+    std::env::set_var("ONEIOS_AUDIO_HOST_VOLUME", "ios");
+    std::env::remove_var("ONEIOS_IKERNEL_SPEAKER");
+    {
+        let knobs = Knobs { hal: Hal::MmapExclusive, media_index: 0, media_max: -1, ..Knobs::base() };
+        let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+        let run = Run::up(&fake, "0");
+        let start = AuHeader { kind: AU_START, output: 1, channels: 2, reserved: AU_START_PASSTHROUGH, value: RATE };
+        send(run.guest.as_raw_fd(), &start.to_bytes());
+        let t0 = time::monotonic_s();
+        while time::monotonic_s() - t0 < 3.0 && fake.k().media_sets == 0 {
+            nap_s(0.005);
+        }
+        {
+            let k = fake.k();
+            assert_eq!((k.media_inits, k.media_max, k.media_index, k.media_sets), (1, 15, 15, 1));
+        }
+        run.down();
+        {
+            let k = fake.k();
+            assert_eq!((k.media_index, k.media_sets, k.media_bad), (15, 1, 0));
+        }
+    }
+
+    // 3. ONEIOS_AUDIO_HOST_VOLUME=keep preserves One UI's index untouched (both 4/15 and 0/15).
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "0");
+    std::env::set_var("ONEIOS_MODE", "ikernel");
+    std::env::set_var("ONEIOS_AUDIO_HOST_VOLUME", "keep");
+    for original in [4, 0] {
+        let knobs = Knobs { hal: Hal::MmapExclusive, media_index: original, ..Knobs::base() };
+        let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+        let run = Run::up(&fake, "0");
+        let start = AuHeader { kind: AU_START, output: 1, channels: 2, reserved: AU_START_PASSTHROUGH, value: RATE };
+        send(run.guest.as_raw_fd(), &start.to_bytes());
+        let t0 = time::monotonic_s();
+        while time::monotonic_s() - t0 < 3.0 && !run.helper.streams_open().0 {
+            nap_s(0.005);
+        }
+        assert!(run.helper.streams_open().0);
+        run.down();
+        {
+            let k = fake.k();
+            assert_eq!((k.media_index, k.media_sets, k.media_inits), (original, 0, 0));
+        }
+    }
+
+    // 4. system_server_up() preserves One UI's index untouched even with ONEIOS_AUDIO_HOST_VOLUME=ios.
+    std::env::set_var("ONEIOS_AUDIO_SYSTEM_SERVER", "1");
+    std::env::set_var("ONEIOS_MODE", "ikernel");
+    std::env::set_var("ONEIOS_AUDIO_HOST_VOLUME", "ios");
+    {
+        let knobs = Knobs { hal: Hal::MmapExclusive, media_index: 4, ..Knobs::base() };
+        let fake = Arc::new(Fake { knobs: Mutex::new(knobs), host_late_max: AtomicU64::new(0) });
+        let run = Run::up(&fake, "0");
+        let start = AuHeader { kind: AU_START, output: 1, channels: 2, reserved: AU_START_PASSTHROUGH, value: RATE };
+        send(run.guest.as_raw_fd(), &start.to_bytes());
+        let t0 = time::monotonic_s();
+        while time::monotonic_s() - t0 < 3.0 && !run.helper.streams_open().0 {
+            nap_s(0.005);
+        }
+        assert!(run.helper.streams_open().0);
+        run.down();
+        {
+            let k = fake.k();
+            assert_eq!((k.media_index, k.media_sets, k.media_inits), (4, 0, 0));
+        }
+    }
+
+    clear_env();
 }
 
 /// Boot 39 stopped with 3,919,936 frames in and 3,900,672 played, then displaced another
@@ -1925,6 +2041,29 @@ fn a_killed_helper_restores_one_uis_media_volume() {
         (k.media_index, k.media_sets)
     };
     println!("killed helper: pinned 15, put back to {index} ({sets} sets)");
+    clear_terminated();
+
+    // Native iKernel passthrough (AU_START_PASSTHROUGH with ONEIOS_AUDIO_HOST_VOLUME=ios, starting from 4/15):
+    // SIGTERM must also exit through host_volume_restore() and put One UI's exact index (4) back.
+    std::env::set_var("ONEIOS_MODE", "ikernel");
+    std::env::set_var("ONEIOS_AUDIO_HOST_VOLUME", "ios");
+    let native_knobs = Knobs { hal: Hal::MmapExclusive, media_index: 4, ..Knobs::base() };
+    let native_fake = Arc::new(Fake { knobs: Mutex::new(native_knobs), host_late_max: AtomicU64::new(0) });
+    let mut native_run = Run::up(&native_fake, "60");
+    let start = AuHeader { kind: AU_START, output: 1, channels: 2, reserved: AU_START_PASSTHROUGH, value: RATE };
+    send(native_run.guest.as_raw_fd(), &start.to_bytes());
+    let t0 = time::monotonic_s();
+    while time::monotonic_s() - t0 < 5.0 && native_fake.k().media_sets == 0 {
+        nap_s(0.002);
+    }
+    assert_eq!(native_fake.k().media_sets, 1, "native passthrough pinned on first open");
+    assert_eq!(native_fake.k().media_index, 15, "native passthrough raised 4/15 to 15/15");
+    // SAFETY: raise(3) to this process; the handler installed above only stores to the flag.
+    unsafe { libc::raise(libc::SIGTERM) };
+    assert!(terminated(), "SIGTERM sets the flag on native passthrough");
+    assert_eq!(native_run.wait_done(5.0), 0, "native passthrough receive loop left through its tail");
+    assert_eq!(native_fake.k().media_index, 4, "native passthrough restored exact original 4/15 on SIGTERM");
+    assert_eq!(native_fake.k().media_sets, 2, "one set to pin, one to restore");
     clear_terminated();
 }
 

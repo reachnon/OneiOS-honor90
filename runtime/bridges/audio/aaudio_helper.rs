@@ -42,10 +42,14 @@
 //! fix-mic-open-thread), then reads it in periods of 240 frames (blocking AAudioStream_read) and sends each one to
 //! xnuhost. A STOP during the open closes the stream when the open returns.
 //!
-//! Native stereo keeps One UI's media volume unless the iKernel takeover speaker handoff verifies a live policy step.
-//! See speaker_handoff. On the fallback path xnuhost or the helper applies the iOS volume to PCM.
-//! Hosted virtio-snd: iOS's volume is applied in the guest (the Speaker's hardware volume control); the helper sets
-//! One UI's media index on the speaker to its maximum for its run and back at its end (host_volume_full below).
+//! Host speaker volume (fix-audio-volume, 2026-11-22; native iKernel takeover, 2026-12-21): both hosted virtio-snd
+//! (Speaker hardware volume control in guest) and native iKernel stereo PCM (IDVL gain applied once in xnuhost or on
+//! AU_NATIVE_LEVEL_PCM) scale audio by iOS's volume before AAudio. During Android takeover (`!system_server_up()`,
+//! unless `ONEIOS_AUDIO_HOST_VOLUME=keep`), the helper sets One UI's live media index on the speaker to its maximum at
+//! speaker open (including `initStreamVolume` recovery if `audioserver` restarted without `system_server`) and puts
+//! One UI's original index back at its end (host_volume_full / host_volume_restore below). This avoids double
+//! attenuation (or complete silence when One UI was muted at 0/15) across Android 14-17 without modifying One UI's
+//! saved volume settings.
 //! The way back (fix-audio-volume-restore, 2026-12-12): the index is put back on normal and handled-signal exits (the
 //! handler sets a flag; the receive loop leaves through the tail that restores it), and a pin the audio policy did not
 //! answer when the speaker opened is asked for again at the next open rather than given up for the run.
@@ -101,9 +105,9 @@
 //! are seen, target changes, a report every 10 s while a stream runs, and one at its stop: frames, underruns,
 //! overflows, slips, silence cut, the ring's fill, the level against its need, the latency.
 
+#[cfg(test)]
 #[path = "speaker_handoff.rs"]
 mod speaker_handoff;
-use speaker_handoff::Speaker;
 
 use super::proto::{
     AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_NATIVE_LEVEL_PCM, AU_PCM, AU_PROBE, AU_START,
@@ -800,9 +804,6 @@ pub struct Helper {
     /// the output latency iOS was told (AU_TOLD; 0: not known)
     told_frames: AtomicU32,
     host_volume: Mutex<HostVolume>,
-    native_speaker: Option<Mutex<Speaker>>,
-    /// At most one read-only speaker policy query, including across route changes.
-    volume_report: Mutex<Option<JoinHandle<()>>>,
     idle_since: Mutex<f64>,
     in_sent: AtomicU64,
     in_lost: AtomicU64,
@@ -1109,8 +1110,6 @@ impl Helper {
             reconnects_since_read: AtomicU32::new(0),
             told_frames: AtomicU32::new(0),
             host_volume: Mutex::new(HostVolume::default()),
-            native_speaker: Speaker::load().map(Mutex::new),
-            volume_report: Mutex::new(None),
             idle_since: Mutex::new(0.0),
             in_sent: AtomicU64::new(0),
             in_lost: AtomicU64::new(0),
@@ -1163,49 +1162,19 @@ impl Helper {
         let _ = self.send(&header.to_bytes());
     }
 
-    /// IDAU carries already gain-adjusted PCM. The report never changes the speaker ceiling or mute,
-    /// even on a route reopen. A read failure must never turn into a write or a guessed level on return.
-    fn native_host_volume(aaudio: &dyn AAudio) {
-        let calls = aaudio.volume_calls();
-        if calls.get && calls.max {
-            if let ((0, index), (0, max)) = (aaudio.volume_index(), aaudio.volume_max()) {
-                if max > 0 && (0..=max).contains(&index) {
-                    if index == 0 {
-                        eprintln!(
-                            "oneios-audio: host volume: speaker is muted (0 of {max}, native PCM); \
-                             raise One UI Media volume before switching to iOS"
-                        );
-                    } else {
-                        eprintln!("oneios-audio: host volume: kept speaker index {index} of {max} (native PCM)");
-                    }
-                    return;
-                }
-            }
-        }
-        eprintln!("oneios-audio: host volume: kept (native PCM, speaker index unavailable)");
-    }
-
-    /// AudioSystem's speaker index and maximum can block in Binder. Never gate START, PCM
-    /// receipt or shutdown on that report. The worker holds no stream, helper or socket.
-    fn report_native_volume(&self) {
-        let mut worker = locked(&self.volume_report);
-        if worker.as_ref().is_some_and(|t| !t.is_finished()) {
-            return;
-        }
-        let aaudio = Arc::clone(&self.aaudio);
-        *worker = xh_core::thread::spawn("audio-volume", move || Self::native_host_volume(&*aaudio)).ok();
-    }
-
-    // ---- Hosted virtio-snd only (fix-audio-volume, 2026-11-22) ----------------------------------------------------
+    // ---- Takeover host speaker volume (fix-audio-volume, 2026-11-22; native iKernel, 2026-12-21) -----------------
     // The speaker stream is usage MEDIA, so AudioFlinger plays it at One UI's media volume of the speaker: the index the
-    // audio policy had when system_server stopped (nothing changes it in a session). That was the "low volume" of the
-    // 2026-11-22 report, and iOS's own volume could not change anything. iOS's volume is now applied in the guest, so
-    // the host plays at full scale: at the speaker's first open the helper sets the audio policy's index of USAGE_MEDIA
-    // on the speaker to its maximum, through libaudioclient's AudioSystem (only the policy's live index changes, One
-    // UI's saved volume is in system_server's settings and is not touched), and sets the index it found back when it
-    // ends. [I] When the return kills the namespace instead, system_server's AudioService sets every saved index again
-    // as it starts. The functions are looked up by their mangled names, which carry the parameter types, so a build
-    // whose signature differs is not called. ONEIOS_AUDIO_HOST_VOLUME=keep: not touched (the path before 2026-11-22).
+    // audio policy had when system_server stopped (nothing changes it in a session). Leaving that index at e.g. 4 of 15
+    // (or 0 of 15 muted) while iOS's volume is also applied in the guest (hosted virtio-snd) or via IDVL (native iKernel
+    // stereo PCM) double-attenuates every sound (or silences iOS completely when One UI was muted). At speaker open in
+    // Android takeover (!system_server_up(), unless ONEIOS_AUDIO_HOST_VOLUME=keep) the helper sets the audio policy's
+    // live index of USAGE_MEDIA on DEVICE_OUT_SPEAKER to its maximum through libaudioclient/libaudiobase AudioSystem
+    // (handling both the Android 16/17 muted-arg form and the older 3-arg form; One UI's saved volume in system_server
+    // settings is not touched), and restores the exact original index when the helper ends (normal exit or handled
+    // SIGTERM/SIGINT/SIGHUP). [I] When the return kills the namespace instead, oneios_return.sh restarts audioserver
+    // before system_server's AudioService sets every saved index again as it starts. The functions are looked up by
+    // their mangled names, which carry the parameter types, so a build whose signature differs is not called.
+    // ONEIOS_AUDIO_HOST_VOLUME=keep: not touched.
 
     /// At the speaker's opens until it settles: One UI's media index on the speaker to its maximum. A pin the audio
     /// policy did not answer (system_server's audioserver still coming up, a refused set) is asked for again at the next
@@ -1545,11 +1514,6 @@ impl Helper {
         if output && prefill && !prefill_speaker(&*stream) {
             stream.close();
             return None;
-        }
-        if output && self.ring().passthrough {
-            if let Some(speaker) = &self.native_speaker {
-                locked(speaker).open(stream.device_id());
-            }
         }
         let rc = stream.request_start();
         if rc != AAUDIO_OK {
@@ -2253,16 +2217,7 @@ impl Helper {
         }
     }
 
-    fn release_speaker(&self) {
-        if let Some(speaker) = &self.native_speaker {
-            locked(speaker).close(&*self.aaudio);
-        }
-    }
-
     fn stop_dir(&self, output: bool) {
-        if output {
-            self.release_speaker();
-        }
         let d = if output {
             self.dir(true)
         } else {
@@ -2321,7 +2276,6 @@ impl Helper {
 
     /// The guest's STOP of the speaker: the stream plays silence and stays open for linger_s.
     fn pause_output(&self) {
-        self.release_speaker();
         if self.dir(true).is_none() || !self.ring().guest_on {
             return;
         }
@@ -2340,6 +2294,7 @@ impl Helper {
                     && self.ring().passthrough == passthrough
                 {
                     // the lingering stream: on at once (a tail still in the ring plays first)
+                    self.host_volume_full();
                     self.ring().restart();
                     *locked(&d.started) = time::monotonic_s();
                     return 0;
@@ -2377,12 +2332,7 @@ impl Helper {
             return libc::EIO;
         };
         if output {
-            if !passthrough
-                && !(std::env::var("ONEIOS_MODE").as_deref() == Ok("ikernel")
-                    && std::env::var("ONEIOS_AUDIO_HOST_VOLUME").as_deref() == Ok("ios"))
-            {
-                self.host_volume_full();
-            }
+            self.host_volume_full();
             // On hosted MMAP a new stream starts 5 ms above its floor until the writer sees on-time periods.
             let mut r = self.ring();
             let up = if r.continuous && !passthrough && self.settings.target_env_ms == 0 { 5 } else { 0 };
@@ -2414,9 +2364,6 @@ impl Helper {
                 self.stop_dir(output);
                 return libc::EAGAIN;
             }
-        }
-        if output && passthrough {
-            self.report_native_volume();
         }
         demote_realtime();
         0
@@ -2816,9 +2763,10 @@ impl Helper {
                                 {
                                     continue;
                                 }
-                                self.native_speaker.as_ref().map_or(level, |speaker| {
-                                    locked(speaker).packet(&*self.aaudio, || dir.stream.device_id(), level)
-                                })
+                                // Android's live speaker index is pinned to max by host_volume_full() during takeover
+                                // (and restored on exit/signal), so apply iOS's IDVL gain once here with no double
+                                // attenuation or per-step Binder conflicts on Android 16/17.
+                                level
                             } else {
                                 1.0
                             };

@@ -10,12 +10,15 @@
 //! Units, iOS's (CoreMotion): the accelerometer is the gravity vector in g (face up on a table z = -1; Android reads
 //! the reaction to gravity, so the sign turns round), the gyroscope rad/s, the magnetometer microtesla. DeviceMotion
 //! carries body-to-world attitude quaternion (x, y, z, w; identity when face up), rotation rate in rad/s, and user
-//! acceleration in g (accel_ios - gravity_ios). The phone's frame is the panel's: both are portrait, y up the panel.
+//! acceleration in g (accel_ios - gravity_ios). The compass's motion ('IDCM') is the same with its x axis to magnetic
+//! north, a heading and the field; it needs the hub's calibration of the magnetometer (onebridges::sensors::compass)
+//! and sends nothing without one. The phone's frame is the panel's: both are portrait, y up the panel.
 
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use onebridges::brightness::Bright;
+use onebridges::sensors::compass::CompassFusion;
 use onebridges::sensors::{self, Motion};
 use xh_core::{loge, logi};
 
@@ -27,7 +30,7 @@ const STANDARD_GRAVITY: f32 = 9.80665;
 /// Gravity angles in the screen plane (`atan2(x, -y)` in degrees) for `UIDeviceOrientation` 1..=4:
 /// 1 portrait (0°), 2 upside down (180°), 3 landscape left (-90°, top to left), 4 landscape right (+90°, top to right).
 const ORIENTATION_ANGLES: [f64; 5] = [0.0, 0.0, 180.0, -90.0, 90.0];
-const MAX_FRAME_BYTES: usize = 20 + 20 * 4 + 48; // IDTM + Accel + Gyro + Mag + Orientation + DeviceMotion
+const MAX_FRAME_BYTES: usize = 20 + 20 * 4 + 48 + 80; // IDTM + Accel + Gyro + Mag + Orientation + DeviceMotion + CompassMotion
 
 /// Converts Android accelerometer m/s^2 (reaction to gravity) to iOS gravity vector in g.
 fn accel_to_ios_g(accel: [f32; 3]) -> [f32; 3] {
@@ -256,12 +259,13 @@ fn normalize_quat(q: [f32; 4]) -> [f32; 4] {
 }
 
 /// Stateful per-hub motion processor that builds and sends panel-link records for raw sensors,
-/// change-driven Orientation, and 6-DOF DeviceMotion.
+/// change-driven Orientation, 6-DOF DeviceMotion and the compass's 9-DOF motion.
 #[derive(Default)]
 struct MotionProcessor {
     orientation: OrientationTracker,
     orientation_gen: u64,
     fusion: DeviceMotionFusion,
+    compass: CompassFusion,
 }
 
 impl MotionProcessor {
@@ -269,6 +273,7 @@ impl MotionProcessor {
         if !rates.any() {
             self.orientation.reset();
             self.fusion.reset();
+            self.compass.reset();
             return true;
         }
         let gen = rates.orientation_gen();
@@ -307,6 +312,15 @@ impl MotionProcessor {
             }
         }
 
+        if !rates.enabled(Sensor::CompassMotion) {
+            self.compass.reset();
+        } else if let Some(sample) = self.compass.update(m, now_ns) {
+            if rates.due(Sensor::CompassMotion, now_ns) {
+                frame[len..len + 80].copy_from_slice(&wire::compass_motion(&sample));
+                len += 80;
+            }
+        }
+
         if len > 20 {
             frame[..20].copy_from_slice(&wire::time(now_ns));
             let ok = panel.send(&frame[..len]);
@@ -325,8 +339,8 @@ impl MotionProcessor {
 /// Each sensor's asked interval and when it was last sent.
 #[derive(Default)]
 pub struct Rates {
-    interval_us: [AtomicU32; 5],
-    last_ns: [AtomicU64; 5],
+    interval_us: [AtomicU32; Sensor::COUNT],
+    last_ns: [AtomicU64; Sensor::COUNT],
     orientation_gen: AtomicU64,
 }
 
@@ -425,7 +439,7 @@ impl Sensors {
         }
         let kinds = hub.found().sensors.iter().map(|(kind, ..)| kind.name()).collect::<Vec<_>>();
         logi!(
-            "ikernel: sensors: SSC streaming {} at {} Hz for motion (IDSR limits delivery; Orientation on change, DeviceMotion 6-DOF)",
+            "ikernel: sensors: SSC streaming {} at {} Hz for motion (IDSR limits delivery; Orientation on change, DeviceMotion 6-DOF, compass 9-DOF)",
             kinds.join(", "),
             hub.hz()
         );
@@ -434,6 +448,9 @@ impl Sensors {
 
     /// A rate from the panel link.
     pub fn on_rate(rates: &Rates, s: Sensor, interval_us: u32) {
+        if s == Sensor::AmbientLight {
+            return;
+        }
         rates.set(s, interval_us);
         logi!(
             "ikernel: sensors: iOS asks {:?} every {} us{}",
@@ -453,11 +470,12 @@ impl Drop for Sensors {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use onebridges::sensors::compass::MagCal;
     use std::io::Read;
     use std::net::TcpListener;
 
     fn motion_with_accel(accel: [f32; 3]) -> Motion {
-        Motion { accel, gyro: [0.0; 3], mag: [0.0; 3], have_gyro: true, have_mag: false }
+        Motion { accel, gyro: [0.0; 3], mag: [0.0; 3], have_gyro: true, have_mag: false, mag_cal: None }
     }
 
     fn approx3(a: [f32; 3], b: [f32; 3], tol: f32) -> bool {
@@ -472,6 +490,7 @@ mod tests {
             mag: [1.0, 2.0, 3.0],
             have_gyro: true,
             have_mag: false,
+            mag_cal: None,
         };
         let s: Vec<_> = motion_samples(&m).into_iter().flatten().collect();
         assert_eq!(s[0], (Sensor::Accelerometer, [-0.0, -0.0, -1.0]), "face up: z = -1 g");
@@ -683,6 +702,25 @@ mod tests {
                 assert!(approx3(dm.user_acceleration, [0.0; 3], 1e-5));
             }
             other => panic!("expected IDDM, got {other:?}"),
+        }
+
+        // The compass asks for its motion: nothing while the hub has not calibrated the magnetometer, then 'IDCM'.
+        rates.set(Sensor::DeviceMotion, 0);
+        rates.set(Sensor::CompassMotion, 16_667);
+        let north = Motion { mag: [0.0, 20.0, -40.0], have_mag: true, ..motion_with_accel([0.0, 0.0, 9.80665]) };
+        rates.set(Sensor::Orientation, 0);
+        assert!(proc.handle(&north, &rates, 252_000_000, &panel));
+        let cal = MagCal { status: 3, valid: true, ..MagCal::default() };
+        assert!(proc.handle(&Motion { mag_cal: Some(cal), ..north }, &rates, 302_000_000, &panel));
+        let mut cm_buf = [0u8; 100];
+        server.read_exact(&mut cm_buf).unwrap();
+        assert_eq!(wire::ClientMsg::decode(&cm_buf[..20]), Ok(Some((wire::ClientMsg::Time(302_000_000), 20))));
+        match wire::ClientMsg::decode(&cm_buf[20..]).unwrap().unwrap() {
+            (wire::ClientMsg::CompassMotion(c), 80) => {
+                assert!(c.heading_deg < 0.1 || c.heading_deg > 359.9, "{c:?}");
+                assert_eq!((c.level, c.heading_accuracy_deg), (5, 10.0));
+            }
+            other => panic!("expected IDCM, got {other:?}"),
         }
 
         panel.close();

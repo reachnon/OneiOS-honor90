@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
-//! A temporary lease of the live MEDIA speaker index. All mutations are serialized by
-//! the helper receive loop, never by a detached Binder worker or a writer thread.
+//! Legacy per-step speaker index lease and switch/return contract tests.
+//! Active iKernel takeover audio now pins Android's live MEDIA speaker index to max via
+//! `aaudio_helper::Helper::host_volume_full()` (supporting Android 16/17 `set_muted`,
+//! muted 0/15 recovery, `initStreamVolume` recovery, and guaranteed restore on exit/signals)
+//! while applying iOS's `IDVL` gain once in software.
+#![allow(dead_code)]
 use super::{system_server_up, terminated, AAudio};
 
 #[derive(Debug)]

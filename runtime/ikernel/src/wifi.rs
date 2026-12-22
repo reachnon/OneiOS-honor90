@@ -342,10 +342,37 @@ impl Join {
     }
 }
 
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn decode_hex_pmk(hex: &[u8]) -> Option<[u8; 32]> {
+    if hex.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, pair) in hex.chunks_exact(2).enumerate() {
+        let (Some(hi), Some(lo)) = (hex_nibble(pair[0]), hex_nibble(pair[1])) else {
+            for b in &mut out {
+                // SAFETY: a valid byte of our own temporary key buffer.
+                unsafe { core::ptr::write_volatile(b, 0) };
+            }
+            return None;
+        };
+        out[i] = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
 /// Parses APPLE80211_IOC_ASSOCIATE's request: the 656-byte layout of 24A446+ (32-bit authentication fields, the
 /// network at 0x10) or the older 592-byte one (the network at 0x0c); version 1. The network: ssid_length (u32),
 /// ssid[32], bssid[6], 2 unused, key_version, key_length (0x30), key_cipher (0x34), key_flags, key_index, key[64]
-/// (0x3c). A key is a 32-byte PMK (cipher 6), a passphrase of 8 to 63 bytes, or none (open): the hosted `join()`.
+/// (0x3c). A key is a 32-byte PMK (cipher 6), a 64-byte ASCII hex PMK, a passphrase of 8 to 63 bytes, or none (open).
 pub fn parse_associate(data: &[u8], req_len: u32) -> Result<Join, c_int> {
     let modern = match req_len {
         ASSOC_REQUEST27_LEN => true,
@@ -362,12 +389,21 @@ pub fn parse_associate(data: &[u8], req_len: u32) -> Result<Join, c_int> {
     if ssid_len == 0 || ssid_len > 32 || key_len > 64 {
         return Err(d::EINVAL_);
     }
-    let key_kind = if key_len == 32 && cipher == CIPHER_PMK {
-        KEY_PMK
+    let raw_key = &data[net + 0x3c..net + 0x3c + key_len];
+    let (key_kind, key) = if key_len == 32 && cipher == CIPHER_PMK {
+        (KEY_PMK, raw_key.to_vec())
+    } else if key_len == 64 {
+        let mut pmk = decode_hex_pmk(raw_key).ok_or(d::EINVAL_)?;
+        let out = pmk.to_vec();
+        for b in &mut pmk {
+            // SAFETY: a valid byte of our own temporary key buffer.
+            unsafe { core::ptr::write_volatile(b, 0) };
+        }
+        (KEY_PMK, out)
     } else if (8..=63).contains(&key_len) {
-        KEY_PASSPHRASE // cipher 10; another cipher with such a key is taken as one too (the hosted driver's rule)
+        (KEY_PASSPHRASE, raw_key.to_vec()) // cipher 10; another cipher with such a key is taken as one too (the hosted driver's rule)
     } else if key_len == 0 {
-        KEY_NONE
+        (KEY_NONE, Vec::new())
     } else {
         return Err(d::EINVAL_);
     };
@@ -375,9 +411,30 @@ pub fn parse_associate(data: &[u8], req_len: u32) -> Result<Join, c_int> {
         ssid: data[net + 4..net + 4 + ssid_len].to_vec(),
         bssid: data[net + 36..net + 42].try_into().map_err(|_| d::EINVAL_)?,
         key_kind,
-        key: data[net + 0x3c..net + 0x3c + key_len].to_vec(),
+        key,
         modern,
     })
+}
+
+/// Extracts an optional directed SSID from `APPLE80211_IOC_SCAN_REQ` (`struct apple80211_scan_data` v1: version at 0,
+/// bss_type at 4, bssid[6] at 8, pad[2] at 14, ssid_len at 16, ssid[32] at 20) into the 33-byte `CTL_OP_SCAN`
+/// payload `[len, ssid...]`. Wildcard scans, `IOC_SCAN_REQ_MULTIPLE`, and invalid inputs return `[0u8; 33]`.
+pub fn parse_scan_ssid(ty: i32, data: &[u8]) -> [u8; 33] {
+    let mut out = [0u8; 33];
+    if ty != IOC_SCAN_REQ || data.len() < 52 || ne_u32_at(data, 0) != 1 {
+        return out;
+    }
+    let ssid_len = ne_u32_at(data, 16) as usize;
+    if !(1..=32).contains(&ssid_len) {
+        return out;
+    }
+    let ssid = &data[20..20 + ssid_len];
+    if ssid[0] == 0 {
+        return out;
+    }
+    out[0] = ssid_len as u8;
+    out[1..1 + ssid_len].copy_from_slice(ssid);
+    out
 }
 
 // ---- the records ----
@@ -387,9 +444,10 @@ pub fn parse_associate(data: &[u8], req_len: u32) -> Result<Join, c_int> {
 pub fn channel_of(mhz: u32) -> [u32; 3] {
     let freq = if mhz == 0 { 5180 } else { mhz };
     if freq >= 5925 {
-        [1, (freq - 5950) / 5, 0x2 | 0x10 | 0x2000]
+        let ch = if freq == 5935 { 2 } else { freq.saturating_sub(5950) / 5 };
+        [1, ch, 0x2 | 0x10 | 0x2000]
     } else if freq >= 4900 {
-        [1, (freq - 5000) / 5, 0x2 | 0x10]
+        [1, freq.saturating_sub(5000) / 5, 0x2 | 0x10]
     } else {
         let ch = if freq == 2484 { 14 } else { freq.saturating_sub(2407) / 5 };
         [1, ch, 0x2 | 0x8]
@@ -648,10 +706,11 @@ pub fn supported_channels() -> Vec<u8> {
     out
 }
 
-/// AES, AES-CCM, power management, short slot/preamble, WPA2, WME, short GI (bit n in byte n / 8).
+/// TKIP, AES, AES-CCM, power management, short slot/preamble, TKIPMIC, WPA1, WPA2, WPA, WME, short GI
+/// (bit n in byte n / 8). WEP (bit 0) and AWDL (bit 32) stay clear.
 pub fn card_caps() -> [u8; 12] {
     let mut caps = [0u8; 12];
-    for bit in [2usize, 3, 6, 9, 10, 14, 17, 19] {
+    for bit in [1usize, 2, 3, 6, 9, 10, 12, 13, 14, 15, 17, 19] {
         caps[bit / 8] |= 1u8 << (bit % 8);
     }
     caps
@@ -855,6 +914,44 @@ static EV_CONNECTED_SAID: AtomicBool = AtomicBool::new(false);
 static FIRST_POWER_SAID: AtomicBool = AtomicBool::new(false);
 static FIRST_SCAN_SAID: AtomicBool = AtomicBool::new(false);
 static FIRST_JOIN_SAID: AtomicBool = AtomicBool::new(false);
+static ASSOC_REJECT_LOGGED: AtomicU64 = AtomicU64::new(0);
+
+/// Logs rejected `IOC_ASSOCIATE` requests concisely with non-secret metadata only (never SSID or key bytes),
+/// rate-limited to the first 8 rejections.
+fn log_rejected_associate(data: &[u8], req_len: u32, err: c_int) {
+    if ASSOC_REJECT_LOGGED.fetch_add(1, Ordering::Relaxed) >= 8 {
+        return;
+    }
+    let version = if data.len() >= 4 { ne_u32_at(data, 0) } else { 0 };
+    if matches!(req_len, ASSOC_REQUEST_LEN | ASSOC_REQUEST27_LEN) && data.len() >= req_len as usize {
+        let modern = req_len == ASSOC_REQUEST27_LEN;
+        let (auth_lower, auth_upper, net) = if modern {
+            (ne_u32_at(data, 8), ne_u32_at(data, 12), 0x10)
+        } else {
+            (u32::from(u16::from_ne_bytes([data[6], data[7]])), u32::from(u16::from_ne_bytes([data[8], data[9]])), 0x0c)
+        };
+        let key_len = ne_u32_at(data, net + 0x30);
+        let cipher = ne_u32_at(data, net + 0x34);
+        logf!(
+            "ikernel: wifi: rejected ASSOCIATE req_len=%u ver=%u auth=0x%x/0x%x key_len=%u cipher=%u err=%d",
+            req_len,
+            version,
+            auth_lower,
+            auth_upper,
+            key_len,
+            cipher,
+            err
+        );
+    } else {
+        logf!(
+            "ikernel: wifi: rejected ASSOCIATE req_len=%u data_len=%zu ver=%u err=%d",
+            req_len,
+            data.len(),
+            version,
+            err
+        );
+    }
+}
 /// After a failed connect the next try waits this long (an xnuhost without the control: en0's flags are asked often).
 static RETRY_AT: Mutex<Option<Instant>> = Mutex::new(None);
 const RETRY_AFTER: Duration = Duration::from_secs(2);
@@ -1320,7 +1417,7 @@ fn guest_continuous_ns() -> u64 {
 /// A get of `ty` with `st` (SCAN_RESULT and CURRENT_NETWORK read the scan list).
 pub fn get(ty: i32, st: &WifiState) -> Answer {
     match ty {
-        IOC_CARD_CAPABILITIES => Answer::Out(live_card_caps().to_vec()),
+        IOC_CARD_CAPABILITIES => Answer::Bytes(live_card_caps().to_vec()),
         IOC_SCAN_RESULT => {
             // SAFETY: gettid has no precondition.
             let tid = unsafe { libc::gettid() };
@@ -1372,10 +1469,17 @@ pub fn set(ty: i32, data: &[u8], req_len: u32) -> Result<(), c_int> {
             if !FIRST_SCAN_SAID.swap(true, Ordering::Relaxed) {
                 logf!("ikernel: wifi: first SCAN request (req=%d)", ty);
             }
-            call(CTL_OP_SCAN, &[0u8; 33])
+            let payload = parse_scan_ssid(ty, data);
+            call(CTL_OP_SCAN, &payload)
         }
         IOC_ASSOCIATE => {
-            let join = parse_associate(data, req_len)?;
+            let join = match parse_associate(data, req_len) {
+                Ok(j) => j,
+                Err(e) => {
+                    log_rejected_associate(data, req_len, e);
+                    return Err(e);
+                }
+            };
             if !FIRST_JOIN_SAID.swap(true, Ordering::Relaxed) {
                 logf!("ikernel: wifi: first JOIN request (ssid_len=%zu)", join.ssid.len());
             }
@@ -2057,6 +2161,21 @@ mod tests {
         let j = parse_associate(&old, ASSOC_REQUEST_LEN).unwrap();
         assert_eq!((j.ssid.as_slice(), j.key_kind, j.key.len(), j.modern), (&b"Hi"[..], KEY_PMK, 32, false));
 
+        // A 64-byte ASCII hex PSK decodes to the 32-byte raw PMK; non-hex 64-byte keys are rejected.
+        let mut hex_req = req.clone();
+        hex_req[net + 0x30..net + 0x34].copy_from_slice(&64u32.to_ne_bytes());
+        hex_req[net + 0x34..net + 0x38].copy_from_slice(&CIPHER_PASSPHRASE.to_ne_bytes());
+        let hex_str = b"0123456789abcdefABCDEF01234567890123456789abcdefABCDEF0123456789";
+        hex_req[net + 0x3c..net + 0x3c + 64].copy_from_slice(hex_str);
+        let j = parse_associate(&hex_req, ASSOC_REQUEST27_LEN).unwrap();
+        assert_eq!(j.key_kind, KEY_PMK);
+        assert_eq!(j.key.len(), 32);
+        assert_eq!(&j.key[..8], &[0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef]);
+        assert_eq!(&j.key[8..11], &[0xab, 0xcd, 0xef]);
+        let mut bad_hex = hex_req.clone();
+        bad_hex[net + 0x3c + 63] = b'g';
+        assert_eq!(parse_associate(&bad_hex, ASSOC_REQUEST27_LEN).err(), Some(d::EINVAL_));
+
         // Open; and refusals: another length, a bad version, a 5-byte key, an empty name.
         let mut open = req.clone();
         open[net + 0x30..net + 0x34].copy_from_slice(&0u32.to_ne_bytes());
@@ -2089,6 +2208,44 @@ mod tests {
         assert_eq!(vendor_code(b"com.apple"), KEV_VENDOR_APPLE);
         assert!(vendor_code(b"com.example") >= 1000);
         assert_eq!(filter_payload([1, 6, 1]), [1, 0, 0, 0, 6, 0, 0, 0, 1, 0, 0, 0]);
+    }
+
+    #[test]
+    fn card_caps_returns_bytes_channel_handles_6ghz_ch2_and_scan_ssid_parses_directed_probes() {
+        let st = WifiState::decode(&state_bytes()).unwrap();
+        assert_eq!(get(IOC_CARD_CAPABILITIES, &st), Answer::Bytes(card_caps().to_vec()));
+
+        // 6 GHz channel 2 (5935 MHz) must not underflow; 5955 MHz is channel 1.
+        assert_eq!(channel_of(5935), [1, 2, 0x2 | 0x10 | 0x2000]);
+        assert_eq!(channel_of(5955), [1, 1, 0x2 | 0x10 | 0x2000]);
+        assert_eq!(channel_of(5925), [1, 0, 0x2 | 0x10 | 0x2000]);
+
+        // Wildcard scan (empty payload or ssid_len == 0).
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &[]), [0u8; 33]);
+        let mut scan = vec![0u8; 64];
+        scan[0..4].copy_from_slice(&1u32.to_ne_bytes());
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &scan), [0u8; 33]);
+
+        // Directed SSID in apple80211_scan_data v1 (ssid_len at 16, ssid at 20).
+        scan[16..20].copy_from_slice(&6u32.to_ne_bytes());
+        scan[20..26].copy_from_slice(b"Hidden");
+        let parsed = parse_scan_ssid(IOC_SCAN_REQ, &scan);
+        assert_eq!(parsed[0], 6);
+        assert_eq!(&parsed[1..7], b"Hidden");
+        assert!(parsed[7..].iter().all(|&b| b == 0));
+
+        // IOC_SCAN_REQ_MULTIPLE, wrong version, invalid length, or leading NUL stay wildcard.
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ_MULTIPLE, &scan), [0u8; 33]);
+        let mut bad_ver = scan.clone();
+        bad_ver[0..4].copy_from_slice(&2u32.to_ne_bytes());
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &bad_ver), [0u8; 33]);
+        let mut too_long = scan.clone();
+        too_long[16..20].copy_from_slice(&33u32.to_ne_bytes());
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &too_long), [0u8; 33]);
+        let mut nul_lead = scan.clone();
+        nul_lead[20] = 0;
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &nul_lead), [0u8; 33]);
+        assert_eq!(parse_scan_ssid(IOC_SCAN_REQ, &scan[..51]), [0u8; 33]);
     }
 
     /// A stand-in for xnuhost's control: answers GET_STATE, GET_SCAN and the sets, records what it was asked,

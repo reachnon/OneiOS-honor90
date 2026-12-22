@@ -445,6 +445,36 @@ static LATEST_FIX_LOCK: Lock = Lock::new();
 static LATEST_FIX: Global<Option<GnssFix>> = Global::new(None);
 static LATEST_STATUS: AtomicI32 = AtomicI32::new(0);
 
+/// These locks are process-private. A fork must copy them while its own thread holds them,
+/// after any in-flight path, descriptor or fix update has finished (iDroid #4162).
+pub(crate) struct ForkGuard {
+    // Fields drop in reverse acquisition order.
+    _fix: Hold<'static>,
+    _fds: Hold<'static>,
+    _socket: Hold<'static>,
+}
+
+pub(crate) fn before_fork() -> ForkGuard {
+    // Normal operations take only one of these at a time, outside socket I/O and thread creation.
+    let socket = Hold::new(&G_SOCKET_LOCK);
+    let fds = Hold::new(&GNSS_FDS_LOCK);
+    let fix = Hold::new(&LATEST_FIX_LOCK);
+    ForkGuard { _fix: fix, _fds: fds, _socket: socket }
+}
+
+impl ForkGuard {
+    pub(crate) fn after_fork(self, child: bool) {
+        if child {
+            // The configured path and guest descriptors survive fork. The parent's proxy thread
+            // does not, so its cached location and status cannot stand in for a current reading.
+            // SAFETY: the child is single-threaded and self still holds LATEST_FIX_LOCK.
+            unsafe { *LATEST_FIX.get() = None };
+            LATEST_STATUS.store(0, Ordering::Release);
+        }
+        // Dropping self releases this process's copy, including on a failed fork.
+    }
+}
+
 fn record_latest_fix(fix: GnssFix) {
     let _hold = Hold::new(&LATEST_FIX_LOCK);
     // SAFETY: guarded by LATEST_FIX_LOCK.
@@ -567,16 +597,15 @@ pub fn ioctl(fd: c_int, req: u32, arg: u64) -> Option<Sys> {
             if !valid_guest_range(arg, size_of::<DarwinGnssTermios>() as u64) {
                 return Some(Sys::fail(d::EFAULT_));
             }
-            let _hold = Hold::new(&GNSS_FDS_LOCK);
-            // SAFETY: guarded by GNSS_FDS_LOCK and valid_guest_range verified above.
-            unsafe {
-                if let Some(e) = (*GNSS_FDS.get()).iter().find(|e| e.fd == fd) {
-                    let _ = e.mode;
-                    ptr::write_unaligned(arg as usize as *mut DarwinGnssTermios, e.termios);
-                    return Some(Sys::ok(0));
-                }
-            }
-            Some(Sys::fail(d::EBADF_))
+            let termios = {
+                let _hold = Hold::new(&GNSS_FDS_LOCK);
+                // SAFETY: the table is locked. Copy the value before touching guest memory.
+                unsafe { (*GNSS_FDS.get()).iter().find(|e| e.fd == fd).map(|e| e.termios) }
+            };
+            let Some(termios) = termios else { return Some(Sys::fail(d::EBADF_)) };
+            // SAFETY: valid_guest_range verified above.
+            unsafe { ptr::write_unaligned(arg as usize as *mut DarwinGnssTermios, termios) };
+            Some(Sys::ok(0))
         }
         TIOCSETA | TIOCSETAW | TIOCSETAF => {
             if !valid_guest_range(arg, size_of::<DarwinGnssTermios>() as u64) {

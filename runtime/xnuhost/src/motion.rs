@@ -115,6 +115,7 @@ mod tests {
             mag: [1.0, 2.0, 3.0],
             have_gyro: true,
             have_mag: true,
+            mag_cal: None,
         };
         let mut sent = 0;
         while send(&dev, &m) {
@@ -140,6 +141,7 @@ mod tests {
             mag: [1.0, 2.0, 3.0],
             have_gyro: true,
             have_mag: true,
+            mag_cal: None,
         };
         let limiter = RateLimiter::new(MIN_INTERVAL_NS); // 20 ms = 50 Hz
                                                          // Feed 236 Hz samples (~4.237 ms apart) for 100 ms (24 samples): only 5 fit in 100 ms (0, 21.2, 42.4, 63.6, 84.7 ms).

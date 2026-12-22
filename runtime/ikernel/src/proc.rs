@@ -131,7 +131,9 @@ fn fork_guest() -> libc::pid_t {
     hostlink::torch_before_fork();
     trap::necp_before_fork();
     let gpu_pool = gpu::before_fork();
+    let gnss = crate::gnss::before_fork();
     let (child, saved_errno) = aio.fork();
+    gnss.after_fork(child == 0);
     gpu::after_fork(gpu_pool, child == 0);
     if child == 0 {
         // A sibling may have started exit between fork preparation and the
@@ -1421,6 +1423,14 @@ fn pressure_tier(path: &[u8], severe: bool, reserve_at_risk: bool) -> Option<c_i
     if find(path, b".appex/").is_some() {
         let name = path.rsplit(|b| *b == b'/').next()?;
         if matches!(name, b"com.apple.WebKit.WebContent" | b"com.apple.WebKit.Networking" | b"com.apple.WebKit.GPU") {
+            return (severe || reserve_at_risk).then_some(1);
+        }
+        // Spare interactive wallpaper / photo-poster providers from early tier-0 widget shedding (iDroid #4292).
+        if path.starts_with(b"/System/Library/ExtensionKit/Extensions/Wallpaper.appex/")
+            || path.starts_with(b"/System/Library/ExtensionKit/Extensions/WallpaperImageExtension.appex/")
+            || path.starts_with(b"/System/Library/ExtensionKit/Extensions/WallpaperAerialsExtension.appex/")
+            || path.starts_with(b"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/")
+        {
             return (severe || reserve_at_risk).then_some(1);
         }
         return Some(0);
@@ -3273,6 +3283,22 @@ mod tests {
             assert_eq!(pressure_tier(path.as_bytes(), true, false), Some(1));
         }
         assert_eq!(pressure_tier(b"/Applications/Widget.appex/Widget", false, false), Some(0));
+        assert_eq!(
+            pressure_tier(
+                b"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider",
+                false,
+                false
+            ),
+            None
+        );
+        assert_eq!(
+            pressure_tier(
+                b"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider",
+                true,
+                false
+            ),
+            Some(1)
+        );
         assert_eq!(pressure_tier(b"/usr/libexec/cameracaptured", true, true), None);
         assert_eq!(pressure_tier(b"/Applications/MobileSafari.app/MobileSafari", true, true), None);
         assert_eq!(pressure_tier(b"/usr/libexec/other", false, true), None);
