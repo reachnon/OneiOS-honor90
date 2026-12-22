@@ -2,7 +2,7 @@
 # Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently on this phone
 # comes from its row in runtime/bridges/hw/host_device.rs (honor-90, the source of truth).
 #
-# Marks: [F] read/verified on the live REA-NX9 (2026-12-18 to 2026-12-22), [I] inferred from SM7450 / Android 15 Treble conventions.
+# Marks: [F] read/verified on the live REA-NX9 (2026-12-18 to 2026-12-23), [I] inferred from SM7450 / Android 15 Treble conventions.
 
 [host]
 name = "honor-90"
@@ -48,8 +48,10 @@ ram-session-reserve = "768M"
 # [F] Exact KGSL/FDT chip ID is 0x06060201 (gpu_id 662, cache iocoherent). Mesa Turnip FD644 matches 0x06060201.
 # [F] Honor's 5.10 msm_kgsl.ko panics (AP_S_PANIC in get_mem_data+0x44) if /sys/class/kgsl/kgsl/proc/<pid>/gpumem_debug
 #     is read; ramfix.rs uses an explicit allowlist of safe KGSL proc counters.
-# [F] Native iKernel GPU: ikernel-gpuhost + reims-vgpu + metal2vulkan + Turnip FD644 (TU_DEBUG=nocb, UBWC scanout
-#     modifier 0x0500000000000001): locked 60.0 FPS (0 dropped, 0 unshown, consistent colors including App Switcher).
+# [F] Native iKernel GPU: v0.1.113 ikernel-gpuhost + reims-vgpu + metal2vulkan + Turnip FD644 (TU_DEBUG=nocb,
+#     UBWC scanout modifier 0x0500000000000001, 0013-turnip-a6xx-gmem-swap.patch): locked 60.0 FPS (0 dropped,
+#     0 unshown, consistent App Switcher colors, working IOSurface video texture playback). Hardware OpenGL ES 3.0
+#     (AppleMetalGLRenderer -> Turnip Adreno (TM) 644, OpenGL ES 3.0 Metal - 105) verified live.
 chip_name = "Adreno644v1"
 chip_id = "0x06060201"
 kgsl_device = "/dev/kgsl-3d0"
@@ -83,11 +85,13 @@ touch = "[F] /dev/input/event6 input_mt_wrapper (MT Protocol A -> B/IDTM transla
 side_keys = "[F] gpio-keys + pmic_resin read-only EVIOCGKEY chord (Vol Up + Vol Down 3.5s) via honor90-switch.sh"
 
 [peripherals]
-# [F] Verified live across Boots #4-#36 on REA-NX9:
+# [F] Verified live across Boots #4-#48 on REA-NX9:
 wifi_bt = "[F] Qualcomm WCN6750: HIDL ISupplicant@1.4 (+ Honor @4.0 chain, StaNetwork@1.3/@1.4, live IOC_CARD_CAPABILITIES, TKIP/WPA2 mixed-mode & PMF joins) 5 GHz (468 Mb/s), 2.4 GHz hotspot, and WPA/WPA2-PSK home router + DHCP + Safari + Location; HIDL IBluetoothHci@1.0 paired live"
-audio = "[F] AAudio fastMixer 48 kHz stereo PCM (ONEIOS_AUDIO_MMAP=off, ONEIOS_AUDIO_PERF=none, ONEIOS_AUDIO_LINGER_S=600, FastMixer pre-takeover prime, automatic MagicOS speaker volume handoff/restore); live speaker playback verified"
-video_codec = "[F] Codec2 HEVC & H.264 via oneencoder (encoder-10bit=nv12, Android 15 fallback_coded_size <128->128x128 for 96x96 HEIC tiles, MediaCodec csd-0/csd-1 header fallback); live H.264 1920x1440/1920x1080 encode & decode verified (on-device Photos playback hits v0.1.93 metal2vulkan rt-unbuilt-iosurface-texture)"
-camera = "[F] Pure-Rust HIDL ICameraProvider@2.4 + configureStreams_3_5 + 2-lens V54 plist + v0.1.114 ISP.mediacapture: fast launch, rear wide & front photo, panorama + recovery, and hardware H.264 video encode verified live; live Photo<->Video rear preview switch & in-iOS video playback remain partial"
+audio = "[F] AAudio fastMixer 48 kHz stereo PCM (ONEIOS_AUDIO_MMAP=off, ONEIOS_AUDIO_PERF=none, ONEIOS_AUDIO_LINGER_S=600, FastMixer pre-takeover prime, automatic MagicOS speaker volume handoff/restore) + v0.1.113 iDroidAudio.driver + mic_link.rs; speaker playback & duplex mic (Voice Memos Stereo + Lossless) verified live"
+video_codec = "[F] Codec2 HEVC & H.264 via oneencoder (encoder-10bit=nv12, Android 15 fallback_coded_size <128->128x128 for 96x96 HEIC tiles, MediaCodec csd-0/csd-1 header fallback); live H.264 encode/decode and smooth in-Gallery video playback verified on v0.1.113"
+camera = "[F] Pure-Rust HIDL ICameraProvider@2.4 + configureStreams_3_5 + 2-lens V54 plist + v0.1.113 ISP.mediacapture: fast launch, rear wide & front photo, panorama + recovery, rear & front live video preview, hardware H.264 recording, and smooth in-Gallery playback verified live"
+apple_services = "[F] native-sapd (sapd-kit-0.1.114 + owner-fetched Apple SAP assets + ONEIOS_NATIVE_SAPD_LOCAL=1 private mount namespace): App Store, Stocks, and Apple Music browse verified live (Weather loads live data then closes after ~4s on NSException)"
+modem = "[F] Opt-in HONOR90_BASEBAND=1 (Qualcomm SM7450 MSM.1D30.MPSS.DE.3.0.5.101, AF_QIPCRTR, BasebandServer): CommCenter opens qmux1/qmux2 (link 1, stage 3, NAS registration=2, 256+ TX / 287+ RX live QMI frames) and releases cleanly on return; SIM registration/data/calls/SMS untested (no SIM)"
 sensors = "[F] QRTR SSC (lsm6dso accel/gyro 50ms FIFO batched, ak0991x mag + mag_cal, proximity): auto-rotate, 6-DOF DeviceMotion (~1,180 frames/60s, 0 dropped), 9-DOF Compass (IDCM), and network Location all verified live; under-OLED tsl2510 ALS disabled"
 charger = "[F] USB / bk_battery / ucsi-source-psy (/sys/class/power_supply/*)"
 vibrator = "[F] QTI AIDL IVibrator/default v2 (4/4 live effects played, 0 HAL failures)"

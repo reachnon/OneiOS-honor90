@@ -37,6 +37,7 @@ pub const CAM_TAG_LENS_MINIMUM_FOCUS_DISTANCE: u32 = 0x90005;
 pub const CAM_TAG_CAPABILITIES: u32 = 0xc000c;
 pub const CAM_TAG_AVAILABLE_REQUEST_KEYS: u32 = 0xc000d;
 pub const CAM_TAG_STREAM_CONFIGURATIONS: u32 = 0xd000a;
+pub const CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS: u32 = 0xd000b;
 pub const CAM_TAG_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION: u32 = 0xd0014;
 pub const CAM_TAG_SENSOR_PIXEL_MODE: u32 = 0xe0020;
 pub const CAM_TAG_SENSOR_ORIENTATION: u32 = 0xe000e;
@@ -234,6 +235,8 @@ pub struct CameraModes {
     /// Output stream tuples (pixel format, width, height) before transport constraints.
     pub outputs: Vec<(i32, i32, i32)>,
     pub maximum_outputs: Vec<(i32, i32, i32)>,
+    /// YUV output modes with a known positive Android minimum frame duration in nanoseconds.
+    pub video_modes: Vec<(i32, i32, i64)>,
 }
 
 impl CameraModes {
@@ -283,12 +286,63 @@ impl CameraModes {
                 .filter(|&(w, h)| w > 0 && h > 0),
             outputs: outputs(CAM_TAG_STREAM_CONFIGURATIONS),
             maximum_outputs: outputs(CAM_TAG_STREAM_CONFIGURATIONS_MAXIMUM_RESOLUTION),
+            video_modes: meta
+                .entry(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS)
+                .and_then(|e| e.of(CAM_META_INT64, 0))
+                .map(|e| {
+                    let mut modes = Vec::new();
+                    for row in 0..e.count as usize / 4 {
+                        let i = row * 4;
+                        let (format, width, height, duration_ns) =
+                            (e.i64_at(i), e.i64_at(i + 1), e.i64_at(i + 2), e.i64_at(i + 3));
+                        if format == i64::from(FORMAT_YUV_420_888)
+                            && width > 0
+                            && height > 0
+                            && duration_ns > 0
+                            && width <= i64::from(i32::MAX)
+                            && height <= i64::from(i32::MAX)
+                        {
+                            let mode = (width as i32, height as i32, duration_ns);
+                            if modes.len() < CAM_MAX_SIZES && !modes.contains(&mode) {
+                                modes.push(mode);
+                            }
+                        }
+                    }
+                    modes
+                })
+                .unwrap_or_default(),
         }
     }
 
     pub fn has_request_key(&self, tag: u32) -> Option<bool> {
         (!self.request_keys.is_empty()).then(|| self.request_keys.contains(&(tag as i32)))
     }
+}
+
+fn json_video_modes(modes: &[(i32, i32, i64)]) -> String {
+    use std::fmt::Write;
+    let mut json = String::from("[");
+    for (index, &(width, height, duration_ns)) in modes.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        let _ = write!(json, "{{\"width\":{width},\"height\":{height},\"minFrameDurationNs\":{duration_ns}}}");
+    }
+    json.push(']');
+    json
+}
+
+fn json_fps_ranges(ranges: &[(i32, i32)]) -> String {
+    use std::fmt::Write;
+    let mut json = String::from("[");
+    for (index, &(min, max)) in ranges.iter().enumerate() {
+        if index > 0 {
+            json.push(',');
+        }
+        let _ = write!(json, "{{\"min\":{min},\"max\":{max}}}");
+    }
+    json.push(']');
+    json
 }
 
 pub(crate) fn id_hex(id: &str) -> String {
@@ -535,6 +589,26 @@ impl CamInfo {
         self.equiv35 = if self.focal_mm > 0.0 && diagonal > 0.0 { self.focal_mm * 43.27 / diagonal } else { 0.0 };
     }
 
+    /// Helper-log representation split into bounded physical lines. The stdout inventory record remains whole.
+    pub(crate) fn inventory_log_lines(&self) -> Option<Vec<String>> {
+        use std::fmt::Write;
+
+        let inventory = self.inventory_line()?;
+        let (base, _) = inventory.split_once(" videoModes=")?;
+        let mut lines = Vec::with_capacity(1 + self.modes.video_modes.len() + self.fps.len());
+        lines.push(base.to_owned());
+        let route = format!("role={} id_hex={}", self.role.name(), id_hex(&self.id));
+        for &(width, height, duration_ns) in &self.modes.video_modes {
+            let mut line = format!("oneios-camera-video-mode-v1 {route} ");
+            let _ = write!(line, r#"{{"width":{width},"height":{height},"minFrameDurationNs":{duration_ns}}}"#);
+            lines.push(line);
+        }
+        for &(min, max) in &self.fps {
+            lines.push(format!(r#"oneios-camera-fps-range-v1 {route} {{"min":{min},"max":{max}}}"#));
+        }
+        Some(lines)
+    }
+
     /// The same versioned, whitespace-delimited record for stopped sync and live helper enumeration.
     /// Keep absent metadata distinct from zero (a real fixed-focus lens or a zero-degree mount).
     pub(crate) fn inventory_line(&self) -> Option<String> {
@@ -554,11 +628,12 @@ impl CamInfo {
         // Pixel array (including inactive margins), never an output size or the preview crop.
         let pitch = if self.pixel_w > 0 { self.physical_w * 1000.0 / self.pixel_w as f32 } else { 0.0 };
         Some(format!(
-            "oneios-camera-v1 role={} id_hex={} parent_hex={} facing={} logical={} orientation={} still_w={} still_h={} min_focus_d={} equiv35_mm={} pixel_um={} focal_mm={} aperture={}",
+            "oneios-camera-v1 role={} id_hex={} parent_hex={} facing={} logical={} orientation={} still_w={} still_h={} min_focus_d={} equiv35_mm={} pixel_um={} focal_mm={} aperture={} videoModes={} fpsRanges={}",
             self.role.name(), id_hex(&self.id), id_hex(&self.parent), facing, u8::from(self.logical),
             value(self.orientation_known.then_some(self.orientation)), value(still.map(|s| s.0)), value(still.map(|s| s.1)),
             value(self.min_focus_distance.filter(|d| d.is_finite() && *d >= 0.0)),
             positive(self.equiv35), positive(pitch), positive(self.focal_mm), positive(self.aperture.unwrap_or(0.0)),
+            json_video_modes(&self.modes.video_modes), json_fps_ranges(&self.fps),
         ))
     }
 
@@ -692,12 +767,15 @@ impl CamInfo {
             .max_by_key(|&(w, _)| w)
     }
 
-    /// The frame-rate range for `fps` (`cam_pick_fps`): a fixed range at the rate is best; then the nearest top rate,
-    /// the narrower range first. None when the camera lists none.
+    /// The frame-rate range nearest `fps`; a fixed range is preferred, then the nearest top rate.
     pub fn pick_fps(&self, fps: i32) -> Option<(i32, i32)> {
         let cost = |&(lo, hi): &(i32, i32)| (hi - fps).abs() * 100 + (hi - lo);
-        // The first of the cheapest, as C's strict `<`.
-        self.fps.iter().copied().reduce(|best, r| if cost(&r) < cost(&best) { r } else { best })
+        self.fps.iter().copied().reduce(|best, range| if cost(&range) < cost(&best) { range } else { best })
+    }
+
+    /// A fixed rate explicitly advertised by the HAL; variable ranges do not promise exact cadence.
+    pub(crate) fn pick_fixed_fps(&self, fps: i32) -> Option<(i32, i32)> {
+        self.fps.iter().copied().find(|&(lo, hi)| lo == fps && hi == fps)
     }
 
     /// What the guest is told of the camera (`cam_info_to_wire`).
@@ -755,7 +833,7 @@ pub(crate) mod tests {
 
     impl Builder {
         pub fn new() -> Builder {
-            Builder { buffer: vec![0; 2048], entries: 0, data: 0 }
+            Builder { buffer: vec![0; 8192], entries: 0, data: 0 }
         }
 
         pub fn add(&mut self, tag: u32, ty: u8, count: u32, values: &[u8]) -> &mut Self {
@@ -807,7 +885,7 @@ pub(crate) mod tests {
         /// The header written; the buffer cut to its size.
         pub fn finish(&mut self) -> Vec<u8> {
             let total = 48 + 16 * 16 + self.data;
-            let header = [total, 1, 0, self.entries, 16, 48, self.data, 1024, 48 + 16 * 16, 0, 0, 0];
+            let header = [total, 1, 0, self.entries, 16, 48, self.data, self.data.max(1024), 48 + 16 * 16, 0, 0, 0];
             for (i, v) in header.iter().enumerate() {
                 self.buffer[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
             }
@@ -829,6 +907,13 @@ pub(crate) mod tests {
             .i32s(CAM_TAG_PIXEL_ARRAY_SIZE, &[16320, 12240])
             .bytes(CAM_TAG_CAPABILITIES, &[0, 11, 3])
             .i32s(CAM_TAG_STREAM_CONFIGURATIONS, &streams)
+            .i64s(
+                CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS,
+                &[
+                    0x23, 1920, 1080, 33_333_333, 0x23, 1280, 720, 16_666_667, 0x23, 3840, 2160, 0, 0x21, 1920, 1080,
+                    10_000_000,
+                ],
+            )
             .i32s(CAM_TAG_AE_AVAILABLE_FPS_RANGES, &[15, 30, 30, 30, 60, 60, 7, 24])
             .i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &[15, 30])
             .bytes(CAM_TAG_BUFFER_MANAGEMENT, &[0])
@@ -855,16 +940,38 @@ pub(crate) mod tests {
         assert!(info.equiv35 > 21.0 && info.equiv35 < 24.0);
         assert!(info.sizes.len() == 5 && info.sizes[0].0 == 4000 && info.sizes[4].0 == 1440);
         assert!(info.fps.len() == 4 && info.fps[2].1 == 60);
+        assert_eq!(
+            info.modes.video_modes,
+            vec![(1920, 1080, 33_333_333), (1280, 720, 16_666_667)],
+            "unknown-duration and non-YUV streams are not video capability claims",
+        );
         assert_eq!(info.pick_size(1280, 720), Some((1280, 720)));
         assert_eq!(info.pick_size(1600, 900), Some((1280, 720))); // the same shape, not larger
         assert_eq!(info.pick_size(800, 800), Some((1920, 1080))); // no such shape: the largest that fits
         assert_eq!(info.pick_size(4000, 3000), Some((1440, 1080))); // never above the transport's limit
+        info.sizes.push((1920, 1440));
+        assert_eq!(info.pick_size(1920, 1440), Some((1920, 1440))); // UHD preview fits VirtIO
+        assert_eq!(info.pick_size_within(1920, 1440, 1920, 1440), Some((1920, 1440))); // helper ring
+        assert_eq!(info.pick_size_within(3840, 2160, 4096, 2160), Some((1920, 1080))); // same 16:9 shape
+        assert!(info.sizes.contains(&(4000, 3000))); // 4:3 high-resolution still remains independently advertised
         assert_eq!(info.fallback_size(1920, 1080), Some((1280, 720)));
         assert_eq!(info.fallback_size(1280, 720), None); // don't substitute a 4:3 mode
         assert_eq!(info.pick_fps(30), Some((30, 30)));
         assert_eq!(info.pick_fps(60), Some((60, 60)));
+        assert_eq!(info.pick_fps(24), Some((7, 24)));
         assert_eq!(info.pick_fps(25).map(|r| r.1), Some(24));
+        assert_eq!(info.pick_fps(15), Some((7, 24)));
+        assert_eq!(info.pick_fixed_fps(24), None);
+        assert_eq!(info.pick_fixed_fps(30), Some((30, 30)));
+        assert_eq!(info.pick_fps(120), Some((60, 60)));
         info.role = Role::Wide;
+        let inventory = info.inventory_line().unwrap();
+        assert!(inventory.contains(
+            "videoModes=[{\"width\":1920,\"height\":1080,\"minFrameDurationNs\":33333333},{\"width\":1280,\"height\":720,\"minFrameDurationNs\":16666667}]"
+        ));
+        assert!(inventory.contains(
+            "fpsRanges=[{\"min\":15,\"max\":30},{\"min\":30,\"max\":30},{\"min\":60,\"max\":60},{\"min\":7,\"max\":24}]"
+        ));
         let wire = info.to_wire();
         assert!(wire.role == Role::Wide as u32 && wire.max_width == 1920 && wire.max_height == 1080);
         assert!(wire.max_fps == 60 && wire.focal_um == 6300 && wire.orientation == 90);
@@ -1071,9 +1178,42 @@ pub(crate) mod tests {
         assert!(c.inventory_line().is_none());
         assign_roles(std::slice::from_mut(&mut c));
         let row = c.inventory_line().unwrap();
-        assert_eq!(row, "oneios-camera-v1 role=tele3 id_hex=360a3d parent_hex=30 facing=back logical=0 orientation=0 still_w=4000 still_h=3000 min_focus_d=0 equiv35_mm=86.54 pixel_um=1 focal_mm=20 aperture=2.8");
+        assert_eq!(row, "oneios-camera-v1 role=tele3 id_hex=360a3d parent_hex=30 facing=back logical=0 orientation=0 still_w=4000 still_h=3000 min_focus_d=0 equiv35_mm=86.54 pixel_um=1 focal_mm=20 aperture=2.8 videoModes=[] fpsRanges=[]");
         c.role = Role::Other;
         assert!(c.inventory_line().is_none());
+    }
+
+    #[test]
+    fn helper_inventory_log_splits_large_metadata_without_truncation() {
+        let mut c = CamInfo::named("rear-camera", "");
+        c.role = Role::Wide;
+        c.facing = OC_FACING_BACK;
+        c.modes.video_modes = (1..=CAM_MAX_SIZES).map(|index| (index as i32 * 16, 720, 33_333_333)).collect();
+        c.fps = vec![(30, 30), (60, 60)];
+
+        let stdout_record = c.inventory_line().unwrap();
+        assert!(stdout_record.len() > 399);
+        let log_lines = c.inventory_log_lines().unwrap();
+        assert_eq!(log_lines.len(), 1 + CAM_MAX_SIZES + 2);
+        assert!(log_lines.iter().all(|line| line.len() <= 399));
+        assert!(log_lines[1].starts_with("oneios-camera-video-mode-v1 role=wide id_hex=726561722d63616d657261 "));
+        assert_eq!(
+            log_lines.last().unwrap(),
+            r#"oneios-camera-fps-range-v1 role=wide id_hex=726561722d63616d657261 {"min":60,"max":60}"#
+        );
+    }
+
+    #[test]
+    fn inventory_discovers_yuv_modes_after_non_yuv_duration_rows() {
+        let mut durations = Vec::new();
+        for _ in 0..CAM_MAX_SIZES {
+            durations.extend_from_slice(&[0x21, 1920, 1080, 10_000_000]);
+        }
+        durations.extend_from_slice(&[0x23, 1920, 1080, 33_333_333, 0x23, 1280, 720, 16_666_667]);
+        let meta = Builder::new().i64s(CAM_TAG_SCALER_AVAILABLE_MIN_FRAME_DURATIONS, &durations).finish();
+        let mut camera = CamInfo::default();
+        camera.read(&meta[..]);
+        assert_eq!(camera.modes.video_modes, vec![(1920, 1080, 33_333_333), (1280, 720, 16_666_667)],);
     }
 
     #[test]
@@ -1096,7 +1236,7 @@ pub(crate) mod tests {
             .finish();
         c.read(&sparse[..]);
         assign_roles(std::slice::from_mut(&mut c));
-        assert_eq!(c.inventory_line().unwrap(), "oneios-camera-v1 role=front id_hex=30 parent_hex=- facing=front logical=0 orientation=- still_w=- still_h=- min_focus_d=- equiv35_mm=- pixel_um=- focal_mm=- aperture=-");
+        assert_eq!(c.inventory_line().unwrap(), "oneios-camera-v1 role=front id_hex=30 parent_hex=- facing=front logical=0 orientation=- still_w=- still_h=- min_focus_d=- equiv35_mm=- pixel_um=- focal_mm=- aperture=- videoModes=[] fpsRanges=[]");
     }
 
     #[test]

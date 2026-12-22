@@ -5,9 +5,14 @@ use crate::cam_log;
 use crate::convert::{yuv_to_nv12, Yuv};
 use crate::meta::{assign_roles, CamInfo, CAM_MAX_LIST, CAM_STILL_MAX_HEIGHT, CAM_STILL_MAX_WIDTH};
 use crate::msg::{CameraControl, ControlState};
-use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_NV12, OC_FRAME_BYTES_MAX, OC_FRAME_MAGIC};
+#[cfg(test)]
+use crate::proto::OC_FRAME_BYTES_MAX;
+use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FMT_NV12, OC_FRAME_MAGIC};
+use crate::proto::{
+    CAM_HELPER_PREVIEW_BYTES_MAX, CAM_HELPER_PREVIEW_MAX_HEIGHT, CAM_HELPER_PREVIEW_MAX_WIDTH, OC_MAX_HEIGHT,
+    OC_MAX_WIDTH,
+};
 use crate::proto::{OC_FMT_RAW16, OC_RAW_HEADER_BYTES, OC_RAW_STILL_BYTES_MAX};
-use crate::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
 use crate::ring::{RingWriter, CAM_RING_SLOTS, CAM_RING_STILL_SLOTS};
 use crate::util::{monotonic_ns, sleep_until, strerror};
 use std::io;
@@ -463,7 +468,7 @@ impl FrameSink for Stream {
                 return;
             }
             let bytes = w * h * 3 / 2;
-            if bytes > s.ring.still_slot_bytes() as usize {
+            if bytes > s.ring.slot_bytes() as usize {
                 return;
             }
             let slot = s.ring.begin();
@@ -661,7 +666,7 @@ impl Core {
         let ring = RingWriter::create_with_still_bytes(
             CAM_RING_SLOTS,
             CAM_RING_STILL_SLOTS,
-            OC_FRAME_BYTES_MAX,
+            CAM_HELPER_PREVIEW_BYTES_MAX,
             OC_RAW_STILL_BYTES_MAX as u32,
         )
         .map_err(|e| errno_of(&e))?;
@@ -769,15 +774,29 @@ impl Core {
         still: Option<(i32, i32)>,
         raw: bool,
     ) -> Result<(), i32> {
+        self.start_with_raw_still_and_fps(index, width, height, fps, still, raw, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_with_raw_still_and_fps(
+        &mut self,
+        index: usize,
+        width: i32,
+        height: i32,
+        fps: i32,
+        still: Option<(i32, i32)>,
+        raw: bool,
+        require_fixed_fps: bool,
+    ) -> Result<(), i32> {
         if self.running {
             self.stop();
         }
         self.backend.set_raw_still(raw && still.is_some());
         let fps = if fps == 0 { 30 } else { fps };
         let camera = self.backend.select_for_start(self.cameras.get(index).ok_or(libc::ENODEV)?, None)?;
-        if let Err(err) = self.open_camera(camera, width, height, fps, still) {
+        if let Err(err) = self.open_camera(camera, width, height, fps, still, require_fixed_fps) {
             let alternate = self.backend.select_for_start(&self.cameras[index], Some(err))?;
-            return self.open_camera(alternate, width, height, fps, still);
+            return self.open_camera(alternate, width, height, fps, still, require_fixed_fps);
         }
         Ok(())
     }
@@ -789,15 +808,35 @@ impl Core {
         height: i32,
         fps: i32,
         still: Option<(i32, i32)>,
+        require_fixed_fps: bool,
     ) -> Result<(), i32> {
         (self.camera, self.width, self.height, self.fps) = (None, 0, 0, 0);
-        let Some((w, h)) = camera.pick_size(width, height) else {
-            cam_log!("camera {} has no picture size within {}x{}", camera.id, OC_MAX_WIDTH, OC_MAX_HEIGHT);
-            return Err(libc::ENOENT);
+        let (max_width, max_height) = if width > OC_MAX_WIDTH as i32 || height > OC_MAX_HEIGHT as i32 {
+            (CAM_HELPER_PREVIEW_MAX_WIDTH, CAM_HELPER_PREVIEW_MAX_HEIGHT)
+        } else {
+            (OC_MAX_WIDTH, OC_MAX_HEIGHT)
+        };
+        let mode = (width, height);
+        let exact_high_resolution = width > OC_MAX_WIDTH as i32;
+        let picked = if exact_high_resolution {
+            camera.sizes.contains(&mode).then_some(mode)
+        } else {
+            camera.pick_size_within(width, height, max_width as i32, max_height as i32)
+        };
+        let Some((w, h)) = picked else {
+            cam_log!("camera {} does not advertise requested picture size {}x{}", camera.id, width, height);
+            return Err(libc::ENOTSUP);
         };
         let still_picked = still.and_then(|(sw, sh)| camera.pick_still_size(sw, sh));
         self.backend.set_still(still_picked);
-        let (lo, hi) = camera.pick_fps(fps).unwrap_or((fps, fps));
+        let (lo, hi) = if require_fixed_fps {
+            let Some(range) = camera.pick_fixed_fps(fps) else {
+                return Err(libc::ENOTSUP);
+            };
+            range
+        } else {
+            camera.pick_fps(fps).unwrap_or((fps, fps))
+        };
         {
             let mut s = self.stream.lock();
             (s.role, s.orientation, s.fps) = (camera.role, camera.orientation as u32, hi as u32);
@@ -808,17 +847,19 @@ impl Core {
         let sink: Arc<dyn FrameSink> = self.stream.clone();
         let name = self.backend.name();
         let attempt = self.backend.start(&camera, w, h, lo, hi, Arc::clone(&sink));
-        let (attempt, w, h) =
-            match (attempt, if attempt == Err(libc::EOPNOTSUPP) { camera.fallback_size(w, h) } else { None }) {
-                (Err(libc::EOPNOTSUPP), Some((smaller_w, smaller_h))) => {
-                    cam_log!(
-                        "{name}: camera {} refused {w}x{h}; retrying {smaller_w}x{smaller_h} on the same lens",
-                        camera.id
-                    );
-                    (self.backend.start(&camera, smaller_w, smaller_h, lo, hi, sink), smaller_w, smaller_h)
-                }
-                (result, _) => (result, w, h),
-            };
+        let (attempt, w, h) = match (
+            attempt,
+            if attempt == Err(libc::EOPNOTSUPP) && !exact_high_resolution { camera.fallback_size(w, h) } else { None },
+        ) {
+            (Err(libc::EOPNOTSUPP), Some((smaller_w, smaller_h))) => {
+                cam_log!(
+                    "{name}: camera {} refused {w}x{h}; retrying {smaller_w}x{smaller_h} on the same lens",
+                    camera.id
+                );
+                (self.backend.start(&camera, smaller_w, smaller_h, lo, hi, sink), smaller_w, smaller_h)
+            }
+            (result, _) => (result, w, h),
+        };
         if let Err(e) = attempt {
             self.stream.lock().running = false;
             self.running = false;
@@ -1013,7 +1054,16 @@ impl Backend for TestBackend {
             ("3", OC_FACING_BACK, 7.9, 4.1, 3.1, 90),
             ("4", OC_FACING_BACK, 18.6, 5.8, 4.35, 90),
         ];
-        let sizes = vec![(4000, 3000), (1920, 1080), (1440, 1080), (1280, 720), (640, 480), (320, 240)];
+        let sizes = vec![
+            (4000, 3000),
+            (3840, 2160),
+            (1920, 1440),
+            (1920, 1080),
+            (1440, 1080),
+            (1280, 720),
+            (640, 480),
+            (320, 240),
+        ];
         Ok(LENSES
             .iter()
             .take(max)
@@ -1327,6 +1377,14 @@ mod tests {
         assert_eq!(core.find("tele3"), Some(3));
         assert_eq!(core.find("tele5"), Some(4));
         assert_eq!(core.find("id:2"), Some(2));
+        assert!(core.start(core.find("wide").unwrap(), 3840, 2160, 30).is_ok());
+        assert_eq!((core.width(), core.height()), (3840, 2160));
+        core.stop();
+        let wide = core.find("wide").unwrap();
+        assert_eq!(core.start(wide, 4096, 2160, 30), Err(libc::ENOTSUP));
+        assert!(core.start(wide, 1280, 720, 24).is_ok()); // legacy variable ranges remain usable
+        core.stop();
+        assert_eq!(core.start_with_raw_still_and_fps(wide, 1280, 720, 24, None, false, true), Err(libc::ENOTSUP));
         assert_eq!(core.find("3"), Some(3));
         assert!(core.find("9").is_none() && core.find("id:x").is_none() && core.find("").is_none());
         let reader = RingReader::attach(core.ring_fd().unwrap()).unwrap();
@@ -1420,7 +1478,7 @@ mod tests {
                     tele.id = "6".into();
                     tele.parent = "0".into();
                     tele.sizes = vec![(4080, 3060), (1440, 1080), (1280, 720)];
-                    tele.fps = vec![(24, 24)];
+                    tele.fps = vec![(24, 24), (30, 30)];
                     tele.orientation = 270;
                 }
                 Ok(cameras)
@@ -1451,7 +1509,7 @@ mod tests {
         core.start_with_still(tele3, 1920, 1080, 30, Some((4096, 3072))).unwrap();
         assert_eq!(opened.lock().unwrap().as_slice(), &[("0".into(), "".into()), ("6".into(), "0".into())]);
         assert_eq!(core.camera().unwrap().id, "6");
-        assert_eq!((core.width(), core.height(), core.fps()), (1280, 720, 24));
+        assert_eq!((core.width(), core.height(), core.fps()), (1280, 720, 30));
         assert_eq!(core.stream.lock().orientation, 270);
         assert_eq!(core.still_size(), Some((4080, 3060)));
         // An unavailable lens must never resolve to a different rear sensor and report tele5.

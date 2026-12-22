@@ -412,6 +412,14 @@ pub fn main(config: &Config) -> i32 {
             host_read("", "")
                 .is_ok_and(|physical| s25_pdn_allowed(host.0.name, &physical, baseband_enabled, baseband_sim))
         });
+    // iOS's microphone (mic_link.rs): on by default; ONEIOS_IKERNEL_MIC=0 is the rollback (iOS then has no input).
+    let mic_dir =
+        if std::env::var("ONEIOS_IKERNEL_MIC").is_ok_and(|v| v == "0") { String::new() } else { root_parent.clone() };
+    let mic_headroom_db = std::env::var("ONEIOS_IKERNEL_MIC_HEADROOM_DB")
+        .ok()
+        .and_then(|v| v.parse::<f32>().ok())
+        .filter(|v| v.is_finite())
+        .unwrap_or(super::mic_link::DEFAULT_HEADROOM_DB);
     let paths = Paths {
         bin: format!("{}/bin", config.runtime),
         scratch: s.scratch.clone(),
@@ -427,6 +435,8 @@ pub fn main(config: &Config) -> i32 {
             &model,
         ),
         haptic_socket: s.haptic_socket(),
+        mic_dir,
+        mic_headroom_db,
         camera_socket: s.camera_socket(),
         bt_socket: s.bt_socket(),
         brightness_socket: s.brightness_socket(),

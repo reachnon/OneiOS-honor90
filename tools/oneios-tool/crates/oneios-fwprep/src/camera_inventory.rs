@@ -100,8 +100,7 @@ fn parse_record(line: &str) -> Result<Record<'_>> {
             .ok_or_else(|| errorf!("invalid {key}"))?;
         Ok(Some(value))
     };
-    // Only real focal length belongs in Fig. The equivalent value is for role assignment.
-    optical("equiv35_mm")?;
+    let equiv35_mm = optical("equiv35_mm")?;
     let diopters = optical("min_focus_d")?;
     let minimum_focus_distance_mm = match diopters {
         None | Some(0.0) => None,
@@ -120,10 +119,12 @@ fn parse_record(line: &str) -> Result<Record<'_>> {
         // cropped or scaled, so its dimensions alone cannot establish extra binning.
         pixel_size: optical("pixel_um")?,
         focal_length: optical("focal_mm")?,
+        equiv35_mm,
         lens_f_number: optical("aperture")?,
         has_auto_focus: diopters.map(|d| d > 0.0),
         minimum_focus_distance_mm,
         telephoto: TelephotoRoute::Standard,
+        ..CameraLens::default()
     };
     Ok(Record { role, id, parent, logical, lens })
 }
@@ -207,8 +208,8 @@ mod tests {
                 }
             }
             let lenses = parse_inventory(&rows.join("\n")).unwrap();
-            let output = configure_camera_profile(&source, &lenses).unwrap();
-            assert_eq!(configure_camera_profile(&output, &lenses).unwrap(), output);
+            let output = configure_camera_profile(&source, &lenses, "").unwrap();
+            assert_eq!(configure_camera_profile(&output, &lenses, "").unwrap(), output);
             let profile = unmarshal(&output).unwrap();
             let devices = profile.as_dictionary().unwrap()["AVCaptureDevices"].as_array().unwrap();
             let find = |name: &str| {

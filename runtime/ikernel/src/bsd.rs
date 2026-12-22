@@ -287,6 +287,58 @@ fn open_haptic(flags: c_int) -> Sys {
     }
 }
 
+/// The microphone FIFOs beside the root (kernel/bsd.cpp open_microphone): `mic-pcm.fifo` carries 48 kHz stereo S16LE
+/// from xnuhost's mic link (ikernel_host/mic_link.rs) and `mic-demand.fifo` the driver's one-byte requests, one per
+/// input cycle. xnuhost makes both (0600, its own uid) before ikernel starts; iDroidAudio.driver opens them once, at
+/// its Initialize, and publishes the `DigitalMic` input device only when both opened. Guest processes share the host
+/// uid, so only the audio server (audiomxd) of an iPhone gets them, read-only PCM and read-write demand, non-blocking.
+fn open_microphone(flags: c_int, demand: bool) -> Sys {
+    let r = open_microphone_fifo(flags, demand);
+    // The driver looks once per boot and only says so in iOS's own log: one line here for each end.
+    let exe = unsafe { cbuf(&*crate::g_exe_path.get()) };
+    if exe == c"/usr/libexec/audiomxd" {
+        let end = if demand { c"demand" } else { c"pcm" };
+        let state = if r.err == 0 { c"opened" } else { c"REFUSED: iOS has no microphone" };
+        logf!("ikernel: mic: audiomxd: %s %s (errno %d)", end.as_ptr(), state.as_ptr(), r.err as c_int);
+    }
+    r
+}
+
+fn private_mic_fifo(st: &libc::stat, uid: uid_t) -> bool {
+    st.st_mode & S_IFMT == S_IFIFO && st.st_uid == uid && st.st_mode & 0o7777 == 0o600 && st.st_nlink == 1
+}
+
+fn open_microphone_fifo(flags: c_int, demand: bool) -> Sys {
+    let mode = if demand { O_RDWR } else { O_RDONLY };
+    unsafe {
+        if !crate::identity::phone()
+            || cbuf(&*crate::g_exe_path.get()) != c"/usr/libexec/audiomxd"
+            || flags & O_ACCMODE != mode
+            || flags & O_NONBLOCK == 0
+        {
+            return Sys::fail(d::EACCES_);
+        }
+        let mut fifo = [0 as c_char; path::kMax];
+        let name = if demand { c"mic-demand.fifo" } else { c"mic-pcm.fifo" };
+        if snprintf(fifo.as_mut_ptr(), fifo.len(), c"%s/../%s".as_ptr(), path::root().as_ptr(), name.as_ptr())
+            >= fifo.len() as c_int
+        {
+            return Sys::fail(d::ENAMETOOLONG_);
+        }
+        let fd = open(fifo.as_ptr(), mode | O_NONBLOCK | O_NOFOLLOW | (flags & O_CLOEXEC));
+        if fd < 0 {
+            // No FIFO: xnuhost's mic link is off (ONEIOS_IKERNEL_MIC=0) or failed. The driver then publishes no input.
+            return host(fd);
+        }
+        let mut st = zeroed::<libc::stat>();
+        if fstat(fd, &mut st) != 0 || !private_mic_fifo(&st, getuid()) {
+            close(fd);
+            return Sys::fail(d::EACCES_);
+        }
+        host(fd)
+    }
+}
+
 unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
     let mut host_path = [0; path::kMax];
     let follow = dflags & (d::O_NOFOLLOW_ | d::O_SYMLINK_) == 0;
@@ -349,6 +401,8 @@ unsafe fn do_open(dirfd: i64, p: u64, dflags: c_int, mode: c_int) -> Sys {
             b"/dev/idroid-camera-stream" => return open_camera(lflags, 5),
             b"/dev/idroid-camera-front-stream" => return open_camera(lflags, 7),
             b"/dev/idroid-haptic" => return open_haptic(lflags),
+            b"/dev/idroid-mic-pcm" => return open_microphone(lflags, false),
+            b"/dev/idroid-mic-demand" => return open_microphone(lflags, true),
             b"/dev/btwake" if crate::bt::is_available() => return crate::bt::open_wake(lflags),
             b"/dev/cu.bluetooth" | b"/dev/uart.bluetooth" | b"/dev/bt-hci" if crate::bt::is_available() => {
                 return crate::bt::open_device(lflags)

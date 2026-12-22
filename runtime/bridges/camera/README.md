@@ -1,5 +1,22 @@
 # runtime/bridges/camera: the Galaxy S24 Ultra's cameras for iOS
 
+**Native Photo and Video changes ([Galaxy S26 Ultra #468](https://github.com/akshaynexus/OneiOS/issues/468), host-tested only).**
+The 24C69 report shows a 1440x1080 rear preview followed by a stream flush.
+No fixed-rate rear video start reached the HAL. On SM-S948 the wide camera uses
+a 4:3 HAL preview in Photo and native 16:9 output for fixed-rate 1080p video.
+The V54 profile marks that distinction even when Fig requests 1920x1080 at
+30 fps in both modes. Other profiles still reuse compatible streams.
+
+The guest ISP accepts a valid live format change, closes the old socket and
+reopens with the latest size, frame rate, lens and controls once the old frame
+pump drains. An explicit Stop cancels the restart. This replaces a path that
+reported an unsupported operation and stopped without restarting.
+Stage the updated runtime and V54 profile together. Check for
+`oneios-mode: format restart result=0` in the guest during a live change
+and `mode 5 -> starting role 1 1920x1080@30` in xnuhost for a 1080p30 recording.
+Verify a playable rear movie with sound, then switch back and save a
+full-resolution still. A stream start alone cannot confirm recording.
+
 **Native iKernel, SM-S928B, 24C69, 2026-12-16.** Stock Camera saved JPEGs
 from all five routes. See [the measured lens and output sizes](../../../docs/port-handoff/rear-hal.md).
 The HAL snapshots its latest partial capture results into preview
@@ -28,8 +45,11 @@ These changes are host-tested only. See the [camera validation notes](../../../d
 **iKernel flashlight.** Boot 24 logged 75 `torch On` requests through `sysfs-qcom-switch`
 and no visible light. The direct path picked the first writable current and switch nodes.
 Successful writes could not establish which channels drive the rear LED. The same direct path
-reported ON despite a dark LED on the [base Galaxy S25](https://github.com/akshaynexus/OneiOS/issues/308).
-On SM-S928 and SM-S931 models the flashlight prefers the camera server's persistent
+reported ON despite a dark LED on the [base Galaxy S25](https://github.com/akshaynexus/OneiOS/issues/308)
+and the [Galaxy Z Fold5](https://github.com/akshaynexus/OneiOS/issues/416).
+On the [Galaxy S26 Ultra](https://github.com/akshaynexus/OneiOS/issues/468), the LED flashed briefly
+even though `sysfs-rear-flash` accepted repeated ON writes and the guest kept the torch on.
+On SM-S928, SM-S931, SM-F946 and SM-S948 (host-tested, not booted) the flashlight prefers the camera server's persistent
 `oneios-camera` process. If that helper cannot list a rear camera, the bridge falls back to
 direct sysfs. The helper enumerates the cameras without starting capture. Role 0 lets it
 select the rear flash and use Samsung's HAL when idle or capture metadata while that
@@ -48,7 +68,7 @@ Host checks from `runtime/` are `cargo test -p onecamera` and
 `cargo test -p xnuhost --lib ikernel_host::`. **Not booted.** On the next phone run, look for
 `torch link: connected (backend camera-helper, max_strength ...)`,
 `hal: camera 0 torch ... (strength ...)` and `hal: camera 0 torch off`. Check visible light,
-brightness steps, OFF, camera use before and after the toggle and the One UI flashlight
+brightness steps, steady light after the slider animation stops, OFF, camera use before and after the toggle and the One UI flashlight
 after return. A helper acknowledgement confirms backend acceptance only.
 
 Owner: fable-camera. The whole path: `docs/hardware.md` section 7. Kernel side: `drivers/camera`. iOS user space:
@@ -81,7 +101,7 @@ tests/host.sh               # the whole workspace; CI runs it
 |---|---|
 | `helper.rs` -> `bin/oneios-camera.rs` -> `oneios-camera` | the helper process: xnuhost is static, Android's camera libraries are shared, so (like `oneios-audio`) a small dynamic executable opens the camera. It holds a camera only between START and STOP |
 | `backend_ndk.rs` | Camera2 NDK (`ACameraManager`, `AImageReader`, YUV_420_888) through cameraserver; starts the process's binder threads (`android.rs`); a logical camera's hidden physical cameras (the telephotos) as physical streams; every callback counted and printed |
-| `backend_hal.rs`, `backend_hal/ffi.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/*`, AIDL) discovered from VINTF manifests (`internal/0` first, then VINTF instances, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` overrides; `docs/treble.md`), called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`) |
+| `backend_hal.rs`, `backend_hal/ffi.rs`, `backend_hal/hidl_sensor.rs` | the provider HAL (`android.hardware.camera.provider.ICameraProvider/*`, AIDL) discovered from VINTF manifests (`internal/0` first, then VINTF instances, then `legacy/0`, `default`, `external/0`; `ONEIOS_CAMERA_PROVIDER` overrides; `docs/treble.md`), called over binder the way cameraserver calls it: libbinder_ndk's C API (`ffi.rs`), parcels written by hand to the AIDL files (over a `Parcel` trait, host-tested), our own gralloc buffers (`AHardwareBuffer`), and the pure-Rust HIDL `ISensorManager@1.0/default` stand-in (`hidl_sensor.rs`) over `/dev/hwbinder` |
 | `android.rs` | the platform symbols found with `dlsym` (`platform_symbol`), the binder thread pool (`binder_threads`) |
 | `core.rs` | one stream: the back end's picture converted to NV12 straight into the ring; the test back end (a moving picture) |
 | `ring.rs` | the frame ring: a memfd, 4 places of 1920x1080 NV12, a lock per place so a reader never takes a torn frame |
@@ -529,3 +549,27 @@ are at the top of this file.
     LED stayed dark on every boot where the HAL path did not answer; a missing HAL device also returned `ENODEV`
     before the fallback was tried. Proof line on the phone: `torch 1000/1000 via sysfs /sys/class/leds/led:switch_0/brightness`.
     Host-tested (`set_sysfs_torch_at_lights_the_switch_on_qualcomm_flash_drivers`); not booted.
+- **HIDL sensor stand-in, provider reconnect, and Samsung `rear_flash` fallback (2026-12-20, issue #444, host-tested, not booted):**
+  - `backend_hal/hidl_sensor.rs` + `backend_hal/ffi.rs`: in takeover sessions (`system_server` stopped), Samsung's
+    SM8550/Fold5 vendor camera provider blocks inside `open`/`configureStreams` waiting for the HIDL service
+    `android.frameworks.sensorservice@1.0::ISensorManager/default` on `/dev/hwbinder`. `hidl_sensor::stand_in_if_missing`
+    checks `hwservicemanager::get` + `PING` and registers an empty-sensor `ISensorManager@1.0/default` stand-in with a
+    background binder looper when no live service is running (leaving One UI's live service untouched). The AIDL
+    `ISensorManager/default` stand-in check also verifies liveness via `AIBinder_isAlive` / `AIBinder_ping` so a dead
+    binder left by a recycled helper is replaced.
+  - `backend_hal.rs` + `backend_hal/ffi.rs`: `HalBackend` tracks `STATUS_DEAD_OBJECT` (`-32`), releases all binder
+    handles cleanly in `reset_provider` / `Drop`, and automatically reconnects to the restarted `ICameraProvider` once
+    (re-populating `self.devices`) and retries on `list`, `start`, and `set_torch`. `resolve_torch_off` clears a stale
+    `torch_device_id` when the previous provider died so turning off a sysfs fallback torch no longer returns `EIO`.
+  - `backend_hal.rs`: `set_sysfs_torch_at` prefers Samsung's `/sys/class/camera/flash/rear_flash` when present and
+    writable before falling back to Qualcomm `led:torch_N` + `led:switch_N`, avoiding silent dark writes to
+    `led:switch_0` on Galaxy Z Fold5 / S24 Ultra / S25 while preserving the Qualcomm switch fallback on phones without
+    `rear_flash`.
+  - `camera_link.rs`: `SharedCamera::recycle` serializes helper shutdown and reaping against `acquire` so a concurrent
+    flashlight request cannot spawn a competing `oneios-camera` process while a recycled helper is still exiting.
+
+For iKernel the camera link selects the HAL preview dimensions before
+sending the start request. Fixed-rate wide 1080p on SM-S948 uses the
+requested 16:9 geometry. Telephoto stills keep their 4:3 preview.
+Compare the requested mode and HAL acknowledgement as described in
+[rear video validation](../../../docs/hardware.md#ikernel-rear-video-and-43-capture).

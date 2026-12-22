@@ -13,7 +13,8 @@ pub enum Kind {
     Hello = 1,
     /// helper -> xnuhost: a = count, b = rear torch steps (0 for legacy helpers), then `OcCamera[count]`
     Cameras = 2,
-    /// xnuhost -> helper: a = role, b = width, c = height, d = fps; status = optional still `(w << 16) | h` (0 = none)
+    /// xnuhost -> helper: a = role, b = width, c = height, d = fps; status = optional still `(w << 16) | h` (0 = none);
+    /// seq bit 0 requests RAW16 stills, bit 1 requires an advertised fixed FPS range.
     Start = 3,
     /// xnuhost -> helper
     Stop = 4,
@@ -499,6 +500,9 @@ impl ControlState {
 }
 
 /// `struct cam_msg { uint32_t kind, status, a, b, c, d; uint64_t seq; }`
+pub const START_FLAG_RAW_STILL: u64 = 1;
+pub const START_FLAG_FIXED_FPS: u64 = 2;
+
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Msg {

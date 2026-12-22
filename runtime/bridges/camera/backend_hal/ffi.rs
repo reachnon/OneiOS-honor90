@@ -314,7 +314,7 @@ fn call_with_status(
             // SAFETY: a parcel transact did not take.
             unsafe { AParcel_delete(input) };
         }
-        return Err(CallFailure::Transport);
+        return Err(CallFailure::Transaction(rc));
     }
     let reply = Reply(AParcelRef(output));
     let mut status = null_mut();
@@ -322,7 +322,7 @@ fn call_with_status(
     if unsafe { AParcel_readStatusHeader(output, &mut status) } != STATUS_OK || status.is_null() {
         cam_log!("hal: {what}: no status in the reply");
         flush_stderr();
-        return Err(CallFailure::Transport);
+        return Err(CallFailure::Transaction(0));
     }
     // SAFETY: the status read above, deleted once.
     unsafe {
@@ -1199,55 +1199,145 @@ extern "C" fn sensor_manager_transact(_: *mut AIBinder, code: u32, _: *const APa
     }
 }
 
-/// Registers a minimal VINTF-stability stand-in for `ISensorManager/default` when `system_server` is stopped
-/// (takeover session), and stops any lingering `cameraserver` whose stalled callback hangs rear camera opens.
-/// Never runs when `ISensorManager/default` is already alive (One UI / `system_server` running).
-fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
-    if SENSOR_STAND_IN.load(Ordering::Relaxed) != 0 {
-        return;
+/// Returns `true` when `binder` refers to a live remote (or local) object. Checks both `AIBinder_isAlive` and
+/// `AIBinder_ping` so a freshly looked-up proxy to a dead process (e.g. a previously recycled helper or crashed
+/// `ICameraProvider`) is immediately recognized as dead.
+fn binder_is_alive(binder: *mut AIBinder) -> bool {
+    if binder.is_null() {
+        return false;
     }
-    let name = CString::new(format!("{SENSOR_MANAGER}/default")).unwrap();
-    let found = check(name.as_ptr());
-    if !found.is_null() {
-        // SAFETY: reference returned by AServiceManager_checkService.
-        unsafe { AIBinder_decStrong(found) };
-        return;
+    if let Some(f) = crate::android::platform_symbol(c"AIBinder_isAlive") {
+        // SAFETY: NDK libbinder_ndk API 29+ function by its C signature.
+        let is_alive: extern "C" fn(*const AIBinder) -> bool = unsafe { std::mem::transmute(f) };
+        if !is_alive(binder) {
+            return false;
+        }
     }
-    stop_cameraserver_for_session();
-    let Some(add) = crate::android::platform_symbol(c"AServiceManager_addService") else {
-        cam_log!("hal: no {SENSOR_MANAGER}/default and no AServiceManager_addService: the HAL may wait for it");
-        flush_stderr();
-        return;
+    if let Some(f) = crate::android::platform_symbol(c"AIBinder_ping") {
+        // SAFETY: NDK libbinder_ndk API 29+ function by its C signature.
+        let ping: extern "C" fn(*mut AIBinder) -> i32 = unsafe { std::mem::transmute(f) };
+        return ping(binder) == STATUS_OK;
+    }
+    true
+}
+
+/// Process-lifetime `AIBinderClass` pointers (cached once so reconnecting never leaks classes).
+#[derive(Clone, Copy)]
+struct BinderClasses {
+    provider: usize,
+    provider_cb: usize,
+    device: usize,
+    session: usize,
+    callback: usize,
+}
+
+static BINDER_CLASSES: std::sync::OnceLock<BinderClasses> = std::sync::OnceLock::new();
+
+fn binder_classes() -> Result<BinderClasses, i32> {
+    if let Some(&classes) = BINDER_CLASSES.get() {
+        return Ok(classes);
+    }
+    let define = |name: &str, transact: OnTransact| {
+        let name = CString::new(name).unwrap();
+        // SAFETY: NUL-terminated descriptor and valid callbacks; classes live for the process's lifetime.
+        unsafe { AIBinder_Class_define(name.as_ptr(), class_create, class_destroy, transact) }
     };
-    // SAFETY: platform function by its C signature; the class and binder live for the helper process's life.
-    let status = unsafe {
-        let add: AddService = std::mem::transmute(add);
-        let descriptor = CString::new(SENSOR_MANAGER).unwrap();
-        let class = AIBinder_Class_define(descriptor.as_ptr(), class_create, class_destroy, sensor_manager_transact);
-        let binder = if class.is_null() { null_mut() } else { AIBinder_new(class, null_mut()) };
-        if binder.is_null() {
-            cam_log!("hal: no {SENSOR_MANAGER}/default, and no stand-in could be made");
-            flush_stderr();
+    let provider = define(PROVIDER, no_transact);
+    let provider_cb = define(PROVIDER_CALLBACK, provider_callback_transact);
+    let device = define(DEVICE, no_transact);
+    let session = define(SESSION, no_transact);
+    let callback = define(CALLBACK, callback_transact);
+    if provider.is_null() || provider_cb.is_null() || device.is_null() || session.is_null() || callback.is_null() {
+        return Err(libc::ENOMEM);
+    }
+    let classes = BinderClasses {
+        provider: provider as usize,
+        provider_cb: provider_cb as usize,
+        device: device as usize,
+        session: session as usize,
+        callback: callback as usize,
+    };
+    Ok(*BINDER_CLASSES.get_or_init(|| classes))
+}
+
+/// Registers a minimal VINTF-stability stand-in for `ISensorManager/default` (both AIDL on `/dev/binder` and HIDL
+/// `android.frameworks.sensorservice@1.0::ISensorManager/default` on `/dev/hwbinder`) when `system_server` is stopped
+/// (takeover session), and stops any lingering `cameraserver` whose stalled callback hangs rear camera opens.
+/// Never replaces a live `ISensorManager/default` (One UI / `system_server` running), but replaces stale dead
+/// binders left behind by a previously recycled helper.
+fn stand_in_sensor_manager(check: CheckService, vintf: MarkVintf) {
+    if SENSOR_STAND_IN.load(Ordering::Relaxed) == 0 {
+        let name = CString::new(format!("{SENSOR_MANAGER}/default")).unwrap();
+        let found = check(name.as_ptr());
+        let alive = !found.is_null() && binder_is_alive(found);
+        if !found.is_null() {
+            // SAFETY: reference returned by AServiceManager_checkService.
+            unsafe { AIBinder_decStrong(found) };
+        }
+        if alive {
+            // One UI's sensor service is alive; check HIDL independently (it will also see a live service and skip).
+            super::hidl_sensor::stand_in_if_missing();
             return;
         }
-        vintf(binder); // vendor camera provider requires VINTF stability
-        let status = add(binder, name.as_ptr());
-        if status == STATUS_OK {
-            SENSOR_STAND_IN.store(binder as usize, Ordering::Relaxed);
-        } else {
-            AIBinder_decStrong(binder);
+        if !found.is_null() {
+            cam_log!("hal: {SENSOR_MANAGER}/default is registered but dead; replacing with a live stand-in");
+            flush_stderr();
         }
-        status
-    };
-    cam_log!(
-        "hal: {SENSOR_MANAGER}/default is not running (system_server is stopped): a stand-in with no sensors {} (status {status})",
-        if status == STATUS_OK { "is registered" } else { "was refused" }
-    );
-    flush_stderr();
+        stop_cameraserver_for_session();
+        if let Some(add) = crate::android::platform_symbol(c"AServiceManager_addService") {
+            // SAFETY: platform function by its C signature; the class and binder live for the helper process's life.
+            let status = unsafe {
+                let add: AddService = std::mem::transmute(add);
+                let descriptor = CString::new(SENSOR_MANAGER).unwrap();
+                let class =
+                    AIBinder_Class_define(descriptor.as_ptr(), class_create, class_destroy, sensor_manager_transact);
+                let binder = if class.is_null() { null_mut() } else { AIBinder_new(class, null_mut()) };
+                if binder.is_null() {
+                    cam_log!("hal: no {SENSOR_MANAGER}/default, and no stand-in could be made");
+                    flush_stderr();
+                    super::hidl_sensor::stand_in_if_missing();
+                    return;
+                }
+                vintf(binder); // vendor camera provider requires VINTF stability
+                let status = add(binder, name.as_ptr());
+                if status == STATUS_OK {
+                    SENSOR_STAND_IN.store(binder as usize, Ordering::Relaxed);
+                } else {
+                    AIBinder_decStrong(binder);
+                }
+                status
+            };
+            cam_log!(
+                "hal: {SENSOR_MANAGER}/default is not running (system_server is stopped): a stand-in with no sensors {} (status {status})",
+                if status == STATUS_OK { "is registered" } else { "was refused" }
+            );
+            flush_stderr();
+        } else {
+            cam_log!("hal: no {SENSOR_MANAGER}/default and no AServiceManager_addService: the HAL may wait for it");
+            flush_stderr();
+        }
+    }
+    super::hidl_sensor::stand_in_if_missing();
 }
 
 type ConfiguredStreams = (HalStream, Option<HalStream>, ConfigureAttempt);
 type ConfigureErr = (Option<CallFailure>, &'static str);
+
+#[derive(Clone, Copy)]
+struct OpenErr {
+    step: &'static str,
+    dead: bool,
+}
+
+impl OpenErr {
+    fn step(step: &'static str) -> Self {
+        Self { step, dead: false }
+    }
+
+    fn dead(step: &'static str) -> Self {
+        Self { step, dead: true }
+    }
+}
 
 /// The provider-HAL back end: its binder objects (the set-up of `hal_init`) and the request thread.
 #[derive(Default)]
@@ -1306,27 +1396,14 @@ impl HalBackend {
             return Err(libc::ENOSYS);
         };
         let _ = BUFFER_HANDLE.set(handle as usize);
-        // SAFETY: the platform functions by their C signatures; the classes live for the process's life.
+        let classes = binder_classes()?;
+        // SAFETY: the platform functions by their C signatures; the cached classes live for the process's life.
         unsafe {
             let check: CheckService = std::mem::transmute(check);
             let vintf: MarkVintf = std::mem::transmute(vintf);
-            let define = |name: &str, transact: OnTransact| {
-                let name = CString::new(name).unwrap();
-                AIBinder_Class_define(name.as_ptr(), class_create, class_destroy, transact)
-            };
-            let provider_class = define(PROVIDER, no_transact);
-            let provider_cb_class = define(PROVIDER_CALLBACK, provider_callback_transact);
-            let device_class = define(DEVICE, no_transact);
-            let session_class = define(SESSION, no_transact);
-            let callback_class = define(CALLBACK, callback_transact);
-            if provider_class.is_null()
-                || provider_cb_class.is_null()
-                || device_class.is_null()
-                || session_class.is_null()
-                || callback_class.is_null()
-            {
-                return Err(libc::ENOMEM);
-            }
+            let provider_class = classes.provider as *const AIBinderClass;
+            let provider_cb_class = classes.provider_cb as *const AIBinderClass;
+            let callback_class = classes.callback as *const AIBinderClass;
             // binder_threads() above: the HAL's calls into the callback arrive on those threads.
             // Discover AIDL ICameraProvider instances (ONEIOS_CAMERA_PROVIDER override, VINTF manifests, then
             // standard Treble fallbacks starting with internal/0 so Samsung/Qualcomm takes the exact same first hit).
@@ -1336,8 +1413,18 @@ impl HalBackend {
             for svc in &candidates {
                 let Ok(name) = CString::new(svc.as_str()) else { continue };
                 let mut candidate = check(name.as_ptr());
+                if !candidate.is_null() && !binder_is_alive(candidate) {
+                    cam_log!("hal: {svc} is dead (restarting?); waiting for a live instance");
+                    flush_stderr();
+                    AIBinder_decStrong(candidate);
+                    candidate = null_mut();
+                }
                 if candidate.is_null() && svc.ends_with("/internal/0") {
                     candidate = wait_declared(&name, PROVIDER_WAIT).unwrap_or(null_mut());
+                    if !candidate.is_null() && !binder_is_alive(candidate) {
+                        AIBinder_decStrong(candidate);
+                        candidate = null_mut();
+                    }
                 }
                 if candidate.is_null() {
                     continue;
@@ -1359,6 +1446,7 @@ impl HalBackend {
             }
             let callback = AIBinder_new(callback_class, null_mut());
             if callback.is_null() {
+                AIBinder_decStrong(provider);
                 return Err(libc::ENOMEM);
             }
             vintf(callback); // a vendor process may call it only with this
@@ -1383,11 +1471,46 @@ impl HalBackend {
                     }
                 }
             }
-            (self.device_class, self.session_class) = (device_class as usize, session_class as usize);
+            (self.device_class, self.session_class) = (classes.device, classes.session);
             (self.provider, self.provider_callback, self.callback) =
                 (provider as usize, provider_callback as usize, callback as usize);
         }
         self.ready = true;
+        Ok(())
+    }
+
+    /// Releases every binder reference held for the current `ICameraProvider` connection and marks the backend
+    /// uninitialized. Safe to call on dead providers and during `Drop`.
+    fn reset_provider(&mut self) {
+        for (_, d) in self.devices.drain(..) {
+            // SAFETY: our reference to a camera device binder, released once.
+            unsafe { AIBinder_decStrong(d as *mut AIBinder) };
+        }
+        for slot in [&mut self.provider_callback, &mut self.provider, &mut self.callback] {
+            let ptr = std::mem::replace(slot, 0) as *mut AIBinder;
+            if !ptr.is_null() {
+                // SAFETY: our reference to a provider/callback binder, released once.
+                unsafe { AIBinder_decStrong(ptr) };
+            }
+        }
+        self.torch_device_id = None;
+        self.ready = false;
+    }
+
+    /// Drops stale handles after `STATUS_DEAD_OBJECT` (`-32`), re-attaches to the restarted `ICameraProvider`,
+    /// and re-populates `self.devices` via `getCameraDeviceInterface`.
+    fn reconnect_provider(&mut self) -> Result<(), i32> {
+        cam_log!("hal: provider died (STATUS_DEAD_OBJECT); reconnecting to {PROVIDER}");
+        flush_stderr();
+        self.reset_provider();
+        self.list(CAM_MAX_LIST)?;
+        if self.devices.is_empty() {
+            cam_log!("hal: reconnected to {PROVIDER} with 0 devices");
+            flush_stderr();
+            return Err(libc::ENODEV);
+        }
+        cam_log!("hal: reconnected to {PROVIDER} ({} devices)", self.devices.len());
+        flush_stderr();
         Ok(())
     }
 
@@ -1582,7 +1705,10 @@ impl HalBackend {
                 Err(failure) => {
                     last_failure = Some(failure);
                     if attempt.use_v2
-                        && matches!(failure, CallFailure::Transport | CallFailure::Service { exception: -8, status: 4 })
+                        && matches!(
+                            failure,
+                            CallFailure::Transaction(_) | CallFailure::Service { exception: -8, status: 4 }
+                        )
                     {
                         skip_v2 = true;
                     }
@@ -1596,7 +1722,7 @@ impl HalBackend {
     }
 
     /// The steps of a start up to the request thread (`hal_start` before its `failed:` label): the failed step.
-    fn open(&mut self, camera: &CamInfo, device: *mut AIBinder, fps: [i32; 2]) -> Result<(), &'static str> {
+    fn open(&mut self, camera: &CamInfo, device: *mut AIBinder, fps: [i32; 2]) -> Result<(), OpenErr> {
         let (width, height) = {
             let st = stream();
             (st.width as i32, st.height as i32)
@@ -1613,13 +1739,19 @@ impl HalBackend {
         flush_stderr();
 
         let callback = self.callback as *mut AIBinder;
-        let reply = call(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)).ok_or("")?;
-        let session = AParcelRef(reply.0 .0).read_binder().ok_or("open")?;
+        let reply = call_with_status(device, DEVICE_OPEN, "open", |p| p.write_binder(callback)).map_err(|f| {
+            if f.is_dead_object() {
+                OpenErr::dead("")
+            } else {
+                OpenErr::step("")
+            }
+        })?;
+        let session = AParcelRef(reply.0 .0).read_binder().ok_or_else(|| OpenErr::step("open"))?;
         stream().session = session;
         drop(reply);
         // SAFETY: a live binder and our class.
         if !unsafe { AIBinder_associateClass(session, self.session_class as *const AIBinderClass) } {
-            return Err("open");
+            return Err(OpenErr::step("open"));
         }
         let session_version = call(session, METHOD_INTERFACE_VERSION, "getInterfaceVersion", |_| {})
             .and_then(|r| AParcelRef(r.0 .0).read_i32())
@@ -1637,10 +1769,12 @@ impl HalBackend {
         }
 
         let step = "constructDefaultRequestSettings";
-        let reply =
-            call(session, SESSION_DEFAULT_SETTINGS, step, |p| p.write_i32(crate::backend_ndk::TEMPLATE_PREVIEW))
-                .ok_or(step)?;
-        let mut settings = get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48).ok_or(step)?;
+        let reply = call_with_status(session, SESSION_DEFAULT_SETTINGS, step, |p| {
+            p.write_i32(crate::backend_ndk::TEMPLATE_PREVIEW)
+        })
+        .map_err(|f| if f.is_dead_object() { OpenErr::dead(step) } else { OpenErr::step(step) })?;
+        let mut settings =
+            get_metadata(&mut AParcelRef(reply.0 .0)).filter(|s| s.len() >= 48).ok_or_else(|| OpenErr::step(step))?;
         drop(reply);
         if set_i32(&mut settings, CAM_TAG_AE_TARGET_FPS_RANGE, &fps).is_err() {
             cam_log!("hal: the preview template has no frame rate range: the camera's own rate is used");
@@ -1770,8 +1904,10 @@ impl HalBackend {
                             );
                         }
                     }
-                    Err((Some(f), _)) if !preview_configuration_refused(f) => return Err(step),
-                    Err((None, _)) => return Err(step),
+                    Err((Some(f), _)) if !preview_configuration_refused(f) => {
+                        return Err(if f.is_dead_object() { OpenErr::dead(step) } else { OpenErr::step(step) });
+                    }
+                    Err((None, _)) => return Err(OpenErr::step(step)),
                     _ => cam_log!("hal: camera {} RAW16 configuration refused, using YUV still", camera.id),
                 }
             } else {
@@ -1825,8 +1961,9 @@ impl HalBackend {
             Err((last_failure, _)) => {
                 flush_stderr();
                 return Err(match last_failure {
-                    Some(f) if preview_configuration_refused(f) => "unsupported stream configuration",
-                    _ => step,
+                    Some(f) if f.is_dead_object() => OpenErr::dead(step),
+                    Some(f) if preview_configuration_refused(f) => OpenErr::step("unsupported stream configuration"),
+                    _ => OpenErr::step(step),
                 });
             }
         };
@@ -1856,7 +1993,8 @@ impl HalBackend {
                     // SAFETY: no capture request has referenced these buffers yet.
                     unsafe { AHardwareBuffer_release(b.buffer) };
                 }
-            })?;
+            })
+            .map_err(OpenErr::step)?;
         let (negotiated_still, still_hal_buffers) = if let Some((shal, sw, sh)) = still_cfg {
             let s_count = (shal.max_buffers.max(1) as usize).min(STILL_BUFFERS);
             if raw_sensor.is_some() {
@@ -1909,6 +2047,22 @@ impl HalBackend {
                 still_settings = upgraded;
             }
         }
+        // A supported lower AE range can permit longer still exposures without
+        // changing preview FPS. Actual AE convergence remains HAL-dependent.
+        let still_fps = if raw_sensor.is_none() && negotiated_still.is_some() && !still_settings.is_empty() {
+            still_fps_range(&camera.fps)
+        } else {
+            None
+        };
+        if let Some((lo, hi)) = still_fps {
+            let fps = [lo, hi];
+            if let Some(patched) =
+                patch_camera_metadata(&still_settings, &[MetaOverride::i32s(CAM_TAG_AE_TARGET_FPS_RANGE, &fps)])
+            {
+                still_settings = patched;
+                cam_log!("hal: still request frame rate range {lo}-{hi}");
+            }
+        }
         let mut st = stream();
         st.still_settings = still_settings;
         st.raw_sensor = raw_sensor;
@@ -1928,8 +2082,18 @@ impl Backend for HalBackend {
 
     fn list(&mut self, max: usize) -> Result<Vec<CamInfo>, i32> {
         self.init()?;
-        let reply =
-            call(self.provider as *mut AIBinder, PROVIDER_GET_ID_LIST, "getCameraIdList", |_| {}).ok_or(libc::EIO)?;
+        let reply = retry_once_on_dead_object(
+            self,
+            |this| call_with_status(this.provider as *mut AIBinder, PROVIDER_GET_ID_LIST, "getCameraIdList", |_| {}),
+            |f| f.is_dead_object(),
+            |this| {
+                cam_log!("hal: getCameraIdList hit STATUS_DEAD_OBJECT; reconnecting to {PROVIDER}");
+                flush_stderr();
+                this.reset_provider();
+                this.init()
+            },
+        )
+        .map_err(|_| libc::EIO)?;
         let mut names = Names::default();
         // SAFETY: the reply parcel; the allocators fill `names`.
         let status = unsafe {
@@ -2054,29 +2218,50 @@ impl Backend for HalBackend {
         }
         self.init()?;
         let open_id = if !camera.parent.is_empty() { camera.parent.as_str() } else { camera.id.as_str() };
-        let device =
-            self.devices.iter().find(|(id, _)| id == open_id).map(|d| d.1 as *mut AIBinder).ok_or(libc::ENODEV)?;
-        {
-            let mut st = stream();
-            (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
-            st.active_id = open_id.to_owned();
-            st.lock_err_logged = false;
-            st.flushed = 0;
-            st.results_said = 0;
-            st.ae = ResultAe::default();
-            st.stills = StillPlan::new();
-            st.sink = Some(sink);
-            st.stamps = [(u32::MAX, u64::MAX); 64];
+        enum StartOpenErr {
+            NoDevice,
+            Open(OpenErr),
         }
-        let failed = match self.open(camera, device, [fps_lo, fps_hi]) {
-            Err("") => {
+        let result = retry_once_on_dead_object(
+            self,
+            |this| {
+                let device = match this.devices.iter().find(|(id, _)| id == open_id).map(|d| d.1 as *mut AIBinder) {
+                    Some(dev) if binder_is_alive(dev) => dev,
+                    Some(_) => return Err(StartOpenErr::Open(OpenErr::dead(""))),
+                    None if this.devices.is_empty() => return Err(StartOpenErr::Open(OpenErr::dead(""))),
+                    None => return Err(StartOpenErr::NoDevice),
+                };
+                {
+                    let mut st = stream();
+                    (st.width, st.height, st.next_frame) = (width as usize, height as usize, 0);
+                    st.active_id = open_id.to_owned();
+                    st.lock_err_logged = false;
+                    st.flushed = 0;
+                    st.results_said = 0;
+                    st.ae = ResultAe::default();
+                    st.stills = StillPlan::new();
+                    st.sink = Some(Arc::clone(&sink));
+                    st.stamps = [(u32::MAX, u64::MAX); 64];
+                }
+                this.open(camera, device, [fps_lo, fps_hi]).map_err(StartOpenErr::Open)
+            },
+            |e| matches!(e, StartOpenErr::Open(o) if o.dead),
+            |this| {
+                stream().sink = None;
+                this.teardown();
+                this.reconnect_provider()
+            },
+        );
+        let failed = match result {
+            Err(StartOpenErr::NoDevice) => return Err(libc::ENODEV),
+            Err(StartOpenErr::Open(OpenErr { step: "", .. })) => {
                 stream().sink = None;
                 let (n, wait) = self.backoff.fail(std::time::Instant::now());
                 cam_log!("hal: camera {}: open refused ({n} in a row, backoff {} ms)", camera.id, wait.as_millis());
                 flush_stderr();
                 return Err(libc::EBUSY); // open refused: in use, or the HAL said no
             }
-            Err(step) => step,
+            Err(StartOpenErr::Open(OpenErr { step, .. })) => step,
             Ok(()) => {
                 {
                     let mut st = stream();
@@ -2192,41 +2377,78 @@ impl Backend for HalBackend {
                 }
             }
         }
-        let device = self.devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder);
         if level == 0 {
-            let aidl_ok = device.is_some_and(|dev| {
-                call(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false)).is_some()
-            });
-            if aidl_ok {
-                self.torch_device_id = None;
-            }
-            // If HAL OFF failed, keep its device ID for another direct attempt at teardown.
+            let aidl_off = |this: &mut Self| -> Option<Result<(), CallFailure>> {
+                let dev = this.devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder)?;
+                if !binder_is_alive(dev) {
+                    return Some(Err(CallFailure::Transaction(STATUS_DEAD_OBJECT)));
+                }
+                Some(
+                    call_with_status(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(off)", |p| write_torch_mode(p, false))
+                        .map(|_| ()),
+                )
+            };
+            let aidl_result = match aidl_off(self) {
+                Some(Err(f)) if f.is_dead_object() => {
+                    if self.reconnect_provider().is_ok() {
+                        aidl_off(self)
+                    } else {
+                        Some(Err(f))
+                    }
+                }
+                other => other,
+            };
+            let aidl_ok = matches!(aidl_result, Some(Ok(())));
             let sysfs_ok = (!aidl_ok || had_sysfs) && force_sysfs_torch_off(None);
-            tracked_off?;
-            if aidl_ok || (had_sysfs && self.torch_device_id.is_none()) || sysfs_ok {
-                cam_log!(
-                    "hal: camera {torch_id} torch off{}",
-                    if !aidl_ok && sysfs_ok { " (sysfs failsafe)" } else { "" }
-                );
-                return Ok(());
-            }
-            return Err(libc::EIO);
+            let via_sysfs =
+                resolve_torch_off(aidl_result, had_sysfs, tracked_off, sysfs_ok, &mut self.torch_device_id)?;
+            cam_log!("hal: camera {torch_id} torch off{}", if via_sysfs { " (sysfs failsafe)" } else { "" });
+            return Ok(());
         }
-        // No opened device for this camera (its open failed this boot): the sysfs fallback below, not ENODEV before it
-        // was tried (issue #248, a flashlight that worked only on some boots).
+        // No opened device for this camera (its open failed this boot): reconnect once if the provider died, else use
+        // the sysfs fallback below rather than returning ENODEV before trying sysfs (issue #248).
         let strength = torch_strength_level(level, camera.flash_max_level);
-        let aidl_ok = device.is_some_and(|device| {
-            if camera.flash_max_level > 1 {
-                call(device, DEVICE_TURN_ON_TORCH_STRENGTH, "turnOnTorchWithStrengthLevel", |p| {
-                    write_torch_strength(p, strength)
-                })
-                .is_some()
-                    || call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
-            } else {
-                call(device, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true)).is_some()
+        let aidl_on = |this: &mut Self| -> Option<Result<(), CallFailure>> {
+            let dev = this.devices.iter().find(|(id, _)| id == torch_id).map(|d| d.1 as *mut AIBinder)?;
+            if !binder_is_alive(dev) {
+                return Some(Err(CallFailure::Transaction(STATUS_DEAD_OBJECT)));
             }
-        });
-        if aidl_ok {
+            if camera.flash_max_level > 1 {
+                match call_with_status(dev, DEVICE_TURN_ON_TORCH_STRENGTH, "turnOnTorchWithStrengthLevel", |p| {
+                    write_torch_strength(p, strength)
+                }) {
+                    Ok(_) => Some(Ok(())),
+                    Err(f) if f.is_dead_object() => Some(Err(f)),
+                    Err(_) => Some(
+                        call_with_status(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true))
+                            .map(|_| ()),
+                    ),
+                }
+            } else {
+                Some(
+                    call_with_status(dev, DEVICE_SET_TORCH_MODE, "setTorchMode(on)", |p| write_torch_mode(p, true))
+                        .map(|_| ()),
+                )
+            }
+        };
+        let aidl_result = match aidl_on(self) {
+            Some(Err(f)) if f.is_dead_object() => {
+                if self.reconnect_provider().is_ok() {
+                    aidl_on(self)
+                } else {
+                    Some(Err(f))
+                }
+            }
+            None if self.devices.is_empty() => {
+                if self.reconnect_provider().is_ok() {
+                    aidl_on(self)
+                } else {
+                    None
+                }
+            }
+            other => other,
+        };
+        if matches!(aidl_result, Some(Ok(()))) {
             self.torch_device_id = Some(torch_id.to_owned());
             cam_log!(
                 "hal: camera {torch_id} torch {level}/1000 (strength {strength}/{})",
@@ -2309,6 +2531,7 @@ impl Drop for HalBackend {
         if !aidl_ok || prev_sysfs.is_some() {
             let _ = force_sysfs_torch_off(prev_sysfs.as_deref());
         }
+        self.reset_provider();
     }
 }
 

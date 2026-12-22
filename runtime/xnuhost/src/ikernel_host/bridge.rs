@@ -37,6 +37,7 @@ use super::devices::{self, Battery, Volume};
 use super::gnss_link::GnssServer;
 use super::haptic::HapticServer;
 use super::kgsl_boost::KgslBoost;
+use super::mic_link::{self, MicLink};
 use super::net_uplink::NetUplink;
 use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
@@ -66,6 +67,10 @@ pub struct Paths {
     pub touch_wake: WakePolicy,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
+    /// Where the microphone FIFOs go (`<parent of ikernel-root>`, `mic_link.rs`; empty: no microphone for iOS)
+    pub mic_dir: String,
+    /// The microphone link's headroom in dB (`ONEIOS_IKERNEL_MIC_HEADROOM_DB`, default iDroid's 18)
+    pub mic_headroom_db: f32,
     /// Host-served camera stream socket (`<parent of ikernel-root>/camera.sock`, empty to disable in tests)
     pub camera_socket: String,
     /// Host-served H4 Bluetooth HCI socket (`<scratch>/bt.sock`, empty to disable in tests)
@@ -134,6 +139,8 @@ impl Default for Paths {
             honor_90: false,
             touch_wake: WakePolicy::Disabled,
             haptic_socket: String::new(),
+            mic_dir: String::new(),
+            mic_headroom_db: mic_link::DEFAULT_HEADROOM_DB,
             camera_socket: String::new(),
             bt_socket: String::new(),
             brightness_socket: String::new(),
@@ -194,6 +201,7 @@ pub struct Bridge {
     battery: Arc<Mutex<Battery>>,
     volume: Arc<Volume>,
     audio: Arc<Mutex<Option<AudioHelper>>>,
+    mic: Mutex<Option<MicLink>>,
     haptic: Mutex<Option<HapticServer>>,
     camera: Mutex<Option<CameraServer>>,
     scanout: Mutex<Option<ScanoutReceiver>>,
@@ -303,6 +311,7 @@ impl Bridge {
             battery: Arc::new(Mutex::new(Battery::open())),
             volume: Arc::new(Volume::default()),
             audio: Arc::new(Mutex::new(None)),
+            mic: Mutex::new(None),
             haptic: Mutex::new(None),
             camera: Mutex::new(None),
             scanout: Mutex::new(None),
@@ -330,6 +339,17 @@ impl Bridge {
     /// scanout listener (`@oneios-scanout`, bound before the GPU host starts), and the watch on the scratch folder.
     /// Before ikernel and the GPU host start, so their sockets are not missed.
     pub fn start_devices(&self) {
+        if !self.paths.mic_dir.is_empty() {
+            // Its own helper process: the speaker's never waits on the microphone's reads, nor the other way round.
+            let helper = format!("{}/oneios-audio", self.paths.bin);
+            let open: mic_link::OpenBackend =
+                Box::new(move || AudioHelper::spawn_native_mic(&helper).map(|h| Arc::new(h) as Arc<dyn AudioBackend>));
+            let mut mic = self.mic.lock().unwrap_or_else(|e| e.into_inner());
+            // Stop and unlink any existing MicLink before starting the replacement so dropping the previous
+            // instance cannot unlink the new instance's FIFOs.
+            drop(mic.take());
+            *mic = MicLink::start(self.paths.mic_dir.clone().into(), self.paths.mic_headroom_db, open);
+        }
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
             *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) =
@@ -647,6 +667,9 @@ impl Bridge {
     /// The readers stopped and the links closed (the end, before the children are killed). Twice is harmless.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        if let Some(mut mic) = self.mic.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            mic.stop();
+        }
         if let Some(mut cell) = self.cell.lock().unwrap_or_else(|e| e.into_inner()).take() {
             cell.stop();
         }

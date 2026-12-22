@@ -16,11 +16,25 @@
 //! The parcels' layouts are functions over a [`Parcel`] (AParcel on Android, `tests::Fake` on a host, where they are
 //! tested); the binder calls and the buffers are Android's only (`ffi`).
 
+/// Android `STATUS_DEAD_OBJECT` (`-EPIPE`, `-32`): the remote binder process died.
+pub const STATUS_DEAD_OBJECT: i32 = -32;
+
 #[cfg(any(target_os = "android", test))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CallFailure {
-    Transport,
-    Service { exception: i32, status: i32 },
+    /// Binder transport failure (`rc`, e.g. [`STATUS_DEAD_OBJECT`] `-32`, or `0` when the reply lacked a status).
+    Transaction(i32),
+    Service {
+        exception: i32,
+        status: i32,
+    },
+}
+
+#[cfg(any(target_os = "android", test))]
+impl CallFailure {
+    pub(crate) fn is_dead_object(self) -> bool {
+        matches!(self, CallFailure::Transaction(STATUS_DEAD_OBJECT))
+    }
 }
 
 #[cfg(any(target_os = "android", test))]
@@ -34,14 +48,61 @@ pub(crate) fn preview_configuration_refused(failure: CallFailure) -> bool {
 /// Whether a failed `configureStreams` / `configureStreamsV2` attempt should advance to the next
 /// compatibility configuration (e.g. `configureStreamsV2` -> `configureStreams`, `DATASPACE_UNKNOWN` ->
 /// `DATASPACE_JFIF`, or preview `sessionParams` -> empty `sessionParams`). Never retries `CAMERA_IN_USE (2)`,
-/// `MAX_CAMERAS_IN_USE (3)`, `CAMERA_DISCONNECTED (5)`, or transport failures on v1 `configureStreams`.
+/// `MAX_CAMERAS_IN_USE (3)`, `CAMERA_DISCONNECTED (5)`, `STATUS_DEAD_OBJECT (-32)`, or transport failures on v1
+/// `configureStreams`.
 #[cfg(any(target_os = "android", test))]
 pub(crate) fn configure_attempt_retryable(failure: CallFailure, use_v2: bool) -> bool {
     match failure {
-        CallFailure::Transport => use_v2,
+        CallFailure::Transaction(STATUS_DEAD_OBJECT) => false,
+        CallFailure::Transaction(_) => use_v2,
         CallFailure::Service { exception: -8, status: 1 | 4 | 6 } => true,
         CallFailure::Service { .. } => false,
     }
+}
+
+/// Runs `op` against the provider HAL and, if it fails with `STATUS_DEAD_OBJECT`, invokes `reconnect` at most once
+/// and retries `op` once on the fresh provider. Never loops if the reconnect fails or the second attempt also dies.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn retry_once_on_dead_object<C, T, E>(
+    ctx: &mut C,
+    mut op: impl FnMut(&mut C) -> Result<T, E>,
+    is_dead: impl Fn(&E) -> bool,
+    reconnect: impl FnOnce(&mut C) -> Result<(), i32>,
+) -> Result<T, E> {
+    match op(ctx) {
+        Ok(v) => Ok(v),
+        Err(first_err) if is_dead(&first_err) => {
+            if reconnect(ctx).is_err() {
+                return Err(first_err);
+            }
+            op(ctx)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Resolves the outcome of `HalBackend::set_torch(..., 0)` after attempting AIDL `setTorchMode(off)` and any
+/// tracked/sweep sysfs turn-off. A dead provider (`STATUS_DEAD_OBJECT`) cannot keep holding an AIDL torch lock, so
+/// its stale `torch_device_id` is cleared instead of causing an already-cleared sysfs fallback OFF to fail with `EIO`
+/// (issue #444).
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn resolve_torch_off(
+    aidl_result: Option<Result<(), CallFailure>>,
+    had_sysfs: bool,
+    tracked_off: Result<(), i32>,
+    sysfs_sweep_wrote: bool,
+    torch_device_id: &mut Option<String>,
+) -> Result<bool, i32> {
+    let aidl_ok = matches!(aidl_result, Some(Ok(())));
+    let aidl_dead = matches!(aidl_result, Some(Err(f)) if f.is_dead_object());
+    if aidl_ok || aidl_dead {
+        *torch_device_id = None;
+    }
+    tracked_off?;
+    if aidl_ok || (had_sysfs && torch_device_id.is_none()) || sysfs_sweep_wrote {
+        return Ok(!aidl_ok && (sysfs_sweep_wrote || had_sysfs));
+    }
+    Err(libc::EIO)
 }
 
 pub const PROVIDER: &str = "android.hardware.camera.provider.ICameraProvider";
@@ -219,15 +280,22 @@ pub fn set_sysfs_torch(level_milli: u32, active_path: Option<&str>) -> Option<St
     set_sysfs_torch_at("", level_milli, active_path)
 }
 
-/// [`set_sysfs_torch`] under `root` (`""` on the device, a temp dir in unit tests). On a Qualcomm flash driver
-/// (`led:switch_N` beside `led:torch_N`: S23, S24, S25, S26) `torch_N/brightness` only sets the current and the switch
-/// lights the LED: before 2026-12-13 the fallback wrote the current alone, so the flashlight lit only on boots where
-/// the HAL's `setTorchMode` answered (issue #248, Galaxy S25 "flashlight (some boots)"). The switch is then the path
-/// returned, so turning off clears the switch and leaves the torch current One UI's HAL set (issue #121).
+/// [`set_sysfs_torch`] under `root` (`""` on the device, a temp dir in unit tests).
+///
+/// On Samsung Galaxy devices (`/sys/class/camera/flash/rear_flash` present beside Qualcomm `led:torch_N` /
+/// `led:switch_N`: S24 Ultra Boot 24, base S25 #308, Z Fold5 #416/#444), writing `led:switch_0` alone can succeed
+/// with no visible light because Samsung routes the rear LED through `rear_flash`; prefer `rear_flash` when present
+/// and writable, leaving `led:torch_N` untouched (issue #121). On phones without `rear_flash` (or if it is not
+/// writable), use the Qualcomm flash driver (`led:torch_N` current + `led:switch_N` enable, tracking the switch so
+/// turning off leaves the torch current alone, issue #248/#121), or direct `led:torch_N` where no switch node exists.
 pub fn set_sysfs_torch_at(root: &str, level_milli: u32, active_path: Option<&str>) -> Option<String> {
     if level_milli == 0 {
         let _ = force_sysfs_torch_off_at(root, active_path);
         return None;
+    }
+    let rear_flash = format!("{root}{SYSFS_SAMSUNG_REAR_FLASH}");
+    if std::path::Path::new(&rear_flash).is_file() && std::fs::write(&rear_flash, "1\n").is_ok() {
+        return Some(rear_flash);
     }
     let switch = SYSFS_TORCH_SWITCHES
         .iter()
@@ -253,10 +321,6 @@ pub fn set_sysfs_torch_at(root: &str, level_milli: u32, active_path: Option<&str
             }
             return Some(brightness);
         }
-    }
-    let rear_flash = format!("{root}{SYSFS_SAMSUNG_REAR_FLASH}");
-    if std::fs::write(&rear_flash, "1\n").is_ok() {
-        return Some(rear_flash);
     }
     None
 }
@@ -1590,6 +1654,19 @@ pub(crate) fn build_settings_for_capture(
     patch_camera_metadata(base, &overrides)
 }
 
+/// Prefer a supported AE range that permits a longer still exposure.
+/// No advertised range means leaving the HAL's still template unchanged.
+#[cfg(any(target_os = "android", test))]
+fn still_fps_range(ranges: &[(i32, i32)]) -> Option<(i32, i32)> {
+    ranges.iter().copied().find(|&r| r == (15, 30)).or_else(|| {
+        ranges
+            .iter()
+            .copied()
+            .filter(|&(lo, hi)| lo > 0 && hi >= lo)
+            .min_by_key(|&(lo, hi)| (lo, std::cmp::Reverse(hi)))
+    })
+}
+
 /// Camera3 reuses the preceding settings for an empty request. Always pair a shutter request
 /// with an explicit preview restore, preserving the selected lens, exposure and focus.
 #[cfg(any(target_os = "android", test))]
@@ -2010,7 +2087,8 @@ pub(crate) mod tests {
         for status in [1, 4] {
             assert!(!preview_configuration_refused(CallFailure::Service { exception: -1, status }));
         }
-        assert!(!preview_configuration_refused(CallFailure::Transport));
+        assert!(!preview_configuration_refused(CallFailure::Transaction(-libc::EBADMSG)));
+        assert!(!preview_configuration_refused(CallFailure::Transaction(STATUS_DEAD_OBJECT)));
     }
 
     /// A parcel of 4-byte words in memory: i32 one word, i64 two, a bool a word, a string or byte array its length
@@ -2593,13 +2671,166 @@ pub(crate) mod tests {
             ConfigureAttempt { use_v2: false, dataspace: DATASPACE_JFIF, use_session_params: false }
         );
 
-        assert!(configure_attempt_retryable(CallFailure::Transport, true));
-        assert!(!configure_attempt_retryable(CallFailure::Transport, false));
+        assert!(configure_attempt_retryable(CallFailure::Transaction(-libc::EBADMSG), true));
+        assert!(!configure_attempt_retryable(CallFailure::Transaction(-libc::EBADMSG), false));
+        assert!(!configure_attempt_retryable(CallFailure::Transaction(STATUS_DEAD_OBJECT), true));
+        assert!(!configure_attempt_retryable(CallFailure::Transaction(STATUS_DEAD_OBJECT), false));
         assert!(configure_attempt_retryable(CallFailure::Service { exception: -8, status: 1 }, false));
         assert!(configure_attempt_retryable(CallFailure::Service { exception: -8, status: 4 }, false));
         assert!(configure_attempt_retryable(CallFailure::Service { exception: -8, status: 6 }, false));
         assert!(!configure_attempt_retryable(CallFailure::Service { exception: -8, status: 2 }, true));
         assert!(!configure_attempt_retryable(CallFailure::Service { exception: -8, status: 5 }, true));
+    }
+
+    #[test]
+    fn dead_object_reconnect_retries_at_most_once() {
+        assert!(CallFailure::Transaction(STATUS_DEAD_OBJECT).is_dead_object());
+        assert!(!CallFailure::Transaction(-libc::EBADMSG).is_dead_object());
+        assert!(!CallFailure::Service { exception: -8, status: 5 }.is_dead_object());
+
+        // Succeeds after a single reconnect when the first call fails with STATUS_DEAD_OBJECT.
+        let mut state = (0usize, 0usize); // (calls, reconnects)
+        let res = retry_once_on_dead_object(
+            &mut state,
+            |s| {
+                s.0 += 1;
+                if s.0 == 1 {
+                    Err(CallFailure::Transaction(STATUS_DEAD_OBJECT))
+                } else {
+                    Ok(42)
+                }
+            },
+            |e| e.is_dead_object(),
+            |s| {
+                s.1 += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Ok(42));
+        assert_eq!(state, (2, 1));
+
+        // Never loops if the second attempt also returns STATUS_DEAD_OBJECT.
+        let mut state = (0usize, 0usize);
+        let res: Result<(), CallFailure> = retry_once_on_dead_object(
+            &mut state,
+            |s| {
+                s.0 += 1;
+                Err(CallFailure::Transaction(STATUS_DEAD_OBJECT))
+            },
+            |e| e.is_dead_object(),
+            |s| {
+                s.1 += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(CallFailure::Transaction(STATUS_DEAD_OBJECT)));
+        assert_eq!(state, (2, 1));
+
+        // Non-dead errors do not trigger a reconnect.
+        let mut state = (0usize, 0usize);
+        let res: Result<(), CallFailure> = retry_once_on_dead_object(
+            &mut state,
+            |s| {
+                s.0 += 1;
+                Err(CallFailure::Service { exception: -8, status: 2 })
+            },
+            |e| e.is_dead_object(),
+            |s| {
+                s.1 += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(res, Err(CallFailure::Service { exception: -8, status: 2 }));
+        assert_eq!(state, (1, 0));
+
+        // If reconnect itself fails, the original dead-object error is returned without a second call.
+        let mut state = (0usize, 0usize);
+        let res: Result<(), CallFailure> = retry_once_on_dead_object(
+            &mut state,
+            |s| {
+                s.0 += 1;
+                Err(CallFailure::Transaction(STATUS_DEAD_OBJECT))
+            },
+            |e| e.is_dead_object(),
+            |s| {
+                s.1 += 1;
+                Err(libc::ENOENT)
+            },
+        );
+        assert_eq!(res, Err(CallFailure::Transaction(STATUS_DEAD_OBJECT)));
+        assert_eq!(state, (1, 1));
+    }
+
+    #[test]
+    fn torch_off_clears_stale_device_id_after_provider_death_and_sysfs_fallback() {
+        // Issue #444 report #48: an earlier AIDL torch ON left torch_device_id = Some("0"), then the provider died,
+        // torch ON fell back to sysfs, and torch OFF cleared tracked sysfs while setTorchMode(off) returned -32.
+        let mut held = Some("0".to_owned());
+        let res =
+            resolve_torch_off(Some(Err(CallFailure::Transaction(STATUS_DEAD_OBJECT))), true, Ok(()), false, &mut held);
+        assert_eq!(res, Ok(true));
+        assert!(held.is_none());
+
+        // Non-dead AIDL refusal (e.g. CAMERA_IN_USE) still preserves torch_device_id and reports EIO when nothing turned off.
+        let mut held = Some("0".to_owned());
+        let res = resolve_torch_off(
+            Some(Err(CallFailure::Service { exception: -8, status: 2 })),
+            true,
+            Ok(()),
+            false,
+            &mut held,
+        );
+        assert_eq!(res, Err(libc::EIO));
+        assert_eq!(held.as_deref(), Some("0"));
+
+        // AIDL OFF succeeding clears torch_device_id and returns Ok(false) (not sysfs failsafe).
+        let mut held = Some("0".to_owned());
+        let res = resolve_torch_off(Some(Ok(())), false, Ok(()), false, &mut held);
+        assert_eq!(res, Ok(false));
+        assert!(held.is_none());
+
+        // Tracked sysfs write error always propagates even when AIDL was dead.
+        let mut held = Some("0".to_owned());
+        let res = resolve_torch_off(
+            Some(Err(CallFailure::Transaction(STATUS_DEAD_OBJECT))),
+            true,
+            Err(libc::EACCES),
+            false,
+            &mut held,
+        );
+        assert_eq!(res, Err(libc::EACCES));
+        assert!(held.is_none());
+    }
+
+    #[test]
+    fn set_sysfs_torch_at_prefers_samsung_rear_flash_when_present() {
+        let dir = std::env::temp_dir().join(format!("oneios-cam-rear-flash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.display().to_string();
+        let t0 = dir.join("sys/class/leds/led:torch_0");
+        let sw0 = dir.join("sys/class/leds/led:switch_0");
+        let rear = dir.join("sys/class/camera/flash/rear_flash");
+        for p in [&t0, &sw0] {
+            std::fs::create_dir_all(p).unwrap();
+        }
+        std::fs::create_dir_all(rear.parent().unwrap()).unwrap();
+        std::fs::write(t0.join("brightness"), "10\n").unwrap();
+        std::fs::write(t0.join("max_brightness"), "200\n").unwrap();
+        std::fs::write(sw0.join("brightness"), "0\n").unwrap();
+        std::fs::write(&rear, "0\n").unwrap();
+
+        // Samsung layout (Fold5 / S24 Ultra / S25): rear_flash takes priority and leaves Qualcomm torch/switch untouched.
+        let active = set_sysfs_torch_at(&root, 800, None).unwrap();
+        assert_eq!(active, format!("{root}{SYSFS_SAMSUNG_REAR_FLASH}"));
+        assert_eq!(std::fs::read_to_string(&rear).unwrap(), "1\n");
+        assert_eq!(std::fs::read_to_string(t0.join("brightness")).unwrap(), "10\n");
+        assert_eq!(std::fs::read_to_string(sw0.join("brightness")).unwrap(), "0\n");
+
+        // Turning OFF zeroes rear_flash and preserves One UI's led:torch_0 current.
+        assert_eq!(set_sysfs_torch_at(&root, 0, Some(&active)), None);
+        assert_eq!(std::fs::read_to_string(&rear).unwrap(), "0\n");
+        assert_eq!(std::fs::read_to_string(t0.join("brightness")).unwrap(), "10\n");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -3375,5 +3606,13 @@ pub(crate) mod tests {
         let ff_buf = build_control_settings_with_caps(&base, &ff_st, 0, &ff_caps, false).expect("fixed focus");
         assert_eq!(find(&ff_buf, TAG_CONTROL_AF_MODE).unwrap().data[0], 0);
         assert!(find(&ff_buf, TAG_CONTROL_AF_REGIONS).is_err());
+    }
+
+    #[test]
+    fn still_fps_range_prefers_long_exposure() {
+        assert_eq!(still_fps_range(&[(60, 60), (30, 30), (15, 30)]), Some((15, 30)));
+        assert_eq!(still_fps_range(&[(30, 30), (15, 24)]), Some((15, 24)));
+        assert_eq!(still_fps_range(&[]), None);
+        assert_eq!(still_fps_range(&[(0, 30), (60, 30), (-1, 30)]), None);
     }
 }

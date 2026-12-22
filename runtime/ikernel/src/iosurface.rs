@@ -1102,11 +1102,14 @@ fn word(l: &Local, off: u64) -> &'static AtomicU32 {
     unsafe { &*((l.addr + off) as *const AtomicU32) }
 }
 
-fn apply_bulk_attachments(base: u64, src: Option<&[u8]>, size: usize, mask: u64) {
-    // Serialize concurrent cross-process masked updates on the shared state page when the shm
-    // table is initialized (unit tests may exercise synthetic state pages without shm::init).
-    // SAFETY: g is set once before fork; reading the pointer is sound.
-    let _h = unsafe { (!(*g.get()).is_null()).then(|| shm::Hold::new(&table().lock)) };
+fn apply_bulk_attachments(id: u32, src: Option<&[u8]>, size: usize, mask: u64) -> i32 {
+    // Same order as keyed_attachments. Hold the local mapping through all
+    // writes, including the publication of the attachment dictionary size.
+    let _local = local_hold();
+    let Some(l) = locals().get(&id) else { return kIOReturnNotFound };
+    let base = l.addr;
+    let t = table();
+    let _h = shm::Hold::new(&t.lock);
     // SAFETY: base + kStBulkAttachments..+kBulkAttachmentsSize lies inside the caller's live
     // 4 KiB state page, and every (off, len) entry satisfies off + len <= kBulkAttachmentsSize.
     unsafe {
@@ -1124,7 +1127,22 @@ fn apply_bulk_attachments(base: u64, src: Option<&[u8]>, size: usize, mask: u64)
             }
         }
     }
+    if src.is_some() && mask != 0 && size == kBulkAttachmentsSize && word(l, kStAttachSize).load(Ordering::Acquire) == 0
+    {
+        // IOSurfaceClientCopyAllValues treats size zero as NULL. Selector
+        // 10 can already serialize an empty dictionary without allocating
+        // persistent storage. The first subsequent keyed set must bump its seed.
+        let Some(s) = find(&mut t.data, id) else { return kIOReturnNotFound };
+        if s.attachment_len == 0 {
+            if s.attachment_seed == 0 {
+                s.attachment_seed = 3;
+            }
+            word(l, kStAttachSize).store(8, Ordering::Release);
+            word(l, kStAttachSeed).store(s.attachment_seed, Ordering::Release);
+        }
+    }
     core::sync::atomic::fence(Ordering::Release);
+    0
 }
 
 // IOSurfaceValueArgs is id, padding, flags, followed by the binary value or a key.
@@ -1486,12 +1504,7 @@ pub fn method(
             if size > kBulkAttachmentsSize {
                 return kIOReturnBadArgument;
             }
-            let mut l = Local::default();
-            if !local(id, &mut l) {
-                return kIOReturnNotFound;
-            }
-            apply_bulk_attachments(l.addr, Some(&struct_in[..size]), size, mask);
-            0
+            apply_bulk_attachments(id, Some(&struct_in[..size]), size, mask)
         }
         58 => {
             // 24B156 IOSurfaceClientQueryTransactionList passes a 24-byte record array by
@@ -1610,12 +1623,7 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
             if p.len() < 2 {
                 return kIOReturnBadArgument as u32 as u64;
             }
-            let mut l = Local::default();
-            if !local(id, &mut l) {
-                return not_found;
-            }
-            apply_bulk_attachments(l.addr, None, kBulkAttachmentsSize, p[1]);
-            0
+            apply_bulk_attachments(id, None, kBulkAttachmentsSize, p[1]) as u32 as u64
         }
         _ => {
             ilog!(kMissing, "IOSurface trap %u", index as c_uint);
@@ -2641,13 +2649,16 @@ mod tests {
     }
     #[test]
     fn bulk_attachments_set_and_remove_update_state_page_fields() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        init();
         let mut page = vec![0u8; kStatePage as usize];
         let base = page.as_mut_ptr() as u64;
         let id = 0x7fff_ff02u32;
-        {
-            let _hold = local_hold();
-            locals().insert(id, Local { id, addr: base, len: kStatePage, refs: 1, in_ram: false, ram_at: 0 });
-        }
+        fixture(id, 1, base);
+        let state =
+            |page: &[u8], off: u64| u32::from_le_bytes(page[off as usize..off as usize + 4].try_into().unwrap());
 
         let make_req = |payload: &[u8; kBulkAttachmentsSize], size: u64, mask: u64, sid: u32| -> Vec<u8> {
             let mut buf = vec![0u8; 0xa0];
@@ -2666,9 +2677,24 @@ mod tests {
         keys[100] = 1;
         keys[59] = 0xaa; // unmasked byte must not be copied
         let req = make_req(&keys, kBulkAttachmentsSize as u64, 0x4000, id);
+        for no_seed in [make_req(&keys, 132, 0, id), make_req(&keys, 100, 0x4000, id)] {
+            assert_eq!(method(27, &[], &no_seed, None, &mut oscal, &mut sout), 0);
+            assert_eq!(state(&page, kStAttachSize), 0);
+        }
         assert_eq!(method(27, &[], &req, None, &mut oscal, &mut sout), 0);
         assert_eq!(page[kStBulkAttachments as usize + 100], 1);
         assert_eq!(page[kStBulkAttachments as usize + 59], 0);
+        assert_eq!((state(&page, kStAttachSize), state(&page, kStAttachSeed)), (8, 3));
+        let words = |v: &[u32]| v.iter().flat_map(|w| w.to_le_bytes()).collect::<Vec<_>>();
+        let mut all = words(&[id, 0, 0]);
+        all.push(0);
+        assert_eq!(method(10, &[], &all, None, &mut oscal, &mut sout), 0);
+        assert_eq!(sout, words(&[3, 3, 0, 0xd3, 0x81000000]));
+        let keyed = words(&[id, 0, 0, 0xd3, 0x82000002, 0x0b000001, 0x88000002, 65]);
+        assert_eq!(method(9, &[], &keyed, None, &mut oscal, &mut sout), 0);
+        assert_eq!(sout, words(&[5]));
+        let size = state(&page, kStAttachSize);
+        assert!(size > 8);
 
         // drawable_set_colorspace sets bits 6..7 (0xc0), bytes 59..60 = [2, 2], preserving byte 100.
         let mut cs_keys = [0u8; kBulkAttachmentsSize];
@@ -2676,6 +2702,7 @@ mod tests {
         cs_keys[60] = 2;
         let req_cs = make_req(&cs_keys, kBulkAttachmentsSize as u64, 0xc0, id);
         assert_eq!(method(27, &[], &req_cs, None, &mut oscal, &mut sout), 0);
+        assert_eq!((state(&page, kStAttachSize), state(&page, kStAttachSeed)), (size, 5));
         assert_eq!(page[kStBulkAttachments as usize + 59], 2);
         assert_eq!(page[kStBulkAttachments as usize + 60], 2);
         assert_eq!(page[kStBulkAttachments as usize + 100], 1);
@@ -2697,5 +2724,7 @@ mod tests {
             let _hold = local_hold();
             locals().remove(&id);
         }
+        assert_eq!(method(27, &[], &req, None, &mut oscal, &mut sout), kIOReturnNotFound);
+        drop_global(id);
     }
 }

@@ -23,8 +23,8 @@
 #define OC_QUEUE_FRAME      1u
 
 // The largest picture the transport carries (NV12: 12 bits a pixel).
-#define OC_MAX_WIDTH        1920u
-#define OC_MAX_HEIGHT       1080u
+#define OC_MAX_WIDTH        3840u
+#define OC_MAX_HEIGHT       2160u
 #define OC_FRAME_DATA       64u          // the picture's offset in a frame buffer
 #define OC_FRAME_BYTES_MAX  (OC_MAX_WIDTH * OC_MAX_HEIGHT * 3u / 2u)
 #define OC_BUFFER_BYTES     (OC_FRAME_DATA + OC_FRAME_BYTES_MAX)

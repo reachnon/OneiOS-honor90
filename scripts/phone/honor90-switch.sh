@@ -545,6 +545,8 @@ do_start() {
     (
         trap '' HUP
         (
+            export ONEIOS_MODE=ikernel
+            export ONEIOS_NATIVE_SAPD_LOCAL=1
             export ONEIOS_NO_ALS=1
             export ONEIOS_BRIGHT_MAX=4095
             export ONEIOS_DISPLAY_SCALE="$DISPLAY_SCALE_ENV"
@@ -553,6 +555,9 @@ do_start() {
             export ONEIOS_AUDIO_LINGER_S="${HONOR90_AUDIO_LINGER_S:-600}"
             export TU_DEBUG="${HONOR90_TU_DEBUG:-nocb}"
             export ONEIOS_A6XX_FEEDBACK_PRIM_MODE="$FB_PRIM_MODE"
+            if [ "${HONOR90_BASEBAND:-0}" = "1" ]; then
+                export ONEIOS_IKERNEL_BASEBAND=1
+            fi
             if [ -x /data/adb/ksu/bin/busybox ]; then
                 exec /data/adb/ksu/bin/busybox setsid "$STAGE/runtime/bin/xnuhost" "$@"
             else

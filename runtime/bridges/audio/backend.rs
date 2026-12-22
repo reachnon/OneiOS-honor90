@@ -6,12 +6,14 @@
 //! which keeps running in a session, and sends back what the microphone records.
 
 use super::proto::{
-    samples, AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_PCM, AU_PROBE, AU_START, AU_START_PASSTHROUGH,
-    AU_STATE, AU_STOP, AU_TOLD,
+    samples, AuHeader, AU_HEADER, AU_LATENCY, AU_MAX_FRAMES, AU_PCM, AU_PREPARE_INPUT, AU_PROBE, AU_START,
+    AU_START_PASSTHROUGH, AU_STATE, AU_STOP, AU_TOLD,
 };
 use crate::proto::Wire;
 use std::ffi::CString;
 use std::os::fd::{AsRawFd, OwnedFd};
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use xh_core::sys::{errno, strerror};
 
@@ -76,6 +78,7 @@ impl AudioBackend for NullAudio {
 pub struct AudioHelper {
     fd: OwnedFd,
     pid: libc::pid_t,
+    recording: Option<Arc<AtomicU8>>,
 }
 
 /// Maximum packet size received from the helper (header + mono capture period).
@@ -95,7 +98,7 @@ impl AudioHelper {
             Ok(pid) => {
                 drop(theirs);
                 crate::br_info!("audio: on: helper {path} (pid {pid})");
-                return Some(AudioHelper { fd: mine, pid });
+                return Some(AudioHelper { fd: mine, pid, recording: None });
             }
             Err(rc) => rc,
         };
@@ -103,15 +106,35 @@ impl AudioHelper {
         None
     }
 
+    /// Only this dedicated process prepares input. AudioRecord construction is slow on
+    /// takeover, so let it run in parallel with guest boot. AU_START still owns capture.
+    pub fn spawn_native_mic(path: &str) -> Option<Self> {
+        Self::spawn(path)?.prepare_native_mic().ok()
+    }
+
+    pub(super) fn prepare_native_mic(mut self) -> Result<Self, i32> {
+        self.send_control(AuHeader { kind: AU_PREPARE_INPUT, channels: 1, value: 48_000, ..Default::default() })?;
+        self.recording = Some(Arc::new(AtomicU8::new(0)));
+        Ok(self)
+    }
+
     /// A helper whose other end is `fd` (tests: a fake helper on the other end of a socket pair).
     #[cfg(test)]
     pub(crate) fn from_fd(fd: OwnedFd) -> AudioHelper {
-        AudioHelper { fd, pid: 0 }
+        AudioHelper { fd, pid: 0, recording: None }
     }
 
     /// The helper's process id.
     pub fn pid(&self) -> libc::pid_t {
         self.pid
+    }
+
+    /// A second handle to the same helper socket for the independent microphone receive path.
+    pub fn try_clone(&self) -> Result<AudioHelper, i32> {
+        self.fd
+            .try_clone()
+            .map(|fd| AudioHelper { fd, pid: self.pid, recording: self.recording.clone() })
+            .map_err(|e| e.raw_os_error().unwrap_or(libc::EIO))
     }
 
     fn send(&self, header: AuHeader, pcm: &[i16]) -> Result<(), i32> {
@@ -316,7 +339,13 @@ impl AudioBackend for AudioHelper {
             output: output.into(),
             channels: channels as u8,
             value: rate,
-            ..Default::default()
+            // A final period can still arrive after the drain and before STOP
+            // reaches the helper. Never return it to the next recording.
+            reserved: self.recording.as_ref().filter(|_| !output).map_or(0, |seq| {
+                let next = seq.load(Ordering::Relaxed).wrapping_add(1).max(1);
+                seq.store(next, Ordering::Release);
+                next
+            }),
         };
         self.send_control(header)
     }
@@ -346,9 +375,15 @@ impl AudioBackend for AudioHelper {
                 Ok(None) => return 0,
                 Err(e) => return -e,
             };
+            if self.recording.as_ref().is_some_and(|seq| header.reserved != seq.load(Ordering::Acquire)) {
+                continue;
+            }
             if header.kind == AU_STATE {
                 if header.value != 0 {
                     AudioHelper::state_line(&header);
+                    if header.output == 0 {
+                        return -(header.value.min(i32::MAX as u32) as i32).max(1);
+                    }
                 }
                 continue;
             }
@@ -437,10 +472,33 @@ mod tests {
     }
 
     #[test]
+    fn native_capture_discards_a_late_packet_from_the_previous_recording() {
+        let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let capture = AudioHelper::from_fd(a).prepare_native_mic().unwrap();
+        let driver = AudioHelper::from_fd(b);
+        let mut buf = [0u8; RECV_BUF];
+        let next = |buf: &mut [u8; RECV_BUF]| driver.recv(buf).unwrap().unwrap().0;
+        assert_eq!(next(&mut buf).kind, AU_PREPARE_INPUT);
+        capture.start(false, 48_000, 1).unwrap();
+        let first = next(&mut buf);
+        capture.stop(false).unwrap();
+        assert_eq!(next(&mut buf).kind, AU_STOP);
+        capture.start(false, 48_000, 1).unwrap();
+        let second = next(&mut buf);
+        assert_ne!(first.reserved, second.reserved);
+        driver.send(AuHeader { kind: AU_PCM, value: 1, ..first }, &[42]).unwrap();
+        driver.send(AuHeader { kind: AU_STATE, value: libc::EIO as u32, ..first }, &[]).unwrap();
+        driver.send(AuHeader { kind: AU_PCM, value: 1, ..second }, &[789]).unwrap();
+        let mut pcm = [0; 1];
+        assert_eq!(capture.read(&mut pcm), 1);
+        assert_eq!(pcm, [789]);
+    }
+
+    #[test]
     fn helper_send_and_recv_roundtrip() {
         let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
-        let tx = AudioHelper { fd: a, pid: 0 };
-        let rx = AudioHelper { fd: b, pid: 0 };
+        let tx = AudioHelper::from_fd(a);
+        let rx = AudioHelper::from_fd(b);
         let pcm: [i16; 8] = [-32768, -1, 0, 1, 256, 12345, -12345, 32767];
         let hdr = AuHeader { kind: AU_PCM, output: 0, channels: 1, value: pcm.len() as u32, ..Default::default() };
         tx.send(hdr, &pcm).unwrap();
@@ -460,8 +518,8 @@ mod tests {
     #[test]
     fn control_packets_wait_for_room_in_a_full_socket() {
         let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
-        let tx = AudioHelper { fd: a, pid: 0 };
-        let rx = AudioHelper { fd: b, pid: 0 };
+        let tx = AudioHelper::from_fd(a);
+        let rx = AudioHelper::from_fd(b);
         let pcm = [0i16; AU_MAX_FRAMES as usize * 2];
         let mut periods = 0;
         while tx.write(&pcm) != 0 {
@@ -488,5 +546,17 @@ mod tests {
         drop(tx);
         let kinds = reader.join().unwrap();
         assert_eq!(kinds.last(), Some(&(AU_STOP, 0)));
+    }
+
+    #[test]
+    fn microphone_state_error_reaches_the_native_reader() {
+        let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let reader = AudioHelper::from_fd(a);
+        let duplicate = reader.try_clone().unwrap();
+        let writer = AudioHelper::from_fd(b);
+        writer
+            .send(AuHeader { kind: AU_STATE, output: 0, value: libc::EIO as u32, ..Default::default() }, &[])
+            .unwrap();
+        assert_eq!(duplicate.read(&mut [0i16; 240]), -libc::EIO);
     }
 }

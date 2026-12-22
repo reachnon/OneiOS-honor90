@@ -1209,6 +1209,9 @@ fn add_virtual_services() {
         (b"IOMatchCategory", vstr(svc)),
         (b"MetalPluginName", vstr(b"reims-graphics")),
         (b"MetalPluginClassName", vstr(b"RgfxMetalDevice")),
+        (b"IOGLESBundleName", vstr(b"AppleMetalGLRenderer")),
+        (b"IOGLESMetalBundleName", vstr(b"AppleMetalGLRenderer")),
+        (b"IOGLESDefaultUseMetal", vflag(true)),
     ]);
     publish(n);
 }

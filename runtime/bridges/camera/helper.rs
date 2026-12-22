@@ -140,8 +140,10 @@ pub fn main() -> i32 {
             cam_log!("{}: {n} cameras", core.backend_name());
             if core.backend_name() != "test" {
                 for c in core.cameras().iter().filter(|c| c.role != Role::Other && c.role != Role::None) {
-                    if let Some(line) = c.inventory_line() {
-                        cam_log!("{line}");
+                    if let Some(lines) = c.inventory_log_lines() {
+                        for line in lines {
+                            cam_log!("{line}");
+                        }
                     }
                     let max_still = c.pick_still_size(0, 0);
                     let max_prev = c.pick_size(crate::proto::OC_MAX_WIDTH as i32, crate::proto::OC_MAX_HEIGHT as i32);
@@ -231,13 +233,14 @@ pub fn main() -> i32 {
             Some(Kind::Start) => {
                 let still = msg::unpack_dims(message.status).map(|(w, h)| (w as i32, h as i32));
                 let rc = match core.by_role(message.a) {
-                    Some(i) => core.start_with_raw_still(
+                    Some(i) => core.start_with_raw_still_and_fps(
                         i,
                         message.b as i32,
                         message.c as i32,
                         message.d as i32,
                         still,
-                        message.seq == 1,
+                        message.seq & msg::START_FLAG_RAW_STILL != 0,
+                        message.seq & msg::START_FLAG_FIXED_FPS != 0,
                     ),
                     None => Err(libc::ENODEV),
                 };

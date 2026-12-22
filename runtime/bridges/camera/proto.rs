@@ -19,12 +19,16 @@ pub const OC_QUEUE_CONTROL: u32 = 0;
 pub const OC_QUEUE_FRAME: u32 = 1;
 
 /// The largest picture the transport carries (NV12: 12 bits a pixel).
-pub const OC_MAX_WIDTH: u32 = 1920;
-pub const OC_MAX_HEIGHT: u32 = 1080;
+pub const OC_MAX_WIDTH: u32 = 3840;
+pub const OC_MAX_HEIGHT: u32 = 2160;
 /// The picture's offset in a frame buffer.
 pub const OC_FRAME_DATA: u32 = 64;
 pub const OC_FRAME_BYTES_MAX: u32 = OC_MAX_WIDTH * OC_MAX_HEIGHT * 3 / 2;
 pub const OC_BUFFER_BYTES: u32 = OC_FRAME_DATA + OC_FRAME_BYTES_MAX;
+/// Helper-to-host ring capacity; the guest VirtIO frame ABI carries up to UHD.
+pub const CAM_HELPER_PREVIEW_MAX_WIDTH: u32 = 4096;
+pub const CAM_HELPER_PREVIEW_MAX_HEIGHT: u32 = 2160;
+pub const CAM_HELPER_PREVIEW_BYTES_MAX: u32 = CAM_HELPER_PREVIEW_MAX_WIDTH * CAM_HELPER_PREVIEW_MAX_HEIGHT * 3 / 2;
 pub const OC_MAX_CAMERAS: u32 = 8;
 
 /// Which camera (`OC_ROLE_*`). The S24 Ultra's five: S5KHP2 wide, S5K3LU front, IMX564 ultra-wide, IMX754 3x,

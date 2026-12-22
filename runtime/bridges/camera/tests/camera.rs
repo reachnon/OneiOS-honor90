@@ -25,7 +25,10 @@ fn inventory_stdout_contains_only_assigned_lenses_and_requires_explicit_mock() {
     let roles: Vec<_> = body
         .lines()
         .map(|line| {
-            assert_eq!(line.split_ascii_whitespace().count(), 14);
+            let tokens: Vec<_> = line.split_ascii_whitespace().collect();
+            assert_eq!(tokens.len(), 16);
+            assert!(tokens[14].starts_with("videoModes=[") && tokens[14].ends_with(']'));
+            assert!(tokens[15].starts_with("fpsRanges=[") && tokens[15].ends_with(']'));
             let fields = line.strip_prefix("oneios-camera-v1 role=").unwrap();
             assert!(fields.contains(" still_w=4000 still_h=3000 "));
             fields.split_once(' ').unwrap().0
@@ -138,7 +141,7 @@ fn helper_process() {
     assert_eq!(events.states(), 0);
     assert!(list[0].role == OC_ROLE_WIDE && list[1].role == OC_ROLE_FRONT && list[1].facing == OC_FACING_FRONT as u32);
     assert!(list[2].role == OC_ROLE_ULTRAWIDE && list[3].role == OC_ROLE_TELE3 && list[4].role == OC_ROLE_TELE5);
-    assert!(list[0].max_width == 1920 && list[0].max_height == 1080 && list[0].max_fps == 60);
+    assert!(list[0].max_width == 3840 && list[0].max_height == 2160 && list[0].max_fps == 60);
     assert_eq!(camera.frame(&mut f, &mut picture), Err(ReadError::Again));
     // Start: the state event, then frames with their notes.
     assert_eq!(camera.start(OC_ROLE_ULTRAWIDE, 640, 480, 60), Ok(()));
@@ -277,7 +280,7 @@ fn virtio_device() {
     let (len, reply) = g.command(&OcRequest { code: OC_CMD_INFO, ..Default::default() });
     assert!(len == Some(8 + 5 * 32) && reply.status == 0 && reply.count == 5);
     assert!(reply.cameras[1].role == OC_ROLE_FRONT && reply.cameras[4].role == OC_ROLE_TELE5);
-    assert_eq!(reply.cameras[0].max_width, 1920);
+    assert_eq!(reply.cameras[0].max_width, 3840);
     let (len, reply) = g.command(&OcRequest { code: 99, ..Default::default() });
     assert!(len == Some(8) && reply.status == libc::ENOTSUP as u32);
     let start =

@@ -5,15 +5,17 @@
 //!   camctl [options] list                     the cameras of the back end, with the role each one gets
 //!   camctl [options] inventory                read-only oneios-camera-v1 records for native profile selection
 //!   camctl [options] modes                    all advertised output sizes and control modes, without capture
+//!   camctl [options] probe-video              opt-in bounded probe of one metadata-limited video mode
 //!   camctl [options] capture                  opens a camera, takes frames out of the ring, writes one as a PNG
 //!   camctl [options] helper PATH              the same through the helper process (PATH = oneios-camera), the
 //!                                             way xnuhost uses it: socket, ring descriptor, frame notes
 //! options:
 //!   --backend auto|ndk|hal|test   auto: ndk while system_server runs, else hal
 //!   --camera WHICH                wide (default), front, ultrawide, tele3, tele5, id:<camera id>, or a list index
-//!   --size WxH                    default 1280x720 (at most 1920x1080)
+//!   --size WxH                    default 1280x720 (at most 4096x2160)
 //!   --fps N                       default 30
 //!   --frames N                    default 60
+//!   probe-video                   requires --camera, --size and --fps; emits one measured inventory record
 //!   --out FILE.png                default /data/local/tmp/oneios-camera-<camera>.png
 //!   --nv12 FILE                   also the same frame's raw NV12
 //!   --zoom RATIO                  ndk only: a zoom ratio in the request (3 or 5 on the logical rear camera picks a telephoto)
@@ -25,7 +27,10 @@ use crate::convert::{nv12_to_rgb, png_write};
 use crate::core::Core;
 use crate::link::{Camera, Event};
 use crate::meta::{id_hex, CamInfo, CAM_TAG_SENSOR_PIXEL_MODE, FORMAT_YUV_420_888};
-use crate::proto::{OcFrame, Role, OC_FACING_BACK, OC_FACING_FRONT, OC_FRAME_BYTES_MAX, OC_MAX_CAMERAS};
+use crate::proto::{
+    OcFrame, Role, CAM_HELPER_PREVIEW_MAX_HEIGHT, CAM_HELPER_PREVIEW_MAX_WIDTH, OC_FACING_BACK, OC_FACING_FRONT,
+    OC_MAX_CAMERAS,
+};
 use crate::proto::{OC_MAX_HEIGHT, OC_MAX_WIDTH};
 use crate::ring::RingReader;
 use crate::util::{atof, atoi, now, parse_size, set_verbose, strerror, truncate, verbose};
@@ -281,7 +286,7 @@ fn report(s: &Stats, f: &OcFrame, nv12: &[u8], out: &str, raw: Option<&str>, ope
     0
 }
 
-const USAGE: &str = "usage: camctl [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | modes | capture | helper PATH-TO-oneios-camera | torch off|1..100";
+const USAGE: &str = "usage: camctl [--backend auto|ndk|hal|test] [--camera wide|front|ultrawide|tele3|tele5|id:ID|INDEX] [--size WxH] [--fps N]\n              [--frames N] [--out FILE.png] [--nv12 FILE] [--zoom RATIO] [-v | -vv] list | inventory | modes | probe-video | capture | helper PATH-TO-oneios-camera | torch off|1..100";
 
 struct Options {
     backend: String,
@@ -296,6 +301,8 @@ struct Options {
     fps: i32,
     frames: i32,
     zoom: f64,
+    explicit_size: bool,
+    explicit_fps: bool,
 }
 
 fn parse_torch_arg(v: &str) -> Option<u32> {
@@ -336,6 +343,8 @@ fn options(args: &[String]) -> Option<Options> {
         fps: 30,
         frames: 60,
         zoom: 0.0,
+        explicit_size: false,
+        explicit_fps: false,
     };
     let mut i = 1;
     while i < args.len() {
@@ -358,10 +367,12 @@ fn options(args: &[String]) -> Option<Options> {
             }
             ("--size", Some(v)) if parse_size(v).is_some() => {
                 (o.width, o.height) = parse_size(v).unwrap();
+                o.explicit_size = true;
                 i += 1;
             }
             ("--fps", Some(v)) => {
                 o.fps = atoi(v);
+                o.explicit_fps = true;
                 i += 1;
             }
             ("--frames", Some(v)) => {
@@ -376,7 +387,9 @@ fn options(args: &[String]) -> Option<Options> {
                 o.raw = Some(v.to_owned());
                 i += 1;
             }
-            ("list" | "inventory" | "modes" | "capture", _) if o.command.is_empty() => o.command = a.to_owned(),
+            ("list" | "inventory" | "modes" | "probe-video" | "capture", _) if o.command.is_empty() => {
+                o.command = a.to_owned()
+            }
             ("helper", Some(v)) if o.command.is_empty() => {
                 o.command = a.to_owned();
                 o.helper = Some(v.to_owned());
@@ -398,9 +411,11 @@ fn options(args: &[String]) -> Option<Options> {
         || o.fps < 1
         || o.width < 2
         || o.height < 2
-        || o.width > OC_MAX_WIDTH as i32
-        || o.height > OC_MAX_HEIGHT as i32;
-    (!bad).then_some(o)
+        || o.width > CAM_HELPER_PREVIEW_MAX_WIDTH as i32
+        || o.height > CAM_HELPER_PREVIEW_MAX_HEIGHT as i32;
+    let bad_probe =
+        o.command == "probe-video" && (!o.explicit_size || !o.explicit_fps || o.helper.is_some() || o.fps > 1000);
+    (!bad && !bad_probe).then_some(o)
 }
 
 /// Reads frames until `frames` came, the stream ended, a wait timed out or the time is up: (stats, the last frame,
@@ -429,6 +444,109 @@ fn collect(
         kept = frame;
     }
     (s, kept, first)
+}
+
+/// A mode is eligible only when advertised minimum duration is slower than the requested rate.
+fn metadata_contradicts_fps(camera: &CamInfo, width: i32, height: i32, fps: i32) -> bool {
+    let requested_duration = 1_000_000_000i64 / i64::from(fps);
+    camera
+        .modes
+        .video_modes
+        .iter()
+        .any(|&(w, h, minimum_ns)| w == width && h == height && minimum_ns > requested_duration)
+}
+
+/// Collect 60 contiguous frames within a hard wall-clock bound and retain their sensor timestamps.
+fn collect_probe(
+    notes: &Notes,
+    reader: &RingReader,
+    picture: &mut [u8],
+    width: i32,
+    height: i32,
+) -> Result<Vec<u64>, String> {
+    use std::time::Instant;
+
+    const SAMPLE_COUNT: usize = 60;
+    const DEADLINE: Duration = Duration::from_secs(15);
+    const MAX_SENSOR_SPAN_NS: u64 = 5_000_000_000;
+    let deadline = Instant::now() + DEADLINE;
+    let mut samples = Vec::with_capacity(SAMPLE_COUNT);
+    let mut last_sequence = 0;
+    let mut seen = 0;
+
+    while samples.len() < SAMPLE_COUNT {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err("probe timed out before 60 frames".into());
+        }
+        let wait_ms = remaining.as_millis().clamp(1, 2000) as u64;
+        if !notes.wait(&mut seen, wait_ms) {
+            if notes.ended() != 0 {
+                return Err(format!("stream ended: {}", strerror(notes.ended())));
+            }
+            if Instant::now() >= deadline {
+                return Err("probe timed out before 60 frames".into());
+            }
+            continue;
+        }
+        let mut frame = OcFrame::default();
+        let previous_sequence = last_sequence;
+        match reader.read(&mut last_sequence, &mut frame, picture) {
+            Ok(()) => {}
+            Err(crate::ring::ReadError::Again) => continue,
+            Err(error) => return Err(format!("frame ring read failed: {error:?}")),
+        }
+        if previous_sequence != 0 && frame.sequence != previous_sequence + 1 {
+            return Err(format!("missed frames in ring: sequence {} followed {}", previous_sequence, frame.sequence));
+        }
+        if frame.width != width as u32 || frame.height != height as u32 {
+            return Err(format!("returned {}x{}, requested {width}x{height}", frame.width, frame.height));
+        }
+        if samples.last().is_some_and(|&previous| frame.timestamp_ns <= previous) {
+            return Err("sensor timestamps are not strictly increasing".into());
+        }
+        if let Some(&first) = samples.first() {
+            if frame.timestamp_ns.saturating_sub(first) > MAX_SENSOR_SPAN_NS {
+                return Err("60 sensor timestamps span more than 5 seconds".into());
+            }
+        }
+        samples.push(frame.timestamp_ns);
+    }
+    Ok(samples)
+}
+
+fn valid_probe_samples(timestamps: &[u64], fps: i32) -> bool {
+    if !(60..=120).contains(&timestamps.len()) || fps <= 0 {
+        return false;
+    }
+    let target_interval = 1_000_000_000u64.div_ceil(fps as u64);
+    let max_interval = target_interval + target_interval / 2;
+    if timestamps.windows(2).any(|pair| pair[1] <= pair[0] || pair[1] - pair[0] > max_interval) {
+        return false;
+    }
+    let elapsed = timestamps[timestamps.len() - 1] - timestamps[0];
+    u128::from(timestamps.len() as u64 - 1) * 1_000_000_000u128 * 100 >= u128::from(elapsed) * fps as u128 * 95
+}
+
+fn measured_inventory_line(camera: &CamInfo, width: i32, height: i32, fps: i32, timestamps: &[u64]) -> Option<String> {
+    use std::fmt::Write;
+
+    if !valid_probe_samples(timestamps, fps) {
+        return None;
+    }
+    let mut line = camera.inventory_line()?;
+    let _ = write!(
+        line,
+        r#" measuredVideoModes=[{{"requestedWidth":{width},"requestedHeight":{height},"width":{width},"height":{height},"fps":{fps},"frameTimestampsNs":["#
+    );
+    for (index, timestamp) in timestamps.iter().enumerate() {
+        if index != 0 {
+            line.push(',');
+        }
+        let _ = write!(line, "{timestamp}");
+    }
+    line.push_str(r#"],"missedFrames":0}]"#);
+    Some(line)
 }
 
 fn helper_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
@@ -493,6 +611,54 @@ fn core_command(o: &Options, out: &str, picture: &mut [u8]) -> i32 {
         println!("{}: no camera list: {}", core.backend_name(), strerror(err));
         return 1;
     }
+    if o.command == "probe-video" {
+        if core.backend_name() != "ndk" {
+            eprintln!("probe-video requires the NDK backend to verify sensor-origin timestamps");
+            return 1;
+        }
+        let Some(index) = core.find(&o.which) else {
+            eprintln!("probe-video: no camera '{}'", o.which);
+            return 1;
+        };
+        let camera = core.cameras()[index].clone();
+        if !metadata_contradicts_fps(&camera, o.width, o.height, o.fps) {
+            eprintln!(
+                "probe-video: {}x{} at {} fps is not contradicted by advertised minimum frame duration",
+                o.width, o.height, o.fps
+            );
+            return 1;
+        }
+        let reader = match core.ring_fd().and_then(RingReader::attach) {
+            Ok(reader) => reader,
+            Err(err) => {
+                println!("ring: {}", xh_core::sys::error_text(&err));
+                return 1;
+            }
+        };
+        if let Err(err) = core.start(index, o.width, o.height, o.fps) {
+            println!("{}: camera {} did not start: {}", core.backend_name(), camera.id, strerror(err));
+            return 1;
+        }
+        let result = collect_probe(&notes, &reader, picture, o.width, o.height);
+        core.stop();
+        match result {
+            Ok(timestamps) => match measured_inventory_line(&camera, o.width, o.height, o.fps, &timestamps) {
+                Some(line) => {
+                    println!("{line}");
+                    return 0;
+                }
+                None => {
+                    println!("probe-video: measured sample could not be represented");
+                    return 1;
+                }
+            },
+            Err(error) => {
+                println!("probe-video: {error}");
+                return 1;
+            }
+        }
+    }
+
     println!("back end: {}, {} cameras", core.backend_name(), core.cameras().len());
     if o.command == "list" {
         for (i, c) in core.cameras().iter().enumerate() {
@@ -585,7 +751,7 @@ pub fn main() -> i32 {
     let name = o.which.strip_prefix("id:").unwrap_or(&o.which);
     let default_out = truncate(&format!("/data/local/tmp/oneios-camera-{name}.png"), 127).to_owned();
     let out = o.out.clone().unwrap_or(default_out);
-    println!(
+    let system_server_status = format!(
         "system_server: {}",
         if crate::core::system_server_running() {
             "running (One UI's framework is up)"
@@ -593,7 +759,12 @@ pub fn main() -> i32 {
             "not running (a session, or the framework is stopped)"
         }
     );
-    let mut picture = vec![0u8; OC_FRAME_BYTES_MAX as usize];
+    if o.command == "probe-video" {
+        eprintln!("{system_server_status}");
+    } else {
+        println!("{system_server_status}");
+    }
+    let mut picture = vec![0u8; (o.width as usize) * (o.height as usize) * 3 / 2];
     #[cfg(target_os = "android")]
     crate::backend_ndk::set_zoom(o.zoom as f32);
     if o.command == "helper" {
@@ -614,7 +785,14 @@ mod tests {
     #[test]
     fn command_lines() {
         assert_eq!(options(&args("--backend hal modes")).unwrap().command, "modes");
+        assert!(options(&args("--camera wide probe-video")).is_none());
+        assert!(options(&args("--camera wide --size 3840x2160 probe-video")).is_none());
+        assert!(options(&args("--camera wide --size 3840x2160 --fps 60 probe-video")).is_some());
+        assert!(options(&args("probe-video")).is_none());
         assert!(options(&args("modes capture")).is_none());
+        let uhd = options(&args("--camera wide --size 3840x2160 --fps 60 --frames 5 capture")).unwrap();
+        assert_eq!((uhd.width, uhd.height, uhd.fps), (3840, 2160, 60));
+        assert!(options(&args("--size 4098x2160 capture")).is_none());
         let o = options(&args("--camera front --size 640x480 --fps 60 --frames 5 capture")).unwrap();
         assert!(o.which == "front" && o.width == 640 && o.height == 480 && o.fps == 60 && o.frames == 5);
         assert_eq!(o.command, "capture");
@@ -632,6 +810,27 @@ mod tests {
         assert!(options(&args("--size big capture")).is_none());
         assert!(options(&args("list capture")).is_none());
         assert!(options(&args("--frames 0 list")).is_none());
+    }
+
+    #[test]
+    fn probe_requires_metadata_contradiction_and_emits_sensor_samples() {
+        use crate::meta::CamInfo;
+        let mut camera = CamInfo::named("0", "0");
+        camera.role = Role::Wide;
+        camera.facing = OC_FACING_BACK;
+        camera.modes.video_modes = vec![(3840, 2160, 33_333_333)];
+        assert!(metadata_contradicts_fps(&camera, 3840, 2160, 60));
+        assert!(!metadata_contradicts_fps(&camera, 3840, 2160, 30));
+        let line =
+            measured_inventory_line(&camera, 3840, 2160, 60, &(1..=60).map(|n| n * 16_666_667).collect::<Vec<_>>())
+                .unwrap();
+        assert!(line.starts_with("oneios-camera-v1 role=wide "));
+        assert!(line.contains(r#"measuredVideoModes=[{"requestedWidth":3840,"requestedHeight":2160,"width":3840,"height":2160,"fps":60,"frameTimestampsNs":["#));
+        assert!(line.ends_with(r#""missedFrames":0}]"#));
+        assert_eq!(line.matches("frameTimestampsNs").count(), 1);
+        assert!(measured_inventory_line(&camera, 3840, 2160, 60, &[1, 1]).is_none());
+        assert!(!valid_probe_samples(&(1..=60).map(|n| n * 33_333_333).collect::<Vec<_>>(), 60));
+        assert!(valid_probe_samples(&(1..=60).map(|n| n * 16_666_667).collect::<Vec<_>>(), 60));
     }
 
     #[test]

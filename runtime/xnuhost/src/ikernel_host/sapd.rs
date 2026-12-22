@@ -16,16 +16,29 @@ fn enabled(program: &str, args: &str) -> bool {
             .any(|key| crate::config::boot_arg_is_zero(args, key))
 }
 
+fn should_start(mode: Option<&str>, runtime: &str, image: &str, program: &str, args: &str, local_ns: bool) -> bool {
+    mode == Some("ikernel")
+        && (local_ns || (runtime == "/data/runtime" && image == "/data/image"))
+        && enabled(program, args)
+}
+
 pub(super) fn start(config: &Config) -> Option<Session> {
-    // Bind mounts belong exclusively to the switch's private /data mount namespace.
-    if std::env::var("ONEIOS_MODE").as_deref() != Ok("ikernel")
-        || config.runtime != "/data/runtime"
-        || config.image != "/data/image"
-        || !enabled(&config.ikernel.program, &config.boot_args)
-    {
+    // Bind mounts belong exclusively to a private mount namespace: either the OneOS switch
+    // namespace (`/data/runtime` + `/data/image`) or a local takeover stage that opts into
+    // `ONEIOS_NATIVE_SAPD_LOCAL=1` so xnuhost creates its own private mount namespace first.
+    let local_ns = std::env::var("ONEIOS_NATIVE_SAPD_LOCAL").as_deref() == Ok("1");
+    let mode = std::env::var("ONEIOS_MODE").ok();
+    if !should_start(
+        mode.as_deref(),
+        &config.runtime,
+        &config.image,
+        &config.ikernel.program,
+        &config.boot_args,
+        local_ns,
+    ) {
         return None;
     }
-    match prepare(config) {
+    match prepare(config, local_ns) {
         Ok(session) => session,
         Err(err) => {
             loge!("ikernel: sapd: unavailable: {err}");
@@ -34,7 +47,22 @@ pub(super) fn start(config: &Config) -> Option<Session> {
     }
 }
 
-fn prepare(config: &Config) -> io::Result<Option<Session>> {
+fn isolate_mount_namespace() -> io::Result<()> {
+    // SAFETY: called once from the single-threaded ikernel startup path before any bridge or guest spawns.
+    if unsafe { libc::unshare(libc::CLONE_NEWNS) } != 0 {
+        return Err(io::Error::other(format!("unshare CLONE_NEWNS: {}", io::Error::last_os_error())));
+    }
+    // SAFETY: NUL-terminated "/" target, null source/fstype/data for propagation change.
+    if unsafe {
+        libc::mount(std::ptr::null(), c"/".as_ptr(), std::ptr::null(), libc::MS_REC | libc::MS_SLAVE, std::ptr::null())
+    } != 0
+    {
+        return Err(io::Error::other(format!("mount rslave /: {}", io::Error::last_os_error())));
+    }
+    Ok(())
+}
+
+fn prepare(config: &Config, local_ns: bool) -> io::Result<Option<Session>> {
     let image = Path::new(&config.image);
     if !image.join("kernel.kc.gpuaddon").is_file() && !image.join("overlay/userland/sapd/oneios/enabled/sapd").is_file()
     {
@@ -63,6 +91,9 @@ fn prepare(config: &Config) -> io::Result<Option<Session>> {
     let cache = root.join("System/Library/xpc/launchd.plist");
     if cache.canonicalize()? != cache || !cache.is_file() {
         return Err(io::Error::other("invalid guest launchd cache path"));
+    }
+    if local_ns {
+        isolate_mount_namespace()?;
     }
     let payload = mountpoint(&root)?;
     let mut session = Session(Vec::new());
@@ -129,6 +160,43 @@ mod tests {
             assert!(!enabled("/sbin/launchd", &format!("{arg}=1 {arg}=0")));
             assert!(enabled("/sbin/launchd", &format!("{arg}=0 {arg}=1")));
         }
+    }
+
+    #[test]
+    fn native_sapd_local_namespace_gate() {
+        assert!(should_start(Some("ikernel"), "/data/runtime", "/data/image", "/sbin/launchd", "", false));
+        assert!(!should_start(
+            Some("ikernel"),
+            "/data/local/tmp/oneios/runtime",
+            "/data/local/tmp/oneios/image",
+            "/sbin/launchd",
+            "",
+            false
+        ));
+        assert!(should_start(
+            Some("ikernel"),
+            "/data/local/tmp/oneios/runtime",
+            "/data/local/tmp/oneios/image",
+            "/sbin/launchd",
+            "",
+            true
+        ));
+        assert!(!should_start(
+            Some("hosted"),
+            "/data/local/tmp/oneios/runtime",
+            "/data/local/tmp/oneios/image",
+            "/sbin/launchd",
+            "",
+            true
+        ));
+        assert!(!should_start(
+            Some("ikernel"),
+            "/data/local/tmp/oneios/runtime",
+            "/data/local/tmp/oneios/image",
+            "/sbin/launchd",
+            "oneios-sapd-inject=0",
+            true
+        ));
     }
 
     #[test]

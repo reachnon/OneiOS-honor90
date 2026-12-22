@@ -21,6 +21,7 @@ pub mod devices;
 pub mod gnss_link;
 pub mod haptic;
 pub mod kgsl_boost;
+pub mod mic_link;
 pub mod net_uplink;
 pub mod options;
 pub mod panel;
