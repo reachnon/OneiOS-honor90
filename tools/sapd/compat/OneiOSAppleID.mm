@@ -79,6 +79,8 @@ static BOOL oneios_reverse_push_sampling_percentage_hooked;
 static BOOL oneios_set_reverse_push_type_hooked;
 static BOOL oneios_reverse_push_type_hooked;
 static BOOL oneios_store_protocol_decode_hooked;
+/* Hooks refused for an unexpected ABI, by label: checked and logged once, not again at every image load. */
+static NSMutableSet<NSString *> *oneios_refused_hooks;
 static os_unfair_lock oneios_store_compat_cache_lock = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSString *, NSString *> *oneios_store_compat_cache;
 static char oneios_store_context_key;
@@ -292,6 +294,8 @@ static BOOL oneios_replace_method(Class target, const char *selectorName, const 
 {
     if (*hookedFlag)
         return YES;
+    if ([oneios_refused_hooks containsObject:label])
+        return YES; /* refused once with its encoding logged; the method is left as it is */
     SEL selector = sel_registerName(selectorName);
     Method method = class_getInstanceMethod(target, selector);
     if (!method || !oneios_is_own_method(target, method, selector))
@@ -310,6 +314,9 @@ static BOOL oneios_replace_method(Class target, const char *selectorName, const 
         snprintf(expected + used, sizeof expected - used, ")");
         os_log(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@: unexpected ABI: the method is \"%s\" (%u args), this build expects %s",
                label, encoding ? encoding : "(none)", method_getNumberOfArguments(method), expected);
+        if (!oneios_refused_hooks)
+            oneios_refused_hooks = [NSMutableSet set];
+        [oneios_refused_hooks addObject:label];
         if (error)
             *error = oneios_appleid_error([NSString stringWithFormat:@"Unexpected %@ ABI", label]);
         return NO;
@@ -1979,6 +1986,7 @@ void oneios_appleid_reset_for_test(void)
     oneios_bag_value_class = Nil;
     oneios_failing_bag_value_class = Nil;
     oneios_frozen_bag_value_imp = NULL;
+    [oneios_refused_hooks removeAllObjects];
     oneios_acd_add_hooked = NO;
     oneios_acd_update_hooked = NO;
     oneios_acd_mgr_add_hooked = NO;

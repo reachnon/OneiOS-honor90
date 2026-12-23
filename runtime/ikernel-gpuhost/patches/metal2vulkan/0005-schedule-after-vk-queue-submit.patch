@@ -39,18 +39,14 @@ Fix:
      on a held or grouped command buffer flushes its submission immediately.
 3. `tests/command.rs`:
    - Add `every_device_runs_scheduled_handlers_only_after_vk_queue_submit`.
----
- .../crates/metal2vulkan-runtime/src/command.rs     |  3 ++
- crates/metal2vulkan-runtime/src/submit.rs | 55 ++++++++++------------
- .../metal2vulkan-runtime/src/tests/command.rs      | 35 ++++++++++++++
- .../metal2vulkan-runtime/src/tests/labels.rs       |  1 +
- 4 files changed, 63 insertions(+), 31 deletions(-)
+Rebased onto iDroid ab9709aa: a command buffer with no GPU work that joins an open group now defers its submitted handlers (iDroid's add_submitted_handler) with its scheduled ones.
 
+---
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index 2e27fadf423b7cf7a68cbb6d01ada952e39e976b..e161d0928774c6e4ab65968120dea8c67777822a 100644
+index d8f7f9a953d3a57c629d385bb040daf293e324d8..87d643a7726199dc4d2abfd1df0e9ffe8a0a83db 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -1153,6 +1153,9 @@ impl CommandBuffer {
+@@ -1329,6 +1329,9 @@ impl CommandBuffer {
      pub fn wait_until_scheduled(&self) -> Result<(), Error> {
          not_in_scheduled_handler()?;
          let own = self.on_completion_thread();
@@ -61,13 +57,13 @@ index 2e27fadf423b7cf7a68cbb6d01ada952e39e976b..e161d0928774c6e4ab65968120dea8c6
          while !(state.scheduled_ran
              || matches!(
 diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
-index f5045d14121c52d89bcc90a6dbca0727f4ab5665..1a7023372ae97e83fd11d6f20bef98f036bcfc78 100644
+index c020f8368a731d024fdca326c2b93154f526590c..f3a3e80fb00e1ecc85fc87a5b7281f626c051cf4 100644
 --- a/crates/metal2vulkan-runtime/src/submit.rs
 +++ b/crates/metal2vulkan-runtime/src/submit.rs
-@@ -2492,12 +2492,12 @@ impl WorkState {
+@@ -2573,12 +2573,12 @@ impl WorkState {
          }
      }
-
+ 
 -    /// The first command buffer not yet scheduled of the FIFO at `index`, whose head waits for
 -    /// room, every wait of its met: scheduled now, as it would be in a group held, its scheduled
 -    /// handlers going to `joined`, and counted. One that presents a drawable (scheduled once
@@ -83,39 +79,46 @@ index f5045d14121c52d89bcc90a6dbca0727f4ab5665..1a7023372ae97e83fd11d6f20bef98f0
          let captured = &self.changes.captured;
          let fifo = &mut self.fifos[index];
          let Some(entry) = fifo.entries.iter_mut().find(|entry| entry.held.is_none()) else {
-@@ -2511,11 +2511,6 @@ impl WorkState {
+@@ -2592,11 +2592,6 @@ impl WorkState {
              fifo.send_through = fifo.send_through.max(entry.place);
              return;
          }
 -        let scheduled = std::mem::take(&mut pending.handlers.scheduled);
 -        entry.cb.scheduled(now, !scheduled.is_empty());
 -        if !scheduled.is_empty() {
--            joined.push((Arc::clone(&entry.cb), scheduled));
+-            joined.push(Joined::Scheduled(Arc::clone(&entry.cb), scheduled));
 -        }
          self.holds += 1;
          entry.held = Some(self.holds);
          counters.held_for_room();
-@@ -2620,10 +2615,15 @@ impl WorkState {
+@@ -2701,14 +2696,18 @@ impl WorkState {
                  ..
              }) = fifo.entries.pop_front()
              {
 -                let scheduled = std::mem::take(&mut pending.handlers.scheduled);
 -                cb.scheduled(now, !scheduled.is_empty());
 -                if !scheduled.is_empty() {
--                    joined.push((Arc::clone(&cb), scheduled));
-+                // When joining an open group (`fifo.group.is_some()`), defer scheduled handlers
-+                // until `submit()` finishes `vkQueueSubmit2` for that group; otherwise there is
-+                // no submission to wait for, so schedule it here before handing it to `ended`.
+-                    joined.push(Joined::Scheduled(Arc::clone(&cb), scheduled));
+-                }
+-                if !pending.handlers.submitted.is_empty() {
+-                    let submitted = std::mem::take(&mut pending.handlers.submitted);
+-                    joined.push(Joined::Empty(Arc::clone(&cb), submitted));
++                // Empty command buffers joining an open submission run both sets of handlers
++                // with that group. Those on their own keep the distinct empty-submit path.
 +                if fifo.group.is_none() {
 +                    let scheduled = std::mem::take(&mut pending.handlers.scheduled);
 +                    cb.scheduled(now, !scheduled.is_empty());
 +                    if !scheduled.is_empty() {
-+                        joined.push((Arc::clone(&cb), scheduled));
++                        joined.push(Joined::Scheduled(Arc::clone(&cb), scheduled));
++                    }
++                    if !pending.handlers.submitted.is_empty() {
++                        let submitted = std::mem::take(&mut pending.handlers.submitted);
++                        joined.push(Joined::Empty(Arc::clone(&cb), submitted));
 +                    }
                  }
                  fifo.behind_held(cb, pending, None, ended);
              }
-@@ -2773,20 +2773,12 @@ impl WorkState {
+@@ -2879,20 +2878,12 @@ impl WorkState {
          }
          let Some(Entry {
              cb,
@@ -131,13 +134,13 @@ index f5045d14121c52d89bcc90a6dbca0727f4ab5665..1a7023372ae97e83fd11d6f20bef98f0
 -            let scheduled = std::mem::take(&mut pending.handlers.scheduled);
 -            cb.scheduled(now, !scheduled.is_empty());
 -            if !scheduled.is_empty() {
--                joined.push((Arc::clone(&cb), scheduled));
+-                joined.push(Joined::Scheduled(Arc::clone(&cb), scheduled));
 -            }
 -        }
          group.finished.push((cb, pending, None));
          group.parts_of.push(group.starts.len());
          group.partial = false;
-@@ -4055,19 +4047,20 @@ fn submit(
+@@ -4204,19 +4195,20 @@ fn submit(
      }
      match ok {
          Ok(()) => {
@@ -166,10 +169,10 @@ index f5045d14121c52d89bcc90a6dbca0727f4ab5665..1a7023372ae97e83fd11d6f20bef98f0
                      cb.scheduled(now, !scheduled.is_empty());
                      if !scheduled.is_empty() {
 diff --git a/crates/metal2vulkan-runtime/src/tests/command.rs b/crates/metal2vulkan-runtime/src/tests/command.rs
-index a088ada4339be8011b6813e80ee77d965f3a135d..d39300567e0ac7d08768ec083dd671b988267cd3 100644
+index afca499048bbe8f1abfecbb6b197a067dbb5ec54..a97349b7b55e7db4320a906d3faca2abb0371a95 100644
 --- a/crates/metal2vulkan-runtime/src/tests/command.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/command.rs
-@@ -5909,4 +5909,39 @@ pub(crate) mod on_device {
+@@ -6282,4 +6282,39 @@ pub(crate) mod on_device {
              drop((written, arena, device));
          });
      }
@@ -210,10 +213,10 @@ index a088ada4339be8011b6813e80ee77d965f3a135d..d39300567e0ac7d08768ec083dd671b9
 +    }
  }
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index af942bd5d63c7197d9766639112c965dae4c79b4..5685861f8aee0a03aba64f656a892481530fe349 100644
+index 70a60e063159eb167459dcc39288234ca73f473a..7aa1363f36ae5e2a41c78249b7300d5e834c1c40 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -195,6 +195,7 @@ labels! {
+@@ -204,6 +204,7 @@ labels! {
      CoherentTexels = "coherent_texels",
      CoherentTexelsBetweenThreadgroups = "coherent_texels_between_threadgroups",
      AdjacentPrivatePassBarriers = "adjacent_private_pass_barriers",

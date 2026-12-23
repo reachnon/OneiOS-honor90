@@ -281,6 +281,7 @@ struct Local {
     refs: c_int,
     in_ram: bool,
     ram_at: u64,
+    writers: u32,
 }
 
 /// `std::mutex g_local_lock`, which a fork's child constructs again.
@@ -515,6 +516,20 @@ fn local(id: u32, out: &mut Local) -> bool {
     let _hold = local_hold();
     if let Some(&l) = locals().get(&id) {
         *out = l;
+        return true;
+    }
+    false
+}
+
+fn local_write_lock(id: u32, lock: bool, out: &mut Local) -> bool {
+    let _hold = local_hold();
+    if let Some(l) = locals().get_mut(&id) {
+        if lock {
+            l.writers = l.writers.saturating_add(1);
+        } else {
+            l.writers = l.writers.saturating_sub(1);
+        }
+        *out = *l;
         return true;
     }
     false
@@ -915,7 +930,7 @@ fn attach(id: u32, alloc_size: u64, create: bool, out: &mut Local, in_ram: bool,
         }
         return false;
     }
-    let new_local = Local { id, addr, len, refs: 1, in_ram, ram_at };
+    let new_local = Local { id, addr, len, refs: 1, in_ram, ram_at, writers: 0 };
     let duplicate = {
         let _hold = local_hold();
         if let Some(existing) = locals().get_mut(&id) {
@@ -1391,6 +1406,9 @@ pub fn reset_after_fork() {
     unsafe {
         g_local_lock.get().write(Lock::new());
     }
+    for l in locals().values_mut() {
+        l.writers = 0;
+    }
     g_fails_logged.store(0, Ordering::Relaxed);
     g_fallbacks_logged.store(0, Ordering::Relaxed);
 }
@@ -1585,18 +1603,28 @@ pub fn method(
             if in_.is_empty() {
                 return kIOReturnBadArgument;
             }
+            let id = in_[0] as u32;
+            let on_gpu;
             {
                 let t = table();
                 let _h = shm::Hold::new(&t.lock);
-                let Some(s) = find(&mut t.data, in_[0] as u32) else { return kIOReturnNotFound };
+                let Some(s) = find(&mut t.data, id) else { return kIOReturnNotFound };
+                on_gpu = s.on_gpu;
                 s.refs += 1; // held until the last send right goes away
+            }
+            // A producer can publish successive frames without dropping its write lock
+            // (Camera's panorama strip). Make the GPU read the shared pages again at
+            // the handoff, without reporting an unlock to IOSurface clients (iDroid #4469).
+            let mut l = Local::default();
+            if on_gpu && local(id, &mut l) && l.writers != 0 {
+                gpu::surface_publish(id);
             }
             if out.is_empty() {
                 out.resize(1, 0);
             }
             let name = ipc::kobject_port(Kobj::kIoSurface, in_[0]);
             if name == 0 {
-                port_gone(in_[0] as u32);
+                port_gone(id);
                 return kIOReturnNoMemory;
             }
             out[0] = name as u64;
@@ -1670,11 +1698,16 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
         }
         2 | 3 => {
             // lock / unlock (id, options, seed*): writers change the seed
+            let read_only = p[1] & 1 != 0;
             let mut l = Local::default();
-            if !local(id, &mut l) {
+            let found = if !read_only {
+                local_write_lock(id, index == 2, &mut l)
+            } else {
+                local(id, &mut l)
+            };
+            if !found {
                 return not_found;
             }
-            let read_only = p[1] & 1 != 0;
             // A surface the GPU works on in place:
             // - on Lock (index == 2): wait for pending GPU writes and download into surface RAM so
             //   the CPU sees what the GPU drew;
@@ -1688,6 +1721,9 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
             if (index == 2 || !read_only) && word(&l, kStOnGpu).load(Ordering::SeqCst) != 0 {
                 let status = gpu::surface_lock(id, read_only);
                 if status != 0 {
+                    if index == 2 && !read_only {
+                        let _ = local_write_lock(id, false, &mut l);
+                    }
                     // A failed download or outstanding writer cannot publish a CPU generation.
                     return status as u32 as u64;
                 }
@@ -2384,7 +2420,7 @@ mod tests {
     #[test]
     fn reply_layout() {
         let p = Props { width: 2, height: 3, plane_count: 0, alloc_size: 0x4000, ..Default::default() };
-        let l = Local { id: 7, addr: 0x500000000, len: 0x8000, refs: 1, in_ram: false, ram_at: 0 };
+        let l = Local { id: 7, addr: 0x500000000, len: 0x8000, refs: 1, in_ram: false, ram_at: 0, writers: 0 };
         let mut out = Vec::new();
         reply(&p, 7, &l, &mut out);
         assert_eq!(out.len(), 0x88 + 0x98);
@@ -2719,7 +2755,7 @@ mod tests {
         let id = 0x7fff_ff01;
         {
             let _hold = local_hold();
-            locals().insert(id, Local { id, addr: base, len: kStatePage, refs: 1, in_ram: false, ram_at: 0 });
+            locals().insert(id, Local { id, addr: base, len: kStatePage, refs: 1, in_ram: false, ram_at: 0, writers: 0 });
         }
         // Decrement at 0 must saturate at 0 and never underflow to u64::MAX.
         assert_eq!(trap(1, &[id as u64, 0, 0]), 0);

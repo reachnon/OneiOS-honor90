@@ -3,15 +3,15 @@ From: OneiOS maintainers <oneios@users.noreply.github.com>
 Date: Sun, 13 Dec 2026 04:19:49 -0600
 Subject: [PATCH] OneiOS: require two surface planes for Main10 textures
 
-Reims 35ae0d81 handles format 505 and tests its sampling bounds. Keep
+Reims e343e4c1 handles format 505 and tests its sampling bounds. Keep
 the OneiOS plane count check, full-range BT.709 coverage and rejection
 cases from the previous 0010 over that implementation.
 ---
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-index b5e573728de98b281a62ac308aa7c5dffee9a991..8f370e3c21609b248c688b792ca524cfd3d6750a 100644
+index 7c7573c3473e5d9af0347e650b73950ab528257e..5190a03cdcf0fbd14a237754d9928ef858ea7d39 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/buffer.rs
-@@ -3420,7 +3420,7 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+@@ -3570,7 +3570,7 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
      /// bytes over plane 1; each nil where rt refuses it, counted under rt's kind. Metal makes
      /// such a texture over plane 1 too, which stays unbuilt, and of the sRGB twin
      /// `RGB10A8_2P_XR10_sRGB` (551), which rt makes none of. Without facts the texture is the
@@ -20,7 +20,7 @@ index b5e573728de98b281a62ac308aa7c5dffee9a991..8f370e3c21609b248c688b792ca524cf
      fn new_texture_over_surface_plane(
          &self,
          on: OnFault,
-@@ -3436,6 +3436,14 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+@@ -3586,6 +3586,14 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
          let recorded_answer = crate::recorder::run(|| -> RaiseResult<Option<RtObj<RtTexture>>> {
              let _ = on;
              let sel = "newTextureWithDescriptor:iosurface:plane:";
@@ -35,7 +35,7 @@ index b5e573728de98b281a62ac308aa7c5dffee9a991..8f370e3c21609b248c688b792ca524cf
              if let Some(facts) = plane.facts {
                  if plane.plane != 0 && facts.plane_count == 0 {
                      let what = format!("plane {} of a surface without planes", plane.plane);
-@@ -3444,8 +3452,6 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
+@@ -3594,8 +3602,6 @@ impl Buffer<RtPlatform> for RtObj<RtBuffer> {
                  if facts.plane_count != 0 && plane.plane >= facts.plane_count {
                      return Ok(None);
                  }
@@ -44,53 +44,35 @@ index b5e573728de98b281a62ac308aa7c5dffee9a991..8f370e3c21609b248c688b792ca524cf
                  let beside = pf.and_then(crate::gpu::device::plane_facts_taken);
                  if beside.is_some() && facts.plane_count >= 2 {
                      let conversion = (pf.filter(|_| plane.plane == 0))
-@@ -4931,6 +4937,12 @@ mod tests {
-             }
-         }
-         assert_eq!(counted(unbuilt), before.1 + 2);
+@@ -5151,6 +5157,12 @@ mod tests {
+         };
+         assert!(over(descriptor(500, 4, 2), plane(1, 160, Some(video))).is_none());
+         assert_eq!(counted(unbuilt), before.1 + 3, "500 over plane 1");
 +        assert!(over(descriptor(505, 8, 4), plane(0, 32, None)).is_none());
 +        for plane_count in [1, 3] {
 +            let wrong_planes = SurfaceFacts { plane_count, ..facts };
 +            assert!(over(descriptor(505, 8, 4), plane(0, 32, Some(wrong_planes))).is_none());
 +        }
-+        assert_eq!(counted(unbuilt), before.1 + 5);
++        assert_eq!(counted(unbuilt), before.1 + 6);
          assert!(over(descriptor(20, 8, 4), plane(0, 32, None)).is_some());
 
          // RGB10A8_2P_XR10 over a 'b3a8' surface's two planes: plane 0, 8 x 4 colour words, 32
-@@ -5171,6 +5183,7 @@ mod tests {
-             let full = range == rt::YCbCrRange::Full;
-             let weights = match (full, matrix) {
-                 (true, rt::YCbCrMatrix::Bt601) => [(-8, 11483), (-2816, -5850), (14518, 8)],
-+                (true, rt::YCbCrMatrix::Bt709) => [(-1, 12900), (-1534, -3835), (15201, 1)],
-                 (false, rt::YCbCrMatrix::Bt601) => [(-9, 13123), (-3218, -6686), (16591, 9)],
-                 (false, rt::YCbCrMatrix::Bt2020) => [(0, 13806), (-1540, -5349), (17614, -1)],
-                 other => panic!("{pf}: no case of {other:?}"),
-@@ -5216,6 +5229,7 @@ mod tests {
+@@ -5483,6 +5495,7 @@ mod tests {
              (503, b"444f", None, (full, bt601), 8, (4, 2)),
              (505, b"x420", itu2020, (video, bt2020), 10, (2, 1)),
              (505, b"xf20", None, (full, bt601), 10, (2, 1)),
-+            (505, b"xf20", Some(SurfaceMatrix::Itu709), (full, bt709), 10, (2, 1)),
++            (505, b"xf20", itu709, (full, bt709), 10, (2, 1)),
              (505, b"x420", None, (video, bt601), 10, (2, 1)),
          ];
          let (gap, unbuilt) = (RtRefusal::Gap.code(), Unbuilt::IosurfaceTexture.code());
-@@ -5266,6 +5280,8 @@ mod tests {
-         // has no value of.
+@@ -5541,6 +5554,10 @@ mod tests {
+         }
+         assert_eq!(counted(unbuilt), before + 3, "500 three times");
          let before = counted(unbuilt);
-         let odd = [(b"420f", None), (b"444f", Some(SurfaceMatrix::P3D65))];
 +        assert!(over(505, &surface(b"420f", None, 10, (2, 1))).is_none());
 +        assert!(over(505, &surface(b"x420", Some(SurfaceMatrix::P3D65), 10, (2, 1))).is_none());
-         assert!(over(500, &surface(b"444f", None, 8, (2, 1))).is_none());
-         assert!(
-             over(
-@@ -5292,9 +5308,9 @@ mod tests {
-         }
-         assert_eq!(
-             counted(unbuilt),
--            before + 4,
--            "500 twice, 503 twice, 542 never"
-+            before + 6,
-+            "500 twice, 503 twice, 505 twice, 542 never"
-         );
-     }
-
-     /// On Linux, on the GPU the test holds, where the GPU takes no pointer to a no-copy buffer's
++        assert_eq!(counted(unbuilt), before + 2, "505 twice");
++        let before = counted(unbuilt);
+         let odd = [(b"420f", None), (b"444f", Some(SurfaceMatrix::P3D65))];
+         for (os_type, matrix) in odd {
+             assert!(over(503, &surface(os_type, matrix, 8, (4, 2))).is_none());

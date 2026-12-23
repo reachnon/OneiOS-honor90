@@ -5,6 +5,7 @@
 
 use plist::{Dictionary, Value};
 
+const WEATHERD: &str = "com.apple.weatherd";
 const NOTIFY: &str = "com.apple.notifyd.matching";
 const DIST: &str = "com.apple.distnoted.matching";
 const TRUSTED: &str = "com.apple.distnoted.matching.trusted";
@@ -109,12 +110,17 @@ const RULES: &[(&str, &str, &[&str])] = &[
 ];
 
 pub(super) fn has_rules(label: &str) -> bool {
-    RULES.iter().any(|&(job, _, _)| label == job)
+    label == WEATHERD || RULES.iter().any(|&(job, _, _)| label == job)
 }
 
 fn selected(stock: &Dictionary) -> Option<Value> {
     let label = stock.get("Label")?.as_string()?;
     let events = stock.get("LaunchEvents")?.as_dictionary()?;
+    // On iOS, weatherd relies on the firmware's XPC activity and background
+    // URL session events to wake before Weather opens (iDroid #2592, OneiOS #464).
+    if label == WEATHERD {
+        return Some(Value::Dictionary(events.clone()));
+    }
     let mut keep = Dictionary::new();
     for &(job, stream, names) in RULES {
         if job != label {

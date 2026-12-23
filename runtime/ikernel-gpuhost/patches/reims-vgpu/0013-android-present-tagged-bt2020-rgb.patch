@@ -14,7 +14,7 @@ index 4c796f8fc8a3af03d852386dcbd00ebd6e009ff0..54f3c27988e73783d954731d039671e7
 @@ -397,6 +397,13 @@ pub unsafe extern "C" fn rvg_android_set_native_window(a_native_window: *mut c_v
      })
  }
-
+ 
 +/// Enable the Android direct window's ten-bit carrier before device creation.
 +#[cfg(target_os = "android")]
 +#[unsafe(no_mangle)]
@@ -26,7 +26,7 @@ index 4c796f8fc8a3af03d852386dcbd00ebd6e009ff0..54f3c27988e73783d954731d039671e7
  #[cfg(target_os = "android")]
  #[unsafe(no_mangle)]
 diff --git a/crates/reims-vgpu-graphics/src/control.rs b/crates/reims-vgpu-graphics/src/control.rs
-index 121cd2abdeafd7a7ba59756d0c1abe65c2695710..6e54d796ab9c45ab44d5dc8d0977c0c9712492ec 100644
+index 3ae79bb235d4492e330d37824cdc2829e50c78e2..dff41fdb7c5545f38940252357f1634c0a105ae8 100644
 --- a/crates/reims-vgpu-graphics/src/control.rs
 +++ b/crates/reims-vgpu-graphics/src/control.rs
 @@ -627,7 +627,9 @@ fn present(shared: &Shared, message: &Message, epoch: u64) -> Option<Vec<u8>> {
@@ -40,7 +40,7 @@ index 121cd2abdeafd7a7ba59756d0c1abe65c2695710..6e54d796ab9c45ab44d5dc8d0977c0c9
                  || (command.flags & RGFX_PRESENT_KEEP != 0 && command.iosurface_id != 0) =>
          {
              RGFX_STATUS_INVALID_ARGUMENT
-@@ -717,11 +719,18 @@ fn present_surface(
+@@ -721,12 +723,19 @@ fn present_surface(
          command.iosurface_id,
          command.display
      );
@@ -55,16 +55,17 @@ index 121cd2abdeafd7a7ba59756d0c1abe65c2695710..6e54d796ab9c45ab44d5dc8d0977c0c9
          command.display,
          command.iosurface_id,
          generation,
+         wait,
 -        shared.present_answer(command.display, seqno, epoch),
 +        answer,
      );
  }
-
+ 
 diff --git a/crates/reims-vgpu-graphics/src/device.rs b/crates/reims-vgpu-graphics/src/device.rs
-index 869479916b2c8d39f7efc4cd0fe07d0685d53a84..4da9828a007d9d18e03452d1d44018ce05386089 100644
+index 045c8515fd751b6e61038d4de74545c29bdb9076..29735cabc227f67c1ad9b3b402e4cec5b6d6b0cc 100644
 --- a/crates/reims-vgpu-graphics/src/device.rs
 +++ b/crates/reims-vgpu-graphics/src/device.rs
-@@ -3018,6 +3018,9 @@ impl HoldWaker {
+@@ -3021,6 +3021,9 @@ impl HoldWaker {
  /// where it took [`RGFX_FEATURE_IMPORT_ADDRESSES_LATER`] too, before the block's view is given
  /// one ([`Self::answers_later`]).
  pub struct CompleteAnswer {
@@ -74,7 +75,7 @@ index 869479916b2c8d39f7efc4cd0fe07d0685d53a84..4da9828a007d9d18e03452d1d44018ce
      /// The device's shared state, weakly.
      shared: Weak<Shared>,
      /// The command's `seqno`.
-@@ -6158,6 +6161,8 @@ impl Shared {
+@@ -6161,6 +6164,8 @@ impl Shared {
              pages: false,
              later: false,
              asked: Asked::now(kind),
@@ -84,10 +85,10 @@ index 869479916b2c8d39f7efc4cd0fe07d0685d53a84..4da9828a007d9d18e03452d1d44018ce
          }
      }
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
-index 9051544912f994c4763aaf808a8034570411de38..be431948592dec0610ae28273e0126bdbda3d27f 100644
+index 5959b400f04b7d5b3554f059a22a1dea5cef6ab3..acd9ea25d64142d410dc2e96879366677a92ac32 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/texture.rs
-@@ -1122,6 +1122,7 @@ pub(super) fn drawable_descriptor(
+@@ -1124,6 +1124,7 @@ pub(super) fn drawable_descriptor(
  ) -> rt::TextureDescriptor {
      let pixel_format = match format {
          ash::vk::Format::R8G8B8A8_UNORM => rt::PixelFormat::RGBA8Unorm,
@@ -102,7 +103,7 @@ index 4043d45da796ae970e17797cc81f2262ef82a508..1de9cc695c5c8f8508ba283209bed23b
 @@ -152,9 +152,40 @@ pub(crate) const FORMATS: [vk::Format; 2] =
  /// The colour space the compositor reads it in.
  pub(crate) const COLOR_SPACE: vk::ColorSpaceKHR = vk::ColorSpaceKHR::SRGB_NONLINEAR;
-
+ 
 +/// A host callback for the synchronous direct ANativeWindow queue on this render thread.
 +#[cfg(target_os = "android")]
 +pub static KMS_DRAW: std::sync::OnceLock<extern "C" fn(u32)> = std::sync::OnceLock::new();
@@ -149,11 +150,11 @@ index 4043d45da796ae970e17797cc81f2262ef82a508..1de9cc695c5c8f8508ba283209bed23b
      }
  }
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index ff25047239e98a3f27a1e5f423202bd6b555d5a0..5977096c29363c1d0dfe12e0aef741c7cdaacb04 100644
+index 3a8a6188becc3308251ae2c98eb265f5d887ba0e..240ac20ac1af420d2938604154aace04813ec39e 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -2782,6 +2782,8 @@ pub(crate) struct DisplayHold {
-
+@@ -2905,6 +2905,8 @@ impl DisplayHold {
+ 
  #[derive(Default)]
  struct DisplayHoldAnswers {
 +    #[cfg(target_os = "android")]
@@ -161,7 +162,7 @@ index ff25047239e98a3f27a1e5f423202bd6b555d5a0..5977096c29363c1d0dfe12e0aef741c7
      released: Vec<DrainAnswer>,
      #[cfg(target_os = "android")]
      copied: Option<DrainAnswer>,
-@@ -6017,10 +6019,16 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -6745,10 +6747,16 @@ impl<P: ApiPlatform> GraphicsControl<P> {
                  reims_vgpu_vulkan::rt_platform::diag::presented(owner);
                  // Its block is held from here, before the texture's destroy and the block's
                  // release can come: the present shows it later.
@@ -178,12 +179,12 @@ index ff25047239e98a3f27a1e5f423202bd6b555d5a0..5977096c29363c1d0dfe12e0aef741c7
 +                    held.copied = Some(answer.android_copy_notice());
                  }
                  let color = staging.lock().take();
-                 self.presents.present(
+                 let until = signal.as_ref().map(|signal| signal.until);
 diff --git a/crates/reims-vgpu/src/graphics/rt_window.rs b/crates/reims-vgpu/src/graphics/rt_window.rs
-index 475cda9ab9a57cffe7c6e16083c440be6d7c7f20..2823b24003db8712a982dbc784379a886c5faea0 100644
+index 6b2df04ce2275e59bc74a668263e966dfc53c4be..fc08b946a4c859991189a5808431faf9936ee5e0 100644
 --- a/crates/reims-vgpu/src/graphics/rt_window.rs
 +++ b/crates/reims-vgpu/src/graphics/rt_window.rs
-@@ -268,6 +268,8 @@ impl Presenter for RtPresenter {
+@@ -272,6 +272,8 @@ impl Presenter for RtPresenter {
                  return Drawn::Nothing;
              };
              let swapchain = &self.swapchain;
@@ -192,7 +193,7 @@ index 475cda9ab9a57cffe7c6e16083c440be6d7c7f20..2823b24003db8712a982dbc784379a88
              let committed = self.draw.scoped(|| {
                  let (command_buffer, presents) =
                      self.draw.encode(texture, region, cursor, overlay)?;
-@@ -277,6 +279,10 @@ impl Presenter for RtPresenter {
+@@ -282,6 +284,10 @@ impl Presenter for RtPresenter {
                  }
                  #[cfg(target_os = "android")]
                  presents.on_window_submission(command_buffer.rt()).ok()?;
@@ -203,17 +204,17 @@ index 475cda9ab9a57cffe7c6e16083c440be6d7c7f20..2823b24003db8712a982dbc784379a88
                  presents.after(&command_buffer);
                  if window_times::on() {
                      // Its GPU time, for the host's summary (the module doc).
-@@ -291,6 +297,8 @@ impl Presenter for RtPresenter {
-             let Some(command_buffer) = committed else {
+@@ -296,6 +302,8 @@ impl Presenter for RtPresenter {
+             let Some((command_buffer, latest)) = committed else {
                  return Drawn::Nothing;
              };
 +            #[cfg(target_os = "android")]
 +            let _scope = reims_vgpu_vulkan::swapchain::kms_draw(transfer);
              match self.swapchain.present(frame, &command_buffer) {
                  true => {
-                     #[cfg(any(target_os = "linux", target_os = "android"))]
+                     if is_surface_redraw(self.last_present, latest) {
 diff --git a/crates/reims-vgpu/src/graphics/sink.rs b/crates/reims-vgpu/src/graphics/sink.rs
-index 4e3be36f3131710b1d54c78a9b3dc9b6f88f075c..caead4a203f2e15350f142c3937098e5076dd189 100644
+index 46d3b1e89af3a4a8585b5db87a593189e7b3bf2d..706c4622f52a54d3814e75f407221cf0fd327ecb 100644
 --- a/crates/reims-vgpu/src/graphics/sink.rs
 +++ b/crates/reims-vgpu/src/graphics/sink.rs
 @@ -1283,6 +1283,11 @@ impl<P: ApiPlatform> ScanoutDraw<P> {

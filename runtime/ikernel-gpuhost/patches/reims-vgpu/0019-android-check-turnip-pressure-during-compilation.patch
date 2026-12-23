@@ -13,7 +13,7 @@ All driver calls and reclamation run outside the bookkeeping locks.
 
 ---
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
-index 1591caf2a8cd5b9eeb45f0c7a3ae51e59ea461a5..d9865e681f23e17129ec8c8d53010a0ab7ad01da 100644
+index 2d9033ab281e4e79ff38e5da3e230c937c905526..a5697636f5b405df31f22dddb61799a28fc483f7 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
 @@ -68,6 +68,8 @@ pub(crate) use host_os::keep_thread_name;
@@ -32,7 +32,7 @@ index aa93e8177362dee3ce60aaddd07c6439e05efb8a..f187c83cebda232132fd99c667778ad1
 @@ -159,6 +159,12 @@ pub(super) fn reclaim_headroom() -> Option<u64> {
      host::free_memory()
  }
-
+ 
 +/// Physical RAM in bytes, for the guest's low-memory threshold.
 +#[cfg(target_os = "android")]
 +pub(super) fn physical_memory() -> Option<u64> {
@@ -41,7 +41,7 @@ index aa93e8177362dee3ce60aaddd07c6439e05efb8a..f187c83cebda232132fd99c667778ad1
 +
  /// The most memory a helper may hold on any host: 3 GiB.
  const MEMORY_MOST: u64 = 3 << 30;
-
+ 
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux.rs b/crates/reims-vgpu-vulkan/src/os/linux.rs
 index 51631e2de3be68e22cb87e022fe3d5f9f0f36fc3..d1e663cc3c94ceb6307c962f3ad4fb090a454f5e 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux.rs
@@ -80,19 +80,19 @@ index 81f74c8ab2bdc89c4899b68a796a5d7f1ee7e23e..845d8d58559343d32936ec414890c369
  //! turn while it walks that arena's free chunks. A thread the guest waits on (a make's, or the
 @@ -55,9 +58,7 @@
  //! (`heap-trim-us`) and the resident KiB they handed back (`heap-trim-returned-kib`).
-
+ 
  #[cfg(target_os = "android")]
 -use std::sync::atomic::AtomicBool;
 -#[cfg(any(target_os = "android", test))]
 -use std::sync::atomic::{AtomicUsize, Ordering};
 +use std::sync::atomic::{AtomicBool, Ordering};
  use std::time::Duration;
-
+ 
  use crate::core::platform::os::Clock as _;
 @@ -116,12 +117,24 @@ pub(crate) fn set_turnip_policy(turnip: bool) {
      TURNIP.store(turnip, Ordering::Relaxed);
  }
-
+ 
 -/// Track concurrent optional render finishes across the host's compile workers.
 -/// Never wait for another driver call. A failed or unwinding finish must not
 -/// leave the next worker thinking there is still a compile in flight.
@@ -117,7 +117,7 @@ index 81f74c8ab2bdc89c4899b68a796a5d7f1ee7e23e..845d8d58559343d32936ec414890c369
 -    active: AtomicUsize,
      sample: Mutex<Option<(MonoTime, bool)>>,
  }
-
+ 
 @@ -129,7 +142,6 @@ struct RenderFinishes {
  impl RenderFinishes {
      const fn new() -> Self {
@@ -205,12 +205,12 @@ index 81f74c8ab2bdc89c4899b68a796a5d7f1ee7e23e..845d8d58559343d32936ec414890c369
 -    TRIMMER.ask();
 +    true
  }
-
+ 
  /// Whether a make of `took` is heavy, so that a trim follows it.
 @@ -259,10 +273,18 @@ fn serve() {
      }
  }
-
+ 
 -/// The trims asked for, and the wake of the thread that runs them.
 +/// Requests from completed jobs, plus one shared deadline across all active
 +/// jobs. Only the compile pool touches this state, never the frame path.
@@ -244,7 +244,7 @@ index 81f74c8ab2bdc89c4899b68a796a5d7f1ee7e23e..845d8d58559343d32936ec414890c369
              woken: Condvar::new(),
          }
      }
-
+ 
 +    /// One wake for the entire burst. Another job starting or ending must
 +    /// never push an existing deadline forward.
 +    #[cfg(any(target_os = "android", test))]
@@ -273,7 +273,7 @@ index 81f74c8ab2bdc89c4899b68a796a5d7f1ee7e23e..845d8d58559343d32936ec414890c369
          }
          self.woken.notify_one();
      }
-
+ 
 -    /// Waits for an ask, then takes every ask made since the last take and runs `trim` once with
 -    /// their count. Makes that end during the trim ask for the next one.
 +    /// Waits for a completion or for an active compile deadline, then runs `trim` once with
@@ -318,7 +318,7 @@ index 81f74c8ab2bdc89c4899b68a796a5d7f1ee7e23e..845d8d58559343d32936ec414890c369
          shown(after),
 @@ -434,9 +498,18 @@ mod tests {
      }
-
+ 
      #[test]
 -    fn turnip_defers_only_overlapping_finishes_until_headroom_recovers() {
 +    fn turnip_defers_even_a_single_speculative_finish_during_pressure() {
@@ -431,7 +431,7 @@ index 81f74c8ab2bdc89c4899b68a796a5d7f1ee7e23e..845d8d58559343d32936ec414890c369
 +        trimmer.serve_one(|ended| assert_eq!(ended, 0));
 +        assert!(trimmer.asked.lock().check.is_none());
      }
-
+ 
      #[test]
 @@ -537,7 +671,7 @@ mod tests {
          trimmer.coalesce_for(duration);
@@ -440,7 +440,7 @@ index 81f74c8ab2bdc89c4899b68a796a5d7f1ee7e23e..845d8d58559343d32936ec414890c369
 -        assert_eq!(*trimmer.asked.lock(), 0);
 +        assert_eq!(trimmer.asked.lock().ended, 0);
      }
-
+ 
      /// Makes that end while a trim runs ask, together, for one more trim, and no further trim
 @@ -555,7 +689,7 @@ mod tests {
          });
@@ -449,13 +449,13 @@ index 81f74c8ab2bdc89c4899b68a796a5d7f1ee7e23e..845d8d58559343d32936ec414890c369
 -        assert_eq!(*trimmer.asked.lock(), 0, "nothing more asked");
 +        assert_eq!(trimmer.asked.lock().ended, 0, "nothing more asked");
      }
-
+ 
      /// The trim thread waits until a make asks, and then trims once
 diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
-index de3c86dfb797dc71b6d31186f73120a30b790298..c93b07457d5c45b3194035531d426aab6b1352db 100644
+index c7372b9d14e3dc8978f9ee09d98a65d2a1a54ffa..75d2851568dc34e2ee8f78483a9a73e3ac19cc9b 100644
 --- a/crates/reims-vgpu/src/graphics/compile.rs
 +++ b/crates/reims-vgpu/src/graphics/compile.rs
-@@ -802,7 +802,11 @@ fn run(shared: &Shared, queued: Queued) {
+@@ -808,7 +808,11 @@ fn run(shared: &Shared, queued: Queued) {
          .and_then(|_| rt_platform::device::render_make_parts());
      trace::event("cmpstart", &[of.obj_id]);
      let in_flight = InFlight::set(&text);

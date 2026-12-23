@@ -8,9 +8,10 @@ compile outside Reims workers, so share one admission point in the runtime.
 
 ---
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 3b4d5aacf80d8e5aa96e3198152d5868af731458..35a49cc5dfb529cc8c0aecb00c669400b9cc864a 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -1615,7 +1615,9 @@ pub fn open(page_size: u64) -> Result<RtObj<RtDevice>, Unopened> {
+@@ -2658,7 +2658,9 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
          let mut props = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
          // SAFETY: the chosen device belongs to this live Vulkan 1.3 instance.
          unsafe { raw.get_physical_device_properties2(physical.raw(), &mut props) };

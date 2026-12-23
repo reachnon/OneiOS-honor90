@@ -473,10 +473,17 @@ pub fn amd64_slice(input: &[u8]) -> crate::Result<Vec<u8>> {
     }
 }
 
-fn amd64_slice_owned(input: Vec<u8>) -> crate::Result<Vec<u8>> {
+fn amd64_slice_owned(mut input: Vec<u8>) -> crate::Result<Vec<u8>> {
     match amd64_slice_range(&input)? {
         None => Ok(input),
-        Some((start, end)) => Ok(input[start..end].to_vec()),
+        Some((start, end)) => {
+            // Reuse the verified fat image instead of holding both the original and
+            // a full copy of CoreFP while constructing the guest.
+            input.copy_within(start..end, 0);
+            input.truncate(end - start);
+            input.shrink_to_fit();
+            Ok(input)
+        }
     }
 }
 
@@ -903,6 +910,7 @@ mod tests {
         fat.extend_from_slice(b"\x01\x02\x03\x04");
         fat.extend_from_slice(b"\xcf\xfa\xed\xfe\x07\x00\x00\x01");
         let sliced = amd64_slice(&fat).unwrap();
+        assert_eq!(amd64_slice_owned(fat).unwrap(), sliced);
         assert_eq!(sliced, b"\xcf\xfa\xed\xfe\x07\x00\x00\x01");
     }
 

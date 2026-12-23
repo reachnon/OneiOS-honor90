@@ -11,6 +11,37 @@ nice zero for ordinary apps, preserving the queue services' inherited
 niceness. No change to the CPU mask or scheduling class.
 
 ---
+diff --git a/crates/reims-vgpu-graphics/src/threads.rs b/crates/reims-vgpu-graphics/src/threads.rs
+index 3a4755141f669587b30f88ead9c7e6887d8a5203..f3111902dbc1d4f2330bb8f36594ca788c375a2c 100644
+--- a/crates/reims-vgpu-graphics/src/threads.rs
++++ b/crates/reims-vgpu-graphics/src/threads.rs
+@@ -40,17 +40,24 @@ pub fn android_queue_thread(priority: u32, lane: bool) {
+         (_, false) => (c"rgfx-q-app", 0),
+         (_, true) => (c"rgfx-lane-app", 0),
+     };
+-    android_name_thread(comm, nice);
++    // A decoder's walk hint requests -8 first. Restore even normal priority
++    // for app lanes. Queue services with tag zero still inherit their nice.
++    configure_android_thread(comm, (lane || nice != 0).then_some(nice));
+ }
+ 
+ /// Android native host only: sets the calling thread's 15-byte comm and, where `nice` is not 0, its
+ /// CFS niceness (never a realtime policy).
+ #[cfg(target_os = "android")]
+ pub fn android_name_thread(comm: &std::ffi::CStr, nice: i32) {
++    configure_android_thread(comm, (nice != 0).then_some(nice));
++}
++
++#[cfg(target_os = "android")]
++fn configure_android_thread(comm: &std::ffi::CStr, nice: Option<i32>) {
+     // SAFETY: a NUL-terminated name, cut by the kernel to 15 bytes; who=0 is this thread only.
+     unsafe {
+         libc::prctl(libc::PR_SET_NAME, comm.as_ptr(), 0, 0, 0);
+-        if nice != 0 {
++        if let Some(nice) = nice {
+             libc::setpriority(libc::PRIO_PROCESS, 0, nice);
+         }
+     }
 diff --git a/crates/reims-vgpu/src/graphics/decode/lane.rs b/crates/reims-vgpu/src/graphics/decode/lane.rs
 index be8f8d2bdcc054408fee965b0d87632130ccd9cd..34972b65ed5bc46de8d92c5acd4468db57ee0b94 100644
 --- a/crates/reims-vgpu/src/graphics/decode/lane.rs
@@ -33,34 +64,3 @@ index be8f8d2bdcc054408fee965b0d87632130ccd9cd..34972b65ed5bc46de8d92c5acd4468db
          let held = Arc::clone(self);
          let holder: Holder = Rc::new(move |wait: &mut dyn FnMut()| held.waiting(wait));
          let _holding = Holding::install(holder);
-diff --git a/crates/reims-vgpu-graphics/src/threads.rs b/crates/reims-vgpu-graphics/src/threads.rs
-index 3a4755141f669587b30f88ead9c7e6887d8a5203..f3111902dbc1d4f2330bb8f36594ca788c375a2c 100644
---- a/crates/reims-vgpu-graphics/src/threads.rs
-+++ b/crates/reims-vgpu-graphics/src/threads.rs
-@@ -40,17 +40,24 @@ pub fn android_queue_thread(priority: u32, lane: bool) {
-         (_, false) => (c"rgfx-q-app", 0),
-         (_, true) => (c"rgfx-lane-app", 0),
-     };
--    android_name_thread(comm, nice);
-+    // A decoder's walk hint requests -8 first. Restore even normal priority
-+    // for app lanes. Queue services with tag zero still inherit their nice.
-+    configure_android_thread(comm, (lane || nice != 0).then_some(nice));
- }
-
- /// Android native host only: sets the calling thread's 15-byte comm and, where `nice` is not 0, its
- /// CFS niceness (never a realtime policy).
- #[cfg(target_os = "android")]
- pub fn android_name_thread(comm: &std::ffi::CStr, nice: i32) {
-+    configure_android_thread(comm, (nice != 0).then_some(nice));
-+}
-+
-+#[cfg(target_os = "android")]
-+fn configure_android_thread(comm: &std::ffi::CStr, nice: Option<i32>) {
-     // SAFETY: a NUL-terminated name, cut by the kernel to 15 bytes; who=0 is this thread only.
-     unsafe {
-         libc::prctl(libc::PR_SET_NAME, comm.as_ptr(), 0, 0, 0);
--        if nice != 0 {
-+        if let Some(nice) = nice {
-             libc::setpriority(libc::PRIO_PROCESS, 0, nice);
-         }
-     }

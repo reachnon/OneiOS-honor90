@@ -60,6 +60,9 @@ pub const SURFACE_POLLING: u64 = 1;
 pub const SURFACE_POLL: u32 = 18;
 /// Echo a disconnected client ID once its context is drained.
 pub const SURFACE_CLIENT_GONE: u32 = 19;
+/// A CPU published surface in[0] while still writing it (e.g. Camera panorama strip).
+/// Invalidate a clean device copy only; not a lock or a request for the GPU's pixels.
+pub const SURFACE_PUBLISH: u32 = 20;
 
 /// `struct Request`: 48 bytes of header, then 16 scalars.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

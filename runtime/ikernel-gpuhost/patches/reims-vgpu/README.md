@@ -1,12 +1,20 @@
 # Reims overlays for Android
 
-[iDroid PR 2242](https://github.com/tiann/iDroid/pull/2242) pins
-[Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817).
-The GPU builder rewrites 286 Linux configuration sites for Android, applies all 35 patches
-in [iDroid manifest order](https://github.com/tiann/iDroid/blob/c554e1d05e7e70794c91dd455c6fee82175e46c1/gpu/patches/reims-vgpu/series),
-then the 21 numbered patches here, then the three
+[iDroid PR 4215](https://github.com/tiann/iDroid/pull/4215) pins
+[Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1).
+The GPU builder enables Linux configuration sites for Android, applies all 56 patches
+in [iDroid manifest order](https://github.com/tiann/iDroid/blob/409148180bd899feae6a7394d98bbe96addc552f/gpu/patches/reims-vgpu/series),
+then the 25 numbered patches here, then the three
 [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu).
 The gaps in the numbering keep earlier patch references stable.
+
+[0029](0029-android-require-hardware-metal.patch) handles automatic profiles with
+`ONEIOS_REQUIRE_METAL=1`. Reims filters Vulkan candidates before selecting a
+device and confirms hardware device creation to the GPU host through
+`rvg_android_hardware_gpu_opened`. The GPU host checks that result during the
+[startup handshake](../../PROTOCOL.md#automatic-profile-startup). The existing
+Vulkan capabilities and queue requirements still apply. Build both components
+with `oneios-tool build ikernel gpuhost gpu --gpu-parts sources,lib`.
 
 | Previous OneiOS patch | Where the change now lives |
 | --- | --- |
@@ -43,7 +51,31 @@ Patch [0024](0024-apply-queue-policy-after-decoder-hints.patch) keeps the
 upstream decoder priority hint for untagged work. Tagged lanes apply the
 queue priorities from 0007 after the hint, including on worker restart.
 
-Source preparation from the pin produced tree `9603f21cf0fdf658b0c17cb6c9d952e1905c0972`
-after the manifest and `ddf60149ccf92cbb41b69a2b656aff42302804d6` after all 59 patches.
+Patch [0025](0025-android-turn-the-direct-window.patch) turns the guest's
+picture 90 or 270 degrees clockwise in the direct window's existing
+full-viewport pass with turned texture coordinates, adding no pass, copy or CPU
+work. The host sets the turn with `rvg_android_set_panel_turn` before it
+creates the device, and the window's layout and the mode offered the guest
+exchange their sides. Without a turn every path is as before.
+
+Patch 0003 of the [userland patches](../../../../userland/metal/ikernel-patches/reims-vgpu) keeps one
+OneiOS choice on top of [iDroid #3422](https://github.com/tiann/iDroid/pull/3422). Upstream shows a
+present once its writers are submitted to the GPU on every device. On Android, OneiOS does so
+only where xnuhost sets `IKERNEL_QUEUE_DISPLAY=1`. Since the December 19 update it does on every
+phone, unless `ikernel-features` has `-queued-present`. The upstream change replaces the earlier
+OneiOS 0003, which queued window reads behind accepted GPU writers. The Rust GPU host now sends the
+frame signal (`RgfxPresentSurfaceWait`), which the patch's own comment still calls unused. Patches 0013, 0016 and 0018 were rebased onto the 19 new
+manifest entries, and 0017 merges one import line. The others needed fresh context only.
+
+Source preparation from the iDroid ab9709aa pin produced tree `360128a9dc36742aa85f364e3ad8c3daf0426d2a`
+after the manifest and `da97ad8c9d8fab8f788aee65d82845512cf8026b` after all 78 patches.
+The 225b97ce pin adds eight manifest entries. Our patches apply unchanged, and all 87 end at tree
+`9682cce0678d011060a02c8fac348ed2b3dd61dc`.
 The replay checks source preparation only. See [GPU validation](../../../../docs/gpu.md)
 for device results.
+
+The December 21 manifest supplies both halves of [iDroid #4099](https://github.com/tiann/iDroid/pull/4099).
+Reims entry 56 replaces local 0026, paired with Metal entry 90 in place of 0032.
+0010 retains the Main10 two-plane checks and 0013 scopes the KMS transfer to the actual draw.
+0027 checks the swapchain format suffix. 0028 verifies the host-memory fallback by checking
+the copy and both directions of a blit. Host-tested with isolated Vulkan tests on Radeon, not booted.

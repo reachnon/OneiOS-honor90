@@ -2224,6 +2224,24 @@ impl Host {
                         pass_fd = s.ram_fd;
                     }
                 }
+                gpulink::SURFACE_PUBLISH => {
+                    if rq.scalars_in != 1 || rq.input[0] == 0 || rq.input[0] > u32::MAX as u64 {
+                        rp.result = K_IO_RETURN_BAD_ARGUMENT;
+                    } else {
+                        // Export is not another CPU lock. Never wait for a writer or
+                        // replace a dirty device image with the contents of the pages.
+                        let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                        if let Some(b) = surf.surfaces.get_mut(&(rq.input[0] as u32)) {
+                            if !b.making && !b.releasing && !b.syncing && !b.written && b.writes.is_empty() {
+                                b.cpu_gen += 1;
+                                unsafe {
+                                    store64(s.region().add((b.offset + K_SURFACE_GEN_AT) as usize), b.cpu_gen);
+                                }
+                            }
+                        }
+                        rp.result = 0;
+                    }
+                }
                 gpulink::SURFACE_LOCK => {
                     rp.result = self.surface_lock(fd, rq.input[0] as u32, rq.input[1] != 0);
                 }

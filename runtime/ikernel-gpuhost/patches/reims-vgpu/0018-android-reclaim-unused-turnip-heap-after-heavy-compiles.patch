@@ -10,7 +10,7 @@ workers keep their original failure handling.
 
 ---
 diff --git a/crates/reims-vgpu-vulkan/src/os.rs b/crates/reims-vgpu-vulkan/src/os.rs
-index faea7eed7e6ad6a022e8ae525231ee85922e98bc..1591caf2a8cd5b9eeb45f0c7a3ae51e59ea461a5 100644
+index bcbfd13493990486492f805c7b05b926bc180f20..2d9033ab281e4e79ff38e5da3e230c937c905526 100644
 --- a/crates/reims-vgpu-vulkan/src/os.rs
 +++ b/crates/reims-vgpu-vulkan/src/os.rs
 @@ -66,7 +66,7 @@ pub(crate) use host_os::allocate_aliasable;
@@ -22,16 +22,16 @@ index faea7eed7e6ad6a022e8ae525231ee85922e98bc..1591caf2a8cd5b9eeb45f0c7a3ae51e5
  pub use host_os::make_ended;
  /// The calling thread's CPU slice, for the tests of the threads that ask for the wake slice, on
  /// Linux (`os/linux/hints.rs`).
-@@ -85,8 +85,6 @@ pub fn ask_wake_slice() {}
- /// no request for a thread's CPU slice.
- #[cfg(not(any(target_os = "linux", target_os = "android")))]
- pub fn keep_kernel_slice() {}
+@@ -93,8 +93,6 @@ pub fn lower_this_thread() {
+         libc::setpriority(libc::PRIO_PROCESS as _, 0, 10);
+     }
+ }
 -#[cfg(target_os = "android")]
 -pub(crate) use host_os::{finish_render_if_room, set_turnip_policy};
  /// Each live thread of the process, its OS ID, name and CPU time, read at a host's ask for the
  /// pacing line (`crate::pacing`): from `/proc/self/task` on Linux, with the Mach thread info calls
  /// on macOS, and from a ToolHelp snapshot with `GetThreadTimes` on Windows
-@@ -121,6 +119,8 @@ pub(crate) use host_os::{PAGE, mapped, writable};
+@@ -129,6 +127,8 @@ pub(crate) use host_os::{PAGE, mapped, writable};
  /// (`os/linux/device_lend.rs`).
  #[cfg(any(target_os = "linux", target_os = "android"))]
  pub(crate) use host_os::{dma_bufs_of_host, through_dma_bufs};
@@ -54,30 +54,30 @@ index 4c9152fc1cccd8e48788125d5bc78689507d90a9..81f74c8ab2bdc89c4899b68a796a5d7f
 @@ -54,20 +54,19 @@
  //! per kind). The counts line carries the trims (`heap-trims`), their time in microseconds
  //! (`heap-trim-us`) and the resident KiB they handed back (`heap-trim-returned-kib`).
-
+ 
 -use std::sync::Once;
  #[cfg(target_os = "android")]
  use std::sync::atomic::AtomicBool;
  #[cfg(any(target_os = "android", test))]
  use std::sync::atomic::{AtomicUsize, Ordering};
  use std::time::Duration;
-
+ 
 +use crate::core::platform::os::Clock as _;
  #[cfg(any(target_os = "android", test))]
  use crate::core::platform::os::MonoTime;
 -use crate::core::platform::os::{Clock as _, Threads as _};
  use crate::core::sync::{Condvar, Mutex};
-
+ 
  use super::clock::LinuxClock;
 -use super::threads::LinuxThreads;
 +use super::threads::try_spawn_thread;
-
+ 
  /// The wall time at which a make counts as heavy, so that a trim follows it. Measured in cold
  /// launches of the modelling app on a Radeon 780M, an RTX 3090 and Iris Xe: 15 to 16 makes per
 @@ -94,20 +93,27 @@ const RETURNED_KIB: &str = "heap-trim-returned-kib";
  /// The process's trims (the module docs).
  static TRIMMER: Trimmer = Trimmer::new();
-
+ 
 -/// Starts the trim thread at the first heavy make.
 -static STARTED: Once = Once::new();
 +/// A failed spawn must neither abort rendering nor permanently disable reclamation.
@@ -93,21 +93,21 @@ index 4c9152fc1cccd8e48788125d5bc78689507d90a9..81f74c8ab2bdc89c4899b68a796a5d7f
 +    }
 +    Ok(())
 +}
-
+ 
  /// One rt device per process. Refresh the gate each time it opens.
 -#[cfg(target_os = "android")]
 -static PURGE_ENABLED: AtomicBool = AtomicBool::new(false);
 -
  #[cfg(target_os = "android")]
  static TURNIP: AtomicBool = AtomicBool::new(false);
-
+ 
  #[cfg(target_os = "android")]
 -pub(crate) fn set_turnip_policy(turnip: bool, reclaim_heap: bool) {
 +pub(crate) fn set_turnip_policy(turnip: bool) {
      TURNIP.store(turnip, Ordering::Relaxed);
 -    PURGE_ENABLED.store(reclaim_heap, Ordering::Relaxed);
  }
-
+ 
  /// Track concurrent optional render finishes across the host's compile workers.
 @@ -208,10 +214,23 @@ pub fn make_ended(took: Duration) {
          return;
@@ -134,7 +134,7 @@ index 4c9152fc1cccd8e48788125d5bc78689507d90a9..81f74c8ab2bdc89c4899b68a796a5d7f
 -    STARTED.call_once(|| LinuxThreads::new().spawn(THREAD, STACK, Box::new(serve)));
      TRIMMER.ask();
  }
-
+ 
 @@ -227,7 +246,7 @@ fn serve() {
              let before = Resident::now();
              #[cfg(target_os = "android")]
@@ -145,9 +145,9 @@ index 4c9152fc1cccd8e48788125d5bc78689507d90a9..81f74c8ab2bdc89c4899b68a796a5d7f
                  crate::os::compile_helper::reclaim_headroom,
              ) {
 @@ -395,6 +414,16 @@ mod tests {
-
+ 
      use super::*;
-
+ 
 +    #[test]
 +    fn refused_trim_worker_can_retry_and_only_starts_once() {
 +        let started = Mutex::new(false);
@@ -162,7 +162,7 @@ index 4c9152fc1cccd8e48788125d5bc78689507d90a9..81f74c8ab2bdc89c4899b68a796a5d7f
      #[test]
      fn a_make_is_heavy_from_heavy_on() {
 diff --git a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
-index af1ffe7bbcc2ccb72ab53910445404dc5be2c27e..1b25d1e1561977234fd3615b4918dc7fd688f0f8 100644
+index 80a1cc74767b44db9a1a7486086395ad91f5051c..7b9e72d5540d7ceebca4b09f6cd2c70fb90e3638 100644
 --- a/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
 +++ b/crates/reims-vgpu-vulkan/src/os/linux/threads.rs
 @@ -31,20 +31,29 @@ fn kept_name(name: &str) -> &str {
@@ -200,16 +200,16 @@ index af1ffe7bbcc2ccb72ab53910445404dc5be2c27e..1b25d1e1561977234fd3615b4918dc7f
 -    }
 +        .map(drop)
  }
-
+ 
  /// The process's threads, and its clock for timers.
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-index 181f0884bcb43d7edce93ba5277023e6f1a90d05..70a010e0d07acea1fe2ee6daa5300b1f66727000 100644
+index f90d73b66e8159e23d1c0dc638bd5f19559da147..3b4d5aacf80d8e5aa96e3198152d5868af731458 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
-@@ -2539,27 +2539,21 @@ impl From<rt::Error> for Unopened {
+@@ -2547,27 +2547,21 @@ impl From<rt::Error> for Unopened {
      }
  }
-
+ 
 -// Turnip publishes the low word of chip_id as deviceID. These are the
 -// three- and two-slice Adreno 840 entries in the pinned Mesa device table.
 +// Match the selected Vulkan driver, independently of board and chip revision.
@@ -219,7 +219,7 @@ index 181f0884bcb43d7edce93ba5277023e6f1a90d05..70a010e0d07acea1fe2ee6daa5300b1f
 +fn turnip(driver: vk::DriverId) -> bool {
 +    driver == vk::DriverId::MESA_TURNIP
  }
-
+ 
  #[cfg(test)]
  mod compiler_tests {
 -    use super::{turnip_a840, vk};
@@ -242,8 +242,8 @@ index 181f0884bcb43d7edce93ba5277023e6f1a90d05..70a010e0d07acea1fe2ee6daa5300b1f
 +        assert!(!turnip(vk::DriverId::MESA_RADV));
      }
  }
-
-@@ -2649,25 +2643,21 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
+ 
+@@ -2657,25 +2651,21 @@ pub fn open(page_size: u64, host_memory_limit: Option<u64>) -> Result<RtObj<RtDe
      // helper's device takes too, leaves it out.
      options.host_memory_limit = host_memory_limit;
      #[cfg(target_os = "android")]
@@ -275,7 +275,7 @@ index 181f0884bcb43d7edce93ba5277023e6f1a90d05..70a010e0d07acea1fe2ee6daa5300b1f
      }
      // Where it binds no several dma-bufs behind one buffer, a view more than one holds is mapped
 diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
-index 56139bc690b9cf7c49e9135902a0cd99c8c575ba..de3c86dfb797dc71b6d31186f73120a30b790298 100644
+index e4839c62a47c50c25d5995bbb2991b54d6187706..c7372b9d14e3dc8978f9ee09d98a65d2a1a54ffa 100644
 --- a/crates/reims-vgpu/src/graphics/compile.rs
 +++ b/crates/reims-vgpu/src/graphics/compile.rs
 @@ -138,7 +138,7 @@
@@ -285,5 +285,5 @@ index 56139bc690b9cf7c49e9135902a0cd99c8c575ba..de3c86dfb797dc71b6d31186f73120a3
 -//! compile ends ([`reims_vgpu_vulkan::os::make_ended`]). On glibc or Android with Turnip A840,
 +//! compile ends ([`reims_vgpu_vulkan::os::make_ended`]). On glibc or Android with Turnip,
  //! a make of 250 ms or more asks the background trim thread to reclaim free heap pages.
-
+ 
  use std::cell::Cell;

@@ -10,10 +10,10 @@ waits. Keep the guest's shared surface and normal ordering intact.
 
 ---
 diff --git a/guest/bundle/src/RgfxCommandObjects.mm b/guest/bundle/src/RgfxCommandObjects.mm
-index 38868ac..cfcbe98 100644
+index a0bb8444570785acc5e28a272a05386632fedf80..b71b4c627cb6f70af385aa255a55fdccf6a0ae3b 100644
 --- a/guest/bundle/src/RgfxCommandObjects.mm
 +++ b/guest/bundle/src/RgfxCommandObjects.mm
-@@ -319,6 +319,10 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
+@@ -322,6 +322,10 @@ __attribute__((always_inline)) inline uint64_t rgfxNote(RgfxEncoder *enc, __unsa
  		if (!surface && !shadows)
  			enc->namedNote((__bridge const void *)obj, id);
  	}
@@ -23,9 +23,9 @@ index 38868ac..cfcbe98 100644
 +	}
  	return id;
  }
-
+ 
 diff --git a/guest/bundle/src/RgfxEncoder.cpp b/guest/bundle/src/RgfxEncoder.cpp
-index 329ba0f..6091d73 100644
+index 329ba0f6844329e7e32bdeb8e1a2bcae7d2e957b..6091d73ac34b457070e3de47557be4c61e700207 100644
 --- a/guest/bundle/src/RgfxEncoder.cpp
 +++ b/guest/bundle/src/RgfxEncoder.cpp
 @@ -276,6 +276,8 @@ void RgfxEncoder::beginRenderPass(RgfxRenderPassDesc desc,
@@ -45,7 +45,7 @@ index 329ba0f..6091d73 100644
 +	m_passStart = m_cur - m_ops;
  	appendOp(RGFX_OP_ENCODER_BEGIN_COMPUTE); // empty body: Metal's default pass
  }
-
+ 
 @@ -326,6 +330,8 @@ void RgfxEncoder::beginComputePass(uint32_t dispatch_type)
  	d.dispatch_type = dispatch_type;
  	d.flags = RGFX_COMPUTE_PASS_FLAG_DISPATCH_TYPE;
@@ -54,7 +54,7 @@ index 329ba0f..6091d73 100644
 +	m_passStart = m_cur - m_ops;
  	appendOp(RGFX_OP_ENCODER_BEGIN_COMPUTE, &d, sizeof(d));
  }
-
+ 
 @@ -385,9 +391,34 @@ void RgfxEncoder::appendVideoDecode(uint16_t tag, const void *body, size_t n,
  void RgfxEncoder::endEncoder()
  {
@@ -63,7 +63,7 @@ index 329ba0f..6091d73 100644
 +	m_captureSource = m_captureResult = 0;
  	appendOp(RGFX_OP_ENCODER_END);
  }
-
+ 
 +void RgfxEncoder::decodeCapture(RgfxObjId pipeline, RgfxObjId src, RgfxObjId dst,
 +                                uint32_t width, uint32_t height)
 +{
@@ -91,7 +91,7 @@ index 329ba0f..6091d73 100644
  {
  	RgfxOpEvent b = {};
 diff --git a/guest/bundle/src/RgfxEncoder.hpp b/guest/bundle/src/RgfxEncoder.hpp
-index 1547e61..058ec51 100644
+index 1547e610af14ac05efd22a7892262015f7152046..058ec517c92ff5b1e44564188bb20b35f8d158ff 100644
 --- a/guest/bundle/src/RgfxEncoder.hpp
 +++ b/guest/bundle/src/RgfxEncoder.hpp
 @@ -192,6 +192,14 @@ public:
@@ -120,38 +120,38 @@ index 1547e61..058ec51 100644
  	std::vector<std::shared_ptr<void>> m_surfaceWrites;
  	std::vector<std::shared_ptr<void>> m_surfaceUses;
 diff --git a/guest/bundle/src/RgfxIOSurface.h b/guest/bundle/src/RgfxIOSurface.h
-index 9527ccf..40c51cb 100644
+index 9527ccf002fdeab74a6bf995f00a782d1a4ecfaa..40c51cbc56c73a170671eff3748fa116c301eb61 100644
 --- a/guest/bundle/src/RgfxIOSurface.h
 +++ b/guest/bundle/src/RgfxIOSurface.h
 @@ -163,7 +163,11 @@ class RgfxSerializer;
-
+ 
  NS_ASSUME_NONNULL_BEGIN
-
+ 
 -@interface RgfxIOSurfaceTexture : RgfxTexture
 +@interface RgfxIOSurfaceTexture : RgfxTexture {
 +@package
 +	id<MTLComputePipelineState> _Nullable _captureDecode;
 +}
 +- (uint64_t)rgfxCaptureSample:(RgfxEncoder *_Nonnull)enc;
-
+ 
  /// A texture of shape `descriptor` over plane `plane` of `surface`, over the plane's GPU
  /// view, taken on first use: the surface's pages in place, else a copy in its shared block or a
 diff --git a/guest/bundle/src/RgfxIOSurface.mm b/guest/bundle/src/RgfxIOSurface.mm
-index e2c9742..de2af65 100644
+index 37189e72da42d4c20050b907d195ecef749c320f..b469b70ea23f4ace5c4c92e0a9e23efd6341539a 100644
 --- a/guest/bundle/src/RgfxIOSurface.mm
 +++ b/guest/bundle/src/RgfxIOSurface.mm
 @@ -7,6 +7,7 @@
  #include "RgfxLogOnce.hpp"
-
+ 
  #import "RgfxBuffer.h"
 +#import <objc/runtime.h>
-
+ 
  #include <algorithm>
  #include <atomic>
-@@ -1710,6 +1711,90 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
+@@ -1713,6 +1714,90 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
  	gSurfaceSeeds.store(on ? 1 : 0, std::memory_order_relaxed);
  }
-
+ 
 +// CVMetalTextureCache asks for a sampled sRGB view of the compositor's packed
 +// w30r capture. Decode before filtering. The native BGR10_XR read is the signed
 +// code offset divided by 510. The measured transfer steps below are from
@@ -239,7 +239,7 @@ index e2c9742..de2af65 100644
  @interface RgfxIOSurfaceTexture ()
  - (std::shared_ptr<RgfxSurfaceShadow>)rgfxShadow;
  - (uint64_t)rgfxOffsetInPlane;
-@@ -1804,8 +1889,29 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
+@@ -1807,8 +1892,29 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
  	RgfxCreated created = serializer->createTextureFromIOSurface(
  	    [(RgfxResource *)shadow->buffer rgfxObjId], p.offset + offset, p.pitch, shadow->surfaceId,
  	    static_cast<uint32_t>(plane), hostDesc, shadow->writersAt, shadow->facts(), shadow->cached);
@@ -270,7 +270,7 @@ index e2c9742..de2af65 100644
  		return nil;
  	}
  	if (created.resource_id == 0) {
-@@ -1832,10 +1938,32 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
+@@ -1835,10 +1941,32 @@ void rgfxIOSurfaceNoteSurfaceSeeds(bool on)
  	t->_plane = plane;
  	t->_offset = offset;
  	t->_rgfxSurfaceRoot = t;
@@ -278,7 +278,7 @@ index e2c9742..de2af65 100644
  	[t rgfxTakeDescriptor:descriptor];
  	return t;
  }
-
+ 
 +- (uint64_t)rgfxCaptureSample:(RgfxEncoder *)enc
 +{
 +	if (const RgfxObjId cached = enc->decodedCapture(_objId))
@@ -304,13 +304,13 @@ index e2c9742..de2af65 100644
  // surface's pages be purged, also lets its view go from the keep at once, and keeps it out until
  // a texture over the surface is set non-volatile again.
 diff --git a/guest/bundle/tests/serializer_tests.cpp b/guest/bundle/tests/serializer_tests.cpp
-index 750f266..bb64360 100644
+index 750f26641227154048a22a712bbbc1503f6c56ea..bb643607ca442864daa88fd1a2d801458287f4aa 100644
 --- a/guest/bundle/tests/serializer_tests.cpp
 +++ b/guest/bundle/tests/serializer_tests.cpp
 @@ -2073,6 +2073,45 @@ struct OpWalk {
  // `tag >> 12`, the op's group, as the host splits it.
  uint16_t opGroup(uint16_t tag) { return static_cast<uint16_t>(tag >> 12); }
-
+ 
 +void test_capture_decode()
 +{
 +	TestRing ring(0x8000);

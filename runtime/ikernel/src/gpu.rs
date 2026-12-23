@@ -105,6 +105,8 @@ pub mod gpulink {
     pub const kFrameThread: Op = 17;
     pub const kSurfacePoll: Op = 18;
     pub const kSurfaceClientGone: Op = 19;
+    /// A CPU published surface in[0] while still writing it. Invalidate a clean device copy only.
+    pub const kSurfacePublish: Op = 20;
 
     #[repr(C)]
     #[derive(Clone, Copy, Default, Debug)]
@@ -2254,6 +2256,12 @@ pub fn surface_ram(fd: &mut c_int, size: &mut u64) -> bool {
         }
     }
     false
+}
+
+/// A writer exported surface `id` before unlocking it (e.g. Camera panorama strip).
+/// Refresh a cached GPU read without waiting for a lock or GPU download.
+pub fn surface_publish(id: u32) {
+    let _ = any_call(gpulink::kSurfacePublish, &[id as u64]);
 }
 
 /// A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages

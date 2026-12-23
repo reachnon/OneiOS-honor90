@@ -11,187 +11,11 @@ intact. Classify a variant file from one snapshot and carry its original
 request digest through a miss instead of rebuilding keys and rereading.
 
 ---
- .../metal2vulkan/src/pipeline/compile/tests.rs     |   2 +
- .../crates/metal2vulkan/src/pipeline/compile.rs    |  61 ++++++++--
- crates/metal2vulkan-runtime/src/cache.rs  |  46 +++++---
- .../crates/metal2vulkan-runtime/src/pipeline.rs    | 127 ++++++++++++---------
- .../crates/metal2vulkan-runtime/src/tests/cache.rs |  18 +++
- 5 files changed, 173 insertions(+), 81 deletions(-)
-
-diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
-index 4ecd12ab2323497a320a0df175e89021e6577280..95069fe0eb0bdcd24e7e12f926785a7a04a0c2e1 100644
---- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
-+++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
-@@ -1165,6 +1165,8 @@ fn a_compile_from_a_creations_entries_is_the_plain_compile() {
-         );
-     }
-     assert_eq!(fresh.counts().0, 1);
-+    let kept = fresh.kept.lock().unwrap();
-+    assert!(kept.entries[0].specialized.before.answers.get().is_some());
- }
-
- /// One entry set given to the keys of pipeline states that differ only in their own fields
-diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
-index 999dbf66971dc7b02fabbed6277817cabda304d2..2c75feb3e9a38cf477e48dbb371651ae77b6df15 100644
---- a/crates/metal2vulkan/src/pipeline/compile.rs
-+++ b/crates/metal2vulkan/src/pipeline/compile.rs
-@@ -1073,8 +1073,9 @@ impl StageEntries {
-         let mut kept = lock();
-         // Another caller may have decoded the same module meanwhile: the bytes decide the decode,
-         // so its decode is this one and the two share what is kept.
--        if let Some((theirs, _)) = kept.decode(air_hash) {
--            return Ok(air::Decoded::clone(&theirs));
-+        if kept.decode(air_hash).is_some() {
-+            // We already cloned the same AIR outside the lock.
-+            return Ok(mine);
-         }
-         kept.decodes_read += 1;
-         kept.decode_bytes = kept.decode_bytes.saturating_add(spent.held());
-@@ -1083,7 +1084,9 @@ impl StageEntries {
-             spent,
-             decoded,
-         });
--        kept.evict();
-+        let retired = kept.evict();
-+        drop(kept);
-+        drop(retired);
-         Ok(mine)
-     }
-
-@@ -1119,7 +1122,9 @@ impl StageEntries {
-             returns_value,
-             spent,
-         });
--        kept.evict();
-+        let retired = kept.evict();
-+        drop(kept);
-+        drop(retired);
-         Ok(returns_value)
-     }
-
-@@ -1178,7 +1183,9 @@ impl StageEntries {
-             specialized: Arc::clone(&specialized),
-             ordered: None,
-         });
--        kept.evict();
-+        let retired = kept.evict();
-+        drop(kept);
-+        drop(retired);
-         Ok(specialized)
-     }
-
-@@ -1216,7 +1223,9 @@ impl StageEntries {
-             return Ok(theirs);
-         }
-         kept.keep_ordered(&air_hash, fd, depth, open_cl, (spent, Arc::clone(&ordered)));
--        kept.evict();
-+        let retired = kept.evict();
-+        drop(kept);
-+        drop(retired);
-         Ok(ordered)
-     }
-
-@@ -1338,7 +1347,9 @@ impl Kept {
-     /// Drop the least recently used entries, answers and decodes until the bounds hold, never the
-     /// last one of any: a bound below one would make the object useless to the creation that is
-     /// asking now.
--    fn evict(&mut self) {
-+    fn evict(&mut self) -> Kept {
-+        // Free potentially large AIR graphs after releasing the shared cache mutex.
-+        let mut retired = Kept::default();
-         while self.entries.len() > 1
-             && (self.entries.len() > KEPT_ENTRIES || self.bytes > KEPT_ENTRY_BYTES)
-         {
-@@ -1347,16 +1358,19 @@ impl Kept {
-             self.bytes = self
-                 .bytes
-                 .saturating_sub(gone.spent.held().saturating_add(ordered));
-+            retired.entries.push(gone);
-         }
-         while self.answers.len() > KEPT_ENTRIES.max(1) {
--            self.answers.remove(0);
-+            retired.answers.push(self.answers.remove(0));
-         }
-         while self.decodes.len() > 1
-             && (self.decodes.len() > KEPT_DECODES || self.decode_bytes > KEPT_DECODE_BYTES)
-         {
-             let gone = self.decodes.remove(0);
-             self.decode_bytes = self.decode_bytes.saturating_sub(gone.spent.held());
-+            retired.decodes.push(gone);
-         }
-+        retired
-     }
- }
-
-@@ -2726,7 +2740,7 @@ struct Specialized {
-     air_hash: Hash256,
-     entry: String,
-     spec: air::Entry,
--    before: reflection::UnspecializedReads,
-+    before: Arc<StageReads>,
- }
-
- /// Decode, cross-check a metallib function's container tags, and specialize: the AIR hash, the
-@@ -2762,7 +2776,10 @@ fn specialize_unweighed(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, E
-         air_hash: r.air_hash,
-         entry: req.entry,
-         spec,
--        before,
-+        before: Arc::new(StageReads {
-+            reads: before,
-+            answers: std::sync::OnceLock::new(),
-+        }),
-     })
- }
-
-@@ -3052,7 +3069,7 @@ fn lower_bounded<K>(
-     let KeptAnswers {
-         reflection,
-         slot_writes,
--    } = kept_reflection(spec, &ordered.before)?;
-+    } = ordered.before.answers_for(spec)?;
-     // Decoded AIR is not needed past emission: the compile's hold on it goes (a creation's object
-     // keeps its own).
-     drop(ordered);
-@@ -3325,11 +3342,33 @@ fn kept_reflection(
- }
-
- /// What [`kept_reflection`] keeps of one compiled entry for its artifact.
-+#[derive(Clone)]
- struct KeptAnswers {
-     reflection: Option<reflection::StageReflection>,
-     slot_writes: Vec<reflection::SlotWrite>,
- }
-
-+// Only ordered entries query this cell. Specialization already distinguishes the full
-+// descriptor, call depth and OpenCL mode. Neither the lowering inputs nor the plan
-+// participate in reflection. Keep failures retryable and compute outside the LRU lock.
-+struct StageReads {
-+    reads: reflection::UnspecializedReads,
-+    answers: std::sync::OnceLock<KeptAnswers>,
-+}
-+
-+impl StageReads {
-+    fn answers_for(self: &Arc<Self>, spec: &air::Entry) -> Result<KeptAnswers, Error> {
-+        if let Some(answer) = self.answers.get() {
-+            return Ok(answer.clone());
-+        }
-+        let answer = kept_reflection(spec, &self.reads)?;
-+        if Arc::strong_count(self) > 1 {
-+            let _ = self.answers.set(answer.clone());
-+        }
-+        Ok(answer)
-+    }
-+}
-+
- fn census(plan: &Plan) -> StrategyCensus {
-     let mut c = StrategyCensus::default();
-     for (name, (uses, words)) in plan.census() {
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
-index 84c6f498ed0f73e668aec273bda12c366dd546f2..edd8b9443729bd5bfefdf1d892e189871eae88ef 100644
+index b00803714a86329d3620793e49a5f681a34da25a..1c7ed1caff9cb13cb63f250bceca21a83929a964 100644
 --- a/crates/metal2vulkan-runtime/src/cache.rs
 +++ b/crates/metal2vulkan-runtime/src/cache.rs
-@@ -436,12 +436,14 @@ impl Store {
+@@ -453,12 +453,14 @@ impl Store {
 
      /// Whether the directory holds `bytes` as `file`, reading it only where its length is
      /// theirs; a file that differs stays.
@@ -206,7 +30,7 @@ index 84c6f498ed0f73e668aec273bda12c366dd546f2..edd8b9443729bd5bfefdf1d892e18987
      pub(crate) fn holds_one<T: Copy>(
          self: &Arc<Self>,
          file: &str,
-@@ -1379,6 +1381,12 @@ unsafe fn data_size(device: &ash::Device, cache: vk::PipelineCache) -> u64 {
+@@ -1447,6 +1449,12 @@ unsafe fn data_size(device: &ash::Device, cache: vk::PipelineCache) -> u64 {
      }
  }
 
@@ -219,7 +43,7 @@ index 84c6f498ed0f73e668aec273bda12c366dd546f2..edd8b9443729bd5bfefdf1d892e18987
  impl Caches {
      /// A device's caches, in `dir` where there is one, the lowerings at most `cap` bytes; its
      /// removal thread counts in `counters`' thread gauge.
-@@ -1590,14 +1598,29 @@ impl Caches {
+@@ -1661,14 +1669,29 @@ impl Caches {
          key: &[u8],
          decode: impl FnOnce(&[u8]) -> Option<T>,
      ) -> Option<T> {
@@ -256,7 +80,7 @@ index 84c6f498ed0f73e668aec273bda12c366dd546f2..edd8b9443729bd5bfefdf1d892e18987
      }
 
      /// The next lowering, refusal or record waiting for the reaper to write it; none while a test
-@@ -1626,6 +1649,7 @@ impl Caches {
+@@ -1697,6 +1720,7 @@ impl Caches {
      /// Why the translator refused the lowering of key digest `key` on a device before, where it
      /// did: one lookup of its translation file, read only where its length is a marker's
      /// ([`REFUSALS`]).
@@ -264,7 +88,7 @@ index 84c6f498ed0f73e668aec273bda12c366dd546f2..edd8b9443729bd5bfefdf1d892e18987
      pub(crate) fn refused(&self, key: &[u8]) -> Option<VariantRefusal> {
          let store = self.store.as_ref()?;
          store.holds_one(&Caches::translation_file(key), &REFUSALS)
-@@ -1637,14 +1661,6 @@ impl Caches {
+@@ -1708,14 +1732,6 @@ impl Caches {
          self.store.as_ref()
      }
 
@@ -280,10 +104,10 @@ index 84c6f498ed0f73e668aec273bda12c366dd546f2..edd8b9443729bd5bfefdf1d892e18987
      /// for a cache take at once; then, where the device has a blob that checks, whose data begins
      /// with the header the device's driver writes and that the driver takes, makes a cache from
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 13239a96132576cfa54564882b834f1997646b78..d911dcf1041bf22fcdaf7698c4bcab6505d79790 100644
+index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..2a9ad244dd16a870f9af322137588e282354d71f 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
-@@ -1371,34 +1371,40 @@ impl Compiled {
+@@ -1401,34 +1401,40 @@ impl Compiled {
                  // (emulated simdgroups, a vote word its workgroup memory cannot hold) is kept like
                  // a lowering, and so is its answer that the kernel observes it, which a device on
                  // the directory then reads in place of asking.
@@ -351,7 +175,7 @@ index 13239a96132576cfa54564882b834f1997646b78..d911dcf1041bf22fcdaf7698c4bcab65
                          }
                      }
                  };
-@@ -1488,7 +1494,6 @@ impl Compiled {
+@@ -1518,7 +1524,6 @@ impl Compiled {
                      descriptor,
                      function,
                      &plain.kernel_variant(KernelVariant::EmulatedSimdgroups),
@@ -359,7 +183,7 @@ index 13239a96132576cfa54564882b834f1997646b78..d911dcf1041bf22fcdaf7698c4bcab65
                      &whole.interface,
                  )
              });
-@@ -1643,15 +1648,9 @@ fn grid_tiles(pipeline: &ComputePipeline) -> bool {
+@@ -1673,15 +1678,9 @@ fn grid_tiles(pipeline: &ComputePipeline) -> bool {
          .any(|dependency| dependency.fact == RuntimeFact::GridTiles)
  }
 
@@ -378,7 +202,7 @@ index 13239a96132576cfa54564882b834f1997646b78..d911dcf1041bf22fcdaf7698c4bcab65
      if kept.is_some() {
          core.counters.count(Metric::TranslationsLoaded);
      }
-@@ -1660,19 +1659,29 @@ fn kept(
+@@ -1690,19 +1689,29 @@ fn kept(
 
  /// What a state's make first finds of a kernel's variant.
  enum Found {
@@ -414,7 +238,7 @@ index 13239a96132576cfa54564882b834f1997646b78..d911dcf1041bf22fcdaf7698c4bcab65
  /// translator's refusal is kept too. `whole` is the content's module, which a state numbers its
  /// samplers from.
  fn lower_variant(
-@@ -1680,10 +1689,11 @@ fn lower_variant(
+@@ -1710,10 +1719,11 @@ fn lower_variant(
      descriptor: &ComputePipelineDescriptor,
      function: &FunctionDescriptor,
      inputs: &LoweringInputs,
@@ -427,7 +251,7 @@ index 13239a96132576cfa54564882b834f1997646b78..d911dcf1041bf22fcdaf7698c4bcab65
      match link_variant(core, descriptor, function, inputs, found) {
          Ok((_, pipeline)) => beside(core, made_variant(core, pipeline, required), whole),
          Err(lowered) => lowered,
-@@ -1704,18 +1714,14 @@ fn link_variant(
+@@ -1734,18 +1744,14 @@ fn link_variant(
      let compiled = match found {
          Found::Lowered(compiled) => compiled,
          Found::Refused(why) => return Err(Lowered::Refused(why)),
@@ -449,7 +273,7 @@ index 13239a96132576cfa54564882b834f1997646b78..d911dcf1041bf22fcdaf7698c4bcab65
                  TranslatorCall::Kernel,
              ) {
                  Ok(compiled) => compiled,
-@@ -1794,18 +1800,30 @@ pub(crate) fn lower(
+@@ -1824,18 +1830,30 @@ pub(crate) fn lower(
      entries: &StageEntries,
      of: TranslatorCall,
  ) -> Result<CompiledFunction, TranslationError> {
@@ -483,7 +307,7 @@ index 13239a96132576cfa54564882b834f1997646b78..d911dcf1041bf22fcdaf7698c4bcab65
      Ok(lowered)
  }
 
-@@ -2954,7 +2972,6 @@ impl Compiled {
+@@ -3075,7 +3093,6 @@ impl Compiled {
                  descriptor,
                  function,
                  &lazy.inputs,
@@ -530,3 +354,202 @@ index 340101bb06909d2c886f5811441377519192ddb3..6f984ea5999447e9bf397b5df5699733
  }
 
  #[test]
+diff --git a/crates/metal2vulkan/src/pipeline/compile.rs b/crates/metal2vulkan/src/pipeline/compile.rs
+index 00a26b2e0fe0433d88827e8f6fb09cf48e6f96c3..0b4856fd7a2a3f64e70cc439435f937a39d64a41 100644
+--- a/crates/metal2vulkan/src/pipeline/compile.rs
++++ b/crates/metal2vulkan/src/pipeline/compile.rs
+@@ -1147,8 +1147,9 @@ impl StageEntries {
+         let mut kept = lock();
+         // Another caller may have decoded the same module meanwhile: the bytes decide the decode,
+         // so its decode is this one and the two share what is kept.
+-        if let Some((theirs, _)) = kept.decode(air_hash) {
+-            return Ok(air::Decoded::clone(&theirs));
++        if kept.decode(air_hash).is_some() {
++            // We already cloned the same AIR outside the lock.
++            return Ok(mine);
+         }
+         kept.decodes_read += 1;
+         kept.decode_bytes = kept.decode_bytes.saturating_add(spent.held());
+@@ -1157,7 +1158,9 @@ impl StageEntries {
+             spent,
+             decoded,
+         });
+-        kept.evict();
++        let retired = kept.evict();
++        drop(kept);
++        drop(retired);
+         Ok(mine)
+     }
+
+@@ -1193,7 +1196,9 @@ impl StageEntries {
+             returns_value,
+             spent,
+         });
+-        kept.evict();
++        let retired = kept.evict();
++        drop(kept);
++        drop(retired);
+         Ok(returns_value)
+     }
+
+@@ -1252,7 +1257,9 @@ impl StageEntries {
+             specialized: Arc::clone(&specialized),
+             ordered: None,
+         });
+-        kept.evict();
++        let retired = kept.evict();
++        drop(kept);
++        drop(retired);
+         Ok(specialized)
+     }
+
+@@ -1290,7 +1297,9 @@ impl StageEntries {
+             return Ok(theirs);
+         }
+         kept.keep_ordered(&air_hash, fd, depth, open_cl, (spent, Arc::clone(&ordered)));
+-        kept.evict();
++        let retired = kept.evict();
++        drop(kept);
++        drop(retired);
+         Ok(ordered)
+     }
+
+@@ -1331,7 +1340,9 @@ impl StageEntries {
+             push_end: end,
+             spent,
+         });
+-        kept.evict();
++        let retired = kept.evict();
++        drop(kept);
++        drop(retired);
+         Ok(end)
+     }
+
+@@ -1388,7 +1399,9 @@ impl StageEntries {
+             uniform: value.clone(),
+             spent,
+         });
+-        kept.evict();
++        let retired = kept.evict();
++        drop(kept);
++        drop(retired);
+         Ok(value)
+     }
+
+@@ -1554,7 +1567,9 @@ impl Kept {
+     /// uniform-varying sets until the bounds hold, never the
+     /// last one of any: a bound below one would make the object useless to the creation that is
+     /// asking now.
+-    fn evict(&mut self) {
++    fn evict(&mut self) -> Kept {
++        // Free potentially large AIR graphs after releasing the shared cache mutex.
++        let mut retired = Kept::default();
+         while self.entries.len() > 1
+             && (self.entries.len() > KEPT_ENTRIES || self.bytes > KEPT_ENTRY_BYTES)
+         {
+@@ -1563,22 +1578,25 @@ impl Kept {
+             self.bytes = self
+                 .bytes
+                 .saturating_sub(gone.spent.held().saturating_add(ordered));
++            retired.entries.push(gone);
+         }
+         while self.answers.len() > KEPT_ENTRIES.max(1) {
+-            self.answers.remove(0);
++            retired.answers.push(self.answers.remove(0));
+         }
+         while self.decodes.len() > 1
+             && (self.decodes.len() > KEPT_DECODES || self.decode_bytes > KEPT_DECODE_BYTES)
+         {
+             let gone = self.decodes.remove(0);
+             self.decode_bytes = self.decode_bytes.saturating_sub(gone.spent.held());
++            retired.decodes.push(gone);
+         }
+         while self.push_ends.len() > KEPT_PUSH_ENDS.max(1) {
+-            self.push_ends.remove(0);
++            retired.push_ends.push(self.push_ends.remove(0));
+         }
+         while self.uniform_varyings.len() > KEPT_UNIFORM_VARYINGS.max(1) {
+-            self.uniform_varyings.remove(0);
++            retired.uniform_varyings.push(self.uniform_varyings.remove(0));
+         }
++        retired
+     }
+ }
+
+@@ -2978,7 +2996,7 @@ struct Specialized {
+     air_hash: Hash256,
+     entry: String,
+     spec: air::Entry,
+-    before: reflection::UnspecializedReads,
++    before: Arc<StageReads>,
+ }
+
+ /// Decode, cross-check a metallib function's container tags, and specialize: the AIR hash, the
+@@ -3014,7 +3032,10 @@ fn specialize_unweighed(r: &Request<'_>, m: &mut Meter) -> Result<Specialized, E
+         air_hash: r.air_hash,
+         entry: req.entry,
+         spec,
+-        before,
++        before: Arc::new(StageReads {
++            reads: before,
++            answers: std::sync::OnceLock::new(),
++        }),
+     })
+ }
+
+@@ -3313,7 +3334,7 @@ fn lower_bounded<K>(
+     let KeptAnswers {
+         reflection,
+         slot_writes,
+-    } = kept_reflection(spec, &ordered.before)?;
++    } = ordered.before.answers_for(spec)?;
+     // Decoded AIR is not needed past emission: the compile's hold on it goes (a creation's object
+     // keeps its own).
+     drop(ordered);
+@@ -3590,11 +3611,33 @@ fn kept_reflection(
+ }
+
+ /// What [`kept_reflection`] keeps of one compiled entry for its artifact.
++#[derive(Clone)]
+ struct KeptAnswers {
+     reflection: Option<reflection::StageReflection>,
+     slot_writes: Vec<reflection::SlotWrite>,
+ }
+
++// Only ordered entries query this cell. Specialization already distinguishes the full
++// descriptor, call depth and OpenCL mode. Neither the lowering inputs nor the plan
++// participate in reflection. Keep failures retryable and compute outside the LRU lock.
++struct StageReads {
++    reads: reflection::UnspecializedReads,
++    answers: std::sync::OnceLock<KeptAnswers>,
++}
++
++impl StageReads {
++    fn answers_for(self: &Arc<Self>, spec: &air::Entry) -> Result<KeptAnswers, Error> {
++        if let Some(answer) = self.answers.get() {
++            return Ok(answer.clone());
++        }
++        let answer = kept_reflection(spec, &self.reads)?;
++        if Arc::strong_count(self) > 1 {
++            let _ = self.answers.set(answer.clone());
++        }
++        Ok(answer)
++    }
++}
++
+ fn census(plan: &Plan) -> StrategyCensus {
+     let mut c = StrategyCensus::default();
+     for (name, (uses, words)) in plan.census() {
+diff --git a/crates/metal2vulkan/src/pipeline/compile/tests.rs b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+index 2886fc39cad08c974434bd5a0b0ca6924d2eac15..b8d026fb30e84513f3676c452b2d557f141848c7 100644
+--- a/crates/metal2vulkan/src/pipeline/compile/tests.rs
++++ b/crates/metal2vulkan/src/pipeline/compile/tests.rs
+@@ -1167,6 +1167,8 @@ fn a_compile_from_a_creations_entries_is_the_plain_compile() {
+         );
+     }
+     assert_eq!(fresh.counts().0, 1);
++    let kept = fresh.kept.lock().unwrap();
++    assert!(kept.entries[0].specialized.before.answers.get().is_some());
+ }
+
+ /// One entry set given to the keys of pipeline states that differ only in their own fields

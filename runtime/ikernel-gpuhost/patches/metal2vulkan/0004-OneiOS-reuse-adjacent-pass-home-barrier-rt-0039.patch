@@ -4,34 +4,27 @@ Date: Sun, 13 Dec 2026 09:34:29 +0530
 Subject: [PATCH] OneiOS: reuse adjacent pass home barrier (rt 0039)
 
 ---
- .../crates/metal2vulkan-runtime/src/command.rs     | 14 +++++
- .../metal2vulkan-runtime/src/render_encoder.rs     | 13 ++++-
- .../metal2vulkan-runtime/src/tests/labels.rs       |  1 +
- .../metal2vulkan-runtime/src/tests/layouts.rs      | 66 ++++++++++++++++++++++
- .../crates/metal2vulkan-runtime/src/texture.rs     | 10 ++++
- 5 files changed, 102 insertions(+), 2 deletions(-)
-
 diff --git a/crates/metal2vulkan-runtime/src/command.rs b/crates/metal2vulkan-runtime/src/command.rs
-index c4708b24045826e67f17a14d607d8ba62a1bffe5..2e27fadf423b7cf7a68cbb6d01ada952e39e976b 100644
+index 445e94df0bed2c4c4feb32955c0e000b2e590f45..d8f7f9a953d3a57c629d385bb040daf293e324d8 100644
 --- a/crates/metal2vulkan-runtime/src/command.rs
 +++ b/crates/metal2vulkan-runtime/src/command.rs
-@@ -334,6 +334,7 @@ pub(crate) struct Building {
+@@ -343,6 +343,7 @@ pub(crate) struct Building {
      /// reaches every later command ([`Reach::Commands`]), whatever the command that pays it
-     /// names.
+     /// names, but where textures alone were written ([`Unseen::after_pass`]).
      owed_all: bool,
 +    pass_home_orders_next: bool,
-     /// A dispatch wrote since the last barrier that reached indirect argument reads: a barrier
-     /// between dispatches leaves them out unless the dispatch after it is indirect, so an
-     /// indirect dispatch after such a write needs one that reaches them.
-@@ -697,6 +698,7 @@ impl CommandBuffer {
+     /// What the segment's commands wrote since the last barrier that reached every command
+     /// (`crate::unseen`).
+     pub(crate) unseen: Unseen,
+@@ -738,6 +739,7 @@ impl CommandBuffer {
                          stamps: None,
                          owed: None,
                          owed_all: false,
 +                        pass_home_orders_next: false,
+                         unseen: Unseen::default(),
                          args_unordered: false,
                          bound: None,
-                         views: crate::bound::Held::default(),
-@@ -1628,6 +1630,7 @@ impl Building {
+@@ -1819,6 +1821,7 @@ impl Building {
          moves: &[vk::ImageMemoryBarrier2<'_>],
          end: Option<Pair>,
      ) -> Result<(), Error> {
@@ -39,7 +32,7 @@ index c4708b24045826e67f17a14d607d8ba62a1bffe5..2e27fadf423b7cf7a68cbb6d01ada952
          let core = Arc::clone(self.device.core());
          match self.last().command {
              Some(command) => {
-@@ -1827,6 +1830,7 @@ impl Building {
+@@ -2064,6 +2067,7 @@ impl Building {
      /// The current segment's command buffer, begun where it has none. Commands after a signal go
      /// in a new segment.
      fn current(&mut self) -> Result<vk::CommandBuffer, Error> {
@@ -47,18 +40,18 @@ index c4708b24045826e67f17a14d607d8ba62a1bffe5..2e27fadf423b7cf7a68cbb6d01ada952
          if !self.last().signals.is_empty() {
              self.split()?;
          }
-@@ -1973,6 +1977,7 @@ impl Building {
+@@ -2264,6 +2268,7 @@ impl Building {
      /// everything before it: the command that pays it reads them first, to count it by what that
      /// command depends on.
      pub(crate) fn owe(&mut self, cause: Owed) {
 +        self.pass_home_orders_next = false;
          self.owed = Some(self.owed.map_or(cause, |owed| owed.min(cause)));
      }
-
-@@ -1985,6 +1990,15 @@ impl Building {
-         self.owed_all = true;
+ 
+@@ -2286,6 +2291,15 @@ impl Building {
+         self.owe_pass();
      }
-
+ 
 +    /// A full pass-home barrier was the last recorded command in this segment.
 +    pub(crate) fn note_pass_home_barrier(&mut self) {
 +        self.pass_home_orders_next = true;
@@ -72,20 +65,20 @@ index c4708b24045826e67f17a14d607d8ba62a1bffe5..2e27fadf423b7cf7a68cbb6d01ada952
      /// none begun, or a signal ends it first. Every command before it is then in a command buffer
      /// that ended on the queue, whose end barrier orders it before every later command
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 8b4bf236a2a83a45af80fb899d5f9b75dd78bf1c..0e8f95381df22089140a547cd4f1846f4fcca963 100644
+index a1a1743bcfd7cccc07f81e5bc151bd4a9362b20a..22f1bdfa918725a23e9fdaed5e328813d29ae81e 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -1401,6 +1401,9 @@ fn begin(
-     };
+@@ -1612,6 +1612,9 @@ fn begin(
+     building.split_after_compute_write()?;
      building.overs_before_pass(overs_before(), whole)?;
      let opens = building.opens_command_buffer();
 +    let previously_ordered = building.prior_pass_orders_next()
-+        && pass.targets().all(|t| t.texture.private_attachment())
++        && pass.targets().all(|t| t.ycbcr.is_none() && t.texture.private_attachment())
 +        && resolves().all(|r| r.texture.private_attachment());
-     let command = building.ordered_command()?;
-     // Set 2, which the load reads, bound before anything is marked or moved: nothing after fails.
-     if planes_in {
-@@ -1479,8 +1482,8 @@ fn begin(
+     let mut away = InlineBarriers::new();
+     away.extend((pass.targets()).filter(|t| t.moves()).map(|t| {
+         let old = match away_discards_old(t, &pass) {
+@@ -1704,8 +1707,8 @@ fn begin(
      let device = &core.device;
      // A pass that opens its command buffer and moves no attachment needs no first barrier: each
      // earlier command buffer on the queue ended with one that orders it before every later
@@ -95,12 +88,12 @@ index 8b4bf236a2a83a45af80fb899d5f9b75dd78bf1c..0e8f95381df22089140a547cd4f1846f
 +    if !((opens || previously_ordered) && away.is_empty()) {
          // SAFETY: the command buffer records outside any render pass and keeps each attachment's
          // texture until it retires; each attachment is in its home layout between commands,
-         // which the barrier moves to the layout the pass names.
-@@ -6500,6 +6503,12 @@ impl RenderCommandEncoder {
+         // which the barrier moves to the layout the pass names, or leaves it in as it moves the
+@@ -7297,6 +7300,12 @@ impl RenderCommandEncoder {
              }
              building.count(Metric::PassHomeBarriers);
-             building.count_by(Metric::HomeMoves, home_moves(&back));
-+            if self.pass.targets().all(|t| t.texture.private_attachment())
+             building.count_by(Metric::HomeMoves, home_moves(back.as_slice()));
++            if self.pass.targets().all(|t| t.ycbcr.is_none() && t.texture.private_attachment())
 +                && (!self.pass.resolving
 +                    || self.pass.resolves().all(|r| r.texture.private_attachment()))
 +            {
@@ -110,10 +103,10 @@ index 8b4bf236a2a83a45af80fb899d5f9b75dd78bf1c..0e8f95381df22089140a547cd4f1846f
          // A resolve into a resolve image copies its render area into the buffer's bytes, at the
          // texture's pitch, after the barrier that moved the image home; the barrier that orders
 diff --git a/crates/metal2vulkan-runtime/src/tests/labels.rs b/crates/metal2vulkan-runtime/src/tests/labels.rs
-index 468cefca9a336937d133fd1e07d2fdd073c27e16..af942bd5d63c7197d9766639112c965dae4c79b4 100644
+index 490ab4c7a49326b2592729fc5f93bec879a07f6a..70a60e063159eb167459dcc39288234ca73f473a 100644
 --- a/crates/metal2vulkan-runtime/src/tests/labels.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/labels.rs
-@@ -194,6 +194,7 @@ labels! {
+@@ -203,6 +203,7 @@ labels! {
      CoherenceWroteBlock = "coherence_wrote_block",
      CoherentTexels = "coherent_texels",
      CoherentTexelsBetweenThreadgroups = "coherent_texels_between_threadgroups",
@@ -122,13 +115,13 @@ index 468cefca9a336937d133fd1e07d2fdd073c27e16..af942bd5d63c7197d9766639112c965d
      CommandBurst = "command_burst",
      CommandCalibration = "command_calibration",
 diff --git a/crates/metal2vulkan-runtime/src/tests/layouts.rs b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-index 4ed1cb0183a519387dd4ba090b12590484f69356..2a6c5cd65cf8e6f3e41be460ac5c7aa96e14f61f 100644
+index 21e2a72951529ed0187758ad5060d2429f37a9b6..e26ec3548549647521084b0beadc8627112f2d58 100644
 --- a/crates/metal2vulkan-runtime/src/tests/layouts.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/layouts.rs
-@@ -1863,6 +1863,72 @@ mod on_device {
+@@ -1981,6 +1981,72 @@ mod on_device {
          });
      }
-
+ 
 +    #[test]
 +    fn adjacent_private_pass_reuses_home_barrier() {
 +        each_device(Label::AdjacentPrivatePassBarriers, |name, _, device| {
@@ -199,13 +192,13 @@ index 4ed1cb0183a519387dd4ba090b12590484f69356..2a6c5cd65cf8e6f3e41be460ac5c7aa9
      /// in its cause: textures' moves home in an upload, a replace and a read of a texture's image
      /// through the staging region (each a barrier away from home and one back) and each upload's
 diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
-index 57232732d91734fb41c5ab9e12c2eecd57e27f47..81a4807fe3a0d51122c5bc6db951bdd0d066b29f 100644
+index a86f1e81ec83cc6e932902fd903111149b88bb76..28412af92aa21db1aab28c5a7a0d47133cb3db16 100644
 --- a/crates/metal2vulkan-runtime/src/texture.rs
 +++ b/crates/metal2vulkan-runtime/src/texture.rs
-@@ -9101,6 +9101,16 @@ pub(crate) trait TextureObject {
+@@ -10484,6 +10484,16 @@ pub(crate) trait TextureObject {
          None
      }
-
+ 
 +    /// A private image that is neither imported nor backed by a buffer or drawable.
 +    fn private_attachment(&self) -> bool {
 +        let texture = self.object();

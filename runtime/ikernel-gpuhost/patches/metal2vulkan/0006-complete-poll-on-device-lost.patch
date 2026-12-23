@@ -19,11 +19,12 @@ Bound each in-flight wait to LOSS_POLL (100 ms). On a sync-file timeout,
 check the timelines with a zero timeout so Mesa can report device loss.
 Retain the fence for a later signal and keep idle waits unbounded.
 
+---
 diff --git a/crates/metal2vulkan-runtime/src/complete.rs b/crates/metal2vulkan-runtime/src/complete.rs
-index 26f3ec80..c0cf30cd 100644
+index a52321f510d92fb282b878a7fd61a906d48a4e1e..0fb47b2238d8bc8beb562e7bd3ade2825102f280 100644
 --- a/crates/metal2vulkan-runtime/src/complete.rs
 +++ b/crates/metal2vulkan-runtime/src/complete.rs
-@@ -227,7 +227,15 @@ fn signal_eventfd(fd: &OwnedFd) {
+@@ -230,7 +230,15 @@ fn signal_eventfd(fd: &OwnedFd) {
  }
 
  #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -40,7 +41,7 @@ index 26f3ec80..c0cf30cd 100644
      let mut fds = [
          libc::pollfd {
              fd: sync_fd.as_raw_fd(),
-@@ -242,15 +250,21 @@ fn poll_sync_or_wake(sync_fd: &OwnedFd, wake_fd: &OwnedFd) -> bool {
+@@ -245,15 +253,21 @@ fn poll_sync_or_wake(sync_fd: &OwnedFd, wake_fd: &OwnedFd) -> bool {
      ];
      loop {
          // SAFETY: `fds` points to 2 valid `pollfd` entries.
@@ -66,9 +67,9 @@ index 26f3ec80..c0cf30cd 100644
      }
  }
 
-@@ -1384,25 +1398,35 @@ pub(crate) fn run(core: Arc<Core>) {
-                 Some((sync, Arc::clone(fd)))
-             });
+@@ -1427,25 +1441,35 @@ pub(crate) fn run(core: Arc<Core>) {
+             Some((sync, Arc::clone(fd)))
+         });
          drop(state);
 -        let wait_timelines = || {
 +        // A KGSL reset can strand an in-flight fence. Give Mesa a chance to
@@ -108,7 +109,7 @@ index 26f3ec80..c0cf30cd 100644
          // Apply the device tests' failure after either wait returns.
          #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
          let result =
-@@ -1506,15 +1530,25 @@ mod tests {
+@@ -1629,15 +1653,25 @@ mod tests {
              unsafe { libc::write(sync_write.as_raw_fd(), (&raw const byte).cast(), 1) },
              1
          );

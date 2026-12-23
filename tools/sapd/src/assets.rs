@@ -292,3 +292,29 @@ mod tests {
         assert!(validate(&b).is_err());
     }
 }
+
+/// Run alone in a fresh test process so peak RSS includes asset loading.
+/// Stay offline even if the caller's cache is missing or corrupt.
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "requires cached SAP assets"]
+fn bench_offline_initialize() {
+    let home = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../out/sapd/sapd-home");
+    let started = std::time::Instant::now();
+    let bundle = read_cache(&cache_directory(Some(&home))).unwrap();
+    let mut machine = crate::machine::Machine::open_owned(bundle).unwrap();
+    let context = machine.initialize(crate::SAP_HARDWARE_ID).unwrap();
+    machine.teardown(context).unwrap();
+    let mut usage = std::mem::MaybeUninit::<libc::rusage>::uninit();
+    // SAFETY: getrusage initializes this buffer on success.
+    assert_eq!(unsafe { libc::getrusage(libc::RUSAGE_SELF, usage.as_mut_ptr()) }, 0);
+    let usage = unsafe { usage.assume_init() };
+    let micros = |t: libc::timeval| t.tv_sec * 1_000_000 + t.tv_usec;
+    eprintln!(
+        "SAP init+teardown wall={:?} cpu={}us peak={}KiB voluntary_switches={}",
+        started.elapsed(),
+        micros(usage.ru_utime) + micros(usage.ru_stime),
+        usage.ru_maxrss,
+        usage.ru_nvcsw
+    );
+}

@@ -7,29 +7,31 @@ Keep iDroid's two-subpass and array-rebind workarounds on Qualcomm's
 proprietary driver across all versions. Test each driver's rows separately
 so the open-source Turnip path stays independent.
 
+
 ---
 diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
-index fe1bdb08..7342b42b 100644
+index 9ea72080829b5c3b263194648477c7ae4105fb2c..30674e73f1dc2919b6285c11f9b0c1cbd4a30735 100644
 --- a/crates/metal2vulkan-runtime/src/device.rs
 +++ b/crates/metal2vulkan-runtime/src/device.rs
-@@ -1187,7 +1187,9 @@ impl Device {
-             max_framebuffer: [limits.max_framebuffer_width, limits.max_framebuffer_height],
+@@ -1294,8 +1294,10 @@ impl Device {
              max_vertex_stride: limits.max_vertex_input_binding_stride,
          };
--        let qualcomm = vulkan12.driver_id == vk::DriverId::QUALCOMM_PROPRIETARY;
+         let driver = vulkan12.driver_id;
+-        let qualcomm = driver == vk::DriverId::QUALCOMM_PROPRIETARY;
+         let arm_proprietary = driver == vk::DriverId::ARM_PROPRIETARY;
 +        let qualcomm = capabilities
 +            .driver_bugs
 +            .contains(&crate::floor::DriverBug::StaleAttachmentReads);
          let adreno_two_subpasses = qualcomm;
          let rebinds_arrays = qualcomm;
-         let driver_id = vulkan12.driver_id.as_raw();
+         let adreno_drain_compute_bda = qualcomm;
 diff --git a/crates/metal2vulkan-runtime/src/driver_bugs.rs b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-index 39590ace..ce506514 100644
+index 455415bb6452417ba703e3fd4014398ec30fa1af..70ba5d666b56562a87578f9222e81c1fd4e4f8c2 100644
 --- a/crates/metal2vulkan-runtime/src/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/driver_bugs.rs
-@@ -69,6 +69,12 @@ const ROWS: &[Row] = rows! {
-         versions: 0..,
-         repro: "crates/metal2vulkan-devtools/examples/pipeline_library_repro/main.rs",
+@@ -189,6 +189,12 @@ const ROWS: &[Row] = rows! {
+         repro: "https://github.com/tiann/iDroid/pull/2258",
+         dies: "mali_declared_shared_heap_coherence_bug_range",
      },
 +    DriverBug {
 +        bug: DriverBug::StaleAttachmentReads,
@@ -38,60 +40,47 @@ index 39590ace..ce506514 100644
 +        repro: "crates/metal2vulkan-runtime/src/tests/fetch.rs",
 +    },
  };
-
- /// The bugs of the rows that apply to a driver of ID `driver` at version `version`, in the table's
+ 
+ /// The bugs of the rows that apply to a driver of ID `driver` at version `version` and
 diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
-index 7f0d461b..2eecb907 100644
+index 23ea650f45e3cdd9f5e510953dcfb3ef45208b64..75d959294f9363b81c99b3efeb5a662cbb38a391 100644
 --- a/crates/metal2vulkan-runtime/src/floor.rs
 +++ b/crates/metal2vulkan-runtime/src/floor.rs
-@@ -1330,6 +1330,8 @@ pub enum DriverBug {
-     /// [`Capabilities::pipeline_libraries`] is false and device creation enables neither
-     /// extension of [`PIPELINE_LIBRARY_EXTENSIONS`].
-     PipelineLibraries,
+@@ -1368,6 +1368,8 @@ pub enum DriverBug {
+     /// The driver aborts compiling a per-sample colour tile read. Keep single-sample
+     /// tile reads and use the attachment feedback path on multisampled passes.
+     MultisampleTileRead,
 +    /// Split the first attachment read and rebind descriptor arrays after updates.
 +    StaleAttachmentReads,
  }
-
+ 
  /// No Metal counterpart: one item of the floor that a device lacks.
 diff --git a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-index 34fac806..46d73ebd 100644
+index a80c3e92766dd48c605334825d74bbbdb760948d..e09947a305003815a5fac1e3fb6dfbd7dd38caa0 100644
 --- a/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/driver_bugs.rs
-@@ -42,16 +42,19 @@ fn the_pipeline_library_row_applies_to_amdvlk_alone() {
-         for driver in (0..=64).map(vk::DriverId::from_raw) {
-             let bugs = applying_to(driver, version);
-             let id = driver.as_raw();
--            assert!(
--                driver == amdvlk || bugs.is_empty(),
--                "driver ID {id} at {version:#x}: {bugs:?}"
--            );
-+            let want: &[DriverBug] = match driver {
-+                vk::DriverId::AMD_OPEN_SOURCE => &[DriverBug::PipelineLibraries],
-+                vk::DriverId::QUALCOMM_PROPRIETARY => &[DriverBug::StaleAttachmentReads],
-+                _ => &[],
-+            };
-+            assert_eq!(bugs, want, "driver ID {id} at {version:#x}");
+@@ -48,6 +48,7 @@ fn rows_of(driver: vk::DriverId) -> &'static [DriverBug] {
          }
+         vk::DriverId::MESA_RADV => &[DriverBug::LinearPlanePitch],
+         vk::DriverId::MESA_PANVK => &[DriverBug::OptimalColorAfbc],
++        vk::DriverId::QUALCOMM_PROPRIETARY => &[DriverBug::StaleAttachmentReads],
+         _ => &[],
      }
  }
-
- /// Every device of the cfg's kind holds the rows of its driver: the pipeline-library row and no
--/// graphics pipeline libraries where Vulkan names AMD's open-source driver, and no row elsewhere.
-+/// graphics pipeline libraries where Vulkan names AMD's open-source driver, and the
-+/// Android workarounds only on the drivers named by their respective rows.
- /// Its capabilities line is printed, for the leg's log.
- #[cfg(any(m2v_gpu, m2v_cpu_icd))]
- #[test]
-@@ -75,11 +78,7 @@ fn every_device_of_the_cfgs_kind_holds_its_drivers_rows() {
-             .unwrap_or_else(|below| panic!("{name}: {below}"));
-         println!("capabilities: {name}: {capabilities:?}");
-         let amdvlk = driver.driver_id == vk::DriverId::AMD_OPEN_SOURCE;
--        let want: &[DriverBug] = if amdvlk {
--            &[DriverBug::PipelineLibraries]
--        } else {
--            &[]
--        };
-+        let want = applying_to(driver.driver_id, version);
-         assert_eq!(
-             capabilities.driver_bugs,
-             want,
+@@ -80,6 +81,7 @@ fn each_row_applies_to_its_own_driver_alone() {
+         vk::DriverId::MESA_RADV,
+         vk::DriverId::AMD_PROPRIETARY,
+         vk::DriverId::MESA_PANVK,
++        vk::DriverId::QUALCOMM_PROPRIETARY,
+     ];
+     for version in versions {
+         for driver in named
+@@ -179,7 +181,7 @@ fn mali_optimal_color_afbc_bug_range() {
+     }
+     assert_eq!(applying_to(mali, 0x0c40_1001, b""), Vec::<DriverBug>::new());
+     assert_eq!(
+-        applying_to(vk::DriverId::QUALCOMM_PROPRIETARY, 0x0c40_1000, b""),
++        applying_to(vk::DriverId::MESA_TURNIP, 0x0c40_1000, b""),
+         Vec::<DriverBug>::new()
+     );
+ }
