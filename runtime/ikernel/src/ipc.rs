@@ -13,12 +13,15 @@ use core::mem::{offset_of, size_of};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicUsize, Ordering};
 
+use crate::features::{self, Feature};
 use crate::global::Global;
 use crate::log::{log_on, Log};
 use crate::mig::Kobj;
-use crate::signals::create_host_thread;
+use crate::signals::{create_host_thread, thread_ending, wait_interruptibly, Waited};
 use crate::trap::Ctx;
 use crate::{bsd_misc, commpage, gpu, iosurface, lock, memobj, mig, proc, shm, sys, trap, vm};
+
+mod copyout;
 
 // Fixed names of this task's kernel-object ports (as XNU hands them out at exec).
 pub const kTaskName: u32 = 0x103;
@@ -40,11 +43,16 @@ pub const MACH_MSG_SUCCESS: u32 = 0;
 pub const MACH_SEND_INVALID_DATA: u32 = 0x10000002;
 pub const MACH_SEND_INVALID_DEST: u32 = 0x10000003;
 pub const MACH_SEND_TIMED_OUT: u32 = 0x10000004;
+pub const MACH_SEND_INTERRUPTED: u32 = 0x10000007;
+pub const MACH_SEND_MSG_TOO_SMALL: u32 = 0x10000008;
 pub const MACH_SEND_INVALID_RIGHT: u32 = 0x1000000a;
+pub const MACH_SEND_TOO_LARGE: u32 = 0x1000000e;
+pub const MACH_SEND_INVALID_TYPE: u32 = 0x1000000f;
 pub const MACH_SEND_INVALID_HEADER: u32 = 0x10000010;
 pub const MACH_RCV_INVALID_NAME: u32 = 0x10004002;
 pub const MACH_RCV_TIMED_OUT: u32 = 0x10004003;
 pub const MACH_RCV_TOO_LARGE: u32 = 0x10004004;
+pub const MACH_RCV_INVALID_DATA: u32 = 0x10004008;
 pub const MACH_RCV_INTERRUPTED: u32 = 0x10004005;
 pub const MACH_RCV_PORT_CHANGED: u32 = 0x10004006;
 pub const MACH_RCV_PORT_DIED: u32 = 0x10004009;
@@ -71,6 +79,7 @@ pub struct MsgArgs {
     pub rcv_size: u32,
     pub rcv_name: u32,
     pub timeout_ms: u64,
+    pub aux: u64, // optional empty vector receive header
 }
 
 /// kevent hooks: a knote is told when its port or set gets a message.
@@ -124,7 +133,8 @@ struct Msg {
     next: *mut Msg,
     bits: u32,
     id: u32,
-    dest_right: u32,
+    dest_right: u8,
+    sent_by_task: bool, // false on zero-initialized kernel notifications, timer and IOKit messages
     reply_port: u32,
     reply_right: u8,
     starts_io_interest: bool, // the first descriptor owns the registration right
@@ -235,18 +245,39 @@ struct ReadyLink {
     next: *mut ReadyLink,
 }
 
+/// One port-set membership edge connecting a receive port and a port set (iDroid #3178).
+/// Hot fields sit in the first 48 bytes so enqueue and receive stay in one cache line.
+#[repr(C)]
+struct SetLink {
+    port: u32,
+    set: u32,
+    ready_next: *mut SetLink,
+    ready_prev: *mut SetLink,
+    port_next: *mut SetLink,
+    in_ready: bool,
+    port_prev: *mut SetLink,
+    set_prev: *mut SetLink,
+    set_next: *mut SetLink,
+}
+const _: () = assert!(size_of::<SetLink>() <= 64);
+
+pub type ReadyBatchHook = fn(&[u64]);
+
 #[repr(C)]
 struct Port {
     // Preserved atomically across port slot reuse: a thread waking from shm::wait(&seq)
     // may still touch seq/waiters after this slot is recycled; gen distinguishes slot reuse.
-    seq: AtomicU32,     // bumped on every arrival (shared futex)
-    waiters: AtomicU32, // receivers and semaphore waiters on &seq
-    gen: u32,           // bumped on every alloc_port(); distinguishes recycled slots
+    seq: AtomicU32,          // bumped on every arrival (shared futex)
+    waiters: AtomicU32,      // receivers and semaphore waiters on &seq
+    send_seq: AtomicU32,     // bumped when the queue of a full port has room, and when the port dies (shared futex)
+    send_waiters: AtomicU32, // senders waiting for room, on &send_seq
+    gen: u32,                // bumped on every alloc_port(); distinguishes recycled slots
     used: bool,
     alive: bool,
     kind: Kind,
     kobj: Kobj,
     kobj_data: u64,
+    interest_wake: u64,         // tagged wake port for both interests and matching iterators
     interest_service: u32,      // retained provider port for kIoInterest
     interest_active: bool,      // the registration reply has been received
     interest_pending: *mut Msg, // callbacks held until registration reply copyout
@@ -257,16 +288,18 @@ struct Port {
     head: *mut Msg,
     tail: *mut Msg,
     count: u32,
+    qlimit: u32,
+    sp_armed: u32, // names with a send-possible request waiting for room (Entry::dn_sp 2)
     seqno: u32,
     // Port sets. A port can be a member of several (CFRunLoop puts its wake-up port into
-    // the set of every mode): `sets` lists them, and a set lists its `members`. Both lists
-    // live in the shared arena and grow as needed.
-    sets: *mut u32,
+    // the set of every mode): `sets` links the sets containing this port, `members` links
+    // a set's members, and `ready_head`/`ready_tail` keep a FIFO ready queue of members
+    // with queued messages for O(1) receive, peek, and out_more checks (iDroid #3178).
     nsets: u32,
-    cap_sets: u32,
-    members: *mut u32,
-    nmembers: u32,
-    cap_members: u32,
+    sets: *mut SetLink,
+    members: *mut SetLink,
+    ready_head: *mut SetLink,
+    ready_tail: *mut SetLink,
     // Send-once names (not in rev(t)[id]) that have an armed dn_notify on this port.
     so_dn: *mut SoDnRef,
     nso_dn: u32,
@@ -290,6 +323,7 @@ struct Port {
     el_assoc_gen: u32,
     el_waiting: bool,
     pd_notify: NotifyRef, // MACH_NOTIFY_PORT_DESTROYED: where the receive right goes when it would die
+    exc_ports: *mut ExcAction, // a thread's exception actions (kExcSlots of them), allocated when first set
     owner_task: i32,      // kernel objects that are a task's (its threads, its semaphores): that
     // task; they end with it. -1: none
     owner_prev: u32,
@@ -307,6 +341,7 @@ struct Entry {
     used: bool,
     recv: bool,
     pset: bool,
+    dn_sp: u8, // dn_notify: 0 dead name only, 1 send possible after a send that timed out, 2 when there is room
     port: u32,
     port_gen: u32,
     send_urefs: u32,
@@ -315,6 +350,11 @@ struct Entry {
     dn_notify: NotifyRef,
     was_port: u32, // a dead name: the port it named (diagnostics)
 }
+
+/// FigRPC reserves ten extra slots relative to the *current* limit. Starting
+/// at MACH_PORT_QLIMIT_MAX makes this ordinary adjustment fail.
+const kDefaultQlimit: u32 = 5;
+const kMaxQlimit: u32 = 1024;
 
 const kMaxPorts: usize = 1 << 16;
 // Cover the full port space, including high-numbered registry nodes (iDroid #1755).
@@ -330,13 +370,27 @@ struct FileportCleanup {
     next: *mut FileportCleanup,
 }
 
+/// One exception type's handler: a send right (by port key) and how it wants its messages.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct ExcAction {
+    port_key: u64,
+    behavior: i32,
+    flavor: i32,
+}
+
+/// EXC_TYPES_COUNT; types 1 to 13 are valid in a mask.
+const kExcSlots: usize = 14;
+const kValidExcMask: u32 = ((1 << kExcSlots) - 1) & !1;
+
 #[repr(C)]
 struct Task {
     used: bool,
     pid: i32,
-    task_port: u32,       // port id of its task port
-    special: [u32; 16],   // special ports (port ids, a send right each)
-    registered: [u32; 3], // mach_ports_register / PSPA_REGISTERED_PORTS
+    task_port: u32,              // port id of its task port
+    special: [u32; 16],          // special ports (port ids, a send right each)
+    registered: [u32; 3],        // mach_ports_register / PSPA_REGISTERED_PORTS
+    exc: [ExcAction; kExcSlots], // task exception handlers, by exception type
     name_next: u32,
     name_hi: u32,       // one past highest name index ever allocated in this task
     events: AtomicU32,  // kevent notifications for this task (shared futex)
@@ -372,7 +426,9 @@ struct Ipc {
     host_priv_port: u32,
     clock_port: u32,
     calendar_clock_port: u32,
+    io_main_port: u32,
     host_special: [u32; 64], // host special ports set by launchd (port ids, a send right each)
+    host_exc: [ExcAction; kExcSlots], // host exception handlers, by exception type
     io_objects: [u64; kMaxIoObjects], // weak port keys indexed by registry node, never task-local names
     port_free_q: [u32; kMaxPorts], // O(1) FIFO reuse maximizes reuse distance (avoids send-once/queued ABA)
     ports: [Port; kMaxPorts],
@@ -761,7 +817,18 @@ fn free_port(id: u32) {
     }
 }
 
+/// For callers with nowhere to report a full table (setup, and kernel objects whose users cannot do without): the
+/// table's owners are logged and the process ends.
 fn alloc_port(kind: Kind) -> u32 {
+    let id = try_alloc_port(kind);
+    if id == 0 {
+        out_of_ports();
+    }
+    id
+}
+
+/// A new port, or 0 when the system-wide port table is full.
+fn try_alloc_port(kind: Kind) -> u32 {
     let ig = ipc_g();
     // SAFETY: caller holds g->lock.
     let id = unsafe {
@@ -789,6 +856,8 @@ fn alloc_port(kind: Kind) -> u32 {
                 (*p).gen = 1;
             }
             (*ptr::addr_of!((*p).seq)).fetch_add(1, Ordering::Release);
+            (*ptr::addr_of!((*p).send_seq)).fetch_add(1, Ordering::Release);
+            (*p).qlimit = kDefaultQlimit;
             (*p).used = true;
             (*p).alive = true;
             (*p).kind = kind;
@@ -796,8 +865,12 @@ fn alloc_port(kind: Kind) -> u32 {
             (*p).hook_task = -1;
             (*p).owner_task = -1;
         }
-        return id;
     }
+    id
+}
+
+#[cold]
+fn out_of_ports() -> ! {
     // Who holds the table: ports by kind and kernel-object type, and those nobody can name.
     let mut by = [[0u32; Kobj::kAuditSession.0 as usize + 1]; 4];
     let mut orphans = 0u32;
@@ -848,6 +921,15 @@ fn port_for_key(key: u64) -> u32 {
 }
 
 fn alloc_name_in(t: c_int, want: u32) -> u32 {
+    let n = try_alloc_name_in(t, want);
+    if n == 0 {
+        fatal!("ipc: out of names");
+    }
+    n
+}
+
+/// The name `want`, or a new one; 0 when the task's name space is full.
+fn try_alloc_name_in(t: c_int, want: u32) -> u32 {
     let tbl = names(t);
     let tk = task_ptr(t);
     if want != 0 {
@@ -889,7 +971,7 @@ fn alloc_name_in(t: c_int, want: u32) -> u32 {
             }
         }
     }
-    fatal!("ipc: out of names");
+    0
 }
 
 fn owner_link(t: c_int, id: u32) {
@@ -1011,14 +1093,90 @@ fn so_dn_remove(p: *mut Port, t: c_int, idx: u32) {
 fn detach_dn_notify(t: c_int, idx: u32, e: *mut Entry) {
     // SAFETY: caller holds g->lock.
     unsafe {
+        let sp = core::mem::take(&mut (*e).dn_sp);
         if !(*e).dn_notify.is_set() {
             return;
         }
         let ep = (*e).port;
-        if ep != 0 && ep != kDead && *rev(t).add(ep as usize) != idx && port_alive(ep, (*e).port_gen) {
-            so_dn_remove(port_ptr(ep), t, idx);
+        if ep != 0 && ep != kDead && port_alive(ep, (*e).port_gen) {
+            let p = port_ptr(ep);
+            if sp == 2 {
+                (*p).sp_armed = (*p).sp_armed.saturating_sub(1);
+            }
+            if *rev(t).add(ep as usize) != idx {
+                so_dn_remove(p, t, idx);
+            }
         }
         (*e).dn_notify = NotifyRef::default();
+    }
+}
+
+/// The threads waiting to send to port `id` look again: there is room, or the port died.
+fn wake_senders(id: u32) {
+    let p = port_ptr(id);
+    // SAFETY: caller holds g->lock, under which a sender registers and reads the word it waits on.
+    unsafe {
+        if (*ptr::addr_of!((*p).send_waiters)).load(Ordering::Relaxed) > 0 {
+            let seq = ptr::addr_of!((*p).send_seq);
+            (*seq).fetch_add(1, Ordering::Release);
+            wake_enqueue(seq, true);
+        }
+    }
+}
+
+/// Port `id`'s queue got shorter, or its limit higher.
+fn on_queue_space(id: u32) {
+    let p = port_ptr(id);
+    // SAFETY: caller holds g->lock.
+    unsafe {
+        if (*p).count >= (*p).qlimit {
+            return;
+        }
+        wake_senders(id);
+        if (*p).sp_armed != 0 {
+            deliver_send_possible(id);
+        }
+    }
+}
+
+/// Answers the send-possible requests that waited for room in port `id`'s queue.
+#[cold]
+fn deliver_send_possible(id: u32) {
+    let p = port_ptr(id);
+    // SAFETY: caller holds g->lock.
+    unsafe {
+        let fire = |t: c_int, idx: u32| {
+            if !(*task_ptr(t)).used {
+                return;
+            }
+            let e = names(t).add(idx as usize);
+            if !(*e).used || (*e).port != id || (*e).port_gen != (*p).gen || (*e).dn_sp != 2 {
+                return;
+            }
+            let dn = (*e).dn_notify;
+            detach_dn_notify(t, idx, e);
+            if notify_alive(dn) {
+                notify(dn, 66 /*MACH_NOTIFY_SEND_POSSIBLE*/, name_of(idx));
+            }
+        };
+        let holders: Vec<c_int> = if (*p).ref_overflow {
+            (0..(*ipc_g()).task_hi as c_int).filter(|&t| (*task_ptr(t)).used).collect()
+        } else {
+            (0..(*p).nref_tasks as usize).map(|i| (*p).ref_tasks[i] as c_int).collect()
+        };
+        for t in holders {
+            let idx = *rev(t).add(id as usize);
+            if idx != 0 {
+                fire(t, idx);
+            }
+        }
+        // Send-once names; each that is answered leaves the list, and the last one takes its place.
+        for i in (0..(*p).nso_dn as usize).rev() {
+            if i < (*p).nso_dn as usize {
+                let name = *(*p).so_dn.add(i);
+                fire(name.task as c_int, name.idx);
+            }
+        }
     }
 }
 
@@ -1091,63 +1249,129 @@ fn wake(id: u32, all: bool) {
     post_hook(p, id);
 }
 
-// Lists of port ids in the shared arena (a port's sets, a set's members).
-unsafe fn list_add(list: *mut *mut u32, n: *mut u32, cap: *mut u32, v: u32) {
-    // SAFETY: caller holds g->lock and passes valid field pointers inside a Port.
-    unsafe {
-        if *n == *cap {
-            let grown_cap = if *cap != 0 { *cap * 2 } else { 4 };
-            let grown = shm::make::<u32>(grown_cap as usize);
-            if *n != 0 {
-                ptr::copy_nonoverlapping(*list, grown, *n as usize);
-            }
-            if !(*list).is_null() {
-                shm::free((*list).cast());
-            }
-            *list = grown;
-            *cap = grown_cap;
-        }
-        *(*list).add(*n as usize) = v;
-        *n += 1;
-    }
-}
-
-unsafe fn list_remove(list: *mut u32, n: *mut u32, v: u32) -> bool {
-    // SAFETY: caller holds g->lock; list has at least *n elements when *n > 0.
-    unsafe {
-        let len = *n as usize;
-        for i in 0..len {
-            if *list.add(i) == v {
-                *n -= 1;
-                *list.add(i) = *list.add(*n as usize);
-                return true;
-            }
-        }
-        false
-    }
-}
-
-unsafe fn list_free(list: *mut *mut u32, n: *mut u32, cap: *mut u32) {
+// Intrusive port-set membership edges and O(1) FIFO ready-member queue (iDroid #3178).
+fn find_set_link(p: *const Port, set_id: u32) -> *mut SetLink {
     // SAFETY: caller holds g->lock.
     unsafe {
-        if !(*list).is_null() {
-            shm::free((*list).cast());
+        let mut l = (*p).sets;
+        while !l.is_null() {
+            if (*l).set == set_id {
+                return l;
+            }
+            l = (*l).port_next;
         }
-        *list = ptr::null_mut();
-        *n = 0;
-        *cap = 0;
+        ptr::null_mut()
     }
 }
 
 fn in_set(p: *const Port, set_id: u32) -> bool {
+    !find_set_link(p, set_id).is_null()
+}
+
+fn set_ready_push(s: *mut Port, l: *mut SetLink) {
     // SAFETY: caller holds g->lock.
     unsafe {
-        for i in 0..(*p).nsets as usize {
-            if *(*p).sets.add(i) == set_id {
-                return true;
-            }
+        if (*l).in_ready {
+            return;
         }
-        false
+        (*l).in_ready = true;
+        (*l).ready_prev = (*s).ready_tail;
+        (*l).ready_next = ptr::null_mut();
+        if !(*s).ready_tail.is_null() {
+            (*(*s).ready_tail).ready_next = l;
+        } else {
+            (*s).ready_head = l;
+        }
+        (*s).ready_tail = l;
+    }
+}
+
+fn set_ready_remove(s: *mut Port, l: *mut SetLink) {
+    // SAFETY: caller holds g->lock.
+    unsafe {
+        if !(*l).in_ready {
+            return;
+        }
+        (*l).in_ready = false;
+        if !(*l).ready_prev.is_null() {
+            (*(*l).ready_prev).ready_next = (*l).ready_next;
+        } else {
+            (*s).ready_head = (*l).ready_next;
+        }
+        if !(*l).ready_next.is_null() {
+            (*(*l).ready_next).ready_prev = (*l).ready_prev;
+        } else {
+            (*s).ready_tail = (*l).ready_prev;
+        }
+        (*l).ready_prev = ptr::null_mut();
+        (*l).ready_next = ptr::null_mut();
+    }
+}
+
+fn port_clear_ready(p: *mut Port) {
+    // SAFETY: caller holds g->lock.
+    unsafe {
+        let mut l = (*p).sets;
+        while !l.is_null() {
+            if (*l).in_ready {
+                set_ready_remove(port_ptr((*l).set), l);
+            }
+            l = (*l).port_next;
+        }
+    }
+}
+
+fn set_link(port_id: u32, set_id: u32) {
+    let p = port_ptr(port_id);
+    let s = port_ptr(set_id);
+    // SAFETY: caller holds g->lock.
+    unsafe {
+        let l = shm::make::<SetLink>(1);
+        (*l).port = port_id;
+        (*l).set = set_id;
+        (*l).port_next = (*p).sets;
+        if !(*p).sets.is_null() {
+            (*(*p).sets).port_prev = l;
+        }
+        (*p).sets = l;
+        (*p).nsets += 1;
+        (*l).set_next = (*s).members;
+        if !(*s).members.is_null() {
+            (*(*s).members).set_prev = l;
+        }
+        (*s).members = l;
+        if !(*p).head.is_null() {
+            set_ready_push(s, l);
+        }
+    }
+}
+
+fn set_unlink(l: *mut SetLink) {
+    // SAFETY: caller holds g->lock.
+    unsafe {
+        let p = port_ptr((*l).port);
+        let s = port_ptr((*l).set);
+        if (*l).in_ready {
+            set_ready_remove(s, l);
+        }
+        if !(*l).port_prev.is_null() {
+            (*(*l).port_prev).port_next = (*l).port_next;
+        } else {
+            (*p).sets = (*l).port_next;
+        }
+        if !(*l).port_next.is_null() {
+            (*(*l).port_next).port_prev = (*l).port_prev;
+        }
+        (*p).nsets -= 1;
+        if !(*l).set_prev.is_null() {
+            (*(*l).set_prev).set_next = (*l).set_next;
+        } else {
+            (*s).members = (*l).set_next;
+        }
+        if !(*l).set_next.is_null() {
+            (*(*l).set_next).set_prev = (*l).set_prev;
+        }
+        shm::free(l.cast());
     }
 }
 
@@ -1156,11 +1380,9 @@ fn leave_sets(id: u32) {
     let p = port_ptr(id);
     // SAFETY: caller holds g->lock.
     unsafe {
-        for i in 0..(*p).nsets as usize {
-            let s = port_ptr(*(*p).sets.add(i));
-            list_remove((*s).members, ptr::addr_of_mut!((*s).nmembers), id);
+        while !(*p).sets.is_null() {
+            set_unlink((*p).sets);
         }
-        list_free(ptr::addr_of_mut!((*p).sets), ptr::addr_of_mut!((*p).nsets), ptr::addr_of_mut!((*p).cap_sets));
     }
 }
 
@@ -1190,15 +1412,11 @@ fn destroy_set(set_id: u32, wake_self: bool) {
         if !(*s).used {
             return;
         }
-        for i in 0..(*s).nmembers as usize {
-            let m = port_ptr(*(*s).members.add(i));
-            list_remove((*m).sets, ptr::addr_of_mut!((*m).nsets), set_id);
+        while !(*s).members.is_null() {
+            set_unlink((*s).members);
         }
-        list_free(
-            ptr::addr_of_mut!((*s).members),
-            ptr::addr_of_mut!((*s).nmembers),
-            ptr::addr_of_mut!((*s).cap_members),
-        );
+        (*s).ready_head = ptr::null_mut();
+        (*s).ready_tail = ptr::null_mut();
         (*s).alive = false;
         (*s).recv_task = -1;
         (*s).hook_task = -1;
@@ -1221,7 +1439,7 @@ fn notify(r: NotifyRef, msgid: u32, value: u32) {
     // SAFETY: m and body are freshly allocated in the shared arena.
     unsafe {
         (*m).id = msgid;
-        (*m).dest_right = R_SEND_ONCE as u32;
+        (*m).dest_right = R_SEND_ONCE;
         let body = (*m).body_for_copy(12);
         ptr::copy_nonoverlapping(kNdr.as_ptr(), body, 8);
         ptr::copy_nonoverlapping(value.to_ne_bytes().as_ptr(), body.add(8), 4);
@@ -1238,6 +1456,7 @@ fn drop_io_callbacks(wake_id: u32, key: u64) {
     let p = port_ptr(wake_id);
     // SAFETY: caller holds g->lock.
     unsafe {
+        let before = (*p).count;
         let mut prev: *mut Msg = ptr::null_mut();
         let mut m = (*p).head;
         while !m.is_null() {
@@ -1258,6 +1477,12 @@ fn drop_io_callbacks(wake_id: u32, key: u64) {
             }
             m = next;
         }
+        if (*p).head.is_null() {
+            port_clear_ready(p);
+        }
+        if (*p).count != before && (*p).alive {
+            on_queue_space(wake_id);
+        }
     }
 }
 
@@ -1267,8 +1492,7 @@ fn drop_io_callbacks(wake_id: u32, key: u64) {
 fn handle_object(k: Kobj) -> bool {
     matches!(
         k,
-        Kobj::kIoMain
-            | Kobj::kMemEntry
+        Kobj::kMemEntry
             | Kobj::kIoObject
             | Kobj::kIoIterator
             | Kobj::kIoConnect
@@ -1350,10 +1574,10 @@ fn drop_send(id: u32) {
                 if (*p).kobj == Kobj::kIoConnect && (*p).alive && ((*p).kobj_data & gpu::kEventPortTag) != 0 {
                     gpu::event_port_gone((*p).kobj_data & !gpu::kEventPortTag);
                 }
-                if (*p).kobj == Kobj::kIoInterest && (*p).alive {
+                if (*p).interest_wake != 0 && (*p).alive {
                     remove_modem_interest(port_key(id));
                     drain_interest_pending(p, 0);
-                    let wake_id = port_for_key((*p).kobj_data);
+                    let wake_id = port_for_key((*p).interest_wake);
                     drop_io_callbacks(wake_id, port_key(id));
                     drop_send(wake_id);
                     drop_send((*p).interest_service);
@@ -1383,7 +1607,7 @@ fn notify_send_once(id: u32) {
     // SAFETY: m is freshly allocated in the shared arena.
     unsafe {
         (*m).id = 71;
-        (*m).dest_right = R_SEND_ONCE as u32;
+        (*m).dest_right = R_SEND_ONCE;
     }
     enqueue(id, m);
 }
@@ -1468,10 +1692,10 @@ fn enqueue(id: u32, m: *mut Msg) {
     if log_on(Log::kTrap) && !m_body.is_null() && m_body_len != 0 {
         // Readable strings in the message (XPC keys and values, service names).
         let mut out = [0u8; 4200];
-        let mut n: c_int = 0;
+        let mut n = 0usize;
         let mut run: u32 = 0;
         // SAFETY: getenv on a static C string.
-        let kStop: c_int = if unsafe { !libc::getenv(c"IDROID_LONG_STRINGS".as_ptr()).is_null() } { 4100 } else { 180 };
+        let kStop: usize = if unsafe { !libc::getenv(c"IDROID_LONG_STRINGS".as_ptr()).is_null() } { 4100 } else { 180 };
         for i in 0..m_body_len {
             if n >= kStop {
                 break;
@@ -1486,16 +1710,19 @@ fn enqueue(id: u32, m: *mut Msg) {
                 let end = if pr { i + 1 } else { i };
                 if run >= 5 {
                     let len = if run < 60 { run } else { 60 };
-                    // SAFETY: out + n has room >= 100 bytes; m_body + end - run has len bytes.
-                    unsafe {
-                        n += libc::snprintf(
-                            out.as_mut_ptr().add(n as usize).cast::<c_char>(),
-                            out.len() - n as usize,
+                    let separator = if n != 0 { c"|" } else { c"" };
+                    // SAFETY: append supplies the remaining space. The run has at least len bytes.
+                    if !crate::log::append(&mut out, &mut n, |dst, room| unsafe {
+                        libc::snprintf(
+                            dst,
+                            room,
                             c"%s%.*s".as_ptr(),
-                            if n != 0 { c"|".as_ptr() } else { c"".as_ptr() },
+                            separator.as_ptr(),
                             len as c_int,
                             m_body.add((end - run) as usize).cast::<c_char>(),
-                        );
+                        )
+                    }) {
+                        break;
                     }
                     // An XPC dictionary key followed by an integer value (int64 0x3000, uint64
                     // 0x4000): show the value, error codes travel this way.
@@ -1508,14 +1735,11 @@ fn enqueue(id: u32, m: *mut Msg) {
                     if (type_ == 0x3000 || type_ == 0x4000) && n < kStop {
                         // SAFETY: v + 12 <= m_body_len.
                         let val = unsafe { ptr::read_unaligned(m_body.add((v + 4) as usize).cast::<i64>()) };
-                        // SAFETY: out + n has room.
-                        unsafe {
-                            n += libc::snprintf(
-                                out.as_mut_ptr().add(n as usize).cast::<c_char>(),
-                                out.len() - n as usize,
-                                c"=%lld".as_ptr(),
-                                val as libc::c_longlong,
-                            );
+                        // SAFETY: append supplies the remaining space.
+                        if !crate::log::append(&mut out, &mut n, |dst, room| unsafe {
+                            libc::snprintf(dst, room, c"=%lld".as_ptr(), val as libc::c_longlong)
+                        }) {
+                            break;
                         }
                     }
                 }
@@ -1580,10 +1804,14 @@ fn enqueue(id: u32, m: *mut Msg) {
     }
     wake(id, true);
     // SAFETY: caller holds g->lock.
-    let nsets = unsafe { (*p).nsets as usize };
-    for i in 0..nsets {
-        let sid = unsafe { *(*p).sets.add(i) };
-        wake(sid, true);
+    unsafe {
+        let mut l = (*p).sets;
+        while !l.is_null() {
+            let sid = (*l).set;
+            set_ready_push(port_ptr(sid), l);
+            wake(sid, true);
+            l = (*l).port_next;
+        }
     }
 }
 
@@ -1650,7 +1878,7 @@ fn kill_port(id: u32, wake_self: bool) {
             unsafe {
                 (*m).id = 69;
                 (*m).bits = 0x80000000u32;
-                (*m).dest_right = R_SEND_ONCE as u32;
+                (*m).dest_right = R_SEND_ONCE;
                 (*m).ndesc = 1;
                 (*m).descs = shm::make::<Desc>(1);
                 (*(*m).descs).type_ = 0;
@@ -1672,6 +1900,16 @@ fn kill_port(id: u32, wake_self: bool) {
         }
         (*p).tail = ptr::null_mut();
         (*p).count = 0;
+        port_clear_ready(p);
+        (*p).sp_armed = 0;
+        wake_senders(id);
+        let exc = core::mem::replace(&mut (*p).exc_ports, ptr::null_mut());
+        if !exc.is_null() {
+            for i in 0..kExcSlots {
+                drop_send(port_for_key((*exc.add(i)).port_key));
+            }
+            shm::free(exc.cast());
+        }
         (*p).gen
     };
     leave_sets(id);
@@ -1696,6 +1934,7 @@ fn kill_port(id: u32, wake_self: bool) {
             (*e).was_port = id;
             (*e).port = kDead;
             (*e).port_gen = 0;
+            (*e).dn_sp = 0;
             if clear_reverse {
                 *rev(t as c_int).add(id as usize) = 0;
             }
@@ -1790,7 +2029,12 @@ fn insert_in(t: c_int, id: u32, right: u8) -> u32 {
     }
     let p = port_ptr(id);
     if right == R_SEND_ONCE {
-        let n = alloc_name_in(t, 0);
+        let n = try_alloc_name_in(t, 0);
+        if n == 0 {
+            // The task's name space is full: the right is let go, and the holder sees a dead name.
+            release_right(id, right);
+            return kDead;
+        }
         let e = entry_in(t, n);
         // SAFETY: caller holds g->lock.
         unsafe {
@@ -1805,7 +2049,11 @@ fn insert_in(t: c_int, id: u32, right: u8) -> u32 {
     let mut n = if idx != 0 { name_of(idx) } else { 0 };
     let existing = if n != 0 { entry_in(t, n) } else { ptr::null_mut() };
     if existing.is_null() || unsafe { (*existing).port != id } {
-        n = alloc_name_in(t, 0);
+        n = try_alloc_name_in(t, 0);
+        if n == 0 {
+            release_right(id, right);
+            return kDead;
+        }
         let ne = entry_in(t, n);
         // SAFETY: caller holds g->lock.
         unsafe {
@@ -1922,12 +2170,25 @@ fn copyin(name: u32, disposition: u32, id_out: &mut u32, right_out: &mut u8) -> 
             if unsafe { (*e).send_urefs == 0 } {
                 return false;
             }
-            let free = unsafe {
-                (*e).send_urefs -= 1;
-                (*e).send_urefs == 0 && !(*e).recv && (*e).sonce == 0
+            let own_task = unsafe {
+                (*e).send_urefs == 1
+                    && (*p).kind == Kind::kKobj
+                    && (*p).kobj == Kobj::kTask
+                    && (*p).kobj_data == cur_task() as u64
             };
-            if free {
-                free_name(name);
+            if own_task {
+                // The task's own port is pinned, as XNU pins task self: its last reference moves as a copy, and
+                // the name stays (iDroid #3324). Chromium's helpers send mach_task_self() with MOVE_SEND. Without
+                // the name, every later MIG call to it failed with MACH_SEND_INVALID_DEST.
+                unsafe { (*p).srights += 1 };
+            } else {
+                let free = unsafe {
+                    (*e).send_urefs -= 1;
+                    (*e).send_urefs == 0 && !(*e).recv && (*e).sonce == 0
+                };
+                if free {
+                    free_name(name);
+                }
             }
             *right_out = R_SEND;
         }
@@ -2001,6 +2262,99 @@ fn desc_size(type_: u8) -> u32 {
     }
 }
 
+/// XNU osfmk/ipc/ipc_policy.h, IPC_KMSG_MAX_BODY_SPACE, with the 68-byte maximum Mach trailer on arm64
+/// (osfmk/mach/message.h).
+const kMaxSendSize: u32 = 48 * 1024 * 1024 - 68;
+
+/// The most ports one message may carry, in port, guarded-port and out-of-line port descriptors together.
+const kMaxMsgPorts: u64 = 16383;
+
+/// A message's descriptors as they were when checked: the IPC lock does not protect the sender's bytes, so what is
+/// checked and what is used are one copy. Grows only as far as the check gets, whatever count the sender declares.
+#[derive(Default)]
+struct WireDescs {
+    small: [[u8; 16]; 4],
+    extra: Vec<[u8; 16]>,
+    n: usize,
+}
+
+impl WireDescs {
+    fn push(&mut self, d: [u8; 16]) {
+        match self.small.get_mut(self.n) {
+            Some(slot) => *slot = d,
+            None => self.extra.push(d),
+        }
+        self.n += 1;
+    }
+
+    fn get(&self, i: usize) -> &[u8; 16] {
+        self.small.get(i).unwrap_or_else(|| &self.extra[i - self.small.len()])
+    }
+}
+
+/// Checks a message's descriptor count and every descriptor against the bytes sent, before any of them is used or any
+/// right is taken. `keep` gets the descriptors. Returns the offset of the inline body.
+///
+/// # Safety
+/// buf has `size` readable bytes.
+unsafe fn scan_msg_descriptors(
+    buf: *const u8,
+    size: u32,
+    bits: u32,
+    mut keep: Option<&mut WireDescs>,
+) -> Result<usize, u32> {
+    if size < 24 {
+        return Err(MACH_SEND_MSG_TOO_SMALL);
+    }
+    if bits & 0x80000000 == 0 {
+        return Ok(24);
+    }
+    if size < 28 {
+        return Err(MACH_SEND_MSG_TOO_SMALL);
+    }
+    // SAFETY: each read is within `size`, checked before it.
+    let count = unsafe { ptr::read_unaligned(buf.add(24).cast::<u32>()) };
+    if count > (size - 28) / 12 {
+        return Err(MACH_SEND_MSG_TOO_SMALL);
+    }
+    let (mut off, end) = (28usize, size as usize);
+    let mut ports = 0u64;
+    for _ in 0..count {
+        if end - off < 12 {
+            return Err(MACH_SEND_MSG_TOO_SMALL);
+        }
+        let mut d = [0u8; 16];
+        // SAFETY: as above.
+        unsafe { ptr::copy_nonoverlapping(buf.add(off), d.as_mut_ptr(), 12) };
+        let type_ = d[11];
+        if type_ > 4 {
+            return Err(MACH_SEND_INVALID_TYPE);
+        }
+        let len = desc_size(type_) as usize;
+        if end - off < len {
+            return Err(MACH_SEND_MSG_TOO_SMALL);
+        }
+        // SAFETY: as above.
+        unsafe { ptr::copy_nonoverlapping(buf.add(off + 12), d[12..].as_mut_ptr(), len - 12) };
+        if (1..=3).contains(&type_) && d[9] > 1 {
+            return Err(MACH_SEND_INVALID_TYPE); // neither a physical (0) nor a virtual (1) copy
+        }
+        ports += match type_ {
+            0 | 4 => 1,
+            2 => u64::from(u32::from_ne_bytes([d[12], d[13], d[14], d[15]])),
+            _ => 0,
+        };
+        if ports > kMaxMsgPorts {
+            return Err(MACH_SEND_TOO_LARGE);
+        }
+        if let Some(k) = keep.as_deref_mut() {
+            k.push(d);
+        }
+        off += len;
+    }
+    Ok(off)
+}
+
 fn msg_size(m: *const Msg) -> u32 {
     // SAFETY: caller holds g->lock or owns m.
     unsafe {
@@ -2056,6 +2410,11 @@ impl DeallocList {
     }
 }
 
+enum Sender<'a> {
+    Kernel,
+    Task(&'a mut DeallocList),
+}
+
 fn copyin_msg(
     buf: *const u8,
     size: u32,
@@ -2063,32 +2422,33 @@ fn copyin_msg(
     local: u32,
     id: u32,
     out: &mut *mut Msg,
-    mut deallocs: Option<&mut DeallocList>,
+    mut sender: Sender<'_>,
 ) -> u64 {
-    let complex = bits & 0x80000000 != 0;
-    let header = if complex { 28 } else { 24 };
-    if size < header {
-        return MACH_SEND_INVALID_DATA as u64;
-    }
-    // SAFETY: the caller provides size bytes. Use one snapshot of the count
-    // for both allocation and traversal, even if the sender edits the buffer.
-    let count = if complex { unsafe { ptr::read_unaligned(buf.add(24).cast::<u32>()) } } else { 0 };
-    if count > 1024 || count * 12 > size - header {
-        return MACH_SEND_INVALID_DATA as u64;
-    }
-    let m = Msg::allocate(count, (size - header - count * 12) as usize);
+    let mut wire = WireDescs::default();
+    // SAFETY: the caller provides size bytes.
+    let off = match unsafe { scan_msg_descriptors(buf, size, bits, Some(&mut wire)) } {
+        Ok(off) => off,
+        Err(e) => return e as u64,
+    };
+    let count = wire.n as u32;
+    let m = Msg::allocate(count, size as usize - off);
     // SAFETY: caller holds g->lock; m is freshly allocated; buf holds `size` bytes from guest or kernel.
     unsafe {
         (*m).bits = bits & 0x80000000u32;
         (*m).id = id;
-        (*m).sender_pid = (*task_ptr(cur_task())).pid;
-        let cr = *proc::cred();
-        (*m).sender_uid = cr.euid;
-        (*m).sender_gid = cr.egid;
-        (*m).sender_ruid = cr.ruid;
-        (*m).sender_rgid = cr.rgid;
-        (*m).sender_asid = proc::asid();
-        (*m).sender_auid = trap::audit_auid_of((*m).sender_asid);
+        // Only task messages need the audit-session lock. A synthesized
+        // kernel reply has its own fixed identity, independent of the caller.
+        if matches!(sender, Sender::Task(_)) {
+            (*m).sent_by_task = true;
+            (*m).sender_pid = (*task_ptr(cur_task())).pid;
+            let cr = *proc::cred();
+            (*m).sender_uid = cr.euid;
+            (*m).sender_gid = cr.egid;
+            (*m).sender_ruid = cr.ruid;
+            (*m).sender_rgid = cr.rgid;
+            (*m).sender_asid = proc::asid();
+            (*m).sender_auid = trap::audit_auid_of((*m).sender_asid);
+        }
 
         let local_disp = (bits >> 8) & 0x1F;
         if local != 0 {
@@ -2101,7 +2461,6 @@ fn copyin_msg(
             (*m).reply_port = rp;
             (*m).reply_right = if rr == R_NONE { result_type(local_disp) } else { rr };
         }
-        let mut off = header as usize;
         let end = size as usize;
         if count != 0 {
             if !(*m).packed {
@@ -2109,13 +2468,8 @@ fn copyin_msg(
             }
             for i in 0..count {
                 let d = (*m).descs.add(i as usize);
-                let kind = if end - off >= 12 { *buf.add(off + 11) } else { u8::MAX };
-                if end - off < 12 || (kind != 0 && end - off < 16) {
-                    destroy_msg(m);
-                    return MACH_SEND_INVALID_DATA as u64;
-                }
-                let p = buf.add(off);
-                (*d).type_ = kind;
+                let p = wire.get(i as usize).as_ptr();
+                (*d).type_ = *p.add(11);
                 if (*d).type_ == 0 {
                     let name = ptr::read_unaligned(p.cast::<u32>());
                     let disp = *p.add(10) as u32;
@@ -2128,7 +2482,6 @@ fn copyin_msg(
                     }
                     (*d).port = dp;
                     (*d).right = if dr == R_NONE { result_type(disp) } else { dr };
-                    off += 12;
                 } else if (*d).type_ == 4 {
                     (*d).guard_ctx = ptr::read_unaligned(p.cast::<u64>());
                     (*d).guard_flags = ptr::read_unaligned(p.add(8).cast::<u16>());
@@ -2136,10 +2489,13 @@ fn copyin_msg(
                     let disp = *p.add(10) as u32;
                     let mut dp = 0u32;
                     let mut dr = R_NONE;
-                    let _ = copyin(name, disp, &mut dp, &mut dr);
+                    if !copyin(name, disp, &mut dp, &mut dr) {
+                        (*m).ndesc = i;
+                        destroy_msg(m);
+                        return MACH_SEND_INVALID_RIGHT as u64;
+                    }
                     (*d).port = dp;
                     (*d).right = if dr == R_NONE { result_type(disp) } else { dr };
-                    off += 16;
                 } else if (*d).type_ == 1 || (*d).type_ == 3 {
                     let addr = ptr::read_unaligned(p.cast::<u64>());
                     let sz = ptr::read_unaligned(p.add(12).cast::<u32>());
@@ -2150,14 +2506,13 @@ fn copyin_msg(
                         (*d).data = shm::alloc_raw(sz as usize).cast::<u8>();
                         ptr::copy_nonoverlapping(addr as *const u8, (*d).data, sz as usize);
                         if (*d).dealloc != 0 {
-                            if let Some(ref mut dl) = deallocs {
+                            if let Sender::Task(ref mut dl) = sender {
                                 dl.add(addr, sz as u64);
                             } else {
                                 vm::deallocate(addr, sz as u64);
                             }
                         }
                     }
-                    off += 16;
                 } else if (*d).type_ == 2 {
                     let addr = ptr::read_unaligned(p.cast::<u64>());
                     let cnt = ptr::read_unaligned(p.add(12).cast::<u32>());
@@ -2170,19 +2525,24 @@ fn copyin_msg(
                     for k in 0..cnt as usize {
                         let mut dp = 0u32;
                         let mut dr = R_NONE;
-                        let _ = copyin(ptr::read_unaligned(nm.add(k)), disp, &mut dp, &mut dr);
+                        if !copyin(ptr::read_unaligned(nm.add(k)), disp, &mut dp, &mut dr) {
+                            // The names before this one were taken: they go with the message.
+                            (*d).count = k as u32;
+                            (*m).ndesc = i + 1;
+                            destroy_msg(m);
+                            return MACH_SEND_INVALID_RIGHT as u64;
+                        }
                         *(*d).ports.add(k) = dp;
                         *(*d).rights.add(k) = if dr == R_NONE { result_type(disp) } else { dr };
                     }
                     if (*d).dealloc != 0 && cnt != 0 {
                         let bytes = (cnt as u64) * 4;
-                        if let Some(ref mut dl) = deallocs {
+                        if let Sender::Task(ref mut dl) = sender {
                             dl.add(addr, bytes);
                         } else {
                             vm::deallocate(addr, bytes);
                         }
                     }
-                    off += 16;
                 } else {
                     (*m).ndesc = i;
                     destroy_msg(m);
@@ -2190,10 +2550,6 @@ fn copyin_msg(
                 }
                 (*m).ndesc = i + 1;
             }
-        }
-        if off > end {
-            destroy_msg(m);
-            return MACH_SEND_INVALID_DATA as u64;
         }
         if end > off {
             let body = (*m).body_for_copy((end - off) as u32);
@@ -2226,8 +2582,9 @@ fn free_msg_storage(m: *mut Msg) {
     }
 }
 
-#[derive(Clone, Copy, Default)]
+#[derive(Default)]
 struct CopyoutMeta {
+    rights: copyout::Rights,
     size: u32,
     reply_name: u32,
     local_name: u32,
@@ -2248,7 +2605,7 @@ fn activate_io_interest(key: u64) {
     // SAFETY: caller holds g->lock.
     unsafe {
         (*notifier).interest_active = true;
-        drain_interest_pending(notifier, port_for_key((*notifier).kobj_data));
+        drain_interest_pending(notifier, port_for_key((*notifier).interest_wake));
     }
 }
 
@@ -2298,7 +2655,7 @@ fn prepare_copyout_msg(m: *mut Msg, dest_id: u32) -> CopyoutMeta {
             (*m).reply_port = if id != 0 { id } else { kDead };
             (*m).reply_right = R_SEND;
         }
-        meta.reply_name = insert((*m).reply_port, (*m).reply_right);
+        meta.reply_name = meta.rights.insert((*m).reply_port, (*m).reply_right);
         (*m).reply_port = 0;
         let dp = port_ptr(dest_id);
         let idx = *rev(cur_task()).add(dest_id as usize);
@@ -2314,10 +2671,10 @@ fn prepare_copyout_msg(m: *mut Msg, dest_id: u32) -> CopyoutMeta {
                     if (*m).starts_io_interest {
                         meta.io_interest = port_key(id);
                     }
-                    (*d).port = insert(id, (*d).right);
+                    (*d).port = meta.rights.insert(id, (*d).right);
                 } else if (*d).type_ == 2 {
                     for k in 0..(*d).count as usize {
-                        *(*d).ports.add(k) = insert(*(*d).ports.add(k), *(*d).rights.add(k));
+                        *(*d).ports.add(k) = meta.rights.insert(*(*d).ports.add(k), *(*d).rights.add(k));
                     }
                 }
             }
@@ -2326,18 +2683,60 @@ fn prepare_copyout_msg(m: *mut Msg, dest_id: u32) -> CopyoutMeta {
     meta
 }
 
+/// A message's mach_msg_max_trailer_t (format 0): its size field says `size`, then the sequence number, the sender's
+/// security token (euid, egid) and audit token, and `context`.
+fn trailer(m: &Msg, size: u32, seqno: u32, context: u64) -> [u8; 68] {
+    let mut tr = [0u8; 68];
+    tr[4..8].copy_from_slice(&size.to_ne_bytes());
+    tr[8..12].copy_from_slice(&seqno.to_ne_bytes());
+    tr[52..60].copy_from_slice(&context.to_ne_bytes());
+    if !m.sent_by_task {
+        // KERNEL_SECURITY_TOKEN is {0, 1}, KERNEL_AUDIT_TOKEN is all zero.
+        tr[16..20].copy_from_slice(&1i32.to_ne_bytes());
+        return tr;
+    }
+    let asid = if m.sender_asid != 0 { m.sender_asid } else { 100000 };
+    let (euid, egid) = (m.sender_uid as i32, m.sender_gid as i32);
+    let audit = [m.sender_auid, euid, egid, m.sender_ruid as i32, m.sender_rgid as i32, m.sender_pid, asid, 1];
+    for (field, v) in tr[12..52].chunks_exact_mut(4).zip([euid, egid].iter().chain(&audit)) {
+        field.copy_from_slice(&v.to_ne_bytes());
+    }
+    tr
+}
+
 // Phase 2 of copyout (outside g->lock): write header/descriptors/body/trailer into guest
 // buffer, map/copy OOL buffers, and free arena storage.
-fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u64) {
-    // SAFETY: caller owns m; out points to a guest buffer of at least meta.size + trailer_size(options) bytes.
+fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u64, aux: u64) -> Result<(), ()> {
+    let mut mapped = copyout::Mappings::default();
+    let result = write_message(m, meta, out, options, aux, &mut mapped);
+    if result.is_err() {
+        mapped.undo();
+        meta.rights.undo();
+    }
+    free_msg_storage(m);
+    result
+}
+
+fn write_message(
+    m: *mut Msg,
+    meta: &CopyoutMeta,
+    out: *mut u8,
+    options: u64,
+    aux: u64,
+    mapped: &mut copyout::Mappings,
+) -> Result<(), ()> {
+    // SAFETY: the receiver exclusively owns the message and its serialized
+    // descriptors. Guest buffers are passed only to the checked copy helper.
     let (m_id, m_body, m_body_len) = unsafe {
-        let bits = (*m).bits | ((*m).dest_right << 8) | if meta.reply_name != 0 { (*m).reply_right as u32 } else { 0 };
+        let bits = (*m).bits
+            | (u32::from((*m).dest_right) << 8)
+            | if meta.reply_name != 0 { (*m).reply_right as u32 } else { 0 };
         let h: [u32; 6] = [bits, meta.size, meta.reply_name, meta.local_name, 0, (*m).id];
-        ptr::copy_nonoverlapping(h.as_ptr().cast::<u8>(), out, 24);
-        let mut p = out.add(24);
+        copyout::write(out, h.map(u32::to_ne_bytes).as_flattened())?;
+        let mut p = out.wrapping_add(24);
         if ((*m).bits & 0x80000000u32) != 0 {
-            ptr::copy_nonoverlapping((*m).ndesc.to_ne_bytes().as_ptr(), p, 4);
-            p = p.add(4);
+            copyout::write(p, &(*m).ndesc.to_ne_bytes())?;
+            p = p.wrapping_add(4);
             for i in 0..(*m).ndesc as usize {
                 let d = (*m).descs.add(i);
                 let mut raw = [0u8; 16];
@@ -2356,8 +2755,7 @@ fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u6
                 } else if (*d).type_ == 1 || (*d).type_ == 3 {
                     let mut addr: u64 = 0;
                     if (*d).size != 0 {
-                        vm::map_anon(&mut addr, (*d).size, 0, 1, 3);
-                        ptr::copy_nonoverlapping((*d).data, addr as *mut u8, (*d).size as usize);
+                        addr = mapped.map(core::slice::from_raw_parts((*d).data, (*d).size as usize))?;
                     }
                     let sz = (*d).size as u32;
                     raw[..8].copy_from_slice(&addr.to_ne_bytes());
@@ -2368,8 +2766,8 @@ fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u6
                 } else if (*d).type_ == 2 {
                     let mut addr: u64 = 0;
                     if (*d).count != 0 {
-                        vm::map_anon(&mut addr, (*d).count as u64 * 4, 0, 1, 3);
-                        ptr::copy_nonoverlapping((*d).ports.cast::<u8>(), addr as *mut u8, (*d).count as usize * 4);
+                        addr = mapped
+                            .map(core::slice::from_raw_parts((*d).ports.cast::<u8>(), (*d).count as usize * 4))?;
                     }
                     raw[..8].copy_from_slice(&addr.to_ne_bytes());
                     raw[10] = if (*d).count != 0 { *(*d).rights } else { R_SEND };
@@ -2377,40 +2775,30 @@ fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u6
                     raw[12..16].copy_from_slice(&(*d).count.to_ne_bytes());
                 }
                 let dsz = desc_size((*d).type_) as usize;
-                ptr::copy_nonoverlapping(raw.as_ptr(), p, dsz);
-                p = p.add(dsz);
+                copyout::write(p, &raw[..dsz])?;
+                p = p.wrapping_add(dsz);
             }
         }
         if (*m).body_len != 0 {
-            ptr::copy_nonoverlapping((*m).body(), p, (*m).body_len as usize);
+            copyout::write(p, core::slice::from_raw_parts((*m).body(), (*m).body_len as usize))?;
         }
-        let mut tr = [0u8; 68];
         let tsize = trailer_size(options);
-        tr[4..8].copy_from_slice(&tsize.to_ne_bytes());
-        tr[8..12].copy_from_slice(&meta.seqno.to_ne_bytes());
-        let euid = (*m).sender_uid as i32;
-        let egid = (*m).sender_gid as i32;
-        let ruid = (*m).sender_ruid as i32;
-        let rgid = (*m).sender_rgid as i32;
-        let asid = if (*m).sender_asid != 0 { (*m).sender_asid } else { 100000 };
-        let audit: [i32; 8] = [(*m).sender_auid, euid, egid, ruid, rgid, (*m).sender_pid, asid, 1];
-        ptr::copy_nonoverlapping(audit.as_ptr().cast::<u8>(), tr.as_mut_ptr().add(20), 32);
-        tr[52..60].copy_from_slice(&meta.context.to_ne_bytes());
-        ptr::copy_nonoverlapping(tr.as_ptr(), out.add(meta.size as usize), tsize as usize);
+        let tr = trailer(&*m, tsize, meta.seqno, meta.context);
+        copyout::write(out.wrapping_add(meta.size as usize), &tr[..tsize as usize])?;
+        if aux != 0 {
+            copyout::write(aux as *mut u8, &[0; 8])?;
+        }
         ((*m).id, (*m).body(), (*m).body_len)
     };
     if log_on(Log::kTrap) {
         let mut hex = [0u8; 3 * 96 + 1];
         let nshow = if meta.size < 96 { meta.size } else { 96 } as usize;
-        for i in 0..nshow {
-            // SAFETY: out has meta.size bytes; hex has 3*96+1 bytes.
+        let mut shown = [0u8; 96];
+        let nshow = if trap::copy_in(shown.as_mut_ptr().cast(), out as u64, nshow) { nshow } else { 0 };
+        for (i, b) in shown[..nshow].iter().enumerate() {
+            // SAFETY: hex has 3*96+1 bytes and the format takes a promoted byte.
             unsafe {
-                libc::snprintf(
-                    hex.as_mut_ptr().add(3 * i).cast::<c_char>(),
-                    4,
-                    c"%02x ".as_ptr(),
-                    *out.add(i) as c_int,
-                );
+                libc::snprintf(hex.as_mut_ptr().add(3 * i).cast::<c_char>(), 4, c"%02x ".as_ptr(), *b as c_int);
             }
         }
         logf!("  rcv id %u size %u: %s", m_id, meta.size, hex.as_ptr().cast::<c_char>());
@@ -2443,14 +2831,11 @@ fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u6
                 j = (j + 4) & !3u32;
                 let mut z = 0u32;
                 while z < 16 && i + j + z < m_body_len {
-                    // SAFETY: h has 200 bytes; k <= 41 + 32 = 73 < 200.
-                    unsafe {
-                        k += libc::snprintf(
-                            h.as_mut_ptr().add(k).cast::<c_char>(),
-                            h.len() - k,
-                            c"%02x".as_ptr(),
-                            *q.add((j + z) as usize) as c_int,
-                        ) as usize;
+                    // SAFETY: i + j + z is within m_body. append bounds the output.
+                    if !crate::log::append(&mut h, &mut k, |dst, room| unsafe {
+                        libc::snprintf(dst, room, c"%02x".as_ptr(), *q.add((j + z) as usize) as c_int)
+                    }) {
+                        break;
                     }
                     z += 1;
                 }
@@ -2460,13 +2845,16 @@ fn finish_copyout_msg(m: *mut Msg, meta: &CopyoutMeta, out: *mut u8, options: u6
             }
         }
     }
-    free_msg_storage(m);
+    Ok(())
 }
 
-fn ready_port(name: u32, bad: &mut bool) -> u32 {
+/// The port a receive on `name` takes its message from, 0: none has one. A `key` other than 0 is the port or set the
+/// name must still stand for (iDroid #3113).
+fn ready_port(name: u32, key: u64, bad: &mut bool) -> u32 {
     *bad = false;
     let e = entry(name);
-    if e.is_null() {
+    // SAFETY: caller holds g->lock.
+    if e.is_null() || key != 0 && port_key(unsafe { (*e).port }) != key {
         *bad = true;
         return 0;
     }
@@ -2474,13 +2862,7 @@ fn ready_port(name: u32, bad: &mut bool) -> u32 {
     unsafe {
         if (*e).pset {
             let s = port_ptr((*e).port);
-            for i in 0..(*s).nmembers as usize {
-                let mid = *(*s).members.add(i);
-                if !(*port_ptr(mid)).head.is_null() {
-                    return mid;
-                }
-            }
-            return 0;
+            return if !(*s).ready_head.is_null() { (*(*s).ready_head).port } else { 0 };
         }
         if !(*e).recv {
             *bad = true;
@@ -2504,8 +2886,10 @@ fn dequeue(id: u32) -> *mut Msg {
         (*p).head = (*m).next;
         if (*p).head.is_null() {
             (*p).tail = ptr::null_mut();
+            port_clear_ready(p);
         }
         (*p).count -= 1;
+        on_queue_space(id);
         if (*m).owns_dest_send {
             drop_send(id);
         }
@@ -2513,7 +2897,25 @@ fn dequeue(id: u32) -> *mut Msg {
     }
 }
 
-fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out_size: &mut u32) -> u64 {
+pub(crate) fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out_size: &mut u32) -> u64 {
+    receive_of(name, 0, options, (buf, 0), cap, timeout_ms, out_size, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn receive_of(
+    name: u32,
+    key: u64,
+    options: u64,
+    (buf, aux): (*mut u8, u64),
+    cap: u32,
+    timeout_ms: i64,
+    out_size: &mut u32,
+    mut out_member: Option<&mut u32>,
+    mut out_more: Option<&mut bool>,
+) -> u64 {
+    if let Some(m) = out_more.as_deref_mut() {
+        *m = false;
+    }
     let mut waited_on: Option<(*mut Port, u32, u32)> = None;
     let mut deadline = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     if timeout_ms > 0 {
@@ -2546,7 +2948,7 @@ fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out
                 }
             }
             let mut bad = false;
-            let id = ready_port(name, &mut bad);
+            let id = ready_port(name, key, &mut bad);
             if bad {
                 return MACH_RCV_INVALID_NAME as u64;
             }
@@ -2557,6 +2959,10 @@ fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out
                 let p = port_ptr(id);
                 // SAFETY: hold g->lock; id came from ready_port so head is non-null.
                 unsafe {
+                    if let Some(om) = out_member.as_deref_mut() {
+                        let idx = *rev(cur_task()).add(id as usize);
+                        *om = if idx != 0 { name_of(idx) } else { name };
+                    }
                     let m = (*p).head;
                     let need = msg_size(m) + trailer_size(options);
                     if need > cap {
@@ -2564,22 +2970,38 @@ fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out
                             // The message stays queued. The header gets the size to come back with
                             // (trailer included) and, with MACH_RCV_LARGE_IDENTITY, the name of the
                             // port it waits on: a receiver on a port set retries on that port.
-                            if cap >= 8 {
-                                ptr::copy_nonoverlapping(need.to_ne_bytes().as_ptr(), buf.add(4), 4);
-                            }
-                            if (options & 0x8) != 0 && cap >= 16 {
+                            let identity = if (options & 0x8) != 0 && cap >= 16 {
                                 let idx = *rev(cur_task()).add(id as usize);
-                                let on = if idx != 0 { name_of(idx) } else { 0 };
-                                ptr::copy_nonoverlapping(on.to_ne_bytes().as_ptr(), buf.add(12), 4);
+                                Some(if idx != 0 { name_of(idx) } else { 0 })
+                            } else {
+                                None
+                            };
+                            if let Some(more) = out_more.as_deref_mut() {
+                                *more = true;
+                            }
+                            drop(_h);
+                            if (cap >= 8 && copyout::write(buf.wrapping_add(4), &need.to_ne_bytes()).is_err())
+                                || identity
+                                    .is_some_and(|on| copyout::write(buf.wrapping_add(12), &on.to_ne_bytes()).is_err())
+                            {
+                                return MACH_RCV_INVALID_DATA as u64;
                             }
                             *out_size = need;
                             return MACH_RCV_TOO_LARGE as u64;
                         }
                         destroy_msg(dequeue(id));
+                        if let Some(more) = out_more.as_deref_mut() {
+                            let mut bad2 = false;
+                            *more = ready_port(name, key, &mut bad2) != 0;
+                        }
                         return MACH_RCV_TOO_LARGE as u64;
                     }
                     let m = dequeue(id);
                     meta = prepare_copyout_msg(m, id);
+                    if let Some(more) = out_more.as_deref_mut() {
+                        let mut bad2 = false;
+                        *more = ready_port(name, key, &mut bad2) != 0;
+                    }
                     *out_size = meta.size;
                     got = m;
                 }
@@ -2600,7 +3022,10 @@ fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out
             }
         }
         if !got.is_null() {
-            finish_copyout_msg(got, &meta, buf, options);
+            if finish_copyout_msg(got, &meta, buf, options, aux).is_err() {
+                *out_size = 0;
+                return MACH_RCV_INVALID_DATA as u64;
+            }
             if meta.io_interest != 0 {
                 let _h = IpcHold::new();
                 activate_io_interest(meta.io_interest);
@@ -2621,8 +3046,16 @@ fn receive(name: u32, options: u64, buf: *mut u8, cap: u32, timeout_ms: i64, out
         }
         // SAFETY: waitp_ptr points into the permanent g->ports array; seq and waiters are preserved across reuse.
         unsafe {
-            shm::wait(&*ptr::addr_of!((*waitp_ptr).seq), seq, left, None);
+            if !thread_ending() {
+                let seq_word = &*ptr::addr_of!((*waitp_ptr).seq);
+                if !shm::spin_for_change(shm::SpinSite::MachRcv, name, seq_word, seq, Some(&mut left)) {
+                    shm::wait(seq_word, seq, left, None);
+                }
+            }
             (*ptr::addr_of!((*waitp_ptr).waiters)).fetch_sub(1, Ordering::Relaxed);
+        }
+        if thread_ending() {
+            return MACH_RCV_INTERRUPTED as u64; // (and takes no message another thread could have)
         }
     }
 }
@@ -2661,7 +3094,7 @@ fn timer_look(id: u32, now: u64, next: &mut u64) -> bool {
             let m = shm::make::<Msg>(1);
             const _: () = assert!(INLINE_BODY >= 24);
             (*m).body_len = 24; // mk_timer_expire_msg_t has three zero uint64s in the zeroed envelope.
-            (*m).dest_right = R_SEND as u32;
+            (*m).dest_right = R_SEND;
             enqueue(id, m);
         } else if (*p).deadline < *next {
             *next = (*p).deadline;
@@ -2672,15 +3105,30 @@ fn timer_look(id: u32, now: u64, next: &mut u64) -> bool {
 
 static g_watch_started: AtomicBool = AtomicBool::new(false);
 static g_hook: AtomicUsize = AtomicUsize::new(0);
+static g_batch_hook: AtomicUsize = AtomicUsize::new(0);
 
 fn load_hook() -> Option<ReadyHook> {
-    let f = g_hook.load(Ordering::Relaxed);
+    let f = g_hook.load(Ordering::Acquire);
     if f == 0 {
         None
     } else {
         // SAFETY: stored from a ReadyHook function pointer in set_ready_hook.
         Some(unsafe { core::mem::transmute::<usize, ReadyHook>(f) })
     }
+}
+
+fn load_batch_hook() -> Option<ReadyBatchHook> {
+    let f = g_batch_hook.load(Ordering::Acquire);
+    if f == 0 {
+        None
+    } else {
+        // SAFETY: stored from a ReadyBatchHook function pointer in set_ready_batch_hook.
+        Some(unsafe { core::mem::transmute::<usize, ReadyBatchHook>(f) })
+    }
+}
+
+pub fn set_ready_batch_hook(hook: ReadyBatchHook) {
+    g_batch_hook.store(hook as usize, Ordering::Release);
 }
 
 fn timer_delay(next: u64, now: u64) -> libc::timespec {
@@ -2795,13 +3243,18 @@ extern "C" fn watch_main(_: *mut c_void) -> *mut c_void {
             }
         }
         drain_fileport_cleanup(cleanup, true);
-        for c in overflow {
-            if let Some(hook) = load_hook() {
+        if let Some(batch_hook) = load_batch_hook() {
+            if !overflow.is_empty() {
+                overflow.extend_from_slice(&batch[..nbatch]);
+                batch_hook(&overflow);
+            } else if nbatch != 0 {
+                batch_hook(&batch[..nbatch]);
+            }
+        } else if let Some(hook) = load_hook() {
+            for c in overflow {
                 hook(c);
             }
-        }
-        for &c in &batch[..nbatch] {
-            if let Some(hook) = load_hook() {
+            for &c in &batch[..nbatch] {
                 hook(c);
             }
         }
@@ -2899,6 +3352,7 @@ pub fn init(pid: i32) {
             (ptr::addr_of_mut!((*ig).host_priv_port), Kobj::kHostPriv),
             (ptr::addr_of_mut!((*ig).clock_port), Kobj::kClock),
             (ptr::addr_of_mut!((*ig).calendar_clock_port), Kobj::kClock),
+            (ptr::addr_of_mut!((*ig).io_main_port), Kobj::kIoMain),
         ];
         for (slot, kind) in globals {
             let id = alloc_port(Kind::kKobj);
@@ -2937,6 +3391,14 @@ pub fn task_create_for_spawn(pid: i32, parent: c_int) -> c_int {
             let id = (*ptk).special[i];
             if id != 0 && id != kDead && (*port_ptr(id)).alive {
                 (*tk).special[i] = id;
+                (*port_ptr(id)).srights += 1;
+            }
+        }
+        for i in 1..kExcSlots {
+            let action = (*ptk).exc[i];
+            let id = port_for_key(action.port_key);
+            if id != 0 {
+                (*tk).exc[i] = action;
                 (*port_ptr(id)).srights += 1;
             }
         }
@@ -3044,6 +3506,10 @@ pub fn task_destroy(t: c_int, pid: i32) {
         }
         for i in 0..3 {
             drop_send((*tk).registered[i]);
+        }
+        for i in 1..kExcSlots {
+            let action = core::mem::take(&mut (*tk).exc[i]);
+            drop_send(port_for_key(action.port_key));
         }
         // Its threads and semaphores go with it (whoever else holds a right has a dead name).
         loop {
@@ -3260,19 +3726,183 @@ pub fn registered_set(t: c_int, which: c_int, name: u32) -> c_int {
     0
 }
 
+/// Whose exception ports: the host's, a task's (its index) or a thread's (its name here).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum ExcTarget {
+    Host,
+    Task(u64),
+    Thread(u32),
+}
+
+/// What get and swap answer: one entry for each distinct handler, with the types it has.
+/// The ports are send rights in this task's space, 0 where nothing is set.
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct ExceptionPorts {
+    pub count: usize,
+    pub masks: [u32; kExcSlots],
+    pub ports: [u32; kExcSlots],
+    pub behaviors: [i32; kExcSlots],
+    pub flavors: [i32; kExcSlots],
+}
+
+/// The table of a target, null for a thread that has none yet and gets none. The IPC lock is held.
+fn exc_table(target: ExcTarget, create: bool) -> Result<*mut ExcAction, c_int> {
+    // SAFETY: the caller holds the IPC lock; every index is checked.
+    unsafe {
+        match target {
+            ExcTarget::Host => Ok(ptr::addr_of_mut!((*ipc_g()).host_exc).cast()),
+            ExcTarget::Task(t) => {
+                if t >= kMaxTasks as u64 || !(*task_ptr(t as c_int)).used {
+                    return Err(16); // KERN_INVALID_TASK
+                }
+                Ok(ptr::addr_of_mut!((*task_ptr(t as c_int)).exc).cast())
+            }
+            ExcTarget::Thread(name) => {
+                let e = entry(name);
+                if e.is_null() || (*e).dead_urefs != 0 || !port_alive((*e).port, (*e).port_gen) {
+                    return Err(4);
+                }
+                let p = port_ptr((*e).port);
+                if (*p).kind != Kind::kKobj || (*p).kobj != Kobj::kThread {
+                    return Err(4);
+                }
+                if (*p).exc_ports.is_null() && create {
+                    (*p).exc_ports = shm::make::<ExcAction>(kExcSlots);
+                }
+                Ok((*p).exc_ports)
+            }
+        }
+    }
+}
+
+/// XNU's checks of a new handler: the port's id, 0 to clear. The IPC lock is held.
+fn exc_new_port(mask: u32, name: u32, behavior: i32) -> Result<u32, c_int> {
+    const CODES: u32 = 0x80000000;
+    const BACKTRACE: u32 = 0x20000000;
+    const FLAGS: u32 = CODES | 0x40000000 /*MACH_EXCEPTION_ERRORS*/ | BACKTRACE;
+    let base = behavior as u32 & !FLAGS;
+    // EXCEPTION_IDENTITY_PROTECTED (4) and a preferred backtrace go with 64-bit codes only.
+    let wants_codes = base == 4 || behavior as u32 & BACKTRACE != 0;
+    if mask & !kValidExcMask != 0 || (wants_codes && behavior as u32 & CODES == 0) {
+        return Err(4);
+    }
+    if name == 0 {
+        return Ok(0);
+    }
+    if name == kDead {
+        return Err(17);
+    }
+    if !(1..=5).contains(&base) {
+        return Err(4);
+    }
+    let e = entry(name);
+    // SAFETY: the caller holds the IPC lock.
+    unsafe {
+        if e.is_null()
+            || (*e).dead_urefs != 0
+            || ((*e).send_urefs == 0 && !(*e).recv)
+            || !port_alive((*e).port, (*e).port_gen)
+        {
+            return Err(17);
+        }
+        Ok((*e).port)
+    }
+}
+
+/// The handlers of `mask`'s types, with a new send right for each. The IPC lock is held.
+fn exc_collect(table: *mut ExcAction, mask: u32) -> ExceptionPorts {
+    let mut out = ExceptionPorts::default();
+    if table.is_null() {
+        return out;
+    }
+    let mut keys = [0u64; kExcSlots];
+    for i in (1..kExcSlots).filter(|i| mask & 1 << i != 0) {
+        // SAFETY: a table has kExcSlots entries; the caller holds the IPC lock.
+        let action = unsafe { &mut *table.add(i) };
+        let id = port_for_key(action.port_key);
+        if id == 0 {
+            *action = ExcAction::default(); // its port has died
+        }
+        let same = |k: &usize| {
+            keys[*k] == action.port_key && out.behaviors[*k] == action.behavior && out.flavors[*k] == action.flavor
+        };
+        if let Some(k) = (0..out.count).find(same) {
+            out.masks[k] |= 1 << i;
+            continue;
+        }
+        let k = out.count;
+        keys[k] = action.port_key;
+        out.masks[k] = 1 << i;
+        out.behaviors[k] = action.behavior;
+        out.flavors[k] = action.flavor;
+        if id != 0 {
+            // SAFETY: a live port, under the IPC lock.
+            unsafe { (*port_ptr(id)).srights += 1 };
+            out.ports[k] = insert(id, R_SEND);
+        }
+        out.count += 1;
+    }
+    out
+}
+
+pub fn exception_ports_get(target: ExcTarget, mask: u32) -> Result<ExceptionPorts, c_int> {
+    if mask & !kValidExcMask != 0 {
+        return Err(4);
+    }
+    let _h = IpcHold::new();
+    Ok(exc_collect(exc_table(target, false)?, mask))
+}
+
+/// Sets `mask`'s types to the port `name` (0: none) and answers what they were where `swap` asks for it. Handlers are
+/// kept for who asks for them back, as crash reporters do: exceptions become signals here, no message is sent.
+pub fn exception_ports_set(
+    target: ExcTarget,
+    mask: u32,
+    name: u32,
+    behavior: i32,
+    flavor: i32,
+    swap: bool,
+) -> Result<ExceptionPorts, c_int> {
+    let _h = IpcHold::new();
+    let id = exc_new_port(mask, name, behavior)?;
+    let table = exc_table(target, id != 0 || swap)?;
+    let old = if swap { exc_collect(table, mask) } else { ExceptionPorts::default() };
+    if table.is_null() {
+        return Ok(old);
+    }
+    for i in (1..kExcSlots).filter(|i| mask & 1 << i != 0) {
+        let mut action = ExcAction::default();
+        if id != 0 {
+            action = ExcAction { port_key: port_key(id), behavior, flavor };
+            // SAFETY: a live port, under the IPC lock.
+            unsafe { (*port_ptr(id)).srights += 1 };
+        }
+        // SAFETY: a table has kExcSlots entries.
+        let before = unsafe { core::mem::replace(&mut *table.add(i), action) };
+        drop_send(port_for_key(before.port_key));
+    }
+    Ok(old)
+}
+
 // The caller holds the IPC lock. A lookup or an interest registration gets one
 // send right. The table itself owns none, so the last release retires the port.
 fn io_object_id(node: u64) -> u32 {
     // SAFETY: the IPC lock protects both the published keys and the port generations.
     unsafe {
-        let cached = node < kMaxIoObjects as u64;
-        let mut id = if cached { port_for_key((*ipc_g()).io_objects[node as usize]) } else { 0 };
+        // Hotplug services reuse a registry slot with a new generation in
+        // the high word. Never hand an old object's port to its replacement.
+        let slot = node as u32 as usize;
+        let cached = slot < kMaxIoObjects;
+        let mut id = if cached { port_for_key((*ipc_g()).io_objects[slot]) } else { 0 };
+        if id != 0 && (*port_ptr(id)).kobj_data != node {
+            id = 0;
+        }
         if id == 0 {
             id = alloc_port(Kind::kKobj);
             (*port_ptr(id)).kobj = Kobj::kIoObject;
             (*port_ptr(id)).kobj_data = node;
             if cached {
-                (*ipc_g()).io_objects[node as usize] = port_key(id);
+                (*ipc_g()).io_objects[slot] = port_key(id);
             }
         }
         (*port_ptr(id)).srights += 1;
@@ -3280,19 +3910,50 @@ fn io_object_id(node: u64) -> u32 {
     }
 }
 
+/// A send right to IOKit's single boot-time main port (iDroid #4295).
+pub fn io_main_port() -> u32 {
+    let _h = IpcHold::new();
+    // SAFETY: caller holds g->lock; io_main_port is initialized at boot.
+    unsafe {
+        let id = (*ipc_g()).io_main_port;
+        (*port_ptr(id)).srights += 1;
+        insert(id, R_SEND)
+    }
+}
+
 /// A send right to a kernel object in this task's space. Registry entries share
 /// their live port. Iterators, connections and other new objects get distinct ports.
 pub fn kobject_port(kind: Kobj, data: u64) -> u32 {
+    if kind == Kobj::kIoMain {
+        return io_main_port();
+    }
     let _h = IpcHold::new();
     if kind == Kobj::kIoObject {
         return insert(io_object_id(data), R_SEND);
     }
-    insert(new_kobject(kind, data), R_SEND)
+    let id = new_kobject(kind, data);
+    insert_new_kobject(id, kind)
+}
+
+fn insert_new_kobject(id: u32, kind: Kobj) -> u32 {
+    let name = insert(id, R_SEND);
+    if name == kDead && (kind == Kobj::kThread || kind == Kobj::kSemaphore) {
+        // insert consumed the send right, but these ports live until their
+        // owner unlinks them. Handle objects already ran their release hook
+        // and must keep the distinct kDead result to avoid a double release.
+        kill_port(id, true);
+        return 0;
+    }
+    name
 }
 
 // Called with the IPC lock held. The caller inserts the initial send right.
 fn new_kobject(kind: Kobj, data: u64) -> u32 {
-    let id = alloc_port(Kind::kKobj);
+    let owned = kind == Kobj::kThread || kind == Kobj::kSemaphore;
+    let id = if owned { try_alloc_port(Kind::kKobj) } else { alloc_port(Kind::kKobj) };
+    if id == 0 {
+        return 0;
+    }
     let p = port_ptr(id);
     // SAFETY: hold g->lock.
     unsafe {
@@ -3300,7 +3961,7 @@ fn new_kobject(kind: Kobj, data: u64) -> u32 {
         (*p).kobj_data = data;
         (*p).srights = 1;
     }
-    if kind == Kobj::kThread || kind == Kobj::kSemaphore {
+    if owned {
         owner_link(cur_task(), id);
     }
     id
@@ -3475,17 +4136,21 @@ impl ThreadPort {
 
     fn ensure(self, copy: bool) -> Self {
         let _h = IpcHold::new();
-        let mut id = self.owned_id();
+        let id = self.owned_id();
         if id == 0 {
-            id = new_kobject(Kobj::kThread, 0);
-        } else {
-            if !copy && Self::send_key(self.name) == self.key {
-                return self;
-            }
-            // SAFETY: the validated thread port is live under the IPC lock.
-            unsafe { (*port_ptr(id)).srights += 1 };
+            let fresh = new_kobject(Kobj::kThread, 0);
+            let name = insert_new_kobject(fresh, Kobj::kThread);
+            return if name == 0 { Self::default() } else { Self { name, key: port_key(fresh) } };
         }
-        Self { name: insert(id, R_SEND), key: port_key(id) }
+        if !copy && Self::send_key(self.name) == self.key {
+            return self;
+        }
+        // SAFETY: the validated thread port is live under the IPC lock.
+        unsafe { (*port_ptr(id)).srights += 1 };
+        // A failed restoration must keep the old thread object alive. A
+        // foreign task may still have its send right.
+        let name = insert(id, R_SEND);
+        Self { name: if name == kDead { 0 } else { name }, key: self.key }
     }
 
     pub fn terminate(self, release_name: u32) {
@@ -3903,6 +4568,9 @@ pub fn eventlink_wait(name: u32, count: &mut u64, signal: bool, deadline: Option
                     }
                     kr
                 };
+                if waited && thread_ending() {
+                    return done(p, 37, claimed);
+                }
                 if (*p).el_peer == 0 {
                     return done(p, 37, claimed); // the eventlink ended
                 }
@@ -3973,17 +4641,43 @@ pub fn eventlink_signal(name: u32) -> u64 {
 
 // --- name space -------------------------------------------------------------------
 
-/// MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4.
+/// As try_port_allocate, 0 where there is none.
 pub fn port_allocate(right: u32) -> u32 {
+    try_port_allocate(right).unwrap_or(0)
+}
+
+/// A new port's receive right under a new name, or KERN_NO_SPACE (the task's names) or KERN_RESOURCE_SHORTAGE (the
+/// system's ports).
+fn new_receive_right(kind: Kind) -> Result<u32, c_int> {
+    match try_alloc_port(kind) {
+        0 => Err(6),
+        id => match insert(id, R_RECEIVE) {
+            kDead => Err(3),
+            n => Ok(n),
+        },
+    }
+}
+
+/// MACH_PORT_RIGHT_RECEIVE 1, PORT_SET 3, DEAD_NAME 4.
+pub fn try_port_allocate(right: u32) -> Result<u32, c_int> {
     let _h = IpcHold::new();
     if right == 1 {
-        let id = alloc_port(Kind::kNormal);
-        return insert(id, R_RECEIVE);
+        return new_receive_right(Kind::kNormal);
     }
+    if right != 3 && right != 4 {
+        return Err(18); // KERN_INVALID_VALUE
+    }
+    let n = try_alloc_name_in(cur_task(), 0);
+    if n == 0 {
+        return Err(3);
+    }
+    let e = entry(n);
     if right == 3 {
-        let id = alloc_port(Kind::kSet);
-        let n = alloc_name(0);
-        let e = entry(n);
+        let id = try_alloc_port(Kind::kSet);
+        if id == 0 {
+            free_name(n);
+            return Err(6);
+        }
         let p = port_ptr(id);
         // SAFETY: hold g->lock.
         unsafe {
@@ -3993,42 +4687,46 @@ pub fn port_allocate(right: u32) -> u32 {
             set_rev(cur_task(), id, index_of(n));
             (*p).recv_task = cur_task();
         }
-        return n;
-    }
-    if right == 4 {
-        let n = alloc_name(0);
-        let e = entry(n);
+    } else {
         // SAFETY: hold g->lock.
         unsafe {
             (*e).dead_urefs = 1;
             (*e).port = kDead;
         }
-        return n;
     }
-    0
+    Ok(n)
 }
 
-pub fn port_construct(options_ptr: u64, context: u64) -> u32 {
+pub fn port_construct(options_ptr: u64, context: u64) -> Result<u32, c_int> {
     let mut flags = 0u32;
+    let mut qlimit = kDefaultQlimit;
     if options_ptr != 0 {
-        // SAFETY: guest options pointer passed by caller.
-        flags = unsafe { ptr::read_unaligned(options_ptr as *const u32) };
+        // SAFETY: guest options pointer passed by caller: flags, then mpl_qlimit.
+        unsafe {
+            flags = ptr::read_unaligned(options_ptr as *const u32);
+            if flags & 0x02 /*MPO_QLIMIT*/ != 0 {
+                qlimit = ptr::read_unaligned((options_ptr + 4) as *const u32);
+            }
+        }
+    }
+    if qlimit > kMaxQlimit {
+        return Err(18); // KERN_INVALID_VALUE
     }
     let _h = IpcHold::new();
-    let id = alloc_port(Kind::kNormal);
-    let n = insert(id, R_RECEIVE);
+    let n = new_receive_right(Kind::kNormal)?;
     let e = entry(n);
-    let p = port_ptr(id);
     // SAFETY: hold g->lock.
     unsafe {
+        let p = port_ptr((*e).port);
         (*p).context = context;
+        (*p).qlimit = qlimit;
         if (flags & 0x10/*MPO_INSERT_SEND_RIGHT*/) != 0 {
             (*e).send_urefs = 1;
             (*p).srights += 1;
             (*p).mscount += 1;
         }
     }
-    n
+    Ok(n)
 }
 
 pub fn port_destruct(name: u32, srdelta: i32, _guard: u64) -> c_int {
@@ -4321,18 +5019,11 @@ pub fn port_insert_member(name: u32, pset: u32) -> c_int {
         }
         let set_id = (*s).port;
         let pid = (*e).port;
-        let set = port_ptr(set_id);
         let p = port_ptr(pid);
         if in_set(p, set_id) {
             return 11; // KERN_ALREADY_IN_SET
         }
-        list_add(
-            ptr::addr_of_mut!((*set).members),
-            ptr::addr_of_mut!((*set).nmembers),
-            ptr::addr_of_mut!((*set).cap_members),
-            pid,
-        );
-        list_add(ptr::addr_of_mut!((*p).sets), ptr::addr_of_mut!((*p).nsets), ptr::addr_of_mut!((*p).cap_sets), set_id);
+        set_link(pid, set_id);
         if !(*p).head.is_null() {
             wake(set_id, true);
         }
@@ -4351,12 +5042,12 @@ pub fn port_extract_member(name: u32, pset: u32) -> c_int {
         }
         let set_id = (*s).port;
         let pid = (*e).port;
-        let set = port_ptr(set_id);
         let p = port_ptr(pid);
-        if !list_remove((*p).sets, ptr::addr_of_mut!((*p).nsets), set_id) {
+        let l = find_set_link(p, set_id);
+        if l.is_null() {
             return 12; // KERN_NOT_IN_SET
         }
-        list_remove((*set).members, ptr::addr_of_mut!((*set).nmembers), pid);
+        set_unlink(l);
     }
     0
 }
@@ -4386,21 +5077,9 @@ pub fn port_move_member(member: u32, after: u32) -> c_int {
             return 0;
         }
         let set_id = (*s).port;
-        let set = port_ptr(set_id);
         let p = port_ptr(pid);
         if !in_set(p, set_id) {
-            list_add(
-                ptr::addr_of_mut!((*set).members),
-                ptr::addr_of_mut!((*set).nmembers),
-                ptr::addr_of_mut!((*set).cap_members),
-                pid,
-            );
-            list_add(
-                ptr::addr_of_mut!((*p).sets),
-                ptr::addr_of_mut!((*p).nsets),
-                ptr::addr_of_mut!((*p).cap_sets),
-                set_id,
-            );
+            set_link(pid, set_id);
             if !(*p).head.is_null() {
                 wake(set_id, true);
             }
@@ -4502,7 +5181,8 @@ pub fn port_request_notification(
             }
             72 | 66 => {
                 // 72: DEAD_NAME
-                // 66: SEND_POSSIBLE: queues here never fill; sync=0 still arms DEAD_NAME (XNU)
+                // 66: SEND_POSSIBLE: with sync, answered now or once the queue has room; without, armed by a send
+                // that times out (MACH_SEND_NOTIFY). Either also tells of the port's death.
                 if (*e).dead_urefs == 0
                     && (*e).port != kDead
                     && (*e).sonce != 0
@@ -4541,12 +5221,18 @@ pub fn port_request_notification(
                     *previous = insert_notify_prev(prev);
                 }
                 if nref.is_set() {
-                    if msgid == 66 && sync != 0 {
-                        notify(nref, 66, name); // fires at once when armed with sync
+                    let dest = port_ptr((*e).port);
+                    let full = (*dest).kind == Kind::kNormal && (*dest).count >= (*dest).qlimit;
+                    if msgid == 66 && sync != 0 && !full {
+                        notify(nref, 66, name); // there is room already
                     } else {
                         (*e).dn_notify = nref;
+                        if msgid == 66 {
+                            (*e).dn_sp = if sync != 0 { 2 } else { 1 };
+                            (*dest).sp_armed += u32::from(sync != 0);
+                        }
                         if *rev(my_task).add((*e).port as usize) != idx {
-                            so_dn_add(port_ptr((*e).port), my_task, idx);
+                            so_dn_add(dest, my_task, idx);
                         }
                     }
                 }
@@ -4579,13 +5265,14 @@ pub fn port_get_attributes(name: u32, flavor: i32, info: u64, count_ptr: u64) ->
         let mut n = 1u32;
         let pid = if (*e).port == kDead { 0 } else { (*e).port };
         let p = port_ptr(pid);
+        let qlimit = if pid == 0 { kDefaultQlimit } else { (*p).qlimit } as i32;
         match flavor {
-            1 => out[0] = 1024,
+            1 => out[0] = qlimit,
             2 => {
                 out[0] = i32::from((*p).nsets > 0); // mps_pset: whether a set contains it, not how many
                 out[1] = (*p).seqno as i32;
                 out[2] = (*p).mscount as i32;
-                out[3] = 1024;
+                out[3] = qlimit;
                 out[4] = (*p).count as i32;
                 out[6] = i32::from((*p).srights > 0);
                 out[8] = i32::from((*p).ns_notify.is_set());
@@ -4602,8 +5289,94 @@ pub fn port_get_attributes(name: u32, flavor: i32, info: u64, count_ptr: u64) ->
     0
 }
 
-pub fn port_set_attributes(_name: u32, _flavor: i32, _info: &[i32]) -> c_int {
+pub fn port_set_attributes(name: u32, flavor: i32, info: &[i32]) -> c_int {
+    let _h = IpcHold::new();
+    let e = entry(name);
+    if e.is_null() {
+        return 15; // KERN_INVALID_NAME
+    }
+    // SAFETY: hold g->lock.
+    unsafe {
+        if !(*e).recv {
+            return 17; // KERN_INVALID_RIGHT
+        }
+        if flavor == 1
+        /*MACH_PORT_LIMITS_INFO*/
+        {
+            let Some(&limit) = info.first() else {
+                return 4; // KERN_INVALID_ARGUMENT
+            };
+            if limit as u32 > kMaxQlimit {
+                return 18; // KERN_INVALID_VALUE
+            }
+            (*port_ptr((*e).port)).qlimit = limit as u32;
+            on_queue_space((*e).port);
+        }
+    }
     0
+}
+
+/// What mach_port_peek answers of a queued message.
+#[derive(Clone, Copy, Debug)]
+pub struct Peeked {
+    pub seqno: u32,
+    pub size: u32,
+    pub id: i32,
+    pub trailer: [u8; 68],
+    pub trailer_bytes: u32,
+}
+
+/// mach_port_peek (XNU's ipc_mqueue_peek_locked): the message at `seqno` in the queue of `name`'s receive right in
+/// `task`'s space (0: the head), without taking it. Its size is the kernel's: the user's with the header's 8 more
+/// bytes and each port descriptor's 4. The trailer is the one the message was queued with (trailer size 8, no
+/// context) and the sequence number, up to the audit trailer, and only for a buffer of `room` bytes that holds it.
+pub fn port_peek(task: c_int, name: u32, trailer_type: u32, seqno: u32, room: u32) -> Result<Peeked, c_int> {
+    let _h = IpcHold::new();
+    if !(0..kMaxTasks as c_int).contains(&task) {
+        return Err(16); // KERN_INVALID_TASK
+    }
+    // SAFETY: hold g->lock; the index is in range.
+    unsafe {
+        if !(*task_ptr(task)).used {
+            return Err(16);
+        }
+        if name == 0 || name == kDead {
+            return Err(17); // KERN_INVALID_RIGHT
+        }
+        let trailer_bytes = trailer_size(u64::from(trailer_type));
+        if (trailer_type >> 24) & 0xf > 3 || trailer_bytes > room {
+            return Err(18); // KERN_INVALID_VALUE
+        }
+        let e = entry_in(task, name);
+        // XNU looks the name up to its object first: a dead name has none.
+        if e.is_null() || (!(*e).pset && ((*e).dead_urefs != 0 || !port_alive((*e).port, (*e).port_gen))) {
+            return Err(15); // KERN_INVALID_NAME
+        }
+        if !(*e).recv {
+            return Err(17);
+        }
+        let p = port_ptr((*e).port);
+        let want = if seqno == 0 { (*p).seqno } else { seqno };
+        let ahead = want.wrapping_sub((*p).seqno); // one before the head wraps past the count
+        if ahead >= (*p).count {
+            return Err(5); // KERN_FAILURE: nothing queued there
+        }
+        let mut m = (*p).head;
+        for _ in 0..ahead {
+            if m.is_null() {
+                break;
+            }
+            m = (*m).next;
+        }
+        if m.is_null() {
+            return Err(5);
+        }
+        let mut size = msg_size(m) + 8;
+        if (*m).bits & 0x80000000 != 0 {
+            size += (0..(*m).ndesc as usize).map(|i| 16 - desc_size((*(*m).descs.add(i)).type_)).sum::<u32>();
+        }
+        Ok(Peeked { seqno: want, size, id: (*m).id as i32, trailer: trailer(&*m, 8, want, 0), trailer_bytes })
+    }
 }
 
 pub fn port_get_context(name: u32, context: &mut u64) -> c_int {
@@ -4647,6 +5420,24 @@ pub fn io_interest_create(wake_port: u32, service_node: u64) -> u64 {
 }
 
 fn create_interest_locked(wake_port: u32, service_node: u64) -> u64 {
+    create_notifier_locked(wake_port, Kobj::kIoInterest, service_node)
+}
+
+/// The notifier right itself is a live matching iterator. Its wakeup has
+/// no service descriptor. The client drains queued entries with IOIteratorNext.
+pub fn io_matching_create(wake_port: u32, iterator: u64) -> u64 {
+    let _h = IpcHold::new();
+    create_notifier_locked(wake_port, Kobj::kIoIterator, iterator)
+}
+
+pub fn io_interest_alive(key: u64) -> bool {
+    let _h = IpcHold::new();
+    let id = port_for_key(key);
+    // SAFETY: the IPC lock covers both port generation checks.
+    id != 0 && unsafe { port_for_key((*port_ptr(id)).interest_wake) != 0 }
+}
+
+fn create_notifier_locked(wake_port: u32, kind: Kobj, data: u64) -> u64 {
     let wake_e = entry(wake_port);
     // SAFETY: hold g->lock.
     unsafe {
@@ -4658,13 +5449,19 @@ fn create_interest_locked(wake_port: u32, service_node: u64) -> u64 {
             return 0;
         }
         let wp_id = (*wake_e).port;
+        let id = try_alloc_port(Kind::kKobj);
+        if id == 0 {
+            return 0;
+        }
         (*port_ptr(wp_id)).srights += 1;
-        let service = io_object_id(service_node);
-        let id = alloc_port(Kind::kKobj);
         let notifier = port_ptr(id);
-        (*notifier).kobj = Kobj::kIoInterest;
-        (*notifier).kobj_data = port_key(wp_id);
-        (*notifier).interest_service = service;
+        (*notifier).kobj = kind;
+        (*notifier).interest_wake = port_key(wp_id);
+        if kind == Kobj::kIoInterest {
+            (*notifier).interest_service = io_object_id(data);
+        } else {
+            (*notifier).kobj_data = data;
+        }
         (*notifier).srights = 1;
         port_key(id)
     }
@@ -4750,7 +5547,7 @@ fn notify_interest(key: u64, msg_id: u32, body: *const c_void, size: u32, coales
     let notifier = port_ptr(id);
     // SAFETY: hold g->lock.
     unsafe {
-        let dest = port_for_key((*notifier).kobj_data);
+        let dest = port_for_key((*notifier).interest_wake);
         if dest == 0 {
             return false;
         }
@@ -4759,18 +5556,20 @@ fn notify_interest(key: u64, msg_id: u32, body: *const c_void, size: u32, coales
         if coalesce && (*notifier).interest_queued {
             return true;
         }
-        let service = (*notifier).interest_service;
-        (*port_ptr(service)).srights += 1;
         let m = shm::make::<Msg>(1);
         (*m).id = msg_id;
-        (*m).bits = 0x80000000u32;
-        (*m).dest_right = R_SEND as u32;
+        (*m).dest_right = R_SEND;
         (*m).io_notifier = key;
-        (*m).ndesc = 1;
-        (*m).descs = shm::make::<Desc>(1);
-        (*(*m).descs).type_ = 0;
-        (*(*m).descs).port = service;
-        (*(*m).descs).right = R_SEND;
+        let service = (*notifier).interest_service;
+        if service != 0 {
+            (*port_ptr(service)).srights += 1;
+            (*m).bits = 0x80000000u32;
+            (*m).ndesc = 1;
+            (*m).descs = shm::make::<Desc>(1);
+            (*(*m).descs).type_ = 0;
+            (*(*m).descs).port = service;
+            (*(*m).descs).right = R_SEND;
+        }
         if size != 0 {
             ptr::copy_nonoverlapping(body.cast::<u8>(), (*m).body_for_copy(size), size as usize);
         }
@@ -4812,7 +5611,7 @@ pub fn kernel_send(dest_name: u32, dest_disposition: u32, msg: &[u8], reply_noti
     let bits = u32::from_ne_bytes(msg[0..4].try_into().unwrap());
     let id = u32::from_ne_bytes(msg[20..24].try_into().unwrap());
     let mut m: *mut Msg = ptr::null_mut();
-    let r = copyin_msg(msg.as_ptr(), msg.len() as u32, bits & !0x1F1Fu32, 0, id, &mut m, None);
+    let r = copyin_msg(msg.as_ptr(), msg.len() as u32, bits & !0x1F1Fu32, 0, id, &mut m, Sender::Kernel);
     if r != 0 {
         if right == R_SEND {
             drop_send(dest_id);
@@ -4822,14 +5621,7 @@ pub fn kernel_send(dest_name: u32, dest_disposition: u32, msg: &[u8], reply_noti
     }
     // SAFETY: hold g->lock; copyin_msg succeeded so m is valid.
     unsafe {
-        (*m).sender_pid = 0;
-        (*m).sender_uid = 0;
-        (*m).sender_gid = 0;
-        (*m).sender_ruid = 0;
-        (*m).sender_rgid = 0;
-        (*m).sender_auid = -1;
-        (*m).sender_asid = 100000;
-        (*m).dest_right = right as u32;
+        (*m).dest_right = right;
         (*m).owns_dest_send = right == R_SEND;
         if notifier != 0 {
             (*(*m).descs).port = notifier;
@@ -4840,8 +5632,112 @@ pub fn kernel_send(dest_name: u32, dest_disposition: u32, msg: &[u8], reply_noti
     MACH_MSG_SUCCESS as u64
 }
 
+/// What a send to a full port waits for.
+struct SendWait {
+    port: u32,
+    gen: u32,
+    seq: u32,
+}
+
+/// Under the IPC lock: whether the message `a` must wait for room in its destination's queue. Only a send right
+/// waits; a send-once right's message always has a place, as in XNU.
+fn send_must_wait(a: &MsgArgs) -> Option<SendWait> {
+    let disposition = a.bits & 0x1F;
+    let e = entry(a.remote);
+    if !matches!(disposition, 17 | 19 | 20) || e.is_null() {
+        return None;
+    }
+    // SAFETY: hold g->lock.
+    unsafe {
+        let (id, gen) = ((*e).port, (*e).port_gen);
+        let right = if disposition == 20 { (*e).recv } else { (*e).send_urefs > 0 };
+        if (*e).dead_urefs != 0 || id == kDead || !right || !port_alive(id, gen) {
+            return None;
+        }
+        let p = port_ptr(id);
+        if (*p).kind != Kind::kNormal || (*p).count < (*p).qlimit || !features::on(Feature::PortLimit) {
+            return None;
+        }
+        Some(SendWait { port: id, gen, seq: (*ptr::addr_of!((*p).send_seq)).load(Ordering::Acquire) })
+    }
+}
+
+/// A send that timed out with MACH_SEND_NOTIFY arms the name's send-possible request. Called with g->lock held.
+fn arm_send_possible(name: u32, want: &SendWait) {
+    let e = entry(name);
+    // SAFETY: hold g->lock.
+    unsafe {
+        if e.is_null() || (*e).port != want.port || (*e).port_gen != want.gen || (*e).dn_sp != 1 {
+            return;
+        }
+        (*e).dn_sp = 2;
+        (*port_ptr(want.port)).sp_armed += 1;
+        on_queue_space(want.port); // room since the wait ended: told at once
+    }
+}
+
+/// Holds a send back while its destination's queue is full. Returns with the IPC lock held once the message can be
+/// queued, or the error that ends the send.
+fn wait_for_room(a: &MsgArgs) -> Result<IpcHold, u32> {
+    let has_timeout = a.options & 0x10 /*MACH_SEND_TIMEOUT*/ != 0;
+    let mut waited: Option<(u32, u32)> = None;
+    let mut deadline = 0i64;
+    let mut timed_out = has_timeout && a.timeout_ms == 0;
+    loop {
+        let hold = IpcHold::new();
+        let want = send_must_wait(a);
+        if let Some((port, gen)) = waited {
+            // A name that was freed or names another port by now does not redirect the message.
+            let e = entry(a.remote);
+            // SAFETY: hold g->lock.
+            let same = unsafe { !e.is_null() && (*e).port == port && (*e).port_gen == gen && port_alive(port, gen) };
+            if !same {
+                return Err(MACH_SEND_INVALID_DEST);
+            }
+        }
+        let Some(want) = want else { return Ok(hold) };
+        if waited.is_none() {
+            // A malformed message is refused now, not after a wait.
+            // SAFETY: the sender's message of send_size bytes.
+            unsafe { scan_msg_descriptors(a.buf as *const u8, a.send_size, a.bits, None) }?;
+            if has_timeout && !timed_out {
+                deadline =
+                    monotonic_now_ns().saturating_add(a.timeout_ms.min(i64::MAX as u64 / 2_000_000) as i64 * 1_000_000);
+            }
+            waited = Some((want.port, want.gen));
+        }
+        if timed_out {
+            if a.options & 0x80 /*MACH_SEND_NOTIFY*/ != 0 {
+                arm_send_possible(a.remote, &want);
+            }
+            return Err(MACH_SEND_TIMED_OUT);
+        }
+        // SAFETY: the port table is permanent; send_seq and send_waiters survive the slot's reuse.
+        let (word, waiters) = unsafe {
+            let p = port_ptr(want.port);
+            (&*ptr::addr_of!((*p).send_seq), &*ptr::addr_of!((*p).send_waiters))
+        };
+        waiters.fetch_add(1, Ordering::Relaxed);
+        drop(hold);
+        let left = if has_timeout { (deadline - monotonic_now_ns()).max(0) } else { -1 };
+        let end = wait_interruptibly(word, want.seq, left);
+        waiters.fetch_sub(1, Ordering::Relaxed);
+        match end {
+            Waited::Interrupted => return Err(MACH_SEND_INTERRUPTED),
+            Waited::TimedOut => timed_out = true,
+            Waited::Woken => timed_out = has_timeout && monotonic_now_ns() >= deadline,
+        }
+    }
+}
+
 pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
     if (a.options & 1) != 0 {
+        if a.send_size > kMaxSendSize {
+            return MACH_SEND_TOO_LARGE as u64;
+        }
+        if a.send_size < 24 {
+            return MACH_SEND_MSG_TOO_SMALL as u64;
+        }
         let buf = a.buf as *mut u8;
         let remote_disp = a.bits & 0x1F;
         let mut kind = Kobj::kNone;
@@ -4849,7 +5745,10 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
         let mut send_err = MACH_MSG_SUCCESS as u64;
         let mut deallocs = DeallocList::new();
         {
-            let _h = IpcHold::new();
+            let _h = match wait_for_room(a) {
+                Ok(hold) => hold,
+                Err(e) => return e as u64,
+            };
             let re = entry(a.remote);
             // SAFETY: hold g->lock.
             let is_kobj = unsafe {
@@ -4892,11 +5791,11 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                     send_err = MACH_SEND_INVALID_DEST as u64;
                 } else {
                     let mut m: *mut Msg = ptr::null_mut();
-                    send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &mut m, Some(&mut deallocs));
+                    send_err = copyin_msg(buf, a.send_size, a.bits, a.local, a.id, &mut m, Sender::Task(&mut deallocs));
                     if send_err == 0 {
                         // SAFETY: hold g->lock; m is valid.
                         unsafe {
-                            (*m).dest_right = if right == R_RECEIVE { R_SEND as u32 } else { right as u32 };
+                            (*m).dest_right = if right == R_RECEIVE { R_SEND } else { right };
                             (*m).owns_dest_send = right == R_SEND;
                         }
                         enqueue(dest_id, m);
@@ -4938,26 +5837,44 @@ pub fn mach_msg(c: &mut Ctx, a: &MsgArgs) -> u64 {
                     &reply[..rsize as usize],
                     reply_notifier,
                 );
+                mig::reclaim_oversized_reply_bufs();
                 if r != 0 && a.local != 0 && rsize != 0 {
                     logf!("ikernel: MIG %u reply to %#x failed: %#llx", a.id, a.local, r as libc::c_ulonglong);
                     return 0x10000009; // MACH_SEND_INVALID_REPLY
                 }
+            } else {
+                mig::reclaim_oversized_reply_bufs();
             }
         }
     }
     if (a.options & 2) != 0 {
         let timeout = if (a.options & 0x100) != 0 { a.timeout_ms as i64 } else { -1 };
         let mut out_size = 0u32;
-        return receive(a.rcv_name, a.options, a.buf as *mut u8, a.rcv_size, timeout, &mut out_size);
+        return receive_of(
+            a.rcv_name,
+            0,
+            a.options,
+            (a.buf as *mut u8, a.aux),
+            a.rcv_size,
+            timeout,
+            &mut out_size,
+            None,
+            None,
+        );
     }
     MACH_MSG_SUCCESS as u64
 }
 
 /// Receive readiness for kevent: does the port or port set have a message, and its size.
 pub fn peek(name: u32, size: &mut u32, member_name: Option<&mut u32>) -> bool {
+    peek_watched(name, 0, size, member_name)
+}
+
+/// peek for a knote: false once the name stands for another port than the one it watches (`key`, of set_ready_hook).
+pub fn peek_watched(name: u32, key: u64, size: &mut u32, member_name: Option<&mut u32>) -> bool {
     let _h = IpcHold::new();
     let mut bad = false;
-    let id = ready_port(name, &mut bad);
+    let id = ready_port(name, key, &mut bad);
     if id == 0 {
         return false;
     }
@@ -4972,7 +5889,22 @@ pub fn peek(name: u32, size: &mut u32, member_name: Option<&mut u32>) -> bool {
     true
 }
 
-/// Receives into buf (kevent's MACH_RCV_MSG); returns a mach_msg return code.
+/// Receives into buf for a knote that watches `key` (MACH_RCV_MSG); returns a mach_msg return code.
+#[allow(clippy::too_many_arguments)]
+pub fn receive_watched(
+    name: u32,
+    key: u64,
+    options: u64,
+    buf: u64,
+    size: u32,
+    out_size: &mut u32,
+    out_member: Option<&mut u32>,
+    out_more: Option<&mut bool>,
+) -> u64 {
+    receive_of(name, key, options, (buf as *mut u8, 0), size, 0, out_size, out_member, out_more)
+}
+
+#[cfg(test)]
 pub fn receive_into(name: u32, options: u64, buf: u64, size: u32, out_size: &mut u32) -> u64 {
     receive(name, options, buf as *mut u8, size, 0, out_size)
 }
@@ -5018,13 +5950,21 @@ unsafe fn copy_other_hooks(p: *const Port, out: &mut Vec<u64>) {
     }
 }
 
-pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) {
-    let ready = {
+/// The port or set this task can watch under `name` now, 0: none.
+pub fn ready_hook_key(name: u32) -> u64 {
+    let _h = IpcHold::new();
+    // SAFETY: watchable_port checked the entry, under the lock.
+    watchable_port(name).map_or(0, |_| port_key(unsafe { (*entry(name)).port }))
+}
+
+/// Returns the key of the port or set that is watched now, 0: the name has no receive right here.
+pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) -> u64 {
+    let (ready, key) = {
         let _h = IpcHold::new();
-        let Some(p) = watchable_port(name) else { return };
+        let Some(p) = watchable_port(name) else { return 0 };
         // SAFETY: hold g->lock.
         unsafe {
-            g_hook.store(hook as usize, Ordering::Relaxed);
+            g_hook.store(hook as usize, Ordering::Release);
             if (*p).hook_task == cur_task() {
                 let older = shm::make::<ReadyLink>(1);
                 older.write(ReadyLink { cookie: (*p).hook_cookie, next: (*p).other_hooks });
@@ -5034,19 +5974,15 @@ pub fn set_ready_hook(name: u32, hook: ReadyHook, cookie: u64) {
                 (*p).hook_posted = false;
             }
             (*p).hook_cookie = cookie;
-            let mut r = !(*p).head.is_null();
-            if (*p).kind == Kind::kSet {
-                for i in 0..(*p).nmembers as usize {
-                    r |= !(*port_ptr(*(*p).members.add(i))).head.is_null();
-                }
-            }
-            r
+            let r = !(*p).head.is_null() || ((*p).kind == Kind::kSet && !(*p).ready_head.is_null());
+            (r, port_key((*entry(name)).port))
         }
     };
     start_watch();
     if ready {
         hook(cookie);
     }
+    key
 }
 
 pub fn clear_ready_hook(name: u32, cookie: u64) {
@@ -5083,8 +6019,7 @@ pub fn clear_ready_hook(name: u32, cookie: u64) {
 
 pub fn mk_timer_create() -> u32 {
     let _h = IpcHold::new();
-    let id = alloc_port(Kind::kTimer);
-    insert(id, R_RECEIVE)
+    new_receive_right(Kind::kTimer).unwrap_or(0) // MACH_PORT_NULL: a table is full
 }
 
 pub fn mk_timer_destroy(name: u32) -> c_int {
@@ -5165,6 +6100,224 @@ mod tests {
     }
 
     #[test]
+    fn descriptors_are_checked_against_the_bytes_sent() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let port = port_allocate(1);
+        // A complex message with `count` declared and these descriptors.
+        let send = |count: u32, descs: &[&[u8]]| {
+            let mut msg = vec![0u8; 24];
+            msg[..4].copy_from_slice(&0x8000_0000u32.to_ne_bytes());
+            msg.extend(count.to_ne_bytes());
+            descs.iter().for_each(|d| msg.extend(*d));
+            kernel_send(port, 20, &msg, 0) as u32
+        };
+        let port_desc = |name: u32, disposition: u8, type_: u8| {
+            let mut d = [0u8; 16];
+            let at = if type_ == 0 { 0 } else { 12 };
+            d[at..at + 4].copy_from_slice(&name.to_ne_bytes());
+            (d[10], d[11]) = (disposition, type_);
+            d
+        };
+        let ool_ports = |names: &[u32], count: u32| {
+            let mut d = [0u8; 16];
+            d[..8].copy_from_slice(&(names.as_ptr() as u64).to_ne_bytes());
+            (d[9], d[10], d[11]) = (1, 20, 2);
+            d[12..].copy_from_slice(&count.to_ne_bytes());
+            d
+        };
+        let good = port_desc(port, 20, 0);
+        assert_eq!(send(1, &[&good[..12]]), 0);
+        assert_eq!(send(u32::MAX, &[&good[..12]]), MACH_SEND_MSG_TOO_SMALL);
+        assert_eq!(send(2, &[&good[..12]]), MACH_SEND_MSG_TOO_SMALL);
+        assert_eq!(send(1, &[&port_desc(port, 20, 4)[..12]]), MACH_SEND_MSG_TOO_SMALL);
+        assert_eq!(send(1, &[&port_desc(port, 20, 5)]), MACH_SEND_INVALID_TYPE);
+        let mut bad_copy = ool_ports(&[], 0);
+        bad_copy[9] = 2;
+        assert_eq!(send(1, &[&bad_copy]), MACH_SEND_INVALID_TYPE);
+        // Too many ports is told before a name is read (the address is not a mapped one).
+        assert_eq!(send(1, &[&ool_ports(&[], 16384)]), MACH_SEND_TOO_LARGE);
+        // Inline port descriptors and OOL name arrays share one limit. The
+        // first excess descriptor wins even if a later descriptor is invalid.
+        let inline = port_desc(0, 20, 0);
+        let names = [0u32];
+        let array = ool_ports(&names, 1);
+        let invalid = port_desc(0, 20, 5);
+        let mut descs = vec![&inline[..12]; 16_384];
+        assert_eq!(send(16_384, &descs), MACH_SEND_TOO_LARGE);
+        descs[16_383] = &array;
+        assert_eq!(send(16_384, &descs), MACH_SEND_TOO_LARGE);
+        descs.push(&invalid);
+        assert_eq!(send(16_385, &descs), MACH_SEND_TOO_LARGE);
+        let long_port = port_allocate(1);
+        for with_array in [false, true] {
+            let mut msg = vec![0u8; 24];
+            msg[..4].copy_from_slice(&0x8000_0000u32.to_ne_bytes());
+            msg.extend(16_383u32.to_ne_bytes());
+            let count = 16_383 - usize::from(with_array);
+            for d in &descs[..count] {
+                msg.extend(*d);
+            }
+            if with_array {
+                msg.extend(array);
+            }
+            assert_eq!(kernel_send(long_port, 20, &msg, 0), 0);
+            let mut recv = vec![0u8; msg.len() + 68];
+            assert_eq!(receive_into(long_port, 0, recv.as_mut_ptr() as u64, recv.len() as u32, &mut 0), 0);
+            assert_eq!(&recv[24..28], &16_383u32.to_ne_bytes());
+            let end = 28 + 12 * count;
+            assert_eq!((recv[39], recv[end - 1]), (0, 0));
+            if with_array {
+                assert_eq!(recv[end + 11], 2);
+                let addr = u64::from_ne_bytes(recv[end..end + 8].try_into().unwrap());
+                assert_ne!(addr, 0);
+                assert_eq!(&recv[end + 12..end + 16], &1u32.to_ne_bytes());
+                // SAFETY: the descriptor above maps exactly one 32-bit name.
+                assert_eq!(unsafe { (addr as *const u32).read_unaligned() }, 0);
+                assert_eq!(vm::deallocate(addr, 4), 0);
+            }
+        }
+        // A bad name later in the message gives back what the earlier ones took.
+        let srights = || {
+            let _h = IpcHold::new();
+            // SAFETY: under the IPC lock.
+            unsafe { (*port_ptr((*entry(port)).port)).srights }
+        };
+        let before = srights();
+        assert_eq!(send(2, &[&good[..12], &port_desc(0xdead, 19, 4)]), MACH_SEND_INVALID_RIGHT);
+        assert_eq!(send(1, &[&ool_ports(&[port, port, 0xdead], 3)]), MACH_SEND_INVALID_RIGHT);
+        assert_eq!(srights(), before);
+        // Five descriptors: past the four kept on the stack.
+        assert_eq!(send(5, &[&good[..12]; 5]), 0);
+        assert_eq!(srights(), before + 6); // (and the one it is sent with)
+    }
+
+    #[test]
+    fn default_queue_allows_a_relative_fig_rpc_reservation() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let limit = |port| {
+            let (mut value, mut count) = (0i32, 1u32);
+            assert_eq!(
+                port_get_attributes(port, 1, ptr::from_mut(&mut value) as u64, ptr::from_mut(&mut count) as u64),
+                0
+            );
+            assert_eq!(count, 1);
+            value
+        };
+        for port in [port_allocate(1), port_construct(0, 0).unwrap()] {
+            let cur = limit(port);
+            assert_eq!(cur, 5);
+            let bytes = [0u8; 24];
+            let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            let args = MsgArgs {
+                options: 1 | 0x10,
+                remote: port,
+                bits: 20,
+                buf: bytes.as_ptr() as u64,
+                send_size: 24,
+                ..Default::default()
+            };
+            for _ in 0..5 {
+                assert_eq!(mach_msg(&mut ctx, &args), 0);
+            }
+            assert_eq!(mach_msg(&mut ctx, &args), MACH_SEND_TIMED_OUT as u64);
+            assert_eq!(port_set_attributes(port, 1, &[cur + 10]), 0);
+            assert_eq!(limit(port), 15);
+            assert_eq!(mach_msg(&mut ctx, &args), 0);
+        }
+        let options = [0x02u32, 1024];
+        assert_eq!(limit(port_construct(options.as_ptr() as u64, 0).unwrap()), 1024);
+    }
+
+    #[test]
+    fn a_full_port_holds_senders_back_until_there_is_room() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let (port, told) = (port_allocate(1), port_allocate(1));
+        assert_eq!(port_insert_right(port, port, 20), 0);
+        assert_eq!(port_set_attributes(port, 1, &[1025]), 18);
+        assert_eq!(port_set_attributes(port, 1, &[]), 4);
+        assert_eq!(port_set_attributes(0x1234_5603, 1, &[1]), 15);
+        assert_eq!(port_set_attributes(port, 1, &[2]), 0);
+        let mut status = ([0i32; 10], 10u32);
+        assert_eq!(port_get_attributes(port, 2, status.0.as_mut_ptr() as u64, ptr::from_mut(&mut status.1) as u64), 0);
+        assert_eq!(status.0[3], 2);
+        // (name, disposition, options beside MACH_SEND_MSG, timeout)
+        let send = move |disposition: u32, options: u64, timeout_ms: u64| {
+            let body = [0u8; 24];
+            let a = MsgArgs {
+                options: 1 | options,
+                bits: disposition,
+                send_size: 24,
+                remote: port,
+                local: 0,
+                voucher: 0,
+                id: 5,
+                buf: body.as_ptr() as u64,
+                rcv_size: 0,
+                rcv_name: 0,
+                timeout_ms,
+                aux: 0,
+            };
+            mach_msg(&mut Ctx { uc: ptr::null_mut(), th: ptr::null_mut() }, &a) as u32
+        };
+        let take = |from: u32| {
+            let (mut out, mut size) = ([0u8; 256], 0);
+            let r = receive_into(from, 0, out.as_mut_ptr() as u64, 256, &mut size) as u32;
+            (r, i32::from_ne_bytes(out[20..24].try_into().unwrap()))
+        };
+        assert_eq!((send(19, 0, 0), send(20, 0, 0)), (0, 0));
+        const TIMEOUT: u64 = 0x10;
+        const NOTIFY: u64 = 0x80;
+        assert_eq!(send(19, TIMEOUT, 0), MACH_SEND_TIMED_OUT);
+        assert_eq!(send(20, TIMEOUT, 5), MACH_SEND_TIMED_OUT);
+        // A send-possible request without sync waits for a send that times out with MACH_SEND_NOTIFY.
+        let mut previous = 0;
+        assert_eq!(port_request_notification(port, 66, 0, told, 21, &mut previous), 0);
+        assert_eq!(take(port), (0, 5));
+        assert_eq!(take(told).0, MACH_RCV_TIMED_OUT);
+        assert_eq!((send(19, 0, 0), send(19, TIMEOUT | NOTIFY, 0)), (0, MACH_SEND_TIMED_OUT));
+        assert_eq!(take(told).0, MACH_RCV_TIMED_OUT);
+        assert_eq!(take(port), (0, 5));
+        assert_eq!(take(told), (0, 66));
+        // With sync: at once while there is room, else when there is.
+        assert_eq!(port_request_notification(port, 66, 1, told, 21, &mut previous), 0);
+        assert_eq!(take(told), (0, 66));
+        assert_eq!(send(19, 0, 0), 0);
+        assert_eq!(port_request_notification(port, 66, 1, told, 21, &mut previous), 0);
+        assert_eq!(take(told).0, MACH_RCV_TIMED_OUT);
+        assert_eq!(port_set_attributes(port, 1, &[3]), 0);
+        assert_eq!(take(told), (0, 66));
+        assert_eq!(port_set_attributes(port, 1, &[2]), 0);
+        // A sender without a timeout waits until a message is taken, or the port dies.
+        let waiting = || {
+            let _h = IpcHold::new();
+            // SAFETY: under the IPC lock.
+            unsafe { (*ptr::addr_of!((*port_ptr((*entry(port)).port)).send_waiters)).load(Ordering::Relaxed) }
+        };
+        for dies in [false, true] {
+            let sender = std::thread::spawn(move || send(19, 0, 0));
+            while waiting() == 0 {
+                std::thread::yield_now();
+            }
+            if dies {
+                assert_eq!(port_mod_refs(port, 1, -1), 0);
+                assert_eq!(sender.join().unwrap(), MACH_SEND_INVALID_DEST);
+            } else {
+                assert_eq!(take(port), (0, 5));
+                assert_eq!(sender.join().unwrap(), 0);
+            }
+        }
+    }
+
+    #[test]
     fn short_bodies_share_the_message_block_on_delivery_and_discard() {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
@@ -5201,6 +6354,181 @@ mod tests {
         }
     }
     #[test]
+    fn exception_ports_are_kept_swapped_and_inherited() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let me = current_task();
+        let srights = |name| {
+            let _h = IpcHold::new();
+            // SAFETY: the name is this test's live port.
+            unsafe { (*port_ptr((*entry(name)).port)).srights }
+        };
+        let (a, b) = (port_allocate(1), port_allocate(1));
+        let thread = kobject_port(Kobj::kThread, 0);
+        for target in [ExcTarget::Task(me as u64), ExcTarget::Thread(thread), ExcTarget::Host] {
+            let set = |mask, name, behavior, swap| exception_ports_set(target, mask, name, behavior, 6, swap);
+            // Type 0 and types past the last, a base behavior that is none, and protected identity without codes.
+            assert_eq!(set(1, a, 1, false), Err(4));
+            assert_eq!(set(1 << 14, a, 1, false), Err(4));
+            assert_eq!(set(2, a, 6, false), Err(4));
+            assert_eq!(set(2, a, 4, false), Err(4));
+            assert_eq!(set(2, kDead, 1, false), Err(17));
+            assert_eq!(exception_ports_get(target, 1), Err(4));
+            assert_eq!(set(0b1110, a, 0x8000_0001u32 as i32, false).map(|o| o.count), Ok(0));
+            assert_eq!(srights(a), 3);
+            let old = set(0b0110, b, 1, true).unwrap();
+            assert_eq!((old.count, old.masks[0], old.ports[0], old.flavors[0]), (1, 0b0110, a, 6));
+            let now = exception_ports_get(target, 0b11110).unwrap();
+            assert_eq!(
+                (now.count, &now.masks[..3], &now.ports[..3]),
+                (3, &[0b0110, 0b1000, 0b10000][..], &[b, a, 0][..])
+            );
+            if target == ExcTarget::Task(me as u64) {
+                let before = srights(b);
+                let child = task_create_for_spawn(77, me);
+                assert_eq!(srights(b), before + 2);
+                assert_eq!(exception_ports_get(ExcTarget::Task(child as u64), 0b10).map(|o| o.ports[0]), Ok(b));
+                task_destroy(child, 77);
+                assert_eq!(srights(b), before + 1); // the name the last get gave
+            }
+            set(kValidExcMask, 0, 0, false).unwrap();
+            for name in [a, b] {
+                while srights(name) > 0 {
+                    assert_eq!(port_mod_refs(name, 0, -1), 0);
+                }
+            }
+        }
+        assert_eq!(exception_ports_get(ExcTarget::Task(kMaxTasks as u64), 2), Err(16));
+        assert_eq!(exception_ports_get(ExcTarget::Thread(a), 2), Err(4));
+        // A dying thread gives its handlers' rights back.
+        exception_ports_set(ExcTarget::Thread(thread), 2, a, 1, 0, false).unwrap();
+        assert_eq!(srights(a), 1);
+        {
+            let _h = IpcHold::new();
+            // SAFETY: the name is this test's live port.
+            kill_port(unsafe { (*entry(thread)).port }, false);
+        }
+        assert_eq!(srights(a), 0);
+    }
+    #[test]
+    fn full_tables_are_reported_and_leave_nothing_behind() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let me = current_task();
+        let taken = || {
+            let _h = IpcHold::new();
+            // SAFETY: the IPC lock is held; every index is in range.
+            unsafe { (0..kMaxNames).filter(|&i| (*names(me).add(i)).used).count() }
+        };
+        // Every name of the task is taken.
+        let take_free_names = || {
+            let _h = IpcHold::new();
+            // SAFETY: as above; the entries marked here name no port.
+            unsafe {
+                let mut marked = Vec::new();
+                for i in 0x10..kMaxNames {
+                    let e = names(me).add(i);
+                    if !(*e).used {
+                        (*e).used = true;
+                        marked.push(i);
+                    }
+                }
+                marked
+            }
+        };
+        let service = port_allocate(1);
+        let worker = ThreadPort::create();
+        assert_eq!(port_deallocate(worker.name), 0);
+        let marked = take_free_names();
+        assert_eq!(taken(), kMaxNames - 0x10 + (0..0x10).filter(|&i| unsafe { (*names(me).add(i)).used }).count());
+        for right in [1, 3, 4] {
+            assert_eq!(try_port_allocate(right), Err(3));
+        }
+        assert_eq!((port_construct(0, 0), mk_timer_create()), (Err(3), 0));
+        let owned_head = || {
+            let _h = IpcHold::new();
+            // SAFETY: access to the current task is locked.
+            unsafe { (*task_ptr(me)).owned_head }
+        };
+        let head = owned_head();
+        assert_eq!(head, worker.key as u32);
+        assert_eq!(semaphore_create(1), 0);
+        assert_eq!(kobject_port(Kobj::kThread, 0), 0);
+        assert_eq!(ThreadPort::create(), ThreadPort::default());
+        assert_eq!(worker.restore(), ThreadPort { name: 0, key: worker.key });
+        assert_eq!(owned_head(), head);
+        assert_eq!(kobject_port(Kobj::kWorkInterval, 0), kDead);
+        // A right that finds no name is let go, not leaked.
+        {
+            let _h = IpcHold::new();
+            // SAFETY: the name is this test's live port.
+            let id = unsafe { (*entry(service)).port };
+            let other = alloc_port(Kind::kNormal);
+            unsafe { (*port_ptr(other)).srights = 1 };
+            assert_eq!(insert(other, R_SEND), kDead);
+            assert_eq!(unsafe { (*port_ptr(other)).srights }, 0);
+            assert_ne!(id, 0);
+        }
+        for i in marked {
+            let _h = IpcHold::new();
+            // SAFETY: marked above.
+            unsafe { *names(me).add(i) = Entry::default() };
+        }
+        let restored = worker.restore();
+        assert_eq!(restored.key, worker.key);
+        assert_ne!(restored.name, 0);
+        restored.terminate(restored.name);
+        // Every port of the system is taken: the name that was chosen first is given back.
+        let before = taken();
+        {
+            let _h = IpcHold::new();
+            while try_alloc_port(Kind::kNormal) != 0 {}
+        }
+        for right in [1, 3] {
+            assert_eq!(try_port_allocate(right), Err(6));
+        }
+        assert_eq!((port_construct(0, 0), mk_timer_create(), taken()), (Err(6), 0, before));
+        assert_eq!(semaphore_create(1), 0);
+        assert_eq!(ThreadPort::create(), ThreadPort::default());
+        assert_eq!(taken(), before);
+        assert!(try_port_allocate(4).is_ok());
+    }
+    #[test]
+    fn peek_describes_a_queued_message_and_leaves_it() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let (port, me) = (port_allocate(1), current_task());
+        let peek = |name, ttype, seqno, room| port_peek(me, name, ttype, seqno, room).map(|p| (p.seqno, p.size, p.id));
+        assert_eq!(peek(port, 0, 0, 68), Err(5));
+        for id in [0x111i32, 0x222] {
+            let mut msg = [0u8; 40];
+            msg[20..24].copy_from_slice(&id.to_ne_bytes());
+            assert_eq!(kernel_send(port, 20, &msg, 0), 0);
+        }
+        let (head, size, id) = peek(port, 0, 0, 68).unwrap();
+        assert_eq!((size, id), (48, 0x111));
+        assert_eq!(peek(port, 0, head.wrapping_add(1), 68).map(|p| p.2), Ok(0x222));
+        assert_eq!(peek(port, 0, head.wrapping_add(2), 68), Err(5));
+        // Nothing was taken: the first message is still the one received.
+        let (mut out, mut got) = ([0u8; 256], 0);
+        assert_eq!(receive_into(port, 0, out.as_mut_ptr() as u64, 256, &mut got), 0);
+        assert_eq!((got, i32::from_ne_bytes(out[20..24].try_into().unwrap())), (40, 0x111));
+        assert_eq!(peek(port, 0, 0, 68).map(|p| p.2), Ok(0x222));
+        // The audit trailer (elements 3) is 52 bytes and needs that room; a higher element is refused.
+        let p = port_peek(me, port, 3 << 24, 0, 68).unwrap();
+        assert_eq!((p.trailer_bytes, p.trailer[4]), (52, 8));
+        assert_eq!(peek(port, 3 << 24, 0, 51), Err(18));
+        assert_eq!(peek(port, 4 << 24, 0, 68), Err(18));
+        assert_eq!((peek(0, 0, 0, 68), peek(kDead, 0, 0, 68)), (Err(17), Err(17)));
+        assert_eq!(peek(name_of(kMaxNames as u32 - 1), 0, 0, 68), Err(15));
+    }
+    #[test]
     fn single_descriptor_envelopes_round_trip_and_release() {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
@@ -5223,7 +6551,7 @@ mod tests {
                         // SAFETY: the head remains pinned by the IPC lock.
                         unsafe {
                             let head = (*port_ptr((*entry(port)).port)).head;
-                            assert_eq!((*head).packed, msg.len() <= 104);
+                            assert_eq!((*head).packed, len <= 64);
                         }
                     }
                     let mut out = [0u8; 256];
@@ -5308,6 +6636,126 @@ mod tests {
         assert_eq!(ThreadPort::from_name(other.name), other);
         other.terminate(other.name);
         task_destroy(child, 2);
+    }
+
+    #[test]
+    fn receive_faults_retire_names_and_mappings_without_losing_existing_refs() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let used = || {
+            let _hold = IpcHold::new();
+            // SAFETY: the IPC lock protects this task's name table.
+            unsafe { (0..kMaxNames).filter(|&i| (*names(cur_task()).add(i)).used).count() }
+        };
+        let port = port_allocate(1);
+        let reply = port_allocate(1);
+        let mut buf = [0u32; 48];
+        let addr = buf.as_mut_ptr() as u64;
+        let fault = MACH_RCV_INVALID_DATA as u64;
+        let base = used();
+        // A send-once reply must get its destruction notification even
+        // when no header bytes could reach the receiver.
+        let msg = MsgArgs {
+            options: 1,
+            remote: port,
+            local: reply,
+            bits: 20 | 21 << 8,
+            send_size: 24,
+            buf: addr,
+            ..Default::default()
+        };
+        assert_eq!(mach_msg(&mut ctx, &msg), 0);
+        assert_eq!(receive_into(port, 4, 1, 8, &mut 0), fault);
+        assert!(peek(port, &mut 0, None)); // MACH_RCV_LARGE kept the message
+        assert_eq!(receive_into(port, 0, 1, 64, &mut 0), fault);
+        assert_eq!(used(), base);
+        assert!(!peek(port, &mut 0, None));
+        assert_eq!(receive_into(reply, 0, addr, 128, &mut 0), 0);
+        assert_eq!(buf[5], 71);
+        let q = port_allocate(1);
+        assert_eq!(port_insert_right(q, q, 20), 0);
+        let refs = |name, right| {
+            let mut n = 0;
+            assert_eq!(port_get_refs(current_task(), name, right, &mut n), 0);
+            n
+        };
+        // One inline reference, two out of line, plus a memory descriptor.
+        // Fail only at the final vector header, after both mappings exist.
+        let array = [q, q];
+        let a = array.as_ptr() as u64;
+        let mut req = [0u32; 18];
+        req[6] = 3;
+        req[7] = q;
+        req[9] = 19 << 16;
+        req[10..14].copy_from_slice(&[a as u32, (a >> 32) as u32, 2 << 24 | 19 << 16, 2]);
+        req[14..18].copy_from_slice(&[a as u32, (a >> 32) as u32, 1 << 24, 8]);
+        let send = MsgArgs {
+            options: 1,
+            remote: port,
+            bits: 0x80000000 | 20,
+            send_size: 72,
+            buf: req.as_ptr() as u64,
+            ..Default::default()
+        };
+        assert_eq!(mach_msg(&mut ctx, &send), 0);
+        let recv =
+            MsgArgs { options: 2 | 0x100, rcv_name: port, rcv_size: 128, buf: addr, aux: 1, ..Default::default() };
+        assert_eq!(mach_msg(&mut ctx, &recv), fault);
+        assert_eq!((refs(q, 0), refs(q, 1)), (1, 1));
+        for at in [10, 14] {
+            let map = buf[at] as u64 | (buf[at + 1] as u64) << 32;
+            assert_ne!(map, 0);
+            assert!(crate::regions::find(map, 8, false).is_none());
+            assert!(!trap::copy_in(buf.as_mut_ptr().cast(), map, 8));
+        }
+        assert_eq!(used(), base + 1);
+        // Roll back the extra send first. Only a pre-existing reference
+        // survives destruction of an undelivered MOVE_RECEIVE.
+        for previous in [false, true] {
+            let p = port_allocate(1);
+            if previous {
+                assert_eq!(port_insert_right(p, p, 20), 0);
+            }
+            req[6] = 2;
+            req[7] = p;
+            req[9] = 20 << 16;
+            req[10] = p;
+            req[11] = 0;
+            req[12] = 16 << 16;
+            assert_eq!(mach_msg(&mut ctx, &MsgArgs { send_size: 52, buf: req.as_ptr() as u64, ..send }), 0);
+            assert_eq!(mach_msg(&mut ctx, &recv), fault);
+            assert_eq!(used(), base + 1 + usize::from(previous));
+            if previous {
+                assert_eq!(refs(p, 4), 1);
+            }
+        }
+    }
+
+    #[test]
+    fn receive_reports_header_body_and_trailer_faults_at_a_protected_page() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let mut mapping = 0;
+        let size = vm::kPage;
+        assert_eq!(vm::map_anon(&mut mapping, size * 2, 0, 1, 3), 0);
+        // SAFETY: both guest pages are newly allocated and page aligned.
+        assert_eq!(unsafe { libc::mprotect((mapping + size) as *mut c_void, size as usize, libc::PROT_READ) }, 0);
+        let port = port_allocate(1);
+        for available in [0, 12, 24, 27, 28, 35] {
+            assert_eq!(kernel_send(port, 20, &[0; 28], 0), 0);
+            let mut got = 0;
+            assert_eq!(receive_into(port, 0, mapping + size - available, 36, &mut got), MACH_RCV_INVALID_DATA as u64);
+            assert_eq!(got, 0);
+            assert!(!peek(port, &mut 0, None));
+        }
+        assert_eq!(kernel_send(port, 20, &[0; 28], 0), 0);
+        assert_eq!(receive_into(port, 0, mapping + size - 36, 36, &mut 0), 0);
+        assert_eq!(vm::deallocate(mapping, size * 2), 0);
     }
 
     #[test]
@@ -5717,6 +7165,44 @@ mod tests {
     }
 
     #[test]
+    fn service_matching_wakes_the_iterator_without_a_provider_descriptor() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        let wake = port_allocate(1);
+        let key = io_matching_create(wake, 93);
+        let peek = || port_peek(current_task(), wake, 0, 0, 8).map(|m| (m.id, m.size));
+        assert!(io_interest_alive(key));
+        let body = [101u32; 18];
+        let notify = || io_interest_notify(key, 53, body.as_ptr().cast(), 72);
+        assert!(notify());
+        assert!(peek().is_err(), "held until copyout of the registration");
+        let name = test_register_interest(key);
+        let mut data = 0;
+        assert_eq!(kobject_of(name, Some(&mut data)), Kobj::kIoIterator);
+        assert_eq!(data, 93);
+        assert!(notify());
+        assert_eq!(peek(), Ok((53, 104))); // peek includes the larger kernel header
+        let mut msg = [0u32; 64];
+        assert_eq!(receive_into(wake, 0, msg.as_mut_ptr() as u64, 256, &mut 0), 0);
+        assert_eq!(msg[0] & 0x80000000, 0);
+        assert_eq!(msg[1], 96); // guest header plus exactly 72 bytes of notification
+        assert_eq!(msg[2], name);
+        assert_eq!(&msg[6..24], &body);
+        assert!(peek().is_err(), "only one callback was queued");
+        assert_eq!(port_deallocate(msg[2]), 0);
+        assert!(notify());
+        assert_eq!(port_deallocate(name), 0);
+        assert!(!io_interest_alive(key));
+        assert!(peek().is_err(), "last right cancels a queued callback");
+        assert!(!notify());
+        let a = kobject_port(Kobj::kIoObject, 1 << 32 | 94);
+        let b = kobject_port(Kobj::kIoObject, 2 << 32 | 94);
+        assert_ne!(a, b);
+        assert_eq!(b, kobject_port(Kobj::kIoObject, 2 << 32 | 94));
+    }
+
+    #[test]
     fn registry_port_survives_only_while_referenced_by_a_name_or_notifier() {
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         shm::init();
@@ -5902,6 +7388,53 @@ mod tests {
             assert_eq!(port_for_key(key), 0);
         }
         assert!(reused);
+    }
+
+    #[test]
+    fn kernel_sends_and_no_senders_notifications_carry_kernel_tokens() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+        proc::init_first(1);
+        let ctx_id = 0x1020304050607080u64;
+        let port = port_construct(0, ctx_id).unwrap();
+        let check = |is_kernel: bool| {
+            let peeked = port_peek(current_task(), port, 3 << 24, 0, 68).unwrap();
+            let mut buf = [0u8; 128];
+            assert_eq!(receive_into(port, 4 << 24, buf.as_mut_ptr() as u64, buf.len() as u32, &mut 0), 0);
+            let msg_size = u32::from_ne_bytes(buf[4..8].try_into().unwrap());
+            assert_eq!(peeked.size, msg_size + 8);
+            let t = &buf[msg_size as usize..];
+            assert_eq!(&t[12..52], &peeked.trailer[12..52]);
+            assert_eq!(&t[52..60], &ctx_id.to_ne_bytes());
+            if is_kernel {
+                assert_eq!(&t[12..16], &[0; 4]);
+                assert_eq!(&t[16..20], &1i32.to_ne_bytes());
+                assert_eq!(&t[20..52], &[0; 32]);
+            } else {
+                assert_eq!(&t[40..44], &1i32.to_ne_bytes());
+                assert_eq!(&t[48..52], &1i32.to_ne_bytes());
+            }
+        };
+        assert_eq!(kernel_send(port, 20, &[0u8; 24], 0), 0);
+        check(true);
+        let obj = port_allocate(1);
+        assert_eq!(port_insert_right(obj, obj, 20), 0);
+        assert_eq!(port_request_notification(obj, 70, 1, port, 21, &mut 0), 0);
+        assert_eq!(port_deallocate(obj), 0);
+        check(true);
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let bytes = [0u8; 24];
+        let msg = MsgArgs {
+            options: 1,
+            bits: 20,
+            remote: port,
+            buf: bytes.as_ptr() as u64,
+            send_size: 24,
+            ..Default::default()
+        };
+        assert_eq!(mach_msg(&mut ctx, &msg), 0);
+        check(false);
     }
 
     #[test]
@@ -6146,5 +7679,99 @@ mod tests {
             (*tk).waiters.store(0, Ordering::Relaxed);
         }
         assert!(flushed2.is_empty(), "already-posted port must not amplify task futex wakes");
+    }
+
+    #[test]
+    fn io_main_port_is_single_boot_port_and_port_set_ready_fifo_is_exact() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init(1);
+
+        // Repeated io_main_port() calls return the exact same port name with extra send refs (no port table leak).
+        let live_ports = || {
+            let _h = IpcHold::new();
+            // SAFETY: hold g->lock.
+            unsafe { (1..(*ipc_g()).port_hi).filter(|&id| (*port_ptr(id)).used).count() }
+        };
+        let used_before = live_ports();
+        let m1 = io_main_port();
+        let m2 = io_main_port();
+        assert_ne!(m1, 0);
+        assert_eq!(m1, m2);
+        assert_eq!(live_ports(), used_before, "io_main_port must not allocate new ports");
+        port_deallocate(m1);
+        port_deallocate(m2);
+
+        // O(1) ready-member FIFO ordering on a port set + out_more accuracy.
+        let pset = port_allocate(3); // MACH_PORT_RIGHT_PORT_SET
+        let p1 = port_allocate(1);
+        let p2 = port_allocate(1);
+        assert_eq!(port_insert_right(p1, p1, 20), 0);
+        assert_eq!(port_insert_right(p2, p2, 20), 0);
+        assert_eq!(port_insert_member(p1, pset), 0);
+        assert_eq!(port_insert_member(p2, pset), 0);
+
+        // Enqueue p2 first, then p1: FIFO ready queue must yield p2 then p1.
+        let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let mut msg = [0u32; 8];
+        msg[0] = 19; // COPY_SEND
+        msg[1] = 24;
+        msg[2] = p2;
+        msg[5] = 0x2222;
+        let send_args = |m: &[u32; 8]| MsgArgs {
+            options: 1, // MACH_SEND_MSG
+            bits: m[0],
+            send_size: 24,
+            remote: m[2],
+            id: m[5],
+            buf: m.as_ptr() as u64,
+            ..Default::default()
+        };
+        assert_eq!(mach_msg(&mut ctx, &send_args(&msg)), 0);
+        msg[2] = p1;
+        msg[5] = 0x1111;
+        assert_eq!(mach_msg(&mut ctx, &send_args(&msg)), 0);
+
+        let mut rbuf = [0u8; 128];
+        let mut rsize = 0u32;
+        let mut member = 0u32;
+        let mut more = false;
+        let key = ready_hook_key(pset);
+        assert_eq!(
+            receive_watched(
+                pset,
+                key,
+                2,
+                rbuf.as_mut_ptr() as u64,
+                128,
+                &mut rsize,
+                Some(&mut member),
+                Some(&mut more)
+            ),
+            0
+        );
+        assert_eq!(member, p2);
+        assert!(more, "p1 still has a queued message");
+        assert_eq!(
+            receive_watched(
+                pset,
+                key,
+                2,
+                rbuf.as_mut_ptr() as u64,
+                128,
+                &mut rsize,
+                Some(&mut member),
+                Some(&mut more)
+            ),
+            0
+        );
+        assert_eq!(member, p1);
+        assert!(!more, "port set is now drained");
+
+        assert_eq!(port_extract_member(p1, pset), 0);
+        assert_eq!(port_move_member(p2, 0), 0);
+        port_deallocate(p1);
+        port_deallocate(p2);
+        port_deallocate(pset);
     }
 }

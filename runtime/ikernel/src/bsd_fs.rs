@@ -8,16 +8,20 @@ use core::ptr::{null, null_mut, read_unaligned, write_unaligned};
 use core::sync::atomic::{fence, AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering::*};
 
 use crate::darwin as d;
+use crate::features::{self, Feature};
 use crate::gen::*;
 use crate::global::{cbuf, copy_cstr};
 use crate::log::is_log_file;
 use crate::path;
 use crate::proc;
+use crate::qos;
 use crate::shm;
 use crate::sys::errno;
-use crate::trap::{bsd_name, copy_in, Ctx, Sys};
+use crate::threads;
+use crate::trap::{bsd_name, copy_in, copy_out, Ctx, Sys};
 
 pub(crate) mod attribution;
+pub(crate) mod casefold;
 pub(crate) mod revision;
 pub(crate) mod storage;
 
@@ -60,17 +64,721 @@ const CRYPTEX: Mount = Mount {
 };
 const MOUNTS: [Mount; 5] = [ROOT, DEV, DATA, PREBOOT, CRYPTEX];
 const PHONE_MOUNTS: [Mount; 8] = [ROOT, DEV, DATA, PREBOOT, CRYPTEX, XARTS, HARDWARE, UPDATE];
+const MAC_PREBOOT_ON: &CStr = c"/System/Volumes/Preboot";
+const MAC_DATA_ON: &CStr = c"/System/Volumes/Data";
+const MAC_HARDWARE: Mount = Mount {
+    on: c"/System/Volumes/Hardware",
+    kind: c"apfs",
+    from: c"/dev/disk0s2s3",
+    flags: DATA.flags | 0x100000,
+    fsid: 0x1000005,
+};
 const MAC_MOUNTS: [Mount; 5] = [
     Mount { from: c"/dev/disk0s1s1", flags: 0x1000 | 0x4000 | 0x8000 | 0x800000, ..ROOT },
     DEV,
-    Mount { on: c"/System/Volumes/Data", flags: DATA.flags | 0x100000, ..DATA },
-    Mount { on: c"/System/Volumes/Preboot", flags: PREBOOT.flags | 0x100000, ..PREBOOT },
-    CRYPTEX,
+    Mount { on: MAC_DATA_ON, flags: DATA.flags | 0x100000, ..DATA },
+    Mount { on: MAC_PREBOOT_ON, flags: PREBOOT.flags | 0x100000, ..PREBOOT },
+    Mount { from: c"/dev/disk0s1s3", ..CRYPTEX },
 ];
+
+/// Returns `/System/Volumes/Data` if `guest` is a macOS firmlinked root (`/Users`, `/private`,
+/// `/Applications`, `/Library`, `/opt`), matching `bsd_fs.cpp:firmlink_mount`.
+pub fn firmlink_mount(guest: &[u8]) -> Option<&'static CStr> {
+    if !d::g_macos_ssv.load(Relaxed) || !guest.starts_with(b"/") {
+        return None;
+    }
+    let mounts = casefold::mounts();
+    if mounts.len() > 5 {
+        let fold = mounts[5].on.to_bytes();
+        if guest.strip_prefix(fold).is_some_and(|rest| rest.is_empty() || rest[0] == b'/') {
+            return None;
+        }
+    }
+    for root in [b"/Users".as_slice(), b"/private", b"/Applications", b"/Library", b"/opt"] {
+        if guest.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest[0] == b'/') {
+            return Some(MAC_DATA_ON);
+        }
+    }
+    None
+}
+
+pub fn firmlink_alias(fsid: i32) -> i32 {
+    if d::g_macos_ssv.load(Relaxed) && fsid == DATA.fsid {
+        ROOT.fsid
+    } else {
+        fsid
+    }
+}
+
+#[derive(Clone)]
+struct ResolvedMount {
+    on: [u8; crate::diskimage::K_MOUNT_POINT_MAX],
+    kind: &'static CStr,
+    from: [u8; crate::diskimage::K_SOURCE_MAX],
+    name: [u8; 256],
+    flags: u32,
+    fsid: i32,
+    vol_size: u64,
+    vol_free: u64,
+    attached: bool,
+    static_mount: Mount,
+}
+
+impl ResolvedMount {
+    fn from_static(m: Mount) -> Self {
+        let mut on = [0u8; crate::diskimage::K_MOUNT_POINT_MAX];
+        let mut from = [0u8; crate::diskimage::K_SOURCE_MAX];
+        copy_cstr(&mut on, m.on.to_bytes());
+        copy_cstr(&mut from, m.from.to_bytes());
+        Self {
+            on,
+            kind: m.kind,
+            from,
+            name: [0u8; 256],
+            flags: m.flags,
+            fsid: m.fsid,
+            vol_size: 0,
+            vol_free: 0,
+            attached: false,
+            static_mount: m,
+        }
+    }
+
+    fn on_cstr(&self) -> &CStr {
+        cbuf(&self.on)
+    }
+
+    fn from_cstr(&self) -> &CStr {
+        cbuf(&self.from)
+    }
+
+    fn name_cstr(&self) -> &CStr {
+        cbuf(&self.name)
+    }
+}
+
+// ---- Runtime attached disk image volumes (shared in shm) --------------------------------
+
+const K_MAX_VOLUMES: usize = 8;
+
+#[repr(C)]
+struct Volume {
+    access_tid: [i32; 65],
+    generation: u64,
+    used: bool,
+    pending: bool,
+    on: [u8; crate::diskimage::K_MOUNT_POINT_MAX],
+    from: [u8; crate::diskimage::K_SOURCE_MAX],
+    name: [u8; 256],
+    token: [u8; 2 * crate::diskimage::K_TOKEN_BYTES + 1],
+    owner_pid: i32,
+    owner_start: u64,
+    image: [u8; 1024],
+    flags: u32,
+    fsid: i32,
+    image_dev: u64,
+    image_ino: u64,
+    size: u64,
+    free: u64,
+}
+
+#[repr(C)]
+struct Volumes {
+    lock: shm::Lock,
+    gen: AtomicU32,
+    count: AtomicU32,
+    pending: AtomicU32,
+    places: shm::Lock,
+    hidden: AtomicU32,
+    next_generation: u64,
+    v: [Volume; K_MAX_VOLUMES],
+}
+
+static G_VOLUMES: core::sync::atomic::AtomicPtr<Volumes> = core::sync::atomic::AtomicPtr::new(null_mut());
+
+pub fn init_volumes() {
+    if G_VOLUMES.load(Acquire).is_null() {
+        let p = shm::make::<Volumes>(1);
+        if !p.is_null() {
+            let _ = G_VOLUMES.compare_exchange(null_mut(), p, AcqRel, Acquire);
+        }
+    }
+}
+
+fn volumes_table() -> Option<&'static mut Volumes> {
+    let p = G_VOLUMES.load(Acquire);
+    if p.is_null() {
+        None
+    } else {
+        // SAFETY: allocated once in shm before fork and lives for the process lifetime.
+        Some(unsafe { &mut *p })
+    }
+}
+
+fn process_start(pid: i32) -> (i32, u64) {
+    let saved = errno();
+    let mut path_buf = [0u8; 40];
+    let mut buf = [0u8; 512];
+    unsafe {
+        libc::snprintf(path_buf.as_mut_ptr().cast(), path_buf.len(), c"/proc/%d/stat".as_ptr(), pid);
+        let mut fd;
+        loop {
+            fd = libc::open(path_buf.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC);
+            if fd >= 0 || errno() != libc::EINTR {
+                break;
+            }
+        }
+        let mut res = (-1, 0u64);
+        if fd < 0 {
+            let e = errno();
+            if e == libc::ENOENT || e == libc::ESRCH {
+                res = (0, 0);
+            }
+        } else {
+            let mut n;
+            loop {
+                n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len() - 1);
+                if n >= 0 || errno() != libc::EINTR {
+                    break;
+                }
+            }
+            if n < 0 && errno() == libc::ESRCH {
+                res = (0, 0);
+            }
+            libc::close(fd);
+            if n > 0 {
+                let s = &buf[..n as usize];
+                if let Some(pos) = s.iter().rposition(|&b| b == b')') {
+                    let tail = &s[pos + 1..];
+                    if tail.len() >= 2 && tail[0] == b' ' && matches!(tail[1], b'Z' | b'X') {
+                        res = (0, 0);
+                    } else if let Ok(text) = core::str::from_utf8(tail) {
+                        // Field 3 is the first whitespace-separated token after ')', field 22 is index 19.
+                        if let Some(tok) = text.split_ascii_whitespace().nth(19) {
+                            if let Ok(t) = tok.parse::<u64>() {
+                                res = (1, t);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        crate::sys::set_errno(saved);
+        res
+    }
+}
+
+fn self_start() -> u64 {
+    static START: AtomicU64 = AtomicU64::new(0);
+    static PID: core::sync::atomic::AtomicI32 = core::sync::atomic::AtomicI32::new(0);
+    let now = unsafe { libc::getpid() };
+    if PID.load(Relaxed) != now {
+        let (r, t) = process_start(now);
+        if r != 1 {
+            return 0;
+        }
+        START.store(t, Relaxed);
+        PID.store(now, Relaxed);
+        return t;
+    }
+    START.load(Relaxed)
+}
+
+fn stale_pending(v: &Volume) -> bool {
+    if !v.used || !v.pending || v.owner_pid <= 0 {
+        return false;
+    }
+    let start = if v.owner_pid == unsafe { libc::getpid() } {
+        self_start()
+    } else {
+        let (r, t) = process_start(v.owner_pid);
+        if r == 0 {
+            return true;
+        }
+        if r < 0 {
+            return false;
+        }
+        t
+    };
+    start != 0 && v.owner_start != 0 && start != v.owner_start
+}
+
+fn free_slot(vols: &Volumes, v: &mut Volume) {
+    if v.pending {
+        vols.pending.fetch_sub(1, AcqRel);
+    }
+    v.used = false;
+    vols.count.fetch_sub(1, AcqRel);
+    vols.gen.fetch_add(1, AcqRel);
+}
+
+fn unpend(vols: &Volumes, v: &mut Volume) {
+    v.pending = false;
+    v.owner_pid = 0;
+    vols.pending.fetch_sub(1, AcqRel);
+    vols.gen.fetch_add(1, AcqRel);
+}
+
+fn placed(v: &Volume) -> i32 {
+    if v.token[0] == 0 {
+        return 0;
+    }
+    let saved = errno();
+    let mut root = path::root().to_bytes();
+    while root.len() > 1 && root.last() == Some(&b'/') {
+        root = &root[..root.len() - 1];
+    }
+    let on = cbuf(&v.on).to_bytes();
+    let mut host = [0u8; path::kMax];
+    let mut r = 0;
+    if root.len() + on.len() < host.len() {
+        host[..root.len()].copy_from_slice(root);
+        host[root.len()..root.len() + on.len()].copy_from_slice(on);
+        host[root.len() + on.len()] = 0;
+        let mut mark = [0u8; 2 * crate::diskimage::K_TOKEN_BYTES + 2];
+        let mut n;
+        loop {
+            n = unsafe {
+                libc::lgetxattr(
+                    host.as_ptr().cast(),
+                    crate::diskimage::K_MARK_ATTR.as_ptr(),
+                    mark.as_mut_ptr().cast(),
+                    mark.len() - 1,
+                )
+            };
+            if n >= 0 || errno() != libc::EINTR {
+                break;
+            }
+        }
+        if n >= 0 {
+            mark[n as usize] = 0;
+            r = i32::from(cbuf(&mark).to_bytes() == cbuf(&v.token).to_bytes());
+        } else {
+            let e = errno();
+            if e == libc::ERANGE {
+                r = 0;
+            } else if !matches!(e, libc::ENOENT | libc::ENOTDIR | libc::ENODATA) {
+                r = -1;
+            }
+        }
+    }
+    crate::sys::set_errno(saved);
+    r
+}
+
+fn settle_all(v_list: &mut [Volume; K_MAX_VOLUMES], pending: &AtomicU32, count: &AtomicU32, gen: &AtomicU32) {
+    for v in v_list.iter_mut() {
+        if stale_pending(v) {
+            let r = placed(v);
+            if r > 0 {
+                v.pending = false;
+                v.owner_pid = 0;
+                pending.fetch_sub(1, AcqRel);
+                gen.fetch_add(1, AcqRel);
+            } else if r == 0 {
+                if v.pending {
+                    pending.fetch_sub(1, AcqRel);
+                }
+                v.used = false;
+                count.fetch_sub(1, AcqRel);
+                gen.fetch_add(1, AcqRel);
+            }
+        }
+    }
+}
+
+pub struct AttachedVolume {
+    pub on: String,
+    pub image: String,
+    pub fsid: i32,
+    pub size: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn add_volume(
+    on: &CStr,
+    from: &CStr,
+    name: &CStr,
+    flags: u32,
+    image: &CStr,
+    image_dev: u64,
+    image_ino: u64,
+    size: u64,
+    free: u64,
+    pending: bool,
+    token: Option<&str>,
+) -> i32 {
+    let Some(vols) = volumes_table() else { return -1 };
+    if on.to_bytes().len() >= crate::diskimage::K_MOUNT_POINT_MAX
+        || from.to_bytes().len() >= crate::diskimage::K_SOURCE_MAX
+    {
+        return -1;
+    }
+    let _h = shm::Hold::new(&vols.lock);
+    settle_all(&mut vols.v, &vols.pending, &vols.count, &vols.gen);
+    for v in &vols.v {
+        if v.used && cbuf(&v.on) == on {
+            return -2;
+        }
+    }
+    for i in 0..K_MAX_VOLUMES {
+        if vols.v[i].used {
+            continue;
+        }
+        vols.next_generation = vols.next_generation.wrapping_add(1);
+        let gen = vols.next_generation;
+        let v = &mut vols.v[i];
+        *v = unsafe { zeroed() };
+        v.generation = gen;
+        copy_cstr(&mut v.on, on.to_bytes());
+        copy_cstr(&mut v.from, from.to_bytes());
+        copy_cstr(&mut v.name, name.to_bytes());
+        copy_cstr(&mut v.image, image.to_bytes());
+        v.size = size;
+        v.free = free;
+        v.flags = flags;
+        v.fsid = 0x1000010 + i as i32;
+        v.image_dev = image_dev;
+        v.image_ino = image_ino;
+        v.pending = pending;
+        if let Some(tok) = token {
+            copy_cstr(&mut v.token, tok.as_bytes());
+        }
+        if pending {
+            v.owner_pid = unsafe { libc::getpid() };
+            v.owner_start = self_start();
+            vols.pending.fetch_add(1, AcqRel);
+        }
+        v.used = true;
+        vols.count.fetch_add(1, AcqRel);
+        vols.gen.fetch_add(1, AcqRel);
+        return v.fsid;
+    }
+    -1
+}
+
+pub fn publish_volume(fsid: i32) -> bool {
+    let Some(vols) = volumes_table() else { return false };
+    let _h = shm::Hold::new(&vols.lock);
+    let me = unsafe { libc::getpid() };
+    for i in 0..K_MAX_VOLUMES {
+        if vols.v[i].used && vols.v[i].pending && vols.v[i].fsid == fsid && vols.v[i].owner_pid == me {
+            vols.v[i].pending = false;
+            vols.v[i].owner_pid = 0;
+            vols.pending.fetch_sub(1, AcqRel);
+            vols.gen.fetch_add(1, AcqRel);
+            return true;
+        }
+    }
+    false
+}
+
+pub fn cancel_volume(fsid: i32) -> bool {
+    let Some(vols) = volumes_table() else { return false };
+    let _h = shm::Hold::new(&vols.lock);
+    let me = unsafe { libc::getpid() };
+    for i in 0..K_MAX_VOLUMES {
+        if vols.v[i].used && vols.v[i].pending && vols.v[i].fsid == fsid && vols.v[i].owner_pid == me {
+            vols.v[i].used = false;
+            vols.pending.fetch_sub(1, AcqRel);
+            vols.count.fetch_sub(1, AcqRel);
+            vols.gen.fetch_add(1, AcqRel);
+            return true;
+        }
+    }
+    false
+}
+
+pub fn remove_volume(on: &CStr) -> bool {
+    let Some(vols) = volumes_table() else { return false };
+    let _h = shm::Hold::new(&vols.lock);
+    for i in 0..K_MAX_VOLUMES {
+        if vols.v[i].used && cbuf(&vols.v[i].on) == on {
+            if vols.v[i].pending {
+                vols.pending.fetch_sub(1, AcqRel);
+            }
+            vols.v[i].used = false;
+            vols.count.fetch_sub(1, AcqRel);
+            vols.gen.fetch_add(1, AcqRel);
+            return true;
+        }
+    }
+    false
+}
+
+pub fn is_volume(on: &CStr) -> bool {
+    let Some(vols) = volumes_table() else { return false };
+    let _h = shm::Hold::new(&vols.lock);
+    settle_all(&mut vols.v, &vols.pending, &vols.count, &vols.gen);
+    vols.v.iter().any(|v| v.used && !v.pending && cbuf(&v.on) == on)
+}
+
+pub fn volume_of_image(image_dev: u64, image_ino: u64) -> Option<String> {
+    let vols = volumes_table()?;
+    let _h = shm::Hold::new(&vols.lock);
+    settle_all(&mut vols.v, &vols.pending, &vols.count, &vols.gen);
+    for v in &vols.v {
+        if v.used && !v.pending && v.image_dev == image_dev && v.image_ino == image_ino {
+            return Some(cbuf(&v.on).to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+pub fn list_volumes() -> Vec<AttachedVolume> {
+    let Some(vols) = volumes_table() else { return Vec::new() };
+    let _h = shm::Hold::new(&vols.lock);
+    settle_all(&mut vols.v, &vols.pending, &vols.count, &vols.gen);
+    let mut out = Vec::new();
+    for v in &vols.v {
+        if v.used && !v.pending {
+            out.push(AttachedVolume {
+                on: cbuf(&v.on).to_string_lossy().into_owned(),
+                image: cbuf(&v.image).to_string_lossy().into_owned(),
+                fsid: v.fsid,
+                size: v.size,
+            });
+        }
+    }
+    out
+}
+
+pub fn volumes_attached() -> bool {
+    volumes_table().is_some_and(|v| v.count.load(Acquire) > 0)
+}
+
+pub fn read_only_folders() -> bool {
+    volumes_table().is_some_and(|v| v.count.load(Acquire) > 0 || v.hidden.load(Acquire) > 0)
+}
+
+pub fn hidden_folder_made() {
+    if let Some(vols) = volumes_table() {
+        vols.hidden.fetch_add(1, AcqRel);
+    }
+}
+
+pub fn hidden_folder_gone() {
+    if let Some(vols) = volumes_table() {
+        vols.hidden.fetch_sub(1, AcqRel);
+    }
+}
+
+fn under_volumes(host_path: &CStr) -> bool {
+    let mut root = path::root().to_bytes();
+    while root.len() > 1 && root.last() == Some(&b'/') {
+        root = &root[..root.len() - 1];
+    }
+    host_path
+        .to_bytes()
+        .strip_prefix(root)
+        .and_then(|rest| rest.strip_prefix(b"/Volumes/"))
+        .is_some_and(|tail| !tail.is_empty())
+}
+
+pub fn on_attached_volume(host_path: &CStr) -> bool {
+    let mut root = path::root().to_bytes();
+    while root.len() > 1 && root.last() == Some(&b'/') {
+        root = &root[..root.len() - 1];
+    }
+    let Some(guest) = host_path.to_bytes().strip_prefix(root) else { return false };
+    if !guest.starts_with(b"/") {
+        return false;
+    }
+    if crate::diskimage::in_hidden_folder(guest) {
+        return true;
+    }
+    if !volumes_attached() {
+        return false;
+    }
+    let Some(vols) = volumes_table() else { return false };
+    let _h = shm::Hold::new(&vols.lock);
+    for i in 0..K_MAX_VOLUMES {
+        if !vols.v[i].used {
+            continue;
+        }
+        let on = cbuf(&vols.v[i].on).to_bytes();
+        if on.is_empty() || !guest.strip_prefix(on).is_some_and(|r| r.is_empty() || r[0] == b'/') {
+            continue;
+        }
+        if stale_pending(&vols.v[i]) {
+            let r = placed(&vols.v[i]);
+            if r > 0 {
+                vols.v[i].pending = false;
+                vols.v[i].owner_pid = 0;
+                vols.pending.fetch_sub(1, AcqRel);
+                vols.gen.fetch_add(1, AcqRel);
+            } else if r == 0 {
+                if vols.v[i].pending {
+                    vols.pending.fetch_sub(1, AcqRel);
+                }
+                vols.v[i].used = false;
+                vols.count.fetch_sub(1, AcqRel);
+                vols.gen.fetch_add(1, AcqRel);
+                continue;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+std::thread_local! {
+    static PLACES_DEPTH: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+pub struct VolumePlaces {
+    held: bool,
+}
+
+impl VolumePlaces {
+    pub fn all() -> Self {
+        if let Some(vols) = volumes_table() {
+            PLACES_DEPTH.with(|d| {
+                let n = d.get();
+                if n == 0 {
+                    vols.places.lock();
+                }
+                d.set(n + 1);
+            });
+            Self { held: true }
+        } else {
+            Self { held: false }
+        }
+    }
+
+    pub fn for_path(host_path: &CStr) -> Self {
+        if under_volumes(host_path) {
+            Self::all()
+        } else {
+            Self { held: false }
+        }
+    }
+}
+
+impl Drop for VolumePlaces {
+    fn drop(&mut self) {
+        if self.held {
+            if let Some(vols) = volumes_table() {
+                PLACES_DEPTH.with(|d| {
+                    let n = d.get().saturating_sub(1);
+                    d.set(n);
+                    if n == 0 {
+                        vols.places.unlock();
+                    }
+                });
+            }
+        }
+    }
+}
+
+pub struct VolumeAccess {
+    volume: i32,
+    slot: usize,
+    generation: u64,
+    allowed: bool,
+}
+
+impl VolumeAccess {
+    pub fn new(host_path: Option<&CStr>, eject: bool) -> Self {
+        let mut me = Self { volume: -1, slot: 0, generation: 0, allowed: true };
+        let Some(host_path) = host_path else { return me };
+        if !under_volumes(host_path) {
+            return me;
+        }
+        let Some(vols) = volumes_table() else { return me };
+        let mut root = path::root().to_bytes();
+        while root.len() > 1 && root.last() == Some(&b'/') {
+            root = &root[..root.len() - 1];
+        }
+        let Some(guest) = host_path.to_bytes().strip_prefix(root) else { return me };
+        let _h = shm::Hold::new(&vols.lock);
+        for i in 0..K_MAX_VOLUMES {
+            let v = &mut vols.v[i];
+            if !v.used {
+                continue;
+            }
+            let on = cbuf(&v.on).to_bytes();
+            if !guest.strip_prefix(on).is_some_and(|r| r.is_empty() || r[0] == b'/') {
+                continue;
+            }
+            let live = |tid: &mut i32| -> bool {
+                if *tid != 0 && process_start(*tid).0 == 0 {
+                    *tid = 0;
+                }
+                *tid != 0
+            };
+            me.allowed = false;
+            if live(&mut v.access_tid[0]) {
+                return me;
+            }
+            let mut slot = 0usize;
+            if eject {
+                for tid in &mut v.access_tid {
+                    if live(tid) {
+                        return me;
+                    }
+                }
+            } else {
+                slot = 1;
+                while slot < v.access_tid.len() && v.access_tid[slot] != 0 {
+                    slot += 1;
+                }
+                if slot == v.access_tid.len() {
+                    slot = 1;
+                    while slot < v.access_tid.len() && live(&mut v.access_tid[slot]) {
+                        slot += 1;
+                    }
+                    if slot == v.access_tid.len() {
+                        return me;
+                    }
+                }
+            }
+            v.access_tid[slot] = unsafe { libc::gettid() };
+            me.volume = i as i32;
+            me.slot = slot;
+            me.generation = v.generation;
+            me.allowed = true;
+            return me;
+        }
+        me
+    }
+
+    pub fn allowed(&self) -> bool {
+        self.allowed
+    }
+}
+
+impl Drop for VolumeAccess {
+    fn drop(&mut self) {
+        if self.volume < 0 {
+            return;
+        }
+        if let Some(vols) = volumes_table() {
+            let _h = shm::Hold::new(&vols.lock);
+            let v = &mut vols.v[self.volume as usize];
+            if v.used && v.generation == self.generation {
+                v.access_tid[self.slot] = 0;
+            }
+        }
+    }
+}
+
+pub fn unmount_attached(guest: &CStr, flags: u64) -> Option<Sys> {
+    if !volumes_attached() {
+        return None;
+    }
+    let mut host = [0u8; path::kMax];
+    let mut on = [0u8; path::kMax];
+    if path::resolve(guest, true, &mut host, Some(&mut on), None) != 0 || !is_volume(cbuf(&on)) {
+        return None;
+    }
+    let e = crate::diskimage::detach(cbuf(&on), (flags & 0x80000) != 0);
+    Some(if e != 0 { Sys::fail(e) } else { Sys::ok(0) })
+}
 
 fn active_mounts() -> &'static [Mount] {
     if d::g_macos_ssv.load(Relaxed) {
-        &MAC_MOUNTS
+        casefold::mounts()
     } else if storage::has_update_volume() {
         &PHONE_MOUNTS
     } else if storage::capacity().is_some() {
@@ -80,7 +788,82 @@ fn active_mounts() -> &'static [Mount] {
     }
 }
 
+fn active_mounts_vec() -> Vec<ResolvedMount> {
+    let mut out = Vec::with_capacity(16);
+    if d::g_macos_ssv.load(Relaxed) {
+        let m = casefold::mounts();
+        for &entry in &m[..5] {
+            out.push(ResolvedMount::from_static(entry));
+        }
+        out.push(ResolvedMount::from_static(MAC_HARDWARE));
+        if m.len() > 5 {
+            out.push(ResolvedMount::from_static(m[5]));
+        }
+    } else {
+        for &entry in active_mounts() {
+            out.push(ResolvedMount::from_static(entry));
+        }
+    }
+    if let Some(vols) = volumes_table() {
+        if vols.gen.load(Acquire) != 0 {
+            let _h = shm::Hold::new(&vols.lock);
+            if vols.pending.load(Acquire) > 0 {
+                settle_all(&mut vols.v, &vols.pending, &vols.count, &vols.gen);
+            }
+            for v in &vols.v {
+                if !v.used || v.pending {
+                    continue;
+                }
+                let mut rm = ResolvedMount::from_static(MAC_MOUNTS[2]);
+                rm.on = v.on;
+                rm.from = v.from;
+                rm.name = v.name;
+                rm.kind = c"apfs";
+                rm.flags = v.flags;
+                rm.fsid = v.fsid;
+                rm.vol_size = v.size;
+                rm.vol_free = v.free;
+                rm.attached = true;
+                out.push(rm);
+            }
+        }
+    }
+    out
+}
+
+fn mount_of_full(guest: &[u8]) -> ResolvedMount {
+    if firmlink_mount(guest).is_some() {
+        return ResolvedMount::from_static(MAC_MOUNTS[2]);
+    }
+    let mounts = active_mounts_vec();
+    let mut best = 0usize;
+    for (i, mount) in mounts.iter().enumerate().skip(1) {
+        let prefix = mount.on_cstr().to_bytes();
+        if prefix.len() > mounts[best].on_cstr().to_bytes().len()
+            && guest.strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+        {
+            best = i;
+        }
+    }
+    mounts.into_iter().nth(best).unwrap()
+}
+
+fn identity_mount_full(guest: &[u8]) -> ResolvedMount {
+    if firmlink_mount(guest).is_some() {
+        return ResolvedMount::from_static(MAC_MOUNTS[0]);
+    }
+    mount_of_full(guest)
+}
+
 fn mount_of(guest: &[u8]) -> Mount {
+    if firmlink_mount(guest).is_some() {
+        return MAC_MOUNTS[2];
+    }
+    if d::g_macos_ssv.load(Relaxed)
+        && guest.strip_prefix(MAC_HARDWARE.on.to_bytes()).is_some_and(|rest| rest.is_empty() || rest[0] == b'/')
+    {
+        return MAC_HARDWARE;
+    }
     mount_in(guest, active_mounts())
 }
 
@@ -117,11 +900,15 @@ struct Statfs64 {
     reserved: [u32; 8],
 }
 
-fn statfs64(mount: Mount, hs: &libc::statfs) -> Statfs64 {
+fn statfs64_full(mount: &ResolvedMount, hs: &libc::statfs) -> Statfs64 {
     let mut out: Statfs64 = unsafe { zeroed() };
     out.bsize = 4096;
     out.iosize = 1 << 20;
-    let (total, free, available) = storage::space(mount, hs);
+    let (total, free, available) = if mount.attached && mount.vol_size != 0 {
+        (mount.vol_size, mount.vol_free, mount.vol_free)
+    } else {
+        storage::space(mount.static_mount, hs)
+    };
     out.blocks = total / u64::from(out.bsize);
     out.bfree = free / u64::from(out.bsize);
     out.bavail = available / u64::from(out.bsize);
@@ -131,36 +918,47 @@ fn statfs64(mount: Mount, hs: &libc::statfs) -> Statfs64 {
     out.fsid = [mount.fsid, out.kind as i32];
     out.flags = mount.flags;
     copy_cstr(&mut out.fstypename, mount.kind.to_bytes());
-    copy_cstr(&mut out.mntonname, mount.on.to_bytes());
-    copy_cstr(&mut out.mntfromname, mount.from.to_bytes());
+    copy_cstr(&mut out.mntonname, mount.on_cstr().to_bytes());
+    copy_cstr(&mut out.mntfromname, mount.from_cstr().to_bytes());
     out
 }
 
-unsafe fn fill_statfs(mount: Mount, host_path: &CStr, out: u64) {
+fn statfs64(mount: Mount, hs: &libc::statfs) -> Statfs64 {
+    statfs64_full(&ResolvedMount::from_static(mount), hs)
+}
+
+unsafe fn fill_statfs_full(mount: &ResolvedMount, host_path: &CStr, out: u64) {
     let mut hs = zeroed();
     libc::statfs(host_path.as_ptr(), &mut hs);
-    write_unaligned(out as *mut Statfs64, statfs64(mount, &hs));
+    write_unaligned(out as *mut Statfs64, statfs64_full(mount, &hs));
 }
 
 type PathBuf = [u8; path::kMax];
 
 fn fd_host_path(fd: c_int, out: &mut PathBuf) -> bool {
+    read_fd_path(fd, out).is_ok()
+}
+
+fn read_fd_path(fd: c_int, out: &mut PathBuf) -> Result<(), c_int> {
     let mut proc = [0u8; 64];
     unsafe {
         libc::snprintf(proc.as_mut_ptr().cast(), proc.len(), c"/proc/self/fd/%d".as_ptr(), fd);
-        let len = libc::readlink(proc.as_ptr().cast(), out.as_mut_ptr().cast(), out.len() - 1);
+        let len = libc::readlink(proc.as_ptr().cast(), out.as_mut_ptr().cast(), out.len());
         if len <= 0 {
-            return false;
+            return Err(d::EBADF_);
+        }
+        if len as usize == out.len() {
+            return Err(d::ENAMETOOLONG_);
         }
         out[len as usize] = 0;
     }
-    true
+    Ok(())
 }
 
 fn fd_guest_path(fd: c_int, out: &mut PathBuf) -> c_int {
     let mut host = [0; path::kMax];
-    if !fd_host_path(fd, &mut host) {
-        return d::EBADF_;
+    if let Err(e) = read_fd_path(fd, &mut host) {
+        return e;
     }
     let host = cbuf(&host).to_bytes();
     let guest = host.strip_prefix(path::root().to_bytes()).unwrap_or(host);
@@ -168,8 +966,22 @@ fn fd_guest_path(fd: c_int, out: &mut PathBuf) -> c_int {
     0
 }
 
-fn pthread_fchdir(fd: c_int) -> c_int {
-    if fd == -1 {
+fn directory_path(fd: c_int, host: &mut PathBuf) -> Result<(&CStr, &CStr), c_int> {
+    read_fd_path(fd, host)?;
+    let host = cbuf(host);
+    let root = path::root().to_bytes();
+    if root == b"/" {
+        return Ok((host, host));
+    }
+    match host.to_bytes().strip_prefix(root) {
+        Some([]) => Ok((c"/", host)),
+        Some(rest) if rest.starts_with(b"/") => Ok((cbuf(&host.to_bytes_with_nul()[root.len()..]), host)),
+        _ => Err(d::EACCES_),
+    }
+}
+
+fn chdir_fd(fd: c_int, thread: bool) -> c_int {
+    if thread && fd == -1 {
         return path::clear_thread_cwd();
     }
     // MetadataUtilities uses a real directory fd. Reject non-directories and
@@ -182,21 +994,11 @@ fn pthread_fchdir(fd: c_int) -> c_int {
         return d::ENOTDIR_;
     }
     let mut host = [0; path::kMax];
-    if !fd_host_path(fd, &mut host) {
-        return d::EBADF_;
-    }
-    let host = cbuf(&host);
-    let root = path::root().to_bytes();
-    let guest = if root == b"/" {
-        host
-    } else {
-        match host.to_bytes().strip_prefix(root) {
-            Some([]) => c"/",
-            Some(rest) if rest.starts_with(b"/") => cbuf(&host.to_bytes_with_nul()[root.len()..]),
-            _ => return d::EACCES_,
-        }
+    let (guest, canonical) = match directory_path(fd, &mut host) {
+        Ok(paths) => paths,
+        Err(e) => return e,
     };
-    path::thread_chdir(guest, Some(&st))
+    path::chdir_fd(guest, canonical, &st, thread)
 }
 
 fn at_path(dirfd: c_int, guest: &CStr, follow: bool, host: &mut PathBuf, resolved: Option<&mut PathBuf>) -> c_int {
@@ -254,10 +1056,27 @@ fn record_inode_path(fsid: i32, ino: u64, guest: &CStr) {
 }
 
 pub fn mount_point(fsid: i32) -> Option<&'static CStr> {
+    if d::g_macos_ssv.load(Relaxed) && fsid == MAC_HARDWARE.fsid {
+        return Some(MAC_HARDWARE.on);
+    }
     active_mounts().iter().find(|m| m.fsid == fsid).map(|m| m.on)
 }
 
-pub fn lookup_inode_path(fsid: i32, ino: u64, out: &mut [u8]) -> bool {
+pub fn mount_point_into(fsid: i32, out: &mut [u8]) -> bool {
+    for m in active_mounts_vec() {
+        if m.fsid == fsid {
+            let b = m.on_cstr().to_bytes();
+            if b.len() < out.len() {
+                copy_cstr(out, b);
+                return true;
+            }
+            return false;
+        }
+    }
+    false
+}
+
+fn lookup_inode_exact(fsid: i32, ino: u64, out: &mut [u8]) -> bool {
     if ino <= 2 {
         return false;
     }
@@ -280,6 +1099,14 @@ pub fn lookup_inode_path(fsid: i32, ino: u64, out: &mut [u8]) -> bool {
     true
 }
 
+pub fn lookup_inode_path(fsid: i32, ino: u64, out: &mut [u8]) -> bool {
+    if lookup_inode_exact(fsid, ino, out) {
+        return true;
+    }
+    let alias = firmlink_alias(fsid);
+    alias != fsid && lookup_inode_exact(alias, ino, out) && firmlink_mount(cbuf(out).to_bytes()).is_some()
+}
+
 pub fn volume_dev(host_path: &CStr) -> i32 {
     let mut root = path::root().to_bytes();
     while root.len() > 1 && root.last() == Some(&b'/') {
@@ -288,13 +1115,277 @@ pub fn volume_dev(host_path: &CStr) -> i32 {
     let host = host_path.to_bytes();
     if let Some(rest) = host.strip_prefix(root) {
         if rest.is_empty() || rest[0] == b'/' {
-            return mount_of(rest).fsid;
+            let guest = if rest.is_empty() { b"/".as_slice() } else { rest };
+            return identity_mount_full(guest).fsid;
         }
     }
     if host.strip_prefix(b"/dev").is_some_and(|rest| rest.is_empty() || rest[0] == b'/') {
         return DEV.fsid;
     }
     -1
+}
+
+pub fn identity_matches(fsid: i32, host_path: &CStr) -> bool {
+    let dev = volume_dev(host_path);
+    if dev == fsid {
+        return true;
+    }
+    let alias = firmlink_alias(fsid);
+    if alias == fsid || dev != alias {
+        return false;
+    }
+    let mut root = path::root().to_bytes();
+    while root.len() > 1 && root.last() == Some(&b'/') {
+        root = &root[..root.len() - 1];
+    }
+    host_path.to_bytes().strip_prefix(root).is_some_and(|rest| rest.starts_with(b"/") && firmlink_mount(rest).is_some())
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+enum InodeWalk {
+    Tree,
+    Apps,
+    Bundle,
+    Contents,
+    Executables,
+}
+
+const K_INODE_WALK_DEPTH: usize = 8;
+
+fn preboot_path(fsid: i32, ino: u64, out: &mut [u8]) -> bool {
+    let mut host = [0u8; path::kMax];
+    if path::resolve(MAC_PREBOOT_ON, true, &mut host, None, None) != 0 || volume_dev(cbuf(&host)) != fsid {
+        return false;
+    }
+    let mut budget = 32768i32;
+    find_inode_at(cbuf(&host), MAC_PREBOOT_ON, fsid, ino, out, 0, &mut budget, &[], InodeWalk::Tree, 32)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_inode_at(
+    host_dir: &CStr,
+    guest_dir: &CStr,
+    fsid: i32,
+    ino: u64,
+    out: &mut [u8],
+    depth: usize,
+    budget: &mut i32,
+    skip_roots: &[&[u8]],
+    walk: InodeWalk,
+    max_depth: usize,
+) -> bool {
+    if depth > max_depth || *budget <= 0 || !identity_matches(fsid, host_dir) {
+        return false;
+    }
+    let dir = unsafe { libc::opendir(host_dir.as_ptr()) };
+    if dir.is_null() {
+        return false;
+    }
+    let mut found = false;
+    let mut h = [0u8; path::kMax];
+    let mut g = [0u8; path::kMax];
+    let hdir = host_dir.to_bytes();
+    let gdir = if guest_dir.to_bytes() == b"/" { b"".as_slice() } else { guest_dir.to_bytes() };
+    if hdir.len() + 2 < h.len() && gdir.len() + 2 < g.len() {
+        h[..hdir.len()].copy_from_slice(hdir);
+        h[hdir.len()] = b'/';
+        let hbase = hdir.len() + 1;
+        g[..gdir.len()].copy_from_slice(gdir);
+        g[gdir.len()] = b'/';
+        let gbase = gdir.len() + 1;
+        loop {
+            let de = unsafe { libc::readdir(dir) };
+            if de.is_null() {
+                break;
+            }
+            *budget -= 1;
+            if *budget <= 0 {
+                break;
+            }
+            let dname = unsafe { CStr::from_ptr((*de).d_name.as_ptr()) }.to_bytes();
+            if matches!(dname, b"." | b"..") {
+                continue;
+            }
+            let d_ino = unsafe { (*de).d_ino };
+            let d_type = unsafe { (*de).d_type };
+            if d_ino != 0 && d_ino != ino && d_type != libc::DT_DIR && d_type != libc::DT_UNKNOWN {
+                continue;
+            }
+            if hbase + dname.len() >= h.len() || gbase + dname.len() >= g.len() {
+                continue;
+            }
+            h[hbase..hbase + dname.len()].copy_from_slice(dname);
+            h[hbase + dname.len()] = 0;
+            g[gbase..gbase + dname.len()].copy_from_slice(dname);
+            g[gbase + dname.len()] = 0;
+            let mut st: libc::stat = unsafe { zeroed() };
+            if unsafe { libc::lstat(h.as_ptr().cast(), &mut st) } != 0 {
+                continue;
+            }
+            if st.st_ino == ino && identity_matches(fsid, cbuf(&h)) {
+                record_inode_path(volume_dev(cbuf(&h)), st.st_ino, cbuf(&g));
+                let out_len = gbase + dname.len();
+                if out_len > 0 && out_len < out.len() {
+                    out[..out_len].copy_from_slice(&g[..out_len]);
+                    out[out_len] = 0;
+                    found = true;
+                }
+                break;
+            }
+            if st.st_mode & libc::S_IFMT == libc::S_IFDIR && depth < max_depth {
+                let next = match walk {
+                    InodeWalk::Apps => {
+                        if !dname.ends_with(b".app") || dname.len() <= 4 {
+                            continue;
+                        }
+                        InodeWalk::Bundle
+                    }
+                    InodeWalk::Bundle => {
+                        if dname != b"Contents" {
+                            continue;
+                        }
+                        InodeWalk::Contents
+                    }
+                    InodeWalk::Contents => {
+                        if dname != b"MacOS" {
+                            continue;
+                        }
+                        InodeWalk::Executables
+                    }
+                    InodeWalk::Executables => continue,
+                    InodeWalk::Tree => InodeWalk::Tree,
+                };
+                if skip_roots.iter().any(|&s| s == &g[..gbase + dname.len()]) {
+                    continue;
+                }
+                if find_inode_at(cbuf(&h), cbuf(&g), fsid, ino, out, depth + 1, budget, skip_roots, next, max_depth) {
+                    found = true;
+                    break;
+                }
+            }
+        }
+    }
+    unsafe { libc::closedir(dir) };
+    found
+}
+
+pub fn find_inode_path(fsid: i32, ino: u64, out: &mut [u8], stale: Option<&CStr>) -> bool {
+    if out.is_empty() || ino <= 2 {
+        return false;
+    }
+    let mut mount_buf = [0u8; crate::diskimage::K_MOUNT_POINT_MAX];
+    if !mount_point_into(fsid, &mut mount_buf) {
+        return false;
+    }
+    let mount = cbuf(&mount_buf);
+
+    if let Some(stale) = stale {
+        let sb = stale.to_bytes();
+        if sb.starts_with(b"/") {
+            if let Some(slash) = sb.iter().rposition(|&b| b == b'/') {
+                let len = if slash == 0 { 1 } else { slash };
+                if len < path::kMax {
+                    let mut parent = [0u8; path::kMax];
+                    let mut host = [0u8; path::kMax];
+                    copy_cstr(&mut parent, &sb[..len]);
+                    let mut budget = 4096i32;
+                    if path::resolve(cbuf(&parent), true, &mut host, None, None) == 0
+                        && find_inode_at(
+                            cbuf(&host),
+                            cbuf(&parent),
+                            fsid,
+                            ino,
+                            out,
+                            K_INODE_WALK_DEPTH,
+                            &mut budget,
+                            &[],
+                            InodeWalk::Tree,
+                            K_INODE_WALK_DEPTH,
+                        )
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+
+    let try_root = |r: &CStr, start_depth: usize, budget: &mut i32, skip: &[&[u8]], walk: InodeWalk, out: &mut [u8]| {
+        let mut h = [0u8; path::kMax];
+        if path::resolve(r, true, &mut h, None, None) != 0 {
+            return false;
+        }
+        let mut st: libc::stat = unsafe { zeroed() };
+        if unsafe { libc::lstat(h.as_ptr().cast(), &mut st) } == 0
+            && identity_matches(fsid, cbuf(&h))
+            && st.st_ino == ino
+        {
+            record_inode_path(volume_dev(cbuf(&h)), st.st_ino, r);
+            if r.to_bytes().len() < out.len() {
+                copy_cstr(out, r.to_bytes());
+                return true;
+            }
+            return false;
+        }
+        find_inode_at(cbuf(&h), r, fsid, ino, out, start_depth, budget, skip, walk, K_INODE_WALK_DEPTH)
+    };
+
+    if d::g_macos_ssv.load(Relaxed) {
+        if mount == MAC_PREBOOT_ON {
+            return preboot_path(fsid, ino, out);
+        }
+        let cm = casefold::mounts();
+        if cm.len() > 5 && mount == cm[5].on {
+            let mut budget = 4096i32;
+            return try_root(mount, 0, &mut budget, &[], InodeWalk::Tree, out);
+        }
+        for r in [c"/Users/darwin/Downloads", c"/Users/darwin/Documents", c"/Users/darwin/Desktop"] {
+            if identity_mount_full(r.to_bytes()).fsid != firmlink_alias(fsid) {
+                continue;
+            }
+            let mut budget = 1024i32;
+            if try_root(r, 3, &mut budget, &[], InodeWalk::Tree, out) {
+                return true;
+            }
+        }
+        for r in [c"/Applications", c"/System/Applications", c"/System/Applications/Utilities"] {
+            if identity_mount_full(r.to_bytes()).fsid != firmlink_alias(fsid) {
+                continue;
+            }
+            let mut budget = 2048i32;
+            if try_root(r, 0, &mut budget, &[], InodeWalk::Apps, out) {
+                return true;
+            }
+        }
+    }
+
+    const PRIORITY_ROOTS: [&CStr; 2] =
+        [c"/private/var/mobile/Containers/Shared/AppGroup", c"/private/var/mobile/Containers/Data/Application"];
+    let mut completed: [&[u8]; 2] = [&[], &[]];
+    let mut n_completed = 0usize;
+    for r in PRIORITY_ROOTS {
+        let mut budget = 2048i32;
+        if try_root(r, 3, &mut budget, &[], InodeWalk::Tree, out) {
+            return true;
+        }
+        if budget > 0 {
+            completed[n_completed] = r.to_bytes();
+            n_completed += 1;
+        }
+    }
+
+    let mut budget = 4096i32;
+    for r in
+        [c"/private/var/mobile", c"/private/var/containers", c"/private/var/db", c"/private/var/tmp", c"/private/tmp"]
+    {
+        if try_root(r, 0, &mut budget, &completed[..n_completed], InodeWalk::Tree, out) {
+            return true;
+        }
+        if budget <= 0 {
+            break;
+        }
+    }
+    false
 }
 
 pub fn volume_dev_fd(fd: c_int) -> i32 {
@@ -306,11 +1397,27 @@ pub fn volume_dev_fd(fd: c_int) -> i32 {
     }
 }
 
+/// XNU reads the operation a bit at a time where Linux wants exactly one of them: LOCK_UN wins over the locks,
+/// LOCK_EX over LOCK_SH, other bits are ignored and none of the three is EBADF. A pipe or a socket is ENOTSUP. The
+/// bits are the same on both.
+fn do_flock(fd: c_int, op: c_int) -> Sys {
+    let lock = [libc::LOCK_UN, libc::LOCK_EX, libc::LOCK_SH].into_iter().find(|bit| op & bit != 0);
+    let mut st = unsafe { zeroed::<libc::stat>() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Sys::fail(d::EBADF_);
+    }
+    if crate::bsd::is_pipe_or_socket(fd, &st) {
+        return Sys::fail(d::ENOTSUP_);
+    }
+    let Some(lock) = lock else { return Sys::fail(d::EBADF_) };
+    host(unsafe { libc::flock(fd, lock | (op & libc::LOCK_NB)) })
+}
+
 pub fn fs_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     unsafe { fs_call_inner(c, n, a, out) }
 }
 
-unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
+unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     let mut hp = [0; path::kMax];
     let mut hp2 = [0; path::kMax];
     let mut guest = [0; path::kMax];
@@ -327,37 +1434,54 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             };
             if e != 0 {
                 Sys::fail(e)
+            } else if n == B_statfs64 && crate::bsd::sandbox::host_path_denied(cbuf(&hp), false) {
+                Sys::fail(d::EPERM_)
             } else {
-                let mut mount = mount_of(cbuf(&guest).to_bytes());
-                if mount.on == c"/" && d::is_macos_sealed_guest_path(cbuf(&guest)) {
+                let mut mount = mount_of_full(cbuf(&guest).to_bytes());
+                if mount.on_cstr() == c"/" && d::is_macos_sealed_guest_path(cbuf(&guest)) {
                     mount.flags |= 0x1 | 0x40000000;
                 }
-                fill_statfs(mount, cbuf(&hp), a[1]);
+                fill_statfs_full(&mount, cbuf(&hp), a[1]);
                 Sys::ok(0)
             }
         }
         B_getfsstat64 => {
-            let mounts = active_mounts();
+            let mounts = active_mounts_vec();
             if a[0] == 0 {
                 Sys::ok(mounts.len() as u64)
             } else {
                 let count = ((a[1] / size_of::<Statfs64>() as u64) as i32).clamp(0, mounts.len() as i32);
-                for (i, &mount) in mounts[..count as usize].iter().enumerate() {
-                    path::resolve(mount.on, true, &mut hp, None, None);
-                    fill_statfs(mount, cbuf(&hp), a[0] + (i * size_of::<Statfs64>()) as u64);
+                for (i, mount) in mounts[..count as usize].iter().enumerate() {
+                    path::resolve(mount.on_cstr(), true, &mut hp, None, None);
+                    fill_statfs_full(mount, cbuf(&hp), a[0] + (i * size_of::<Statfs64>()) as u64);
                 }
                 Sys::ok(count as u64)
             }
         }
-        B_mkdir | B_mkdirat => {
+        B_mkdir | B_mkdirat | B_mkdir_extended => {
+            // mkdir_extended(path, uid, gid, mode, xsecurity) is mkdirx_np's: XNU only audits uid and gid, as a new
+            // directory is its creator's, and takes the ACL xsecurity carries, which is checked and not kept.
             let isat = n == B_mkdirat;
+            let refused = if n == B_mkdir_extended { copy_in_filesec(a[4]) } else { 0 };
+            if refused != 0 {
+                *out = Sys::fail(refused);
+                return true;
+            }
             let e = at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[usize::from(isat)], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
+            } else if crate::bsd::sandbox::host_path_denied(cbuf(&hp), true) {
+                Sys::fail(d::EPERM_)
+            } else if d::is_read_only_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
-                let want = a[if isat { 2 } else { 1 }] as u32 & 0o7777;
+                let _places = VolumePlaces::for_path(cbuf(&hp));
+                let want = match n {
+                    B_mkdirat => a[2],
+                    B_mkdir_extended => a[3],
+                    _ => a[1],
+                } as u32
+                    & 0o7777;
                 if libc::mkdir(hp.as_ptr().cast(), (want | 0o700) as libc::mode_t) != 0 {
                     Sys::fail(d::err(errno()))
                 } else {
@@ -393,7 +1517,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             };
             if e != 0 {
                 Sys::fail(e)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp2)) {
+            } else if d::is_read_only_host_path(cbuf(&hp2)) {
                 Sys::fail(d::EROFS_)
             } else {
                 let mut st = zeroed::<libc::stat>();
@@ -416,11 +1540,20 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             let e = at(d::AT_FDCWD_, a[0], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
+            } else if crate::bsd::sandbox::host_path_denied(cbuf(&hp), true) {
+                Sys::fail(d::EPERM_)
+            } else if casefold::held(cbuf(&hp)) {
+                Sys::fail(d::EBUSY_)
+            } else if d::is_read_only_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
+                let _places = VolumePlaces::for_path(cbuf(&hp));
                 ilog!(kLoad, "rmdir %s by pid %d", hp.as_ptr(), proc::self_pid());
-                host(libc::rmdir(hp.as_ptr().cast()))
+                let r = host(libc::rmdir(hp.as_ptr().cast()));
+                if r.err == 0 {
+                    path::invalidate_sys_cache_host(cbuf(&hp));
+                }
+                r
             }
         }
         B_unlink | B_unlinkat => {
@@ -428,16 +1561,33 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             let e = at(if isat { a[0] as c_int } else { d::AT_FDCWD_ }, a[usize::from(isat)], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
+            } else if crate::bsd::sandbox::host_path_denied(cbuf(&hp), true) {
+                Sys::fail(d::EPERM_)
+            } else if casefold::held(cbuf(&hp)) {
+                Sys::fail(d::EBUSY_)
+            } else if d::is_read_only_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
+                let _places = VolumePlaces::for_path(cbuf(&hp));
                 let rmd = isat && (a[2] as c_int & d::AT_REMOVEDIR_) != 0;
                 if rmd {
                     ilog!(kLoad, "rmdir %s by pid %d", hp.as_ptr(), proc::self_pid());
                 }
-                host(if rmd { libc::rmdir(hp.as_ptr().cast()) } else { path::unlink_file(cbuf(&hp)) })
+                let r = host(if rmd { libc::rmdir(hp.as_ptr().cast()) } else { path::unlink_file(cbuf(&hp)) });
+                if r.err == 0 {
+                    path::invalidate_sys_cache_host(cbuf(&hp));
+                }
+                // XNU says EPERM for unlink of a directory where Linux says EISDIR.
+                if !rmd && r.err == d::EISDIR_ {
+                    Sys::fail(d::EPERM_)
+                } else {
+                    r
+                }
             }
         }
+        // RENAME_SECLUDE 0x1, RENAME_SWAP 0x2, RENAME_EXCL 0x4, RENAME_NOFOLLOW_ANY 0x10 and
+        // RENAME_RESOLVE_BENEATH 0x20 are all there are: XNU refuses others before the paths.
+        B_renameatx_np if a[4] as u32 & !0x37 != 0 => Sys::fail(d::EINVAL_),
         B_rename | B_renameat | B_renameatx_np => {
             let isat = n != B_rename;
             let fd1 = if isat { a[0] as c_int } else { d::AT_FDCWD_ };
@@ -446,16 +1596,26 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             let e = if e != 0 { e } else { at(fd2, a[if isat { 3 } else { 1 }], false, &mut hp2, None) };
             if e != 0 {
                 Sys::fail(e)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp)) || d::is_macos_sealed_host_path(cbuf(&hp2)) {
+            } else if crate::bsd::sandbox::host_path_denied(cbuf(&hp), true)
+                || crate::bsd::sandbox::host_path_denied(cbuf(&hp2), true)
+            {
+                Sys::fail(d::EPERM_)
+            } else if casefold::held(cbuf(&hp)) || casefold::held(cbuf(&hp2)) {
+                Sys::fail(d::EBUSY_)
+            } else if casefold::crosses(cbuf(&hp), cbuf(&hp2)) {
+                Sys::fail(d::EXDEV_)
+            } else if d::is_read_only_host_path(cbuf(&hp)) || d::is_read_only_host_path(cbuf(&hp2)) {
                 Sys::fail(d::EROFS_)
             } else {
+                let _places1 = VolumePlaces::for_path(cbuf(&hp));
+                let _places2 = VolumePlaces::for_path(cbuf(&hp2));
                 let fl = if n == B_renameatx_np { a[4] as u32 } else { 0 };
                 // RENAME_SWAP 0x2 / RENAME_EXCL 0x4 -> Linux RENAME_EXCHANGE / RENAME_NOREPLACE
                 let lf = (if fl & 0x2 != 0 { 2u32 } else { 0 }) | (if fl & 0x4 != 0 { 1 } else { 0 });
                 if fl & !0x6 != 0 {
                     ilog!(kMissing, "renameatx_np flags %#x", fl);
                 }
-                if lf != 0 {
+                let r = if lf != 0 {
                     host(libc::syscall(
                         libc::SYS_renameat2,
                         libc::AT_FDCWD,
@@ -469,7 +1629,12 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                         Ok(()) => Sys::ok(0),
                         Err(err) => Sys::fail(err),
                     }
+                };
+                if r.err == 0 {
+                    path::invalidate_sys_cache_host(cbuf(&hp));
+                    path::invalidate_sys_cache_host(cbuf(&hp2));
                 }
+                r
             }
         }
         B_symlink | B_symlinkat => {
@@ -479,12 +1644,19 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             let e = at(fd, lp, false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
+            } else if crate::bsd::sandbox::host_path_denied(cbuf(&hp), true) {
+                Sys::fail(d::EPERM_)
+            } else if d::is_read_only_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else if target == 0 {
                 Sys::fail(d::EFAULT_)
             } else {
-                host(libc::symlink(target as *const c_char, hp.as_ptr().cast()))
+                let _places = VolumePlaces::for_path(cbuf(&hp));
+                let r = host(libc::symlink(target as *const c_char, hp.as_ptr().cast()));
+                if r.err == 0 {
+                    path::invalidate_sys_cache_host(cbuf(&hp));
+                }
+                r
             }
         }
         B_link | B_linkat => {
@@ -498,9 +1670,13 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             };
             if e != 0 {
                 Sys::fail(e)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp2)) {
+            } else if crate::bsd::sandbox::host_path_denied(cbuf(&hp), false)
+                || crate::bsd::sandbox::host_path_denied(cbuf(&hp2), true)
+            {
+                Sys::fail(d::EPERM_)
+            } else if d::is_read_only_host_path(cbuf(&hp2)) {
                 Sys::fail(d::EROFS_)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
+            } else if d::is_read_only_host_path(cbuf(&hp)) || casefold::crosses(cbuf(&hp), cbuf(&hp2)) {
                 Sys::fail(d::EXDEV_)
             } else if libc::link(hp.as_ptr().cast(), hp2.as_ptr().cast()) == 0 {
                 Sys::ok(0)
@@ -518,7 +1694,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
+            } else if d::is_read_only_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
                 let r = if (a[3] as i32) != -1 { d::set_guest_mode(Some(cbuf(&hp)), -1, a[3] as u32, true) } else { 0 };
@@ -529,6 +1705,8 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 }
             }
         }
+        B_fchmodat if a[3] as u32 & !d::AT_ATTR_FLAGS_ != 0 => Sys::fail(d::EINVAL_),
+        B_fchownat if a[4] as u32 & !d::AT_ATTR_FLAGS_ != 0 => Sys::fail(d::EINVAL_),
         B_chmod | B_fchmodat => {
             let isat = n == B_fchmodat;
             let e =
@@ -641,10 +1819,12 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
+            } else if crate::bsd::sandbox::host_path_denied(cbuf(&hp), true) {
+                Sys::fail(d::EPERM_)
+            } else if d::is_read_only_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
-                let result = host(libc::truncate(hp.as_ptr().cast(), a[1] as libc::off_t));
+                let result = crate::bsd::macos::truncate(cbuf(&hp), a[1] as libc::off_t);
                 if result.err == 0 {
                     revision::truncated(cbuf(&hp));
                 }
@@ -653,7 +1833,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
         }
         B_ftruncate => {
             let fd = a[0] as c_int;
-            if d::is_macos_sealed_fd(fd) {
+            if d::is_read_only_fd(fd) {
                 Sys::fail(d::EROFS_)
             } else if is_log_file(fd, None) {
                 logf!(
@@ -673,9 +1853,13 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
         }
         // Same strategy as F_FULLFSYNC / F_BARRIERFSYNC in do_fcntl: keep SQLite and app
         // installs from stalling on host block-device flushes during boot.
+        // A pipe or a socket has nothing to write out: EINVAL.
         B_fsync | B_fsync_nocancel => {
-            if libc::fcntl(a[0] as c_int, libc::F_GETFD) < 0 {
+            let mut st = zeroed::<libc::stat>();
+            if libc::fstat(a[0] as c_int, &mut st) != 0 {
                 Sys::fail(d::EBADF_)
+            } else if crate::bsd::is_pipe_or_socket(a[0] as c_int, &st) {
+                Sys::fail(d::EINVAL_)
             } else {
                 Sys::ok(0)
             }
@@ -683,7 +1867,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
         B_sync => Sys::ok(0),
         B___pthread_chdir | B___pthread_fchdir => {
             let error = if n == B___pthread_fchdir {
-                pthread_fchdir(a[0] as c_int)
+                chdir_fd(a[0] as c_int, true)
             } else {
                 let mut name = [0; K_DARWIN_PATH_MAX];
                 let error = copy_in_path(a[0], &mut name);
@@ -712,16 +1896,11 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             }
         }
         B_fchdir => {
-            let e = fd_guest_path(a[0] as c_int, &mut guest);
+            let e = chdir_fd(a[0] as c_int, false);
             if e != 0 {
                 Sys::fail(e)
             } else {
-                let e = path::chdir(cbuf(&guest));
-                if e != 0 {
-                    Sys::fail(e)
-                } else {
-                    Sys::ok(0)
-                }
+                Sys::ok(0)
             }
         }
         B_pipe => {
@@ -742,7 +1921,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 let lflags = (if (flags & d::O_NONBLOCK_) != 0 { libc::O_NONBLOCK } else { 0 })
                     | (if (flags & d::O_CLOEXEC_) != 0 { libc::O_CLOEXEC } else { 0 });
                 let mut fds = [0 as c_int; 2];
-                if libc::pipe2(fds.as_mut_ptr(), lflags) != 0 {
+                if crate::bsd::exec_pipes::pipe2(&mut fds, lflags) != 0 {
                     Sys::fail(d::err(errno()))
                 } else {
                     Sys::ok2(fds[0] as u64, fds[1] as u64)
@@ -750,18 +1929,48 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             }
         }
         B_poll | B_poll_nocancel => do_poll(a),
-        B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(n, a),
-        B_flock => host(libc::flock(a[0] as c_int, a[1] as c_int)),
+        B_select | B_select_nocancel | B_pselect | B_pselect_nocancel => do_select(c, n, a),
+        B_flock => do_flock(a[0] as c_int, a[1] as c_int),
         B_getdtablesize => Sys::ok(1000),
-        B_umask => Sys::ok(u64::from(libc::umask(a[0] as libc::mode_t))),
-        B_mkfifo => {
+        // umask_extended(newmask, xsecurity): XNU sets the mask and does not look at xsecurity.
+        B_umask | B_umask_extended => Sys::ok(u64::from(libc::umask(a[0] as libc::mode_t))),
+        B_mkfifo | B_mkfifo_extended => {
+            // mkfifo_extended(path, uid, gid, mode, xsecurity): as mkdir_extended.
+            let refused = if n == B_mkfifo_extended { copy_in_filesec(a[4]) } else { 0 };
+            if refused != 0 {
+                *out = Sys::fail(refused);
+                return true;
+            }
+            let mode = a[if n == B_mkfifo_extended { 3 } else { 1 }];
             let e = at(d::AT_FDCWD_, a[0], false, &mut hp, None);
             if e != 0 {
                 Sys::fail(e)
-            } else if d::is_macos_sealed_host_path(cbuf(&hp)) {
+            } else if crate::bsd::sandbox::host_path_denied(cbuf(&hp), true) {
+                Sys::fail(d::EPERM_)
+            } else if d::is_read_only_host_path(cbuf(&hp)) {
                 Sys::fail(d::EROFS_)
             } else {
-                host(libc::mkfifo(hp.as_ptr().cast(), a[1] as libc::mode_t))
+                let _places = VolumePlaces::for_path(cbuf(&hp));
+                host(libc::mkfifo(hp.as_ptr().cast(), mode as libc::mode_t))
+            }
+        }
+        B_pathconf | B_fpathconf if a[1] == 11 && d::g_macos_ssv.load(Relaxed) => {
+            let mut st = zeroed::<libc::stat>();
+            let fd = if n == B_fpathconf { a[0] as c_int } else { -1 };
+            let result = if n == B_fpathconf {
+                libc::fstat(fd, &mut st)
+            } else {
+                let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
+                if e != 0 {
+                    *out = Sys::fail(e);
+                    return true;
+                }
+                libc::stat(hp.as_ptr().cast(), &mut st)
+            };
+            if result != 0 {
+                Sys::fail(d::err(errno()))
+            } else {
+                Sys::ok(u64::from(!casefold::folds_names(cbuf(&hp), fd, st.st_mode)))
             }
         }
         B_pathconf | B_fpathconf => {
@@ -778,7 +1987,10 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                     Sys::fail(e)
                 } else {
                     path::resolve(cbuf(&guest), true, &mut hp, None, None);
-                    do_getattrlist(cbuf(&hp), cbuf(&guest), a[1], a[2], a[3], a[4], fd)
+                    match AttrList::copy_in(a[1]) {
+                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[2], a[3], a[4], fd, None),
+                        None => Sys::fail(d::EFAULT_),
+                    }
                 }
             } else {
                 let i = usize::from(n == B_getattrlistat);
@@ -788,7 +2000,10 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 if e != 0 {
                     Sys::fail(e)
                 } else {
-                    do_getattrlist(cbuf(&hp), cbuf(&guest), a[i + 1], a[i + 2], a[i + 3], options, -1)
+                    match AttrList::copy_in(a[i + 1]) {
+                        Some(list) => do_getattrlist(cbuf(&hp), cbuf(&guest), &list, a[i + 2], a[i + 3], options, -1, None),
+                        None => Sys::fail(d::EFAULT_),
+                    }
                 }
             }
         }
@@ -810,7 +2025,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 ))
             }
         }
-        B_sem_open | B_sem_unlink => do_sem_open(n, a, &mut hp),
+        B_sem_open | B_sem_unlink => do_sem_open(n, a, path::shm_dir(), &mut hp),
         B_sem_close => host(libc::close(a[0] as c_int)),
         B_sem_wait | B_sem_wait_nocancel | B_sem_trywait | B_sem_post => do_sem_op(n, a),
         B_getattrlistbulk => do_getattrlistbulk(a),
@@ -843,70 +2058,7 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 }
             }
         }
-        B_setxattr | B_fsetxattr => {
-            let mut nm = [0u8; 256];
-            let e = xattr_name(CStr::from_ptr(a[1] as *const c_char), &mut nm);
-            if e != 0 {
-                Sys::fail(e)
-            } else {
-                let r = if n == B_fsetxattr {
-                    if d::is_macos_sealed_fd(a[0] as c_int) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::fsetxattr(a[0] as c_int, nm.as_ptr().cast(), a[2] as *const c_void, a[3] as usize, 0)
-                } else {
-                    let e = at(d::AT_FDCWD_, a[0], (a[5] & 1) == 0, &mut hp, None);
-                    if e != 0 {
-                        *out = Sys::fail(e);
-                        return true;
-                    }
-                    if d::is_macos_sealed_host_path(cbuf(&hp)) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::setxattr(hp.as_ptr().cast(), nm.as_ptr().cast(), a[2] as *const c_void, a[3] as usize, 0)
-                };
-                let e = errno();
-                if r < 0 && (e == libc::ENOTSUP || e == libc::EOPNOTSUPP) {
-                    Sys::ok(0)
-                } else {
-                    host(r)
-                }
-            }
-        }
-        B_removexattr | B_fremovexattr => {
-            let mut nm = [0u8; 256];
-            let e = xattr_name(CStr::from_ptr(a[1] as *const c_char), &mut nm);
-            if e != 0 {
-                Sys::fail(e)
-            } else {
-                let r = if n == B_fremovexattr {
-                    if d::is_macos_sealed_fd(a[0] as c_int) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::fremovexattr(a[0] as c_int, nm.as_ptr().cast())
-                } else {
-                    let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
-                    if e != 0 {
-                        *out = Sys::fail(e);
-                        return true;
-                    }
-                    if d::is_macos_sealed_host_path(cbuf(&hp)) {
-                        *out = Sys::fail(d::EROFS_);
-                        return true;
-                    }
-                    libc::removexattr(hp.as_ptr().cast(), nm.as_ptr().cast())
-                };
-                let e = errno();
-                if r < 0 && (e == libc::ENODATA || e == libc::ENOTSUP || e == libc::EOPNOTSUPP) {
-                    Sys::fail(d::ENOATTR_)
-                } else {
-                    host(r)
-                }
-            }
-        }
+        B_setxattr | B_fsetxattr | B_removexattr | B_fremovexattr => change_xattr(n, a, &mut hp),
         B_listxattr | B_flistxattr => Sys::ok(0),
         B_setsid => proc::setsid(),
         B_getsid => proc::getsid(a[0] as i32),
@@ -945,13 +2097,34 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
                 }
             }
         }
-        B_setgroups | B_initgroups | B_setlogin => Sys::ok(0),
-        B_getgroups => {
-            if a[0] != 0 && a[1] != 0 {
-                let g0 = (*proc::cred()).egid;
-                write_unaligned(a[1] as *mut u32, g0);
+        B_setgroups | B_initgroups => {
+            // (ngroups, gidset[, gmuid]): root's, as XNU's; anyone else's is answered and kept out, as before.
+            let count = a[0] as u32 as usize;
+            let mut gids = [0u32; proc::kMaxGroups];
+            if count > gids.len() {
+                Sys::fail(d::EINVAL_)
+            } else if count != 0 && !copy_in(gids.as_mut_ptr().cast(), a[1], count * 4) {
+                Sys::fail(d::EFAULT_)
+            } else {
+                proc::set_groups(&gids[..count]);
+                Sys::ok(0)
             }
-            Sys::ok(1)
+        }
+        B_setlogin => Sys::ok(0),
+        B_getgroups => {
+            // (gidsetsize, gidset): the groups membership counts; with a size of 0, only how many.
+            let mut gids = [0u32; proc::kMaxGroups];
+            let count = proc::cred_copy().group_list(&mut gids);
+            let size = a[0] as u32 as usize;
+            if size == 0 {
+                Sys::ok(count as u64)
+            } else if size < count {
+                Sys::fail(d::EINVAL_)
+            } else if !copy_out(a[1], gids.as_ptr().cast(), count * 4) {
+                Sys::fail(d::EFAULT_)
+            } else {
+                Sys::ok(count as u64)
+            }
         }
         B_getlogin => {
             if a[0] != 0 && a[1] >= 5 {
@@ -959,8 +2132,23 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
             }
             Sys::ok(0)
         }
-        B_getpriority | B_setpriority => Sys::ok(0),
+        B_getpriority if a[0] == 6 /*PRIO_DARWIN_ROLE*/ => proc::get_darwin_role(a[1] as i32),
+        B_getpriority => Sys::ok(0),
+        B_setpriority if a[0] == 6 => proc::set_darwin_role(a[1] as i32, a[2] as i32),
+        B_setpriority => {
+            // (PRIO_DARWIN_THREAD, 0, PRIO_DARWIN_BG or 0): the calling thread's background state.
+            if a[0] == 3 && a[1] == 0 && features::on(Feature::QosPolicy) {
+                threads::change_own_state(qos::Change::Background(a[2] & 0x1000 != 0));
+            }
+            Sys::ok(0)
+        }
         B_mount | B_unmount | B_fmount | B_funmount => {
+            if n == B_unmount && a[0] != 0 {
+                if let Some(res) = unmount_attached(CStr::from_ptr(a[0] as *const c_char), a[1]) {
+                    *out = res;
+                    return true;
+                }
+            }
             if n == B_mount || n == B_unmount {
                 let p = if n == B_mount { a[1] } else { a[0] };
                 ilog!(kMissing, "%s %s: pretended", bsd_name(n).as_ptr(), p as *const c_char);
@@ -978,6 +2166,100 @@ unsafe fn fs_call_inner(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> boo
 mod tests {
     use super::*;
     use core::mem::offset_of;
+
+    #[test]
+    fn named_semaphores_validate_names_and_both_path_boundaries_before_io() {
+        let page = crate::vm::test_guest_page();
+        let mut path = [0u8; path::kMax];
+        let dir = c"/fixture";
+        let save = |addr, data: &[u8]| assert!(copy_out(addr, data.as_ptr().cast(), data.len()));
+        save(page + 32, &[b'a'; 256]);
+        for n in [B_sem_open, B_sem_unlink] {
+            for (addr, err) in [(0, d::EFAULT_), (1, d::EFAULT_), (page, d::EINVAL_), (page + 32, d::ENAMETOOLONG_)] {
+                // No access to the directory is possible for a rejected name.
+                let result = unsafe { do_sem_open(n, &[addr, 0, 0, 0], dir, &mut path) };
+                assert_eq!(result.err, err);
+            }
+        }
+        save(page, &[b'x'; 255]);
+        save(page + 255, &[0]);
+        assert_eq!(sem_host_path(page, dir, &mut path), 0);
+        assert_eq!(cbuf(&path).to_bytes().len(), b"/fixture/sem-".len() + 255);
+        // Valid name straddling two pages, with its final NUL on the second.
+        let addr = page + 4096 - 6;
+        save(addr, b"/ab/cd\0");
+        let len = b"/fixture/sem-_ab_cd\0".len();
+        assert_eq!(sem_host_path(addr, dir, &mut path[..len]), 0);
+        assert_eq!(cbuf(&path), c"/fixture/sem-_ab_cd");
+        assert_eq!(sem_host_path(addr, dir, &mut path[..len - 1]), d::ENAMETOOLONG_);
+        // SAFETY: the page is local to this test.
+        assert_eq!(unsafe { libc::munmap(page as *mut c_void, crate::vm::kPage as usize) }, 0);
+    }
+
+    #[test]
+    fn named_semaphore_creation_publishes_one_initialized_counter() {
+        use std::os::fd::FromRawFd;
+        use std::os::unix::fs::{FileExt, MetadataExt};
+
+        let dir = std::env::temp_dir().join(format!("ik-sem-create-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let hdir = std::ffi::CString::new(dir.as_os_str().as_encoded_bytes()).unwrap();
+        let page = crate::vm::test_guest_page();
+        let create = |flags, value| {
+            let args = [page, flags as u64, 0, value];
+            // SAFETY: guest name on the shared read-only test page and per-invocation output.
+            let r = unsafe { do_sem_open(B_sem_open, &args, &hdir, &mut [0; path::kMax]) };
+            if r.err != 0 {
+                return Err(r.err);
+            }
+            // SAFETY: successful sem_open transferred a new descriptor.
+            let file = unsafe { std::fs::File::from_raw_fd(r.v0 as c_int) };
+            let meta = file.metadata().unwrap();
+            let mut counter = [0; 4];
+            file.read_exact_at(&mut counter, 0).unwrap();
+            Ok((meta.ino(), meta.len(), u32::from_ne_bytes(counter)))
+        };
+        let unlink = || {
+            // SAFETY: the test retains the name and removes only its own published file.
+            let r = unsafe { do_sem_open(B_sem_unlink, &[page], &hdir, &mut [0; path::kMax]) };
+            assert_eq!(r.err, 0);
+        };
+        assert!(copy_out(page, c"/race".as_ptr().cast(), 6));
+        const CALLERS: usize = 6;
+        for exclusive in [true, false] {
+            let flags = d::O_CREAT_ | if exclusive { d::O_EXCL_ } else { 0 };
+            for _ in 0..8 {
+                let start = std::sync::Barrier::new(CALLERS);
+                let results = std::thread::scope(|scope| {
+                    let workers: Vec<_> = (0..CALLERS)
+                        .map(|_| {
+                            scope.spawn(|| {
+                                start.wait();
+                                create(flags, 7)
+                            })
+                        })
+                        .collect();
+                    workers.into_iter().map(|w| w.join().unwrap()).collect::<Vec<_>>()
+                });
+                let existing = create(0, 99).unwrap();
+                unlink();
+                assert_eq!((existing.1, existing.2), (4096, 7));
+                assert_eq!(results.iter().filter(|r| r.is_ok()).count(), if exclusive { 1 } else { CALLERS });
+                for result in results {
+                    assert!(result == Ok(existing) || (exclusive && result == Err(d::EEXIST_)), "{result:?}");
+                }
+            }
+        }
+        // The final file name fits NAME_MAX exactly. A staging suffix must not overflow it.
+        let mut long = [b'q'; 252];
+        long[251] = 0;
+        assert!(copy_out(page, long.as_ptr().cast(), long.len()));
+        assert_eq!(create(d::O_CREAT_, 17).unwrap().2, 17);
+        unlink();
+        // SAFETY: all workers have finished with this private test mapping.
+        assert_eq!(unsafe { libc::munmap(page as *mut c_void, crate::vm::kPage as usize) }, 0);
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn named_semaphore_each_post_grants_one_wait() {
@@ -1116,11 +2398,12 @@ mod tests {
             do_getattrlist(
                 &file_c,
                 c"/private/var/hello.txt",
-                (&alist as *const AttrList) as u64,
+                &alist,
                 buf.as_mut_ptr() as u64,
                 buf.len() as u64,
                 0,
                 -1,
+                None,
             )
         };
         assert_eq!(r.err, 0);
@@ -1148,6 +2431,86 @@ mod tests {
         assert_eq!(std::fs::read_link(dst_dir.join("link")).unwrap(), std::path::Path::new("hello.txt"));
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn pselect_switches_mask_only_for_the_wait() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        const GUEST_USR1: u32 = 1 << 29;
+        static CAUGHT: AtomicBool = AtomicBool::new(false);
+        extern "C" fn caught(_: c_int) {
+            CAUGHT.store(true, Relaxed);
+        }
+        let mut mask_addr = 0;
+        let page = crate::vm::kPage;
+        assert_eq!(crate::vm::map_anon(&mut mask_addr, page, 0, 1, 3), 0);
+        // SAFETY: one isolated process with its own signal action and mapped guest word.
+        // The descriptor set and thread block live throughout each syscall.
+        unsafe {
+            let mut th: crate::signals::ThreadHost = zeroed();
+            th.guest_sigmask = GUEST_USR1;
+            let mut ctx = Ctx { uc: null_mut(), th: &raw mut th };
+            let mut out = Sys::default();
+            let zero = [0u64; 2];
+            let limit = [1u64, 0];
+            let mut args = [0, 0, 0, 0, zero.as_ptr() as u64, 1];
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::fail(d::EFAULT_));
+            args[5] = mask_addr;
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::ok(0));
+            let (reader, mut writer) = UnixStream::pair().unwrap();
+            writer.write_all(&[1]).unwrap();
+            let fd = reader.as_raw_fd() as usize;
+            let mut set = vec![0u32; fd / 32 + 1];
+            set[fd / 32] = 1 << (fd % 32);
+            let ready = [fd as u64 + 1, set.as_mut_ptr() as u64, 0, 0, limit.as_ptr() as u64, mask_addr];
+            assert!(fs_call(&mut ctx, B_pselect_nocancel, &ready, &mut out));
+            assert_eq!(out, Sys::ok(1));
+            assert_eq!(set[fd / 32], 1 << (fd % 32));
+            th.pending_sigs = GUEST_USR1;
+            (mask_addr as *mut u32).write(GUEST_USR1);
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::ok(0));
+            assert_eq!(th.has_sigsuspend_restore, 0);
+            (mask_addr as *mut u32).write(0);
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::fail(d::EINTR_));
+            assert_eq!(th.has_sigsuspend_restore, 1);
+            assert_eq!(th.sigsuspend_restore_mask, GUEST_USR1);
+            assert_eq!(th.sigsuspend_temp_mask, 0);
+            th.pending_sigs = 0;
+            th.has_sigsuspend_restore = 0;
+            let mut blocked: libc::sigset_t = zeroed();
+            let mut prior: libc::sigset_t = zeroed();
+            libc::sigemptyset(&mut blocked);
+            libc::sigaddset(&mut blocked, libc::SIGUSR1);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, &mut prior), 0);
+            let prev = libc::signal(libc::SIGUSR1, caught as *const () as libc::sighandler_t);
+            assert_ne!(prev, libc::SIG_ERR);
+            assert_eq!(libc::pthread_kill(libc::pthread_self(), libc::SIGUSR1), 0);
+            args[5] = 0;
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::ok(0));
+            assert!(!CAUGHT.load(Relaxed));
+            args[4] = limit.as_ptr() as u64;
+            args[5] = mask_addr;
+            assert!(fs_call(&mut ctx, B_pselect, &args, &mut out));
+            assert_eq!(out, Sys::fail(d::EINTR_));
+            assert!(CAUGHT.load(Relaxed));
+            assert_eq!(th.has_sigsuspend_restore, 1);
+            assert_eq!(th.guest_sigmask, GUEST_USR1);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, null(), &mut blocked), 0);
+            assert_eq!(libc::sigismember(&blocked, libc::SIGUSR1), 1);
+            libc::signal(libc::SIGUSR1, prev);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_SETMASK, &prior, null_mut()), 0);
+        }
+        assert_eq!(crate::vm::deallocate(mask_addr, page), 0);
     }
 
     #[test]
@@ -1182,8 +2545,30 @@ mod tests {
         assert_eq!(out.v0, 1);
         assert_ne!(rfds[(rfd / 8) as usize] & (1u8 << (rfd % 8)), 0);
 
+        // iDroid #3303: a timeout out of range is refused, a very long one is not, and the sets are left alone.
+        for (sec, usec, ready) in
+            [(-1i64, 0i64, None), (0, -1, None), (0, 1_000_000, None), (i64::MAX, 999_999, Some(1))]
+        {
+            let tv = [sec, usec];
+            rfds[(rfd / 8) as usize] |= 1u8 << (rfd % 8);
+            let args = [(rfd + 1) as u64, rfds.as_mut_ptr() as u64, 0, 0, tv.as_ptr() as u64];
+            assert!(fs_call(&mut ctx, B_select, &args, &mut out));
+            assert_eq!(out, ready.map_or(Sys::fail(d::EINVAL_), Sys::ok), "{sec} s {usec} us");
+            assert_ne!(rfds[(rfd / 8) as usize] & (1u8 << (rfd % 8)), 0);
+        }
+        // More descriptors than the stack holds: each answer is in its own place.
+        let mut many = [libc::pollfd { fd: -1, events: libc::POLLIN, revents: 0 }; 100];
+        many[0].fd = rfd;
+        many[64].fd = rfd;
+        many[99].fd = rfd;
+        assert!(fs_call(&mut ctx, B_poll, &[many.as_mut_ptr() as u64, 100, 0], &mut out));
+        assert_eq!(out, Sys::ok(3));
+        let ready: Vec<usize> = (0..100).filter(|&i| many[i].revents != 0).collect();
+        assert_eq!(ready, [0, 64, 99]);
+
+        // XNU syncs no pipe (iDroid #3515).
         assert!(fs_call(&mut ctx, B_fsync, &[rfd as u64], &mut out));
-        assert_eq!(out.err, 0);
+        assert_eq!(out.err, d::EINVAL_);
         unsafe {
             libc::close(rfd);
             libc::close(wfd);
@@ -1203,6 +2588,111 @@ mod tests {
         assert!(fs_call(&mut ctx, B_getlogin, &[login.as_mut_ptr() as u64, login.len() as u64], &mut out));
         assert_eq!(out.err, 0);
         assert_eq!(cbuf(&login), c"root");
+    }
+
+    #[test]
+    fn macos_mounts_firmlinks_and_volume_capabilities() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let prev = d::g_macos_ssv.swap(true, Relaxed);
+        let base = std::env::temp_dir().join(format!("ikernel-macos-fs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let user_dir = base.join("Users/darwin");
+        let preboot_dir = base.join("System/Volumes/Preboot");
+        let hw_dir = base.join("System/Volumes/Hardware");
+        std::fs::create_dir_all(&user_dir).unwrap();
+        std::fs::create_dir_all(&preboot_dir).unwrap();
+        std::fs::create_dir_all(&hw_dir).unwrap();
+        let doc = user_dir.join("notes.txt");
+        std::fs::write(&doc, b"macos-firmlink").unwrap();
+
+        let root_c = std::ffi::CString::new(base.to_str().unwrap()).unwrap();
+        path::set_root(&root_c);
+
+        // Verify MAC_MOUNTS cryptex device and Hardware volume in active_mounts_vec.
+        assert_eq!(MAC_MOUNTS[4].on, c"/System/Cryptexes/OS");
+        assert_eq!(MAC_MOUNTS[4].from, c"/dev/disk0s1s3");
+        let mounts = active_mounts_vec();
+        assert!(mounts.iter().any(|m| m.on_cstr() == c"/System/Volumes/Hardware"
+            && m.from_cstr() == c"/dev/disk0s2s3"
+            && m.fsid == 0x1000005));
+
+        // Firmlinked path: CMNEXT_NOFIRMLINKPATH prepends /System/Volumes/Data, DEVID is ROOT while REALDEVID is DATA.
+        let doc_c = std::ffi::CString::new(doc.to_str().unwrap()).unwrap();
+        let alist = AttrList {
+            bitmap_count: 5,
+            reserved: 0,
+            common: 0x2,     // ATTR_CMN_DEVID
+            volume: 0x20000, // ATTR_VOL_CAPABILITIES
+            directory: 0,
+            file: 0,
+            fork: CMNEXT_RELPATH | CMNEXT_NOFIRMLINKPATH | CMNEXT_REALDEVID,
+        };
+        let mut buf = [0u8; 512];
+        let r = unsafe {
+            do_getattrlist(
+                &doc_c,
+                c"/Users/darwin/notes.txt",
+                &alist,
+                buf.as_mut_ptr() as u64,
+                buf.len() as u64,
+                revision::EXTENDED,
+                -1,
+                None,
+            )
+        };
+        assert_eq!(r.err, 0);
+        // Layout: 4 (len) + 4 (DEVID) + 32 (VOL_CAPABILITIES) + 8 (RELPATH) + 8 (NOFIRMLINKPATH) + 4 (REALDEVID)
+        let devid = i32::from_ne_bytes(buf[4..8].try_into().unwrap());
+        let fmt_caps = u32::from_ne_bytes(buf[8..12].try_into().unwrap());
+        let rel_off = i32::from_ne_bytes(buf[40..44].try_into().unwrap());
+        let rel_len = u32::from_ne_bytes(buf[44..48].try_into().unwrap()) as usize;
+        let nfl_off = i32::from_ne_bytes(buf[48..52].try_into().unwrap());
+        let nfl_len = u32::from_ne_bytes(buf[52..56].try_into().unwrap()) as usize;
+        let real_devid = i32::from_ne_bytes(buf[56..60].try_into().unwrap());
+
+        assert_eq!(devid, ROOT.fsid);
+        assert_eq!(real_devid, DATA.fsid);
+        assert_eq!(fmt_caps & 0x4000, 0, "firmlinked Data omits VOL_CAP_FMT_PATH_FROM_ID on macOS");
+        assert_ne!(fmt_caps & 0x0400_0000, 0, "macOS sets VOL_CAP_FMT_CLONE_MAPPING");
+        assert_eq!(&buf[(40 + rel_off as usize)..(40 + rel_off as usize + rel_len)], b"/Users/darwin/notes.txt\0");
+        assert_eq!(
+            &buf[(48 + nfl_off as usize)..(48 + nfl_off as usize + nfl_len)],
+            b"/System/Volumes/Data/Users/darwin/notes.txt\0"
+        );
+
+        // Preboot enables VOL_CAP_FMT_PATH_FROM_ID on macOS.
+        let preboot_c = std::ffi::CString::new(preboot_dir.to_str().unwrap()).unwrap();
+        let pb_list =
+            AttrList { bitmap_count: 5, reserved: 0, common: 0, volume: 0x20000, directory: 0, file: 0, fork: 0 };
+        let mut pb_buf = [0u8; 128];
+        let r = unsafe {
+            do_getattrlist(
+                &preboot_c,
+                c"/System/Volumes/Preboot",
+                &pb_list,
+                pb_buf.as_mut_ptr() as u64,
+                pb_buf.len() as u64,
+                0,
+                -1,
+                None,
+            )
+        };
+        assert_eq!(r.err, 0);
+        let pb_fmt = u32::from_ne_bytes(pb_buf[4..8].try_into().unwrap());
+        assert_ne!(pb_fmt & 0x4000, 0, "Preboot must advertise VOL_CAP_FMT_PATH_FROM_ID");
+
+        // Firmlink inode lookup and identity_matches alias DATA.fsid <-> ROOT.fsid.
+        assert!(identity_matches(ROOT.fsid, &doc_c));
+        assert!(identity_matches(DATA.fsid, &doc_c));
+        record_inode_path(ROOT.fsid, 98765, c"/Users/darwin/notes.txt");
+        let mut looked = [0u8; 128];
+        assert!(lookup_inode_path(DATA.fsid, 98765, &mut looked));
+        assert_eq!(cbuf(&looked), c"/Users/darwin/notes.txt");
+
+        d::g_macos_ssv.store(prev, Relaxed);
+        let _ = std::fs::remove_dir_all(&base);
     }
 }
 
@@ -1224,6 +2714,14 @@ struct AttrList {
     directory: u32,
     file: u32,
     fork: u32,
+}
+
+impl AttrList {
+    fn copy_in(addr: u64) -> Option<Self> {
+        // SAFETY: plain integers, for which zero is valid.
+        let mut list = unsafe { zeroed::<Self>() };
+        copy_in((&raw mut list).cast(), addr, size_of::<Self>()).then_some(list)
+    }
 }
 
 #[repr(C)]
@@ -1294,7 +2792,7 @@ fn attr_bits(mask: u32) -> impl Iterator<Item = u32> {
     (0..32).filter(move |&bit| mask & (1 << bit) != 0)
 }
 
-fn vnode_type(mode: libc::mode_t) -> u32 {
+pub fn vnode_type(mode: libc::mode_t) -> u32 {
     match mode & libc::S_IFMT {
         libc::S_IFREG => 1,
         libc::S_IFDIR => 2,
@@ -1307,9 +2805,9 @@ fn vnode_type(mode: libc::mode_t) -> u32 {
     }
 }
 
-unsafe fn parent_inode(guest: &CStr, mount: Mount) -> u64 {
+unsafe fn parent_inode(guest: &CStr, mount_on: &CStr, devid: i32) -> u64 {
     if let Some(slash) = guest.to_bytes().iter().rposition(|&b| b == b'/') {
-        if slash > 0 && slash < path::kMax && &guest.to_bytes()[..slash] != mount.on.to_bytes() {
+        if slash > 0 && slash < path::kMax && &guest.to_bytes()[..slash] != mount_on.to_bytes() {
             let mut parent = [0; path::kMax];
             let mut host = [0; path::kMax];
             copy_cstr(&mut parent, &guest.to_bytes()[..slash]);
@@ -1317,7 +2815,7 @@ unsafe fn parent_inode(guest: &CStr, mount: Mount) -> u64 {
             let mut st = zeroed::<libc::stat>();
             if path::resolve(parent, true, &mut host, None, None) == 0 && libc::stat(host.as_ptr().cast(), &mut st) == 0
             {
-                record_inode_path(mount.fsid, st.st_ino as u64, parent);
+                record_inode_path(devid, st.st_ino as u64, parent);
                 return st.st_ino as u64;
             }
         }
@@ -1344,16 +2842,33 @@ unsafe fn dir_entry_count(host: &CStr) -> u32 {
     count
 }
 
+// Darwin bsd/sys/attr.h: ATTR_CMNEXT_*, which share the fork bitmap.
+const CMNEXT_RELPATH: u32 = 0x4;
+const CMNEXT_LINKID: u32 = 0x10;
+const CMNEXT_NOFIRMLINKPATH: u32 = 0x20;
+const CMNEXT_REALDEVID: u32 = 0x40;
+const CMNEXT_REALFSID: u32 = 0x80;
+const CMNEXT_KNOWN: u32 = CMNEXT_RELPATH | CMNEXT_LINKID | CMNEXT_NOFIRMLINKPATH | CMNEXT_REALDEVID | CMNEXT_REALFSID;
+const CMNEXT_VALID: u32 = 0x1ffc;
+const FORK_VALID: u32 = 0x3;
+
 unsafe fn do_getattrlist(
     host_path: &CStr,
     guest: &CStr,
-    alist: u64,
+    list: &AttrList,
     buf: u64,
     size: u64,
     options: u64,
     fd: c_int,
+    sealed_parent: Option<(i32, u64)>,
 ) -> Sys {
-    let AttrList { common, volume: vol, directory: dir, file, fork, .. } = read_unaligned(alist as *const AttrList);
+    let AttrList { common, volume: vol, directory: dir, file, fork, .. } = *list;
+    // FSOPT_ATTR_CMN_EXTENDED makes the fork bitmap the ATTR_CMNEXT_* one; XNU refuses the bits of the other.
+    let extended = options & revision::EXTENDED != 0;
+    if fork & (if extended { FORK_VALID } else { CMNEXT_VALID }) != 0 {
+        return Sys::fail(d::EINVAL_);
+    }
+    let ext = if extended { fork & CMNEXT_KNOWN } else { 0 };
     ilog!(
         kTrap,
         "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu",
@@ -1385,15 +2900,18 @@ unsafe fn do_getattrlist(
     const DIR_KNOWN: u32 = 0x3f;
     const FILE_KNOWN: u32 = 0x37ff & !0x800;
     let returned = common & 0x80000000 != 0;
-    if !returned && (common & !CMN_KNOWN | vol & !VOL_KNOWN | dir & !DIR_KNOWN | file & !FILE_KNOWN) != 0 {
+    let unknown_ext = if extended { fork & !CMNEXT_KNOWN } else { 0 };
+    if !returned && (common & !CMN_KNOWN | vol & !VOL_KNOWN | dir & !DIR_KNOWN | file & !FILE_KNOWN | unknown_ext) != 0
+    {
         ilog!(
             kMissing,
-            "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x",
+            "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x fork %#x",
             guest.as_ptr(),
             common & !CMN_KNOWN,
             vol & !VOL_KNOWN,
             dir & !DIR_KNOWN,
-            file & !FILE_KNOWN
+            file & !FILE_KNOWN,
+            unknown_ext
         );
         return Sys::fail(d::EINVAL_);
     }
@@ -1411,12 +2929,13 @@ unsafe fn do_getattrlist(
         + attr_bits(rc).map(|b| align4(cmn_size(b))).sum::<u32>()
         + attr_bits(rv & 0x7fffffff).map(|b| VOL[b as usize]).sum::<u32>()
         + attr_bits(rd).map(|b| DIR[b as usize]).sum::<u32>()
-        + attr_bits(rf).map(|b| FILE[b as usize]).sum::<u32>();
+        + attr_bits(rf).map(|b| FILE[b as usize]).sum::<u32>()
+        + attr_bits(ext).map(|b| if 1 << b == CMNEXT_REALDEVID { 4 } else { 8 }).sum::<u32>();
     let mut o = AttrOut { buf: buf as *mut u8, cap: size as u32, fixed: 4, var: fixed, overflow: false };
     let error_packed = rc & 0x20000000 != 0 && (!returned || options & 8 != 0);
     if returned {
         let cmn = if error_packed { rc } else { rc & !0x20000000 };
-        o.words(&[cmn | 0x80000000, rv, rd, rf, 0]);
+        o.words(&[cmn | 0x80000000, rv, rd, rf, ext]);
     }
     if error_packed {
         o.put32(0);
@@ -1426,37 +2945,43 @@ unsafe fn do_getattrlist(
         Some(i) if i + 2 < bytes.len() => &bytes[i + 1..],
         _ => bytes,
     };
-    let mut mnt = mount_of(guest.to_bytes());
-    let sealed = mnt.on == c"/" && d::is_macos_sealed_guest_path(guest);
+    let mut mnt = mount_of_full(guest.to_bytes());
+    let firmlink = firmlink_mount(guest.to_bytes());
+    let devid = if firmlink.is_some() { ROOT.fsid } else { mnt.fsid };
+    let sealed = mnt.on_cstr() == c"/" && d::is_macos_sealed_guest_path(guest);
     if sealed {
         mnt.flags |= 0x1 | 0x40000000;
     }
-    let vol_root = guest == mnt.on || (guest == c"" && mnt.on == c"/");
+    let vol_root = guest == mnt.on_cstr() || (guest == c"" && mnt.on_cstr() == c"/");
     let revision_attrs = rc & (revision::GEN_COUNT | revision::DOCUMENT_ID);
-    let (generation, document) = if options & revision::EXTENDED != 0 && revision_attrs != 0 && mnt.fsid == DATA.fsid {
-        match revision::attributes(host_path, fd, &st, revision_attrs) {
-            Ok(values) => values,
-            Err(err) => return Sys::fail(err),
-        }
-    } else {
-        (0, 0)
-    };
+    let macos = d::g_macos_ssv.load(Relaxed);
+    let (generation, document) =
+        if revision_attrs != 0 && mnt.fsid == DATA.fsid && (macos || options & revision::EXTENDED != 0) {
+            match revision::attributes(host_path, fd, &st, revision_attrs) {
+                Ok(values) => values,
+                Err(err) => return Sys::fail(err),
+            }
+        } else {
+            (0, 0)
+        };
     let ino = if vol_root { 2 } else { st.st_ino as u64 };
     if !vol_root {
-        record_inode_path(mnt.fsid, ino, guest);
+        record_inode_path(devid, ino, guest);
     }
     let parent = if vol_root {
         1
     } else if rc & (0x80 | 0x4000000) != 0 {
-        parent_inode(guest, mnt)
+        sealed_parent
+            .filter(|&(fsid, _)| fsid == devid)
+            .map_or_else(|| parent_inode(guest, mnt.on_cstr(), devid), |(_, ino)| ino)
     } else {
         2
     };
     for bit in attr_bits(rc) {
         match 1 << bit {
             0x1 => o.reference(name),
-            0x2 => o.put32(mnt.fsid as u32),
-            0x4 => o.words(&[mnt.fsid as u32, 0x1a]),
+            0x2 => o.put32(devid as u32),
+            0x4 => o.words(&[devid as u32, 0x1a]),
             0x8 => o.put32(vnode_type(st.st_mode)),
             0x10 => o.put32(29),
             0x20 | 0x40 | 0x2000000 => o.put64(ino),
@@ -1485,8 +3010,11 @@ unsafe fn do_getattrlist(
     if rv != 0 {
         let mut hs = zeroed::<libc::statfs>();
         libc::statfs(host_path.as_ptr(), &mut hs);
-        let (total, free, avail) = storage::space(mnt, &hs);
-        let macos = d::g_macos_ssv.load(Relaxed);
+        let (total, free, avail) = if mnt.attached && mnt.vol_size != 0 {
+            (mnt.vol_size, mnt.vol_free, mnt.vol_free)
+        } else {
+            storage::space(mnt.static_mount, &hs)
+        };
         const ORDER: [u32; 27] =
             [0, 1, 2, 3, 4, 23, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 28, 29, 30, 20, 22, 21];
         for bit in ORDER {
@@ -1502,9 +3030,15 @@ unsafe fn do_getattrlist(
                 0x20 | 0x40 => o.put64(4096),
                 0x80 => o.put32(1 << 20),
                 0x100 | 0x200 | 0x400 | 0x800 | 0x80000 | 0x200000 | 0x400000 => o.put32(0),
-                0x1000 => o.reference(mnt.on.to_bytes_with_nul()),
-                0x2000 => o.reference(if macos && mnt.fsid == ROOT.fsid {
+                0x1000 => o.reference(mnt.on_cstr().to_bytes_with_nul()),
+                0x2000 => o.reference(if mnt.attached {
+                    mnt.name_cstr().to_bytes_with_nul()
+                } else if macos && mnt.fsid == ROOT.fsid {
                     b"Macintosh HD\0"
+                } else if macos && mnt.fsid == MAC_HARDWARE.fsid {
+                    b"Hardware\0"
+                } else if macos && mnt.fsid == casefold::FSID {
+                    mnt.on_cstr().to_bytes_with_nul().rsplit(|&b| b == b'/').next().unwrap()
                 } else if mnt.fsid == UPDATE.fsid {
                     b"Update\0"
                 } else if mnt.fsid == HARDWARE.fsid {
@@ -1517,24 +3051,25 @@ unsafe fn do_getattrlist(
                     b"Data\0"
                 }),
                 0x4000 => o.put32(mnt.flags),
-                0x8000 => o.reference(mnt.from.to_bytes_with_nul()),
+                0x8000 => o.reference(mnt.from_cstr().to_bytes_with_nul()),
                 0x10000 | 0x10000000 | 0x20000000 => o.put64(0),
                 0x20000 => {
+                    let path_from_id = !macos || mnt.on_cstr() == MAC_PREBOOT_ON;
                     let fmt = 0x1
                         | 0x2
                         | 0x4
                         | 0x40
                         | 0x80
-                        | 0x100
+                        | if casefold::folds_names(host_path, fd, st.st_mode) { 0 } else { 0x100 }
                         | 0x200
                         | 0x400
                         | 0x800
                         | 0x2000
-                        | if macos { 0 } else { 0x4000 }
+                        | if path_from_id { 0x4000 } else { 0 }
                         | 0x10000
                         | 0x20000
                         | revision::capabilities(mnt.fsid)
-                        | attribution::capabilities(mnt, &hs)
+                        | if macos { 0x0400_0000 } else { attribution::capabilities(mnt.static_mount, &hs) }
                         | if sealed { 0x02000000 } else { 0 };
                     let interfaces =
                         0x2 | 0x8 | 0x80 | 0x100 | 0x200 | 0x400 | 0x800 | 0x4000 | 0x10000 | 0x40000 | 0x80000;
@@ -1546,7 +3081,11 @@ unsafe fn do_getattrlist(
                     o.put(&uuid);
                 }
                 0x100000 => o.reference(b"apfs\0"),
-                0x800000 => o.put64(storage::used(mnt, total, free)), // ATTR_VOL_SPACEUSED
+                0x800000 => o.put64(if mnt.attached {
+                    total.saturating_sub(free)
+                } else {
+                    storage::used(mnt.static_mount, total, free)
+                }), // ATTR_VOL_SPACEUSED
                 0x40000000 => o.words(&[
                     CMN_KNOWN, VOL_KNOWN, DIR_KNOWN, FILE_KNOWN, 0, CMN_KNOWN, VOL_KNOWN, DIR_KNOWN, FILE_KNOWN, 0,
                 ]),
@@ -1580,6 +3119,37 @@ unsafe fn do_getattrlist(
             _ => unreachable!(),
         }
     }
+    for bit in attr_bits(ext) {
+        match 1 << bit {
+            // The path from the volume's own root.
+            CMNEXT_RELPATH => {
+                let strip = mnt.on_cstr() != c"/" && firmlink.is_none();
+                match bytes.strip_prefix(mnt.on_cstr().to_bytes()) {
+                    _ if vol_root => o.reference(b"/\0"),
+                    Some(rest) if strip => o.reference(rest),
+                    _ => o.reference(bytes),
+                }
+            }
+            CMNEXT_LINKID => o.put64(st.st_ino as u64),
+            CMNEXT_NOFIRMLINKPATH => {
+                if let Some(prefix) = firmlink {
+                    let mut full = [0u8; path::kMax + 32];
+                    let pb = prefix.to_bytes();
+                    if pb.len() + bytes.len() > full.len() {
+                        return Sys::fail(d::ENAMETOOLONG_);
+                    }
+                    full[..pb.len()].copy_from_slice(pb);
+                    full[pb.len()..pb.len() + bytes.len()].copy_from_slice(bytes);
+                    o.reference(&full[..pb.len() + bytes.len()]);
+                } else {
+                    o.reference(bytes);
+                }
+            }
+            CMNEXT_REALDEVID => o.put32(mnt.fsid as u32),
+            CMNEXT_REALFSID => o.words(&[mnt.fsid as u32, if mnt.kind == c"apfs" { 0x1a } else { 0x13 }]),
+            _ => unreachable!(),
+        }
+    }
     if size >= 4 {
         let total = if o.overflow && options & 4 == 0 { size as u32 } else { o.var };
         write_unaligned(buf as *mut u32, total);
@@ -1608,17 +3178,44 @@ fn dirent64(entry: &[u8]) -> Option<(i64, usize, &CStr)> {
 
 unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     let fd = a[0] as c_int;
-    let mut guest = [0; path::kMax];
-    let e = fd_guest_path(fd, &mut guest);
-    if e != 0 {
-        return Sys::fail(e);
+    if crate::bsd::macos::profile_vault_denied(fd) {
+        return Sys::fail(d::EPERM_);
     }
+    let mut canonical = [0; path::kMax];
+    let (guest, resolved) = match directory_path(fd, &mut canonical) {
+        Ok(paths) => paths,
+        Err(e) => return Sys::fail(e),
+    };
     if a[4] & 0x40 != 0 {
         return Sys::ok(0);
     }
-    let guest = cbuf(&guest);
-    let mut host = [0; path::kMax];
-    path::resolve(guest, true, &mut host, None, None);
+    // XNU takes a bulk listing only with the attributes it needs and no volume group. Check the whole list before
+    // reading entries, whose offset moves. The entries then see this copy, not a list the guest may change.
+    let Some(list) = AttrList::copy_in(a[1]) else { return Sys::fail(d::EFAULT_) };
+    const REQUIRED: u32 = 0x1 | 0x80000000; // ATTR_CMN_NAME, ATTR_CMN_RETURNED_ATTRS
+    let refused = if a[4] & revision::EXTENDED != 0 { FORK_VALID } else { FORK_VALID | CMNEXT_VALID };
+    if list.volume != 0 || list.common & REQUIRED != REQUIRED || list.fork & refused != 0 {
+        return Sys::fail(d::EINVAL_);
+    }
+    let mut walked = [0; path::kMax];
+    let mut sealed_parent = None;
+    let host = if path::sealed_directory(guest) {
+        let mount = mount_of(guest.to_bytes());
+        if list.common & (0x80 | 0x4000000) != 0 && guest != mount.on {
+            let mut st = zeroed::<libc::stat>();
+            if libc::fstat(fd, &mut st) == 0 {
+                sealed_parent = Some((mount.fsid, st.st_ino as u64));
+                record_inode_path(mount.fsid, st.st_ino as u64, guest);
+            }
+        }
+        resolved
+    } else {
+        let e = path::resolve(guest, true, &mut walked, None, None);
+        if e != 0 {
+            return Sys::fail(e);
+        }
+        cbuf(&walked)
+    };
     let mut used = 0;
     let mut count = 0;
     let mut dbuf = [0u8; 4096];
@@ -1645,11 +3242,12 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
             let r = do_getattrlist(
                 cbuf(&ch),
                 cbuf(&cg),
-                a[1],
+                &list,
                 rec.as_mut_ptr() as u64,
                 8184,
                 1 | (a[4] & (8 | revision::EXTENDED)),
                 -1,
+                sealed_parent,
             );
             let len = u32::from_ne_bytes(rec[..4].try_into().unwrap()) as usize;
             if r.err != 0 || !(4..=8184).contains(&len) {
@@ -1676,15 +3274,15 @@ unsafe fn do_getattrlistbulk(a: &[u64]) -> Sys {
     Sys::ok(count)
 }
 
-const K_DARWIN_PATH_MAX: usize = 1024;
+pub(crate) const K_DARWIN_PATH_MAX: usize = 1024;
 
 /// A path of the guest's as XNU's copyinstr takes it: EFAULT where it cannot be read,
-/// ENAMETOOLONG where it does not end within MAXPATHLEN (1024).
-fn copy_in_path(p: u64, out: &mut [u8; K_DARWIN_PATH_MAX]) -> c_int {
+/// ENAMETOOLONG where it does not end within the caller's name or path limit.
+pub(crate) fn copy_in_path(p: u64, out: &mut [u8]) -> c_int {
     let mut len = 0usize;
-    while len < K_DARWIN_PATH_MAX {
+    while len < out.len() {
         let addr = p.wrapping_add(len as u64);
-        let n = (K_DARWIN_PATH_MAX - len).min((4096 - (addr & 4095)) as usize);
+        let n = (out.len() - len).min((4096 - (addr & 4095)) as usize);
         if !copy_in(unsafe { out.as_mut_ptr().add(len).cast() }, addr, n) {
             return d::EFAULT_;
         }
@@ -1703,6 +3301,15 @@ static G_FICLONE_UNSUPPORTED: AtomicBool = AtomicBool::new(false);
 /// owners. APFS shares the blocks; here a reflink is tried and otherwise the data is
 /// copied. Returns a Darwin errno.
 unsafe fn clone_tree(src: &CStr, dst: &CStr, own: bool, depth: c_int) -> c_int {
+    let _src_access = if depth == 0 {
+        let a = VolumeAccess::new(Some(src), false);
+        if !a.allowed() {
+            return d::EBUSY_;
+        }
+        Some(a)
+    } else {
+        None
+    };
     let mut st = zeroed::<libc::stat>();
     if libc::lstat(src.as_ptr(), &mut st) != 0 {
         return d::err(errno());
@@ -1849,12 +3456,13 @@ unsafe fn clone_tree(src: &CStr, dst: &CStr, own: bool, depth: c_int) -> c_int {
                 libc::lsetxattr(dst.as_ptr(), name.as_ptr(), value.as_ptr().cast(), v as usize, 0);
             }
         }
-        let gperms = guest.st_mode as u32 & 0o7777;
-        let hperms = (st.st_mode as u32 & 0o7777) | if kind == libc::S_IFDIR { 0o700 } else { 0o600 };
-        if gperms != hperms {
-            d::set_guest_mode(Some(dst), -1, gperms, false);
+        // The copy was made through the host, under the caller's umask; a clone keeps the source's mode whatever the
+        // umask, so it is set, not compared with what was asked for.
+        d::set_guest_mode(Some(dst), -1, guest.st_mode as u32 & 0o7777, false);
+        let mut fl = d::get_guest_flags(Some(src), -1, false);
+        if d::g_macos_ssv.load(Relaxed) {
+            fl &= !d::UF_TRACKED_;
         }
-        let fl = d::get_guest_flags(Some(src), -1, false);
         if fl != 0 {
             d::set_guest_flags(Some(dst), -1, fl, false);
         }
@@ -1864,6 +3472,17 @@ unsafe fn clone_tree(src: &CStr, dst: &CStr, own: bool, depth: c_int) -> c_int {
         d::set_owner(Some(dst), -1, cr.euid, cr.egid, false, true);
     } else {
         d::set_owner(Some(dst), -1, guest.st_uid, guest.st_gid, false, true);
+    }
+    if d::is_macos_sealed_host_path(src) {
+        // Copy the same timestamps the guest read from System, including
+        // on a symlink and after the last child of a directory was added.
+        let times = [
+            libc::timespec { tv_sec: guest.st_atime, tv_nsec: guest.st_atime_nsec },
+            libc::timespec { tv_sec: guest.st_mtime, tv_nsec: guest.st_mtime_nsec },
+        ];
+        if libc::utimensat(libc::AT_FDCWD, dst.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW) != 0 {
+            return d::err(errno());
+        }
     }
     0
 }
@@ -1881,6 +3500,26 @@ const K_FSOPT_NO_FOLLOW_ANY: u64 = 0x800;
 const K_FSOPT_RESOLVE_BENEATH: u64 = 0x1000;
 const K_FSOPT_RESTRICTED_LOOKUP: u64 = K_FSOPT_NO_FOLLOW_ANY | K_FSOPT_RESOLVE_BENEATH;
 
+/// The xsecurity of a `*_extended` call: a kauth_filesec in the guest's memory (d::filesec_size), or none at 0.
+/// XNU's kauth_copyinfilesec reads it whole before the call does anything else: EFAULT where it cannot be read,
+/// EINVAL where it is not one. The ACL is not kept: no file here has one (open_extended, stat64_extended).
+fn copy_in_filesec(addr: u64) -> c_int {
+    if addr == 0 {
+        return 0;
+    }
+    let mut whole = [0u8; d::kFilesecHeader + d::kAclMaxEntries as usize * d::kAclEntrySize];
+    if !copy_in(whole.as_mut_ptr().cast(), addr, d::kFilesecHeader) {
+        return d::EFAULT_;
+    }
+    let word = |at: usize| u32::from_ne_bytes(whole[at..at + 4].try_into().unwrap());
+    let Some(size) = d::filesec_size(word(0), word(36)) else { return d::EINVAL_ };
+    let acl = size - d::kFilesecHeader;
+    if acl != 0 && !copy_in(whole.as_mut_ptr().cast(), addr + d::kFilesecHeader as u64, acl) {
+        return d::EFAULT_;
+    }
+    0
+}
+
 fn guest_may_write(st: &libc::stat, cr: &proc::Cred) -> bool {
     if cr.euid == 0 {
         return true;
@@ -1888,7 +3527,7 @@ fn guest_may_write(st: &libc::stat, cr: &proc::Cred) -> bool {
     if st.st_uid == cr.euid {
         return (st.st_mode as u32 & 0o200) != 0;
     }
-    if st.st_gid == cr.egid {
+    if cr.in_group(st.st_gid) {
         return (st.st_mode as u32 & 0o020) != 0;
     }
     (st.st_mode as u32 & 0o002) != 0
@@ -2019,20 +3658,15 @@ unsafe fn do_setattrlist(held: c_int, alist: u64, buf: u64, size: u64, options: 
                 let ref_off = i32::from_ne_bytes(p[0..4].try_into().unwrap());
                 let ref_len = u32::from_ne_bytes(p[4..8].try_into().unwrap());
                 let start = p_off as i64 + i64::from(ref_off);
-                if ref_off < 0 || start + 44 > size as i64 {
+                if ref_off < 0 || start + d::kFilesecHeader as i64 > size as i64 {
                     return Sys::fail(d::EINVAL_);
                 }
                 let start_u = start as usize;
                 let magic = u32::from_ne_bytes(data[start_u..start_u + 4].try_into().unwrap());
                 let count = u32::from_ne_bytes(data[start_u + 36..start_u + 40].try_into().unwrap());
-                let no_acl = count == u32::MAX;
-                let whole = 44u64 + if no_acl { 0 } else { u64::from(count) * 24 };
-                if magic != 0x012cc16d
-                    || (!no_acl && count > 128)
-                    || whole != u64::from(ref_len)
-                    || (start as u64) + whole > size
-                {
-                    return Sys::fail(d::EINVAL_);
+                match d::filesec_size(magic, count) {
+                    Some(whole) if whole as u64 == u64::from(ref_len) && start as u64 + whole as u64 <= size => {}
+                    _ => return Sys::fail(d::EINVAL_),
                 }
                 dropped |= 1u32 << b;
             }
@@ -2054,7 +3688,7 @@ unsafe fn do_setattrlist(held: c_int, alist: u64, buf: u64, size: u64, options: 
     }
 
     // Authorize, against the file as it is.
-    let cr = *proc::cred();
+    let cr = proc::cred_copy();
     d::apply_guest_mode(&mut st, Some(host_path), FD, FOLLOW, true, true);
     let is_link = (st.st_mode & libc::S_IFMT) == libc::S_IFLNK;
     let root = cr.euid == 0;
@@ -2160,7 +3794,7 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
             && target[0] != b'/'
         {
             Sys::fail(d::EINVAL_)
-        } else if d::is_macos_sealed_fd(held) {
+        } else if d::is_read_only_fd(held) {
             Sys::fail(d::EROFS_)
         } else {
             do_setattrlist(held, a[1], a[2], a[3], a[4])
@@ -2202,7 +3836,10 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     if e != 0 {
         return Sys::fail(e);
     }
-    if d::is_macos_sealed_host_path(cbuf(hp)) {
+    if crate::bsd::sandbox::host_path_denied(cbuf(hp), true) {
+        return Sys::fail(d::EPERM_);
+    }
+    if d::is_read_only_host_path(cbuf(hp)) {
         return Sys::fail(d::EROFS_);
     }
     let open_flags = libc::O_PATH
@@ -2222,6 +3859,85 @@ unsafe fn do_setattrlist_call(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     );
     libc::close(held);
     res
+}
+
+// Preserve XATTR_NOFOLLOW throughout path resolution and the host call.
+// Linux rejects user.* on a link. Squirrel expects ENOATTR when it removes
+// quarantine from a link, including one opened with O_SYMLINK.
+unsafe fn change_xattr(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
+    let name = CStr::from_ptr(a[1] as *const c_char);
+    let mut nm = [0u8; 256];
+    let e = xattr_name(name, &mut nm);
+    if e != 0 {
+        return Sys::fail(e);
+    }
+    let set = matches!(n, B_setxattr | B_fsetxattr);
+    // AppleFSCompression truncates the data fork once this succeeds.
+    // There is no decmpfs read path here, so keep the original fork.
+    if set && name == c"com.apple.decmpfs" {
+        return Sys::fail(d::ENOTSUP_);
+    }
+    let by_fd = matches!(n, B_fsetxattr | B_fremovexattr);
+    let options = if set { a[5] } else { a[2] };
+    let nofollow = options & 1 != 0;
+    let fd = a[0] as c_int;
+    let sealed = if by_fd {
+        d::is_read_only_fd(fd)
+    } else {
+        let e = at(d::AT_FDCWD_, a[0], !nofollow, hp, None);
+        if e != 0 {
+            return Sys::fail(e);
+        }
+        if crate::bsd::sandbox::host_path_denied(cbuf(hp), true) {
+            return Sys::fail(d::EPERM_);
+        }
+        d::is_read_only_host_path(cbuf(hp))
+    };
+    if sealed {
+        return Sys::fail(d::EROFS_);
+    }
+    let path = hp.as_ptr().cast();
+    let attr = nm.as_ptr().cast();
+    if set {
+        let value = a[2] as *const c_void;
+        let size = a[3] as usize;
+        let flags = match options & 6 {
+            2 => libc::XATTR_CREATE,
+            4 => libc::XATTR_REPLACE,
+            6 => return Sys::fail(d::EINVAL_),
+            _ => 0,
+        };
+        let result = if by_fd {
+            libc::fsetxattr(fd, attr, value, size, flags)
+        } else if nofollow {
+            libc::lsetxattr(path, attr, value, size, flags)
+        } else {
+            libc::setxattr(path, attr, value, size, flags)
+        };
+        return if result < 0 && errno() == libc::EOPNOTSUPP { Sys::ok(0) } else { host(result) };
+    }
+    let result = if by_fd {
+        libc::fremovexattr(fd, attr)
+    } else if nofollow {
+        libc::lremovexattr(path, attr)
+    } else {
+        libc::removexattr(path, attr)
+    };
+    if result == 0 {
+        return Sys::ok(0);
+    }
+    let saved = errno();
+    if matches!(saved, libc::ENODATA | libc::EOPNOTSUPP) {
+        return Sys::fail(d::ENOATTR_);
+    }
+    if (by_fd && saved == libc::EBADF) || (!by_fd && nofollow && saved == libc::EPERM) {
+        let mut st = zeroed::<libc::stat>();
+        let rc = if by_fd { libc::fstat(fd, &mut st) } else { libc::lstat(path, &mut st) };
+        if rc == 0 && st.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return Sys::fail(d::ENOATTR_);
+        }
+    }
+    Sys::fail(d::err(saved))
 }
 
 fn xattr_name(darwin_name: &CStr, out: &mut [u8]) -> c_int {
@@ -2261,7 +3977,7 @@ unsafe fn do_utimes(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     }
     if n == B_futimes {
         let fd = a[0] as c_int;
-        if d::is_macos_sealed_fd(fd) {
+        if d::is_read_only_fd(fd) {
             return Sys::fail(d::EROFS_);
         }
         return host(libc::futimens(fd, if has_times { ts.as_ptr() } else { null() }));
@@ -2270,10 +3986,190 @@ unsafe fn do_utimes(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
     if e != 0 {
         return Sys::fail(e);
     }
-    if d::is_macos_sealed_host_path(cbuf(hp)) {
+    if crate::bsd::sandbox::host_path_denied(cbuf(hp), true) {
+        return Sys::fail(d::EPERM_);
+    }
+    if d::is_read_only_host_path(cbuf(hp)) {
         return Sys::fail(d::EROFS_);
     }
     host(libc::utimes(hp.as_ptr().cast(), if has_times { tv.as_ptr() } else { null() }))
+}
+
+/// macOS `Quarantine` MAC syscall calls 80..=83 (`qtn_file_init_with_path` / `apply_to_path` /
+/// `init_with_fd` / `apply_to_fd`). Calls 80/81 take a path, 82/83 a descriptor.
+pub fn quarantine_file(call: u32, arg: u64) -> Sys {
+    #[repr(C)]
+    struct QuarantineFileArgs {
+        file: u64,
+        size: u64,
+        data: u64,
+    }
+    let mut args = QuarantineFileArgs { file: 0, size: 0, data: 0 };
+    if !copy_in(core::ptr::addr_of_mut!(args).cast(), arg, size_of::<QuarantineFileArgs>()) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let write = (call & 1) != 0;
+    let held = unsafe {
+        if call >= 82 {
+            if args.file > i32::MAX as u64 {
+                return Sys::fail(d::EBADF_);
+            }
+            let mut proc_fd = [0u8; 32];
+            libc::snprintf(
+                proc_fd.as_mut_ptr().cast(),
+                proc_fd.len(),
+                c"/proc/self/fd/%d".as_ptr(),
+                args.file as c_int,
+            );
+            let h = libc::open(proc_fd.as_ptr().cast(), libc::O_PATH | libc::O_CLOEXEC);
+            if h < 0 {
+                return Sys::fail(d::EBADF_);
+            }
+            h
+        } else {
+            let mut gpath = [0u8; K_DARWIN_PATH_MAX];
+            let mut hp = [0u8; path::kMax];
+            let e = copy_in_path(args.file, &mut gpath);
+            if e != 0 {
+                return Sys::fail(e);
+            }
+            let g_cstr = cbuf(&gpath);
+            let dir_only = g_cstr.to_bytes().ends_with(b"/");
+            let e = path::resolve(g_cstr, true, &mut hp, None, None);
+            if e != 0 {
+                return Sys::fail(e);
+            }
+            if crate::bsd::sandbox::host_path_denied(cbuf(&hp), write) {
+                return Sys::fail(d::EPERM_);
+            }
+            let h = libc::open(
+                hp.as_ptr().cast(),
+                libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | if dir_only { libc::O_DIRECTORY } else { 0 },
+            );
+            if h < 0 {
+                return Sys::fail(d::err(errno()));
+            }
+            h
+        }
+    };
+    let res = unsafe { quarantine_attr(held, write, args.size, args.data) };
+    unsafe { libc::close(held) };
+    res
+}
+
+unsafe fn quarantine_attr(held: c_int, write: bool, size: u64, data: u64) -> Sys {
+    let mut file = [0u8; 32];
+    let mut hp = [0u8; path::kMax];
+    libc::snprintf(file.as_mut_ptr().cast(), file.len(), c"/proc/self/fd/%d".as_ptr(), held);
+    let len = libc::readlink(file.as_ptr().cast(), hp.as_mut_ptr().cast(), hp.len() - 1);
+    if len < 0 {
+        return Sys::fail(d::err(errno()));
+    }
+    hp[len as usize] = 0;
+    let root = path::root().to_bytes();
+    let hp_bytes = cbuf(&hp).to_bytes();
+    if root.is_empty() || !hp_bytes.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest[0] == b'/') {
+        return Sys::fail(d::EBADF_);
+    }
+    let mut st: libc::stat = zeroed();
+    if libc::fstat(held, &mut st) != 0 {
+        return Sys::fail(d::err(errno()));
+    }
+    if !matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR) {
+        return Sys::fail(d::ENOTSUP_);
+    }
+    const NAME: &CStr = c"user.com.apple.quarantine";
+    let mut buf = [0u8; 384];
+    buf[0] = b'q';
+    buf[1] = b'/';
+    if write {
+        if d::is_read_only_host_path(cbuf(&hp)) {
+            return Sys::fail(d::EROFS_);
+        }
+        if size <= 3 || size as usize > buf.len() {
+            return Sys::fail(d::EINVAL_);
+        }
+        if !copy_in(buf.as_mut_ptr().cast(), data, size as usize) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let sz = size as usize;
+        if &buf[..2] != b"q/" || buf[..sz].iter().position(|&b| b == 0) != Some(sz - 1) {
+            return Sys::fail(d::EINVAL_);
+        }
+        d::apply_guest_mode(&mut st, Some(cbuf(&file)), -1, true, true, true);
+        let cr = proc::cred_copy();
+        if cr.euid != st.st_uid && !guest_may_write(&st, &cr) {
+            return Sys::fail(d::EACCES_);
+        }
+        return host(libc::setxattr(file.as_ptr().cast(), NAME.as_ptr(), buf.as_ptr().add(2).cast(), sz - 3, 0));
+    }
+    let mut cap = 0u64;
+    if !copy_in(core::ptr::addr_of_mut!(cap).cast(), size, size_of::<u64>()) {
+        return Sys::fail(d::EFAULT_);
+    }
+    let n = libc::getxattr(file.as_ptr().cast(), NAME.as_ptr(), buf.as_mut_ptr().add(2).cast(), buf.len() - 3);
+    if n < 0 {
+        let e = errno();
+        if e == libc::ENODATA || e == libc::ENOTSUP {
+            return Sys::fail(d::ENOATTR_);
+        }
+        return Sys::fail(d::err(e));
+    }
+    let n = n as usize;
+    if n == 0 || buf[2..2 + n].contains(&0) {
+        return Sys::fail(d::EINVAL_);
+    }
+    buf[2 + n] = 0;
+    let used = (n + 3) as u64;
+    if cap < used {
+        return Sys::fail(d::ERANGE_);
+    }
+    if !copy_out(data, buf.as_ptr().cast(), used as usize)
+        || !copy_out(size, core::ptr::addr_of!(used).cast(), size_of::<u64>())
+    {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(0)
+}
+
+/// The descriptors of one poll or select: on the stack up to 64, as nearly every call is, else on the heap.
+struct PollSet {
+    near: [libc::pollfd; 64],
+    far: Vec<libc::pollfd>,
+    len: usize,
+}
+
+impl PollSet {
+    fn new() -> Self {
+        PollSet { near: [libc::pollfd { fd: -1, events: 0, revents: 0 }; 64], far: Vec::new(), len: 0 }
+    }
+
+    fn push(&mut self, f: libc::pollfd) {
+        if self.len < self.near.len() {
+            self.near[self.len] = f;
+        } else {
+            if self.far.is_empty() {
+                self.far.extend_from_slice(&self.near);
+            }
+            self.far.push(f);
+        }
+        self.len += 1;
+    }
+
+    fn fds(&mut self) -> &mut [libc::pollfd] {
+        if self.far.is_empty() {
+            &mut self.near[..self.len]
+        } else {
+            &mut self.far
+        }
+    }
+
+    /// poll(2) on them. Returns how many are ready, or -1 and errno.
+    fn poll(&mut self, timeout: c_int) -> c_int {
+        let fds = self.fds();
+        // SAFETY: the slice is this set's own.
+        unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout) }
+    }
 }
 
 unsafe fn do_poll(a: &[u64]) -> Sys {
@@ -2283,17 +4179,17 @@ unsafe fn do_poll(a: &[u64]) -> Sys {
         return Sys::fail(d::EINVAL_);
     }
     let gfds = a[0] as *mut libc::pollfd;
-    let mut fds = Vec::with_capacity(nfds as usize);
+    let mut fds = PollSet::new();
     for i in 0..nfds as usize {
         let mut f = read_unaligned(gfds.add(i));
         f.events = (f.events & 0x3f) | if (f.events & 0xc0) != 0 { libc::POLLIN } else { 0 };
         fds.push(f);
     }
-    let r = libc::poll(fds.as_mut_ptr(), nfds as libc::nfds_t, a[2] as c_int);
+    let r = fds.poll(a[2] as c_int);
     if r < 0 {
         return Sys::fail(d::err(errno()));
     }
-    for (i, f) in fds.iter().enumerate() {
+    for (i, f) in fds.fds().iter().enumerate() {
         let mut g = read_unaligned(gfds.add(i));
         let mut ev = f.revents & 0x3f;
         if (ev & libc::POLLIN) != 0 && (g.events & 0x40) != 0 {
@@ -2305,9 +4201,9 @@ unsafe fn do_poll(a: &[u64]) -> Sys {
     Sys::ok(r as u64)
 }
 
-unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
+unsafe fn do_select(c: &mut Ctx, n: c_int, a: &[u64]) -> Sys {
     // (nd, fd_set* in, ou, ex, timeout): timeval for select, timespec (and a signal
-    // mask, not applied) for pselect. The sets are bit arrays in both systems.
+    // mask) for pselect. The sets are bit arrays in both systems.
     let nd = a[0] as c_int;
     if !(0..=4096).contains(&nd) {
         return Sys::fail(d::EINVAL_);
@@ -2318,8 +4214,22 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
         if a[2] != 0 { a[2] as *mut u8 } else { null_mut() },
         if a[3] != 0 { a[3] as *mut u8 } else { null_mut() },
     ];
+    let mut timeout = -1 as c_int;
+    if a[4] != 0 {
+        let sec = read_unaligned(a[4] as *const i64);
+        let sub = if ps {
+            read_unaligned((a[4] + 8) as *const i64)
+        } else {
+            i64::from(read_unaligned((a[4] + 8) as *const i32)) * 1000
+        };
+        if sec < 0 || !(0..1_000_000_000).contains(&sub) {
+            return Sys::fail(d::EINVAL_);
+        }
+        let ms = sec.saturating_mul(1000).saturating_add((sub + 999_999) / 1_000_000);
+        timeout = ms.min(i64::from(c_int::MAX)) as c_int;
+    }
     const K_EV: [i16; 3] = [libc::POLLIN, libc::POLLOUT, libc::POLLPRI];
-    let mut fds = Vec::new();
+    let mut fds = PollSet::new();
     for fd in 0..nd {
         let mut ev = 0i16;
         for k in 0..3 {
@@ -2331,18 +4241,15 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
             fds.push(libc::pollfd { fd, events: ev, revents: 0 });
         }
     }
-    let mut timeout = -1 as c_int;
-    if a[4] != 0 {
-        let sec = read_unaligned(a[4] as *const i64);
-        let sub = if ps {
-            read_unaligned((a[4] + 8) as *const i64)
-        } else {
-            i64::from(read_unaligned((a[4] + 8) as *const i32)) * 1000
-        };
-        let ms = sec.wrapping_mul(1000).wrapping_add(sub.wrapping_add(999_999) / 1_000_000);
-        timeout = if ms > i64::from(i32::MAX) { i32::MAX } else { ms as c_int };
-    }
-    let r = libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, timeout);
+    let r = if ps && a[5] != 0 {
+        let mut mask = 0u32;
+        if !copy_in((&raw mut mask).cast(), a[5], size_of::<u32>()) {
+            return Sys::fail(d::EFAULT_);
+        }
+        crate::signals::guest_masked_poll(c.th, mask, fds.fds(), timeout)
+    } else {
+        fds.poll(timeout)
+    };
     if r < 0 {
         return Sys::fail(d::err(errno()));
     }
@@ -2353,7 +4260,7 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
         }
     }
     let mut ready = 0u64;
-    for f in &fds {
+    for f in fds.fds().iter() {
         if (f.revents & libc::POLLNVAL) != 0 {
             return Sys::fail(d::EBADF_);
         }
@@ -2369,62 +4276,110 @@ unsafe fn do_select(n: c_int, a: &[u64]) -> Sys {
     Sys::ok(ready)
 }
 
-unsafe fn do_sem_open(n: c_int, a: &[u64], hp: &mut PathBuf) -> Sys {
+fn sem_host_path(src: u64, dir: &CStr, hp: &mut [u8]) -> c_int {
+    let mut safe = [0u8; 256];
+    let err = copy_in_path(src, &mut safe);
+    if err != 0 {
+        return err;
+    }
+    let len = cbuf(&safe).to_bytes().len();
+    if len == 0 {
+        return d::EINVAL_;
+    }
+    for b in &mut safe[..len] {
+        if *b == b'/' {
+            *b = b'_';
+        }
+    }
+    // SAFETY: both inputs are terminated and snprintf is bounded by the destination.
+    let written =
+        unsafe { libc::snprintf(hp.as_mut_ptr().cast(), hp.len(), c"%s/sem-%s".as_ptr(), dir.as_ptr(), safe.as_ptr()) };
+    if written < 0 || written as usize >= hp.len() {
+        return d::ENAMETOOLONG_;
+    }
+    0
+}
+
+unsafe fn do_sem_open(n: c_int, a: &[u64], hdir: &CStr, hp: &mut PathBuf) -> Sys {
     // POSIX named semaphores: a counter in a file every process can map, kept beside
     // the shared memory objects (so they too last until the next boot). The guest's
     // sem_t* is the descriptor.
-    let mut safe = [0u8; 256];
-    sanitize_ipc_name(a[0], &mut safe);
-    let hdir = path::shm_dir();
-    libc::mkdir(hdir.as_ptr(), 0o777);
-    libc::snprintf(hp.as_mut_ptr().cast(), hp.len(), c"%s/sem-%s".as_ptr(), hdir.as_ptr(), safe.as_ptr());
+    let err = sem_host_path(a[0], hdir, hp);
+    if err != 0 {
+        return Sys::fail(err);
+    }
     if n == B_sem_unlink {
         return host(libc::unlink(hp.as_ptr().cast()));
     }
+    libc::mkdir(hdir.as_ptr(), 0o777);
     let oflag = a[1] as c_int;
-    let mut lf = libc::O_RDWR | libc::O_CLOEXEC;
-    if (oflag & d::O_CREAT_) != 0 {
-        lf |= libc::O_CREAT;
-    }
-    if (oflag & d::O_EXCL_) != 0 {
-        lf |= libc::O_EXCL;
-    }
-    // Created under a private name and linked when its value is in place, so nobody
-    // opens a semaphore without one.
-    let mut fd = libc::open(hp.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC);
-    if fd >= 0 && (lf & libc::O_EXCL) != 0 && (lf & libc::O_CREAT) != 0 {
+    let create = oflag & d::O_CREAT_ != 0;
+    let exclusive = create && oflag & d::O_EXCL_ != 0;
+    let flags = libc::O_RDWR | libc::O_CLOEXEC;
+    let fd = libc::open(hp.as_ptr().cast(), flags);
+    if fd >= 0 && exclusive {
         libc::close(fd);
         return Sys::fail(d::EEXIST_);
     }
-    if fd < 0 && (lf & libc::O_CREAT) != 0 {
-        let mut tmp = [0u8; path::kMax + 32];
-        libc::snprintf(tmp.as_mut_ptr().cast(), tmp.len(), c"%s.%d".as_ptr(), hp.as_ptr(), libc::getpid());
-        fd = libc::open(
-            tmp.as_ptr().cast(),
-            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC | libc::O_CLOEXEC,
-            0o666 as libc::c_uint,
-        );
-        if fd >= 0 {
-            let v = a[3] as u32;
-            let ok = libc::pwrite(fd, (&v as *const u32).cast(), 4, 0) == 4 && libc::ftruncate(fd, 4096) == 0;
-            // (Not link(): Android's policy forbids hard links here.)
-            if !ok
-                || libc::syscall(
-                    libc::SYS_renameat2,
-                    libc::AT_FDCWD,
-                    tmp.as_ptr(),
-                    libc::AT_FDCWD,
-                    hp.as_ptr(),
-                    1u32, // RENAME_NOREPLACE
-                ) != 0
-            {
-                libc::close(fd); // lost a race: the other one's is the semaphore
-                libc::unlink(tmp.as_ptr().cast());
-                fd = if ok { libc::open(hp.as_ptr().cast(), libc::O_RDWR | libc::O_CLOEXEC) } else { -1 };
-            }
-        }
+    if fd >= 0 || !create || errno() != libc::ENOENT {
+        return host(fd);
     }
-    host(fd)
+
+    // Each caller initializes its own counter before publishing it. Use a short
+    // sibling name so that even a full-length semaphore can be created.
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let mut tmp = [0u8; path::kMax];
+    for _ in 0..256 {
+        let n = libc::snprintf(
+            tmp.as_mut_ptr().cast(),
+            tmp.len(),
+            c"%s/.sem-%d-%llu".as_ptr(),
+            hdir.as_ptr(),
+            libc::getpid(),
+            NEXT.fetch_add(1, Relaxed) as libc::c_ulonglong,
+        );
+        if n < 0 || n as usize >= tmp.len() {
+            return Sys::fail(d::ENAMETOOLONG_);
+        }
+        let fd = libc::open(tmp.as_ptr().cast(), flags | libc::O_CREAT | libc::O_EXCL, 0o666 as libc::c_uint);
+        if fd < 0 {
+            if errno() == libc::EEXIST {
+                continue;
+            }
+            return host(fd);
+        }
+        let value = (a[3] as u32).to_ne_bytes();
+        let written = libc::pwrite(fd, value.as_ptr().cast(), value.len(), 0);
+        // Android policy disallows hard links here. RENAME_NOREPLACE selects
+        // the one creator whose fully initialized file becomes visible.
+        let error = if written != value.len() as isize {
+            if written < 0 {
+                errno()
+            } else {
+                libc::EIO
+            }
+        } else if libc::ftruncate(fd, 4096) != 0
+            || libc::syscall(
+                libc::SYS_renameat2,
+                libc::AT_FDCWD,
+                tmp.as_ptr(),
+                libc::AT_FDCWD,
+                hp.as_ptr(),
+                1u32, // RENAME_NOREPLACE
+            ) != 0
+        {
+            errno()
+        } else {
+            return host(fd);
+        };
+        libc::close(fd);
+        libc::unlink(tmp.as_ptr().cast());
+        if error == libc::EEXIST && !exclusive {
+            return host(libc::open(hp.as_ptr().cast(), flags));
+        }
+        return Sys::fail(d::err(error));
+    }
+    Sys::fail(d::EIO_)
 }
 
 unsafe fn do_sem_op(n: c_int, a: &[u64]) -> Sys {
@@ -2447,6 +4402,8 @@ unsafe fn do_sem_op(n: c_int, a: &[u64]) -> Sys {
                 }
             } else if n == B_sem_trywait {
                 break Sys::fail(d::EAGAIN_);
+            } else if crate::signals::thread_ending() {
+                break Sys::fail(d::EINTR_);
             } else {
                 shm::wait(w, 0, -1, None);
             }
@@ -2459,42 +4416,43 @@ unsafe fn do_sem_op(n: c_int, a: &[u64]) -> Sys {
 unsafe fn do_setid(n: c_int, a: &[u64]) -> Sys {
     // XNU's rules: the superuser sets any id (setuid/setgid set all three); others
     // only switch between their real and saved ids.
-    let cr = &mut *proc::cred();
     let gid = matches!(n, B_setgid | B_setegid | B_setregid);
-    let root = cr.euid == 0;
-    let (r, e, sv) =
-        if gid { (&mut cr.rgid, &mut cr.egid, &mut cr.svgid) } else { (&mut cr.ruid, &mut cr.euid, &mut cr.svuid) };
-    let allowed = |v: u32, r: u32, sv: u32| root || v == r || v == sv;
-    let v = a[0] as u32;
-    let ok = if matches!(n, B_setreuid | B_setregid) {
-        let nr = a[0] as u32;
-        let ne = a[1] as u32;
-        if (nr != u32::MAX && !allowed(nr, *r, *sv)) || (ne != u32::MAX && !allowed(ne, *r, *sv)) {
+    let (ok, cr) = proc::change_ids(|cr| {
+        let root = cr.euid == 0;
+        let (r, e, sv) =
+            if gid { (&mut cr.rgid, &mut cr.egid, &mut cr.svgid) } else { (&mut cr.ruid, &mut cr.euid, &mut cr.svuid) };
+        let allowed = |v: u32, r: u32, sv: u32| root || v == r || v == sv;
+        let v = a[0] as u32;
+        if matches!(n, B_setreuid | B_setregid) {
+            let nr = a[0] as u32;
+            let ne = a[1] as u32;
+            if (nr != u32::MAX && !allowed(nr, *r, *sv)) || (ne != u32::MAX && !allowed(ne, *r, *sv)) {
+                false
+            } else {
+                if nr != u32::MAX {
+                    *r = nr;
+                }
+                if ne != u32::MAX {
+                    *e = ne;
+                }
+                if nr != u32::MAX || (ne != u32::MAX && ne != *r) {
+                    *sv = *e;
+                }
+                true
+            }
+        } else if !allowed(v, *r, *sv) {
             false
         } else {
-            if nr != u32::MAX {
-                *r = nr;
-            }
-            if ne != u32::MAX {
-                *e = ne;
-            }
-            if nr != u32::MAX || (ne != u32::MAX && ne != *r) {
-                *sv = *e;
+            if matches!(n, B_seteuid | B_setegid) || !root {
+                *e = v;
+            } else {
+                *r = v;
+                *e = v;
+                *sv = v;
             }
             true
         }
-    } else if !allowed(v, *r, *sv) {
-        false
-    } else {
-        if matches!(n, B_seteuid | B_setegid) || !root {
-            *e = v;
-        } else {
-            *r = v;
-            *e = v;
-            *sv = v;
-        }
-        true
-    };
+    });
     if !ok {
         return Sys::fail(d::EPERM_);
     }

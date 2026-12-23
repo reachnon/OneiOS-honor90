@@ -115,6 +115,44 @@ pub fn log_on(l: Log) -> bool {
     (g_log_mask.load(Ordering::Relaxed) & l.0) != 0
 }
 
+/// Append a printf fragment to a stack buffer. snprintf reports the length it
+/// wanted, even on truncation. Keep the cursor on the actual terminator and
+/// stop on truncation or an encoding error.
+pub(crate) fn append(buf: &mut [u8], used: &mut usize, format: impl FnOnce(*mut c_char, usize) -> c_int) -> bool {
+    let Some(room) = buf.get_mut(*used..) else { return false };
+    if room.len() <= 1 {
+        if let Some(end) = room.first_mut() {
+            *end = 0;
+        }
+        return false;
+    }
+    let Ok(written) = usize::try_from(format(room.as_mut_ptr().cast(), room.len())) else {
+        room[0] = 0;
+        return false;
+    };
+    let stored = written.min(room.len() - 1);
+    room[stored] = 0;
+    *used += stored;
+    stored == written
+}
+
+#[test]
+fn diagnostic_fragments_keep_a_terminator_on_truncation_or_failure() {
+    let mut buf = [0xa5; 8];
+    let mut used = 0;
+    // SAFETY: each callback gets the remaining space in buf and a constant format.
+    unsafe {
+        assert!(append(&mut buf, &mut used, |p, n| libc::snprintf(p, n, c"[%d]".as_ptr(), 7)));
+        assert!(!append(&mut buf, &mut used, |_, _| -1));
+        assert_eq!((&buf[..4], used), (&b"[7]\0"[..], 3));
+        assert!(!append(&mut buf, &mut used, |p, n| libc::snprintf(p, n, c" 12345".as_ptr())));
+    }
+    assert_eq!(used, buf.len() - 1);
+    assert_eq!(&buf, b"[7] 123\0");
+    assert!(!append(&mut buf, &mut used, |_, _| unreachable!()));
+    assert!(!append(&mut [], &mut 0, |_, _| unreachable!()));
+}
+
 /// vlogf: `format` fills the buffer as vsnprintf(buf, cap, fmt, ap) would and returns its result; the line is then
 /// clipped, ended with a newline if it has none, and written to kLogFd with one write(2).
 #[inline(never)]

@@ -20,6 +20,8 @@ members = [".", "vulkan-shim"]
 
 [dependencies]
 libc = "0.2"
+# Android's HALs over /dev/binder, for the power HAL's hint sessions (src/frame_hint.rs).
+onehal = { path = "../bridges/hal" }
 
 [profile.dev]
 panic = "abort"

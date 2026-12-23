@@ -11,10 +11,12 @@ use core::sync::atomic::{AtomicU32, Ordering};
 use crate::global::{cbuf, copy_cstr, Global};
 use crate::signals::ThreadHost;
 use crate::sys::{errno, mcontext_t, ucontext_t};
-use crate::{darwin, gpu, identity, macho, path, trap, vm};
+use crate::{darwin, gpu, identity, macho, pacga, path, trap, vm};
 
+pub(crate) mod airplay;
 pub(crate) mod preflight;
 pub(crate) mod radio;
+pub(crate) mod tsd;
 
 #[repr(C)]
 #[derive(Clone, Copy, Default, Debug)]
@@ -62,13 +64,15 @@ pub struct Image {
     pub entry: u64, // LC_UNIXTHREAD pc (dyld), slid
     pub dev: u64,
     pub ino: u64,
-    pub platform: u32,  // LC_BUILD_VERSION platform (default PLATFORM_IOS)
-    pub uuid: [u8; 16], // LC_UUID of the selected Mach-O slice, zero if absent
+    pub platform: u32,    // LC_BUILD_VERSION platform (default PLATFORM_IOS)
+    pub uuid: [u8; 16],   // LC_UUID of the selected Mach-O slice, zero if absent
+    pub cdhash: [u8; 20], // LC_CODE_SIGNATURE SHA-256 cdhash (first 20 bytes)
+    pub has_cdhash: bool,
 }
 
 impl Default for Image {
     fn default() -> Self {
-        Self { mh: 0, entry: 0, dev: 0, ino: 0, platform: 2, uuid: [0; 16] }
+        Self { mh: 0, entry: 0, dev: 0, ino: 0, platform: 2, uuid: [0; 16], cdhash: [0; 20], has_cdhash: false }
     }
 }
 
@@ -111,7 +115,7 @@ impl CacheMapping {
 // 27) are remapped fresh per process.
 const kMaxWrFiles: usize = 64;
 const kMaxWrMaps: usize = 256;
-const kMaxRoRanges: usize = 256;
+const kMaxRoRanges: usize = 512;
 
 #[derive(Clone, Copy)]
 struct WrMap {
@@ -304,6 +308,15 @@ fn map_cache_file(host_path: &CStr, first: bool) {
             fatal!("map %s @%#llx: %s", host_path.as_ptr(), cm.addr as c_ulonglong, errstr());
         }
         vm::mark(cm.addr, cm.size, true);
+        if (cm.init_prot & 6) == 4 {
+            tsd::add_map(tsd::ExecMap {
+                lo: cm.addr,
+                hi: cm.addr + cm.size,
+                file_off: cm.file_off,
+                uuid: hdr[0x58..0x68].try_into().unwrap(),
+                path: host_path.to_owned(),
+            });
+        }
         // SAFETY: single-threaded cache setup updates process-wide cache globals.
         unsafe {
             let cache = &mut *g_cache.get();
@@ -446,38 +459,6 @@ fn needs_compositor_restore(uuid: [u8; 16], machine: &CStr, build: &CStr) -> boo
 // file get their first instructions back, in this
 // process's copy of the pages. A word that is neither the patch's nor the original's is
 // another cache: left alone.
-fn restore_metal_compositor(ro: &[vm::Range]) {
-    struct Word {
-        addr: u64,
-        patched: u32,
-        original: u32,
-    }
-    const kWords: [Word; 3] = [
-        Word { addr: 0x184301BB4, patched: 0x140DBE09, original: 0xD503237F }, // AccelServer::renderer: b sw_renderer / pacibsp
-        Word { addr: 0x1846BA540, patched: 0xD2800000, original: 0xD503237F }, // CAMetalContextCreate: mov x0, #0 / pacibsp
-        Word { addr: 0x1846BA544, patched: 0xD65F03C0, original: 0xA9BE4FF4 }, //   ret / stp x20, x19, [sp, #-0x20]!
-    ];
-    for w in &kWords {
-        if !ro.iter().any(|r| r.lo <= w.addr && r.hi >= w.addr + 4) {
-            logf!("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
-            return;
-        }
-        // SAFETY: w.addr is an aligned address in the mapped shared cache.
-        let cur = unsafe { *(w.addr as *const u32) };
-        if cur != w.patched && cur != w.original {
-            logf!("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
-            return;
-        }
-    }
-    for w in &kWords {
-        // SAFETY: as above.
-        let cur = unsafe { *(w.addr as *const u32) };
-        if cur != w.original && !vm::write_code(w.addr, (&raw const w.original).cast(), 4) {
-            fatal!("cache code at %#llx: %s", w.addr as c_ulonglong, errstr());
-        }
-    }
-}
-
 // Reverts the 24B156 -[CADisplayMode preferredScale] @3x patch back to Apple's original @2x
 // instructions in this process's copy of the mapped shared cache when --display-scale 2 is active.
 fn restore_display_scale_2x(ro: &[vm::Range]) {
@@ -514,6 +495,38 @@ fn restore_display_scale_2x(ro: &[vm::Range]) {
     }
     if restored {
         logf!("ikernel: display scale: restored 24B156 -[CADisplayMode preferredScale] to @2x in memory");
+    }
+}
+
+fn restore_metal_compositor(ro: &[vm::Range]) {
+    struct Word {
+        addr: u64,
+        patched: u32,
+        original: u32,
+    }
+    const kWords: [Word; 3] = [
+        Word { addr: 0x184301BB4, patched: 0x140DBE09, original: 0xD503237F }, // AccelServer::renderer: b sw_renderer / pacibsp
+        Word { addr: 0x1846BA540, patched: 0xD2800000, original: 0xD503237F }, // CAMetalContextCreate: mov x0, #0 / pacibsp
+        Word { addr: 0x1846BA544, patched: 0xD65F03C0, original: 0xA9BE4FF4 }, //   ret / stp x20, x19, [sp, #-0x20]!
+    ];
+    for w in &kWords {
+        if !ro.iter().any(|r| r.lo <= w.addr && r.hi >= w.addr + 4) {
+            logf!("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
+            return;
+        }
+        // SAFETY: w.addr is an aligned address in the mapped shared cache.
+        let cur = unsafe { *(w.addr as *const u32) };
+        if cur != w.patched && cur != w.original {
+            logf!("ikernel: the cache's QuartzCore is not the one known: the window server stays on the CPU");
+            return;
+        }
+    }
+    for w in &kWords {
+        // SAFETY: as above.
+        let cur = unsafe { *(w.addr as *const u32) };
+        if cur != w.original && !vm::write_code(w.addr, (&raw const w.original).cast(), 4) {
+            fatal!("cache code at %#llx: %s", w.addr as c_ulonglong, errstr());
+        }
     }
 }
 
@@ -774,25 +787,8 @@ fn patch_pages_words(patches: &mut [(u64, u32)]) {
     }
 }
 
-// Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
-// guest mode) and redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to
-// userspace trampolines, bypassing seccomp/SIGSYS on >99% of guest traps.
-fn patch_shared_cache_fast_svc() {
-    // SAFETY: g_cache.base is set by map_cache_file.
-    let base = unsafe { (*g_cache.get()).base };
-    if base == 0 {
-        return;
-    }
-    // SAFETY: base + 0x1c0 is inside the mapped dyld_cache_header.
-    let images: [u32; 2] = unsafe { ptr::read_unaligned((base + 0x1c0) as *const [u32; 2]) }; // imagesOffset, imagesCount
-    if images[1] > 20000 {
-        return;
-    }
-
-    let mut word_patches: Vec<(u64, u32)> = Vec::new();
-    let mut total_svc: usize = 0;
-    let mut total_tpidr: usize = 0;
-
+// An image of the shared cache: its Mach-O header's address and its path.
+fn cache_images() -> Vec<(u64, &'static [u8])> {
     #[repr(C)]
     #[derive(Clone, Copy)]
     struct ImageInfo {
@@ -803,101 +799,132 @@ fn patch_shared_cache_fast_svc() {
         pad: u32,
     }
 
-    for idx in 0..images[1] {
-        // SAFETY: reads image table entry and Mach-O headers from the mapped shared cache.
-        let (info, name) = unsafe {
-            let info = ptr::read_unaligned(
-                (base + u64::from(images[0]) + u64::from(idx) * size_of::<ImageInfo>() as u64) as *const ImageInfo,
-            );
-            let name = CStr::from_ptr((base + u64::from(info.path_offset)) as *const c_char).to_bytes();
-            (info, name)
-        };
+    // SAFETY: g_cache.base is set by map_cache_file.
+    let base = unsafe { (*g_cache.get()).base };
+    if base == 0 {
+        return Vec::new();
+    }
+    // SAFETY: base + 0x1c0 is inside the mapped dyld_cache_header.
+    let images: [u32; 2] = unsafe { ptr::read_unaligned((base + 0x1c0) as *const [u32; 2]) }; // imagesOffset, imagesCount
+    if images[1] > 20000 {
+        return Vec::new();
+    }
+    let table = base + u64::from(images[0]);
+    (0..u64::from(images[1]))
+        .map(|i| {
+            // SAFETY: reads image table entry and its path from the mapped shared cache.
+            unsafe {
+                let info = ptr::read_unaligned((table + i * size_of::<ImageInfo>() as u64) as *const ImageInfo);
+                (info.address, CStr::from_ptr((base + u64::from(info.path_offset)) as *const c_char).to_bytes())
+            }
+        })
+        .collect()
+}
+
+// The instructions of a cache image, by its sections that hold nothing else.
+fn code_sections(address: u64) -> Vec<(u64, &'static [u32])> {
+    let mut out = Vec::new();
+    // SAFETY: address points to a mapped Mach-O header in the shared cache.
+    let mh: [u32; 8] = unsafe { ptr::read_unaligned(address as *const [u32; 8]) };
+    if mh[0] != 0xFEEDFACF || mh[5] > (1u32 << 20) {
+        return out;
+    }
+    // SAFETY: load commands follow the 32-byte mach_header_64 and are bounded by mh[5].
+    let cmds = unsafe { core::slice::from_raw_parts((address + 32) as *const u8, mh[5] as usize) };
+    let mut at: u32 = 0;
+    let mut k: u32 = 0;
+    while k < mh[4] && at + 8 <= mh[5] {
+        let cmd = rd_u32(&cmds[at as usize..]);
+        let len = rd_u32(&cmds[at as usize + 4..]);
+        if len < 8 || len > mh[5] - at {
+            break;
+        }
+        if cmd == 0x19 && len >= 72 {
+            // LC_SEGMENT_64
+            let initprot = rd_u32(&cmds[at as usize + 60..]);
+            let nsects = rd_u32(&cmds[at as usize + 64..]);
+            if (initprot & 4) != 0 {
+                let mut s: u32 = 0;
+                while s < nsects && 72 + (u64::from(s) + 1) * 80 <= u64::from(len) {
+                    let sect = &cmds[at as usize + 72 + s as usize * 80..];
+                    let saddr = rd_u64(&sect[32..]);
+                    let ssize = rd_u64(&sect[40..]);
+                    let sflags = rd_u32(&sect[64..]);
+                    if (sflags & 0x80000400) != 0 && ssize >= 4 {
+                        // SAFETY: saddr..saddr+ssize is a mapped code section in the shared cache.
+                        out.push((saddr, unsafe {
+                            core::slice::from_raw_parts(saddr as *const u32, (ssize / 4) as usize)
+                        }));
+                    }
+                    s += 1;
+                }
+            }
+        }
+        at += len;
+        k += 1;
+    }
+    out
+}
+
+// Code of ours beside the cache's is kept across exec with it.
+fn keep_with_cache(lo: u64, len: u64) {
+    // SAFETY: single-threaded cache setup updates g_ro_ranges / g_cache_overflow.
+    unsafe {
+        let nro_ranges = &mut *g_nro_ranges.get();
+        if *nro_ranges < kMaxRoRanges {
+            (&mut *g_ro_ranges.get())[*nro_ranges] = vm::Range { lo, hi: lo + len };
+            *nro_ranges += 1;
+        } else {
+            *g_cache_overflow.get() = true;
+        }
+    }
+}
+
+// Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
+// guest mode) and redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to
+// userspace trampolines, bypassing seccomp/SIGSYS on >99% of guest traps.
+fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) {
+    let mut word_patches: Vec<(u64, u32)> = Vec::new();
+    let mut total_svc: usize = 0;
+    let mut total_tpidr: usize = 0;
+
+    for &(address, name) in images {
         let do_svc = name == b"/usr/lib/system/libsystem_kernel.dylib" || name == b"/usr/lib/dyld";
         let do_tpidr = do_svc
             || name == b"/usr/lib/system/libsystem_malloc.dylib"
             || name == b"/usr/lib/system/libdispatch.dylib"
             || name == b"/usr/lib/system/libsystem_pthread.dylib";
-        if !do_svc && !do_tpidr {
+        if !do_tpidr {
             continue;
         }
-
-        // SAFETY: info.address points to a mapped Mach-O header in the shared cache.
-        let mh: [u32; 8] = unsafe { ptr::read_unaligned(info.address as *const [u32; 8]) };
-        if mh[0] != 0xFEEDFACF || mh[5] > (1u32 << 20) {
-            continue;
-        }
-        // SAFETY: load commands follow the 32-byte mach_header_64 and are bounded by mh[5].
-        let cmds = unsafe { core::slice::from_raw_parts((info.address + 32) as *const u8, mh[5] as usize) };
 
         let mut svc_sites: Vec<u64> = Vec::new();
-        let mut at: u32 = 0;
-        let mut k: u32 = 0;
-        while k < mh[4] && at + 8 <= mh[5] {
-            let cmd = rd_u32(&cmds[at as usize..]);
-            let len = rd_u32(&cmds[at as usize + 4..]);
-            if len < 8 || len > mh[5] - at {
-                break;
-            }
-            if cmd == 0x19 && len >= 72 {
-                // LC_SEGMENT_64
-                let initprot = rd_u32(&cmds[at as usize + 60..]);
-                let nsects = rd_u32(&cmds[at as usize + 64..]);
-                if (initprot & 4) != 0 {
-                    let mut s: u32 = 0;
-                    while s < nsects && 72 + (u64::from(s) + 1) * 80 <= u64::from(len) {
-                        let sect = &cmds[at as usize + 72 + s as usize * 80..];
-                        let saddr = rd_u64(&sect[32..]);
-                        let ssize = rd_u64(&sect[40..]);
-                        let sflags = rd_u32(&sect[64..]);
-                        if (sflags & 0x80000400) != 0 && ssize >= 4 {
-                            let w = saddr as *const u32;
-                            let nw = ssize / 4;
-                            for i in 0..nw {
-                                // SAFETY: saddr..saddr+ssize is a mapped code section in the shared cache.
-                                let insn = unsafe { *w.add(i as usize) };
-                                if do_tpidr && (insn & kMrsTpidrMask) == kMrsTpidrEl0 {
-                                    word_patches.push((saddr + i * 4, kMovFromXzr | (insn & 31)));
-                                    total_tpidr += 1;
-                                } else if do_svc
-                                    && insn == kSvcInsn
-                                    && i + 1 < nw
-                                    && is_safe_svc_next(unsafe { *w.add(i as usize + 1) })
-                                {
-                                    // Keep sigreturn (184) and indirect syscall (0) on the SIGSYS path so Linux's
-                                    // rt_sigreturn restores all 31 GPRs (including live x17), FPCR/FPSR, and uc_sigmask.
-                                    let prev = if i > 0 { unsafe { *w.add(i as usize - 1) } } else { 0 };
-                                    let skip_fast = prev == 0xD2801710
-                                        || prev == 0x52801710 // movz x16/w16, #184
-                                        || prev == 0xD2800010
-                                        || prev == 0x52800010; // movz x16/w16, #0
-                                    if !skip_fast {
-                                        svc_sites.push(saddr + i * 4);
-                                    }
-                                }
-                            }
-                        }
-                        s += 1;
+        for (saddr, words) in code_sections(address) {
+            for (i, &insn) in words.iter().enumerate() {
+                let site = saddr + i as u64 * 4;
+                if (insn & kMrsTpidrMask) == kMrsTpidrEl0 {
+                    word_patches.push((site, kMovFromXzr | (insn & 31)));
+                    total_tpidr += 1;
+                } else if do_svc && insn == kSvcInsn && words.get(i + 1).is_some_and(|&next| is_safe_svc_next(next)) {
+                    // Keep sigreturn (184) and indirect syscall (0) on the SIGSYS path so Linux's
+                    // rt_sigreturn restores all 31 GPRs (including live x17), FPCR/FPSR, and uc_sigmask.
+                    let prev = if i > 0 { words[i - 1] } else { 0 };
+                    let skip_fast = prev == 0xD2801710
+                        || prev == 0x52801710 // movz x16/w16, #184
+                        || prev == 0xD2800010
+                        || prev == 0x52800010; // movz x16/w16, #0
+                    if !skip_fast {
+                        svc_sites.push(site);
                     }
                 }
             }
-            at += len;
-            k += 1;
         }
 
         if !svc_sites.is_empty() {
             let tramp_len = vm::round_up(0x20 + svc_sites.len() as u64 * 24);
             let tramp = alloc_trampoline_near(svc_sites[0], *svc_sites.last().unwrap() + 4, tramp_len);
             if tramp != 0 && emit_svc_trampoline(tramp, tramp_len, &svc_sites) {
-                // SAFETY: single-threaded cache setup updates g_ro_ranges / g_cache_overflow.
-                unsafe {
-                    let nro_ranges = &mut *g_nro_ranges.get();
-                    if *nro_ranges < kMaxRoRanges {
-                        (&mut *g_ro_ranges.get())[*nro_ranges] = vm::Range { lo: tramp, hi: tramp + tramp_len };
-                        *nro_ranges += 1;
-                    } else {
-                        *g_cache_overflow.get() = true;
-                    }
-                }
+                keep_with_cache(tramp, tramp_len);
                 for (i, &site) in svc_sites.iter().enumerate() {
                     let mut b_insn = 0u32;
                     if encode_b(site, tramp + 0x20 + i as u64 * 16, &mut b_insn) {
@@ -911,6 +938,89 @@ fn patch_shared_cache_fast_svc() {
 
     patch_pages_words(&mut word_patches);
     ilog!(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
+}
+
+// The images that have PACGA (iOS 27.2.1's: 732 of them). Not corecrypto's, which checks its own code.
+const kPacgaImages: [&[u8]; 6] = [
+    b"/usr/lib/libobjc.A.dylib",
+    b"/usr/lib/system/libsystem_trace.dylib",
+    b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",
+    b"/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",
+    b"/System/Library/Frameworks/Foundation.framework/Foundation",
+    b"/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",
+];
+
+// A code page of ours beside the cache's. False: nothing is mapped there.
+fn map_code(at: u64, code: &[u8], len: u64) -> bool {
+    // SAFETY: the caller found at..at + len free in the guest's range; code is at most len bytes.
+    unsafe {
+        let prot = libc::PROT_READ | libc::PROT_WRITE;
+        let flags = libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED;
+        let mem = libc::mmap(at as *mut c_void, len as usize, prot, flags, -1, 0);
+        if mem == libc::MAP_FAILED {
+            return false;
+        }
+        ptr::copy_nonoverlapping(code.as_ptr(), mem.cast::<u8>(), code.len());
+        clear_cache(at, at + len);
+        if libc::mprotect(mem, len as usize, libc::PROT_READ | libc::PROT_EXEC) != 0 {
+            libc::munmap(mem, len as usize);
+            return false;
+        }
+    }
+    vm::mark(at, len, true);
+    true
+}
+
+// What replaces the PACGA at `sites` (address, instruction) with their stubs in a region at `region`: the region's
+// code, and the words for the sites. A site no branch reaches gets the UDF that ikernel answers.
+fn pacga_region(region: u64, key: u64, sites: &[(u64, u32)]) -> (Vec<u8>, Vec<(u64, u32)>) {
+    let mut code = pacga::emit_routine(key);
+    code.resize(pacga::ROUTINE_BYTES, 0);
+    let words = sites
+        .iter()
+        .map(|&(site, insn)| {
+            let at = region + code.len() as u64;
+            let stub = pacga::emit_stub(at, region + pacga::ROUTINE_ENTRY as u64, site, insn);
+            let Some((stub, branch)) = stub.zip(pacga::branch_to(site, at)) else {
+                return (site, pacga::udf_of(insn));
+            };
+            code.extend(stub.iter().flat_map(|w| w.to_le_bytes()));
+            (site, branch)
+        })
+        .collect();
+    (code, words)
+}
+
+// Where the phone's cores have no PACGA, or not the same, the cache's becomes ikernel's (pacga.rs).
+fn patch_shared_cache_pacga(images: &[(u64, &[u8])]) {
+    if !pacga::needed(crate::isa_compat::lacks_pacga()) {
+        return;
+    }
+    let mut words: Vec<(u64, u32)> = Vec::new();
+    let mut regions = 0usize;
+    for &(address, _) in images.iter().filter(|(_, name)| kPacgaImages.contains(name)) {
+        let sites: Vec<(u64, u32)> = code_sections(address)
+            .into_iter()
+            .flat_map(|(at, words)| words.iter().enumerate().map(move |(i, &insn)| (at + i as u64 * 4, insn)))
+            .filter(|&(_, insn)| pacga::is_pacga(insn))
+            .collect();
+        let (Some(lo), Some(hi)) = (sites.iter().map(|s| s.0).min(), sites.iter().map(|s| s.0).max()) else {
+            continue;
+        };
+        let len = vm::round_up((pacga::ROUTINE_BYTES + sites.len() * pacga::STUB_BYTES) as u64);
+        let region = alloc_trampoline_near(lo, hi + 4, len);
+        let (code, patches) = pacga_region(region, crate::isa_compat::generic_key_address(), &sites);
+        if region != 0 && map_code(region, &code, len) {
+            keep_with_cache(region, len);
+            regions += 1;
+            words.extend(patches);
+        } else {
+            words.extend(sites.iter().map(|&(site, insn)| (site, pacga::udf_of(insn))));
+        }
+    }
+    let count = words.len();
+    patch_pages_words(&mut words);
+    ilog!(kLoad, "pacga: %zu sites in software, %zu stub regions", count, regions);
 }
 
 // ---- known files (fsgetpath) ---------------------------------------------------------------------------------------
@@ -1024,6 +1134,7 @@ pub fn map_shared_cache(guest_dir: &CStr) {
         *g_cache_overflow.get() = false;
         copy_cstr(&mut *g_cache_dir.get(), guest_dir.to_bytes());
     }
+    tsd::forget_maps();
     let Some(dir) = CacheDir::resolve(guest_dir) else {
         fatal!("cache dir %s", guest_dir.as_ptr());
     };
@@ -1083,7 +1194,10 @@ pub fn map_shared_cache(guest_dir: &CStr) {
             restore_replaced_words(host);
         }
     }
-    patch_shared_cache_fast_svc();
+    let images = cache_images();
+    patch_shared_cache_fast_svc(&images);
+    patch_shared_cache_pacga(&images);
+    tsd::patch_shared_cache(&images);
     make_dynamic_region(guest_dir);
     // SAFETY: single-threaded cache finalization sorts and merges RO ranges.
     let (cache, nro, nwr_maps, nwr_files) = unsafe {
@@ -1380,7 +1494,8 @@ fn macho_header(fd: c_int, guest_path: &CStr, filetype: u32, file_size: u64) -> 
 
 fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     let mut host = [0u8; path::kMax];
-    let e = path::resolve(guest_path, true, &mut host, None, None);
+    let mut canonical = [0u8; path::kMax];
+    let e = path::resolve(guest_path, true, &mut host, Some(&mut canonical), None);
     if e != 0 {
         return e;
     }
@@ -1472,6 +1587,17 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         }
         let c = &cmds[off as usize..(off + size) as usize];
         image.read_metadata(cmd, c);
+        if filetype == 2 && cmd == 0x1d && size >= 16 {
+            // LC_CODE_SIGNATURE: populate executable_cdhash for KernelArgs apple[].
+            let dataoff = u64::from(rd_u32(&c[8..]));
+            let datasize = rd_u32(&c[12..]);
+            if datasize >= 12 && (limit == 0 || (dataoff <= limit && u64::from(datasize) <= limit - dataoff)) {
+                if let Some(cdhash) = crate::codesign::parse_cdhash_at(fd, base + dataoff, datasize) {
+                    image.cdhash = cdhash;
+                    image.has_cdhash = true;
+                }
+            }
+        }
         if cmd == 0x5 && size >= 16 + 34 * 8 && rd_u32(&c[8..]) == 6 {
             // LC_UNIXTHREAD: flavor, count, ARM_THREAD_STATE64
             entry = rd_u64(&c[16 + 32 * 8..]).wrapping_add(slide); // pc after x0..x28, fp, lr, sp
@@ -1624,7 +1750,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         g_platform.store(image.platform, Ordering::Relaxed);
     }
     let dev = trap::volume_dev(cbuf(&host)) as u32;
-    register_file(u64::from(dev), st.st_ino as u64, guest_path);
+    register_file(u64::from(dev), st.st_ino as u64, cbuf(&canonical));
     *out = Image { mh, entry, dev: u64::from(dev), ino: st.st_ino as u64, ..image };
     0
 }
@@ -1640,6 +1766,67 @@ pub fn map_dylinker(guest_path: &CStr, out: &mut Image) -> c_int {
 }
 
 // ---- initial stack (KernelArgs) ------------------------------------------------------------------------------------
+
+/// Writes KernelArgs and its strings at the top of the stack [lo, hi) and returns the initial sp, or None if they do
+/// not fit. The strings are in the order XNU's exec_copyout_strings puts them in, each group from a multiple of 8:
+/// executable_path, then argv and envp, then the rest of apple[]. What follows a string is so what Darwin programs
+/// expect behind it, and the 16 zero bytes below hi stop a scan that reads past the last string a word at a time,
+/// before the page above the stack.
+///
+/// SAFETY: [lo, hi) is mapped writable.
+unsafe fn layout_stack_args(
+    lo: u64,
+    hi: u64,
+    exe_mh: u64,
+    exec_apple: &CStr,
+    argv: &[&CStr],
+    envp: &[&CStr],
+    apple: &[&CStr],
+) -> Option<u64> {
+    const ZERO_PAD: usize = 16;
+    let bytes = |strings: &[&CStr]| strings.iter().map(|s| s.to_bytes_with_nul().len()).sum::<usize>();
+    let argv_at = bytes(&[exec_apple]).next_multiple_of(8);
+    let apple_at = (argv_at + bytes(argv) + bytes(envp)).next_multiple_of(8);
+    let strings = (apple_at + bytes(apple)).next_multiple_of(8);
+    // mh, argc, argv[], 0, envp[], 0, executable_path, apple[], 0
+    let pointers = 6 + argv.len() + envp.len() + apple.len();
+    let string_area = hi.checked_sub((strings + ZERO_PAD) as u64)?;
+    let sp = string_area.checked_sub(pointers as u64 * 8)? & !15;
+    if sp < lo {
+        return None;
+    }
+    // SAFETY: [sp, hi) is inside the range the caller vouches for, and the strings and pointers were measured above.
+    unsafe {
+        ptr::write_bytes(sp as *mut u8, 0, (hi - sp) as usize);
+        let mut at = sp as *mut u64;
+        let mut put = |v: u64| {
+            at.write(v);
+            at = at.add(1);
+        };
+        let copy = |cursor: &mut u64, s: &CStr| {
+            let (here, s) = (*cursor, s.to_bytes_with_nul());
+            ptr::copy_nonoverlapping(s.as_ptr(), here as *mut u8, s.len());
+            *cursor += s.len() as u64;
+            here
+        };
+        put(exe_mh);
+        put(argv.len() as u64);
+        let mut cursor = string_area + argv_at as u64;
+        for group in [argv, envp] {
+            for s in group {
+                put(copy(&mut cursor, s));
+            }
+            put(0);
+        }
+        put(copy(&mut { string_area }, exec_apple));
+        cursor = string_area + apple_at as u64;
+        for s in apple {
+            put(copy(&mut cursor, s));
+        }
+        put(0);
+    }
+    Some(sp)
+}
 
 /// Allocates the main thread's stack and writes KernelArgs:
 ///   [mh] [argc] argv... 0 envp... 0 apple... 0
@@ -1684,12 +1871,19 @@ pub fn build_stack(
     unsafe {
         let mut rnd = [0u64; 6];
         libc::syscall(libc::SYS_getrandom, rnd.as_mut_ptr(), core::mem::size_of_val(&rnd), 0u32);
+        let mut host = [0u8; path::kMax];
+        let mut canonical = [0u8; path::kMax];
+        let exe_path = if path::resolve(guest_path, true, &mut host, Some(&mut canonical), None) == 0 {
+            cbuf(&canonical)
+        } else {
+            guest_path
+        };
         let mut exec_apple = [0u8; path::kMax + 32];
         libc::snprintf(
             exec_apple.as_mut_ptr().cast(),
             exec_apple.len(),
             c"executable_path=%s".as_ptr(),
-            guest_path.as_ptr(),
+            exe_path.as_ptr(),
         );
         let cache = *g_cache.get();
         let mut apple = [[0u8; 160]; 12];
@@ -1722,11 +1916,20 @@ pub fn build_stack(
             cache.ino as c_ulonglong,
         );
         napple += 1;
+        let mut cdhash_hex = [b'0'; 41];
+        cdhash_hex[40] = 0;
+        if exe.has_cdhash {
+            const HEX: &[u8; 16] = b"0123456789abcdef";
+            for (k, &byte) in exe.cdhash.iter().enumerate() {
+                cdhash_hex[k * 2] = HEX[(byte >> 4) as usize];
+                cdhash_hex[k * 2 + 1] = HEX[(byte & 0xf) as usize];
+            }
+        }
         libc::snprintf(
             apple[napple].as_mut_ptr().cast(),
             160,
-            c"executable_cdhash=%040llx".as_ptr(),
-            0u64 as c_ulonglong,
+            c"executable_cdhash=%s".as_ptr(),
+            cdhash_hex.as_ptr().cast::<c_char>(),
         );
         napple += 1;
         libc::snprintf(
@@ -1756,49 +1959,67 @@ pub fn build_stack(
         );
         napple += 1;
 
-        let mut nenv = 0usize;
-        if !envp.is_null() {
-            while !(*envp.add(nenv)).is_null() {
-                nenv += 1;
-            }
-        }
-
-        // Strings at the top, then the pointer block below them.
-        let mut sp = kTop;
-        let mut push_str = |s: *const c_char| -> u64 {
-            let n = libc::strlen(s) + 1;
-            sp -= n as u64;
-            ptr::copy_nonoverlapping(s.cast::<u8>(), sp as *mut u8, n);
-            sp
+        let strings = |list: *const *const c_char, most: usize| -> Vec<&CStr> {
+            let each = (0..most).map(|i| *list.add(i)).take_while(|s| !s.is_null());
+            each.map(|s| CStr::from_ptr(s)).collect()
         };
-        let argc_usize = argc.max(0) as usize;
-        let mut ptrs: Vec<u64> = Vec::with_capacity(argc_usize + nenv + napple + 8);
-        ptrs.push(exe.mh);
-        ptrs.push(argc as u64);
-        for i in 0..argc_usize {
-            ptrs.push(push_str(*argv.add(i)));
-        }
-        ptrs.push(0);
-        for i in 0..nenv {
-            ptrs.push(push_str(*envp.add(i)));
-        }
-        ptrs.push(0);
-        ptrs.push(push_str(exec_apple.as_ptr().cast()));
-        for entry in &apple[..napple] {
-            ptrs.push(push_str(entry.as_ptr().cast()));
-        }
-        ptrs.push(0);
-        sp &= !15u64;
-        sp -= (ptrs.len() * 8) as u64;
-        sp &= !15u64;
-        ptr::copy_nonoverlapping(ptrs.as_ptr().cast::<u8>(), sp as *mut u8, ptrs.len() * 8);
-        sp
+        let argv = strings(argv, argc.max(0) as usize);
+        let envp = strings(envp, if envp.is_null() { 0 } else { usize::MAX });
+        let apple = apple[..napple].iter().map(|s| cbuf(s)).collect::<Vec<_>>();
+        layout_stack_args(lo, kTop, exe.mh, cbuf(&exec_apple), &argv, &envp, &apple)
+            .unwrap_or_else(|| fatal!("the arguments do not fit on the stack"))
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn each_pacga_site_gets_a_branch_to_its_own_stub() {
+        let region = 0x1_8400_0000u64;
+        let near = [(0x1_8000_0000, 0x9ac23020), (0x1_8000_0100, 0x9ad133fe)];
+        let far = (region + (1 << 28), 0x9ac23020);
+        let (code, words) = pacga_region(region, 0x5000, &[near[0], far, near[1]]);
+        assert_eq!(words[1], (far.0, 0x8820), "out of a branch's reach: ikernel answers the trap");
+        let mut at = region + pacga::ROUTINE_BYTES as u64;
+        for (&(site, insn), &(patched, word)) in near.iter().zip([&words[0], &words[2]]) {
+            assert_eq!((patched, Some(word)), (site, pacga::branch_to(site, at)));
+            let stub = pacga::emit_stub(at, region + pacga::ROUTINE_ENTRY as u64, site, insn).unwrap();
+            let from = (at - region) as usize;
+            let bytes: Vec<u8> = stub.iter().flat_map(|w| w.to_le_bytes()).collect();
+            assert_eq!(code[from..from + bytes.len()], bytes);
+            at += bytes.len() as u64;
+        }
+        assert_eq!(code.len() as u64, at - region);
+    }
+
+    #[test]
+    fn stack_strings_are_in_xnu_order_below_a_zero_pad() {
+        let mut stack = [0xaau128; 64];
+        let lo = stack.as_mut_ptr() as u64;
+        let hi = lo + 1024;
+        let (argv, envp, apple) = ([c"prog", c"-x"], [c"A=1", c"LONGER=value"], [c"ptr_munge=0x1", c"th_port=0x2"]);
+        // SAFETY: the array above.
+        let sp = unsafe { layout_stack_args(lo, hi, 0x1234, c"executable_path=/bin/p", &argv, &envp, &apple) }.unwrap();
+        assert_eq!(sp % 16, 0);
+        // SAFETY: written by the call, inside the array.
+        let word = |i: u64| unsafe { *((sp + i * 8) as *const u64) };
+        let string = |i: u64| unsafe { CStr::from_ptr(word(i) as *const c_char) };
+        assert_eq!([word(0), word(1), word(4), word(7), word(11)], [0x1234, 2, 0, 0, 0]);
+        assert_eq!([string(2), string(3)], argv);
+        assert_eq!([string(5), string(6)], envp);
+        assert_eq!([string(8), string(9), string(10)], [c"executable_path=/bin/p", apple[0], apple[1]]);
+        // Ascending: the path, argv, envp, apple[], each next to the one before but for the groups' alignment.
+        let order = [8, 2, 3, 5, 6, 9, 10].map(word);
+        assert!(order.is_sorted());
+        assert_eq!((word(3) - word(2), word(5) - word(3), word(6) - word(5)), (5, 3, 4));
+        assert_eq!((word(8) % 8, word(2) % 8, word(9) % 8), (0, 0, 0));
+        assert!(word(10) + 12 <= hi - 16);
+        assert_eq!(stack[63], 0);
+        // SAFETY: refused before anything is written.
+        assert_eq!(unsafe { layout_stack_args(hi - 64, hi, 0, c"executable_path=/bin/p", &argv, &envp, &apple) }, None);
+    }
 
     #[test]
     fn compositor_restore_matches_only_the_layouts_patched_by_fwprep() {

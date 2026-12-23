@@ -198,6 +198,14 @@ impl Queue {
 }
 
 static QUEUE: Mutex<Queue> = Mutex::new(Queue::new());
+// Serialize new submissions with close/dup of the same slot. A socket
+// replacement may linger after Linux has already installed the new pipe,
+// so the queue lock must be free for fork and unrelated completions.
+static FD_SLOTS: [crate::lock::Lock; 64] = [const { crate::lock::Lock::new() }; 64];
+
+fn fd_slot(fd: c_int) -> crate::lock::Hold<'static> {
+    crate::lock::Hold::new(&FD_SLOTS[fd as usize % FD_SLOTS.len()])
+}
 static SUBMITTED: AtomicI32 = AtomicI32::new(0);
 static COMPLETED: AtomicI32 = AtomicI32::new(0);
 
@@ -276,6 +284,7 @@ fn submit(key: u64, kind: Kind) -> Result<(), c_int> {
             return Err(d::EFAULT_);
         }
     }
+    let _slot = fd_slot(cb.fd);
     let mut q = queue();
     // Close and dup replacement serialize against validation and submission.
     // SAFETY: libc::stat is a C record of integer fields and padding.
@@ -403,7 +412,18 @@ fn drain(fd: Option<c_int>) -> MutexGuard<'static, Queue> {
 }
 
 pub fn replacing(fd: c_int) -> impl Drop {
-    drain(Some(fd))
+    let slot = fd_slot(fd);
+    drop(drain(Some(fd)));
+    slot
+}
+
+/// A short-lived private descriptor must neither outlive fork nor be
+/// replaced by a guest close or dup. New replacements and fork all take
+/// QUEUE first or during drain. A replacement already past drain still
+/// owns its slot through the host syscall. Never wait in a path lookup.
+pub fn try_private_open() -> Option<impl Drop> {
+    let queue = QUEUE.try_lock().ok()?;
+    (!FD_SLOTS.iter().any(crate::lock::Lock::is_locked)).then_some(queue)
 }
 
 pub fn exec() {
@@ -425,6 +445,9 @@ impl ForkGuard {
         if child == 0 {
             // The child inherited neither the parent's requests nor its worker.
             *self.0 = Queue::new();
+            for slot in &FD_SLOTS {
+                slot.unlock();
+            }
         }
         (child, saved_errno)
     }

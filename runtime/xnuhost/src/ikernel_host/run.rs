@@ -287,10 +287,10 @@ fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
         hz: config.sensors_hz,
         light_index: config.sensors_light.map(|index| index as usize),
         mag_cal: true,
-        coalesce_motion: config.coalesce_motion(),
+        coalesce_motion: true,
         // Honor 90's lsm6dso runs at 832 Hz physical ODR under MagicOS's shared SSC hub; 50 ms FIFO batching
         // cuts QRTR wakeups ~40x while preserving 20 Hz motion/orientation responsiveness.
-        batch_ms: if honor_90 && config.coalesce_motion() { 50 } else { 0 },
+        batch_ms: if honor_90 { 50 } else { 0 },
         pressure: enabled("oneios-baro"),
         proximity: enabled("oneios-prox"),
         ..onebridges::sensors::Options::default()
@@ -570,8 +570,10 @@ fn run_children(
             std::path::Path::new(d).is_dir()
         });
         let turnip_paced = bridge.is_s24_ultra() || bridge.is_honor_90();
-        if turnip_paced && gpu_driver.is_some() {
+        if gpu_driver.is_some() {
             gpu_cache_env(&mut gpu_env, &config.data, |home| std::path::Path::new(home).is_dir());
+        }
+        if turnip_paced && gpu_driver.is_some() {
             if s.swap_pacing && !gpu_env.iter().any(|e| e.starts_with("IKERNEL_QUEUE_DISPLAY=")) {
                 gpu_env.push("IKERNEL_QUEUE_DISPLAY=1".into());
             }

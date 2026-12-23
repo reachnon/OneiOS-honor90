@@ -59,7 +59,6 @@ fn tcp_loopback() {
 }
 
 fn receive_stream(requested: c_int, flow: usize) -> (Instant, Instant) {
-    let offset = flow as u64 * 0x20000;
     let translated = requested != 0;
     let server = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let rx = TcpStream::connect(server.local_addr().unwrap()).unwrap();
@@ -69,8 +68,8 @@ fn receive_stream(requested: c_int, flow: usize) -> (Instant, Instant) {
     let mut calls = 0;
     let mut times = None;
     // SAFETY: metadata and payload use separate mapped guest pages. Both receivers use the same iovec.
-    with_guest_page(0x990000 + offset, |meta| {
-        with_guest_page(0x9a0000 + offset, |data| unsafe {
+    with_guest_page(|meta| {
+        with_guest_page(|data| unsafe {
             if translated {
                 meta.cast::<c_int>().write(requested);
                 guest(B_setsockopt, &[fd as u64, 0xffff, 0x1002, meta as u64, 4]);
@@ -124,7 +123,7 @@ fn udp_batch_send_reports_completed_prefix_and_lengths() {
     tx.connect(rx.local_addr().unwrap()).unwrap();
     let fd = tx.as_raw_fd();
     // SAFETY: three separate vectors and headers fit in the mapped guest page.
-    with_guest_page(0x9e0000, |page| unsafe {
+    with_guest_page(|page| unsafe {
         let header = |i| page.cast::<DarwinMsghdrX>().add(i);
         for i in 0..3 {
             let iov = page.add(256).cast::<iovec>().add(i);
@@ -154,7 +153,7 @@ fn udp_batch_lengths_truncation_and_packet_info() {
     tx.connect(rx.local_addr().unwrap()).unwrap();
     let fd = rx.as_raw_fd();
     // SAFETY: guest page holds three 56-byte Darwin msghdr_x entries, three vectors and their distinct buffers.
-    with_guest_page(0x9c0000, |page| unsafe {
+    with_guest_page(|page| unsafe {
         assert_eq!(setsockopt(fd, IPPROTO_IP, IP_PKTINFO, ptr::from_ref(&1i32).cast(), 4), 0);
         let header = |i: usize| page.cast::<DarwinMsghdrX>().add(i);
         let reset = |i: usize| {
@@ -217,7 +216,7 @@ fn udp_loopback() {
         tx.connect(rx.local_addr().unwrap()).unwrap();
         let fd = rx.as_raw_fd();
         // SAFETY: the 16 KiB guest page has room for eight disjoint headers, vectors, cmsgs and payloads.
-        with_guest_page(0x9b0000, |page| unsafe {
+        with_guest_page(|page| unsafe {
             assert_eq!(setsockopt(fd, IPPROTO_IP, IP_PKTINFO, ptr::from_ref(&1i32).cast(), 4), 0);
             let headers = page.cast::<DarwinMsghdrX>();
             let mut messages: [mmsghdr; 8] = zeroed();

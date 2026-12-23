@@ -16,7 +16,7 @@ pub mod cpu;
 /// The virtio device models on xnuhost's transport.
 pub mod devices;
 /// The treble HAL clients.
-pub mod hal;
+pub use onehal as hal;
 /// The haptic actuator.
 pub mod haptics;
 /// The hardware backends and the host device.

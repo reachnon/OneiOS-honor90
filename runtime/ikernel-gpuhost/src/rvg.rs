@@ -159,6 +159,7 @@ pub type HeapTextureSizeFn = unsafe extern "C" fn(
     answer_cap: usize,
 ) -> RvgStatus;
 pub type SetNativeWindowFn = unsafe extern "C" fn(a_native_window: *mut c_void);
+pub type HardwareGpuOpenedFn = unsafe extern "C" fn() -> bool;
 pub type ReplaceNativeWindowFn = unsafe extern "C" fn(a_native_window: *mut c_void) -> bool;
 pub type QuiesceForExitFn = unsafe extern "C" fn(timeout_ms: u64) -> bool;
 
@@ -170,6 +171,7 @@ pub struct Rvg {
     pub graphics_device_mmio_write_taking: MmioWriteTakingFn,
     pub graphics_device_heap_texture_size: Option<HeapTextureSizeFn>,
     pub android_set_native_window: Option<SetNativeWindowFn>,
+    pub android_hardware_gpu_opened: Option<HardwareGpuOpenedFn>,
     pub android_replace_native_window: Option<ReplaceNativeWindowFn>,
     pub quiesce_for_exit: Option<QuiesceForExitFn>,
 }
@@ -242,6 +244,7 @@ fn load_table() -> Result<Rvg, String> {
             graphics_device_mmio_write_taking: req!(c"rvg_graphics_device_mmio_write_taking", MmioWriteTakingFn),
             graphics_device_heap_texture_size: opt!(c"rvg_graphics_device_heap_texture_size", HeapTextureSizeFn),
             android_set_native_window: opt!(c"rvg_android_set_native_window", SetNativeWindowFn),
+            android_hardware_gpu_opened: opt!(c"rvg_android_hardware_gpu_opened", HardwareGpuOpenedFn),
             android_replace_native_window: opt!(c"rvg_android_replace_native_window", ReplaceNativeWindowFn),
             quiesce_for_exit: opt!(c"rvg_quiesce_for_exit", QuiesceForExitFn),
         })

@@ -38,7 +38,7 @@ const STATE_DISPLAY_ON: u8 = 1 << 0;
 const STATE_HAS_PANEL: u8 = 1 << 1;
 const STATE_HAS_ALS: u8 = 1 << 2;
 
-/// Display power states exchanged over `brightness.sock` (`MSG_POWER`) and `hostlink::power_mode`.
+/// Display power states exchanged over `brightness.sock` (`MSG_POWER`) and the panel link (`IDPW`).
 pub const DISPLAY_POWER_OFF: u8 = 0;
 pub const DISPLAY_POWER_ON: u8 = 1;
 pub const DISPLAY_POWER_AOD: u8 = 2;
@@ -114,6 +114,8 @@ pub struct Snapshot {
     pub power_mode: u8,
     /// Whether QuartzCore's Always-On (`AOTEnable` / `SetParameter(20)`) power-saving state is active.
     pub aot_enabled: bool,
+    /// iOS asked for the display off while AOD showed, and the panel stays in AOD until wake.
+    pub aod_hold: bool,
     pub has_panel: bool,
     pub has_als: bool,
 }
@@ -152,9 +154,10 @@ impl PanelPower {
             self.idle_since_ms.store(monotonic_ms(), Ordering::Relaxed);
         }
         self.mode.store(mode as u32, Ordering::Release);
-        if mode == DISPLAY_POWER_ON {
-            shm::futex_wake_all(&self.mode);
-        }
+        // A VSync client can be parked in Off or waiting for the next AOD tick in
+        // any guest process. Off -> AOD must wake it just as promptly as a full wake.
+        shm::futex_wake_all(&self.mode);
+        crate::hostlink::power_changed();
     }
 
     fn poster_wait_mode(&self, now_ms: u64) -> Option<u32> {
@@ -186,6 +189,11 @@ struct Shared {
     display_on: bool,
     power_mode: PanelPower,
     aot: Option<AotSource>,
+    /// iOS asked for the display off while AOD was showing. The panel stays in AOD until iOS wakes it.
+    aod_hold: bool,
+    /// The level when the panel entered AOD, sent again when a hold starts (iOS fades to its floor first).
+    aod_entry_level: u16,
+    aod_entry_linear: bool,
     level_u16: u16,
     linear: bool,
     value_255: u32,
@@ -222,6 +230,9 @@ impl Shared {
             display_on: true,
             power_mode: PanelPower::new(),
             aot: None,
+            aod_hold: false,
+            aod_entry_level: init_level,
+            aod_entry_linear: false,
             level_u16: init_level,
             linear: false,
             value_255: init_val,
@@ -262,6 +273,7 @@ impl Shared {
             display_on: self.display_on,
             power_mode: self.power_mode.get(),
             aot_enabled: self.aot.is_some(),
+            aod_hold: self.aod_hold,
             has_panel: self.has_panel,
             has_als: self.has_als,
         }
@@ -1224,6 +1236,17 @@ fn encode_bin_one(out: &mut Vec<u8>, v: &PropVal, last: bool) {
 
 // ---- guest property set & get handlers (AppleARMBacklight + IOMobileFramebuffer) -----------------------------------
 
+/// One `MSG_SET` frame to the host's brightness bridge.
+fn send_level_wire(level_u16: u16, fade_ms: u16, linear: bool) {
+    let mut frame = [0u8; WIRE_FRAME_LEN];
+    frame[0..4].copy_from_slice(&WIRE_MAGIC);
+    frame[4] = MSG_SET;
+    frame[5] = if linear { FLAG_LINEAR } else { 0 };
+    frame[8..10].copy_from_slice(&level_u16.to_le_bytes());
+    frame[10..12].copy_from_slice(&fade_ms.to_le_bytes());
+    let _ = send_wire(&frame);
+}
+
 fn apply_level(level_u16: u16, fade_ms: u16, linear: bool, key_name: &CStr) {
     let sh = shared_ptr();
     let now = monotonic_ms();
@@ -1243,6 +1266,11 @@ fn apply_level(level_u16: u16, fade_ms: u16, linear: bool, key_name: &CStr) {
             let val255 = slider_u16_to_255(level_u16);
             (*sh).value_255 = val255;
             (*sh).nits16 = slider_255_to_nits16(val255, max_nits, min_nits16);
+        }
+        // iOS believes the display is off during an AOD hold. Its levels then would darken the held AOD panel. On
+        // wake the host restores the level from before AOD, and iOS sends its own level again.
+        if (*sh).aod_hold {
+            return;
         }
         let dup = (*sh).sent_valid
             && (*sh).sent_level == level_u16
@@ -1264,13 +1292,7 @@ fn apply_level(level_u16: u16, fade_ms: u16, linear: bool, key_name: &CStr) {
     if !should_send {
         return;
     }
-    let mut frame = [0u8; WIRE_FRAME_LEN];
-    frame[0..4].copy_from_slice(&WIRE_MAGIC);
-    frame[4] = MSG_SET;
-    frame[5] = if linear { FLAG_LINEAR } else { 0 };
-    frame[8..10].copy_from_slice(&level_u16.to_le_bytes());
-    frame[10..12].copy_from_slice(&fade_ms.to_le_bytes());
-    let _ = send_wire(&frame);
+    send_level_wire(level_u16, fade_ms, linear);
     if req_num <= 16 || req_num % 64 == 0 {
         let mode = if linear { c"linear" } else { c"slider" };
         logf!(
@@ -1726,9 +1748,10 @@ fn send_power_wire(mode: u8) {
 /// Processes QuartzCore's Always-On Display transition (`AOTEnable` property or `_kern_SetParameter` selector 68
 /// parameter 20 `IOMFB_PARAM_AOT_POWER_SAVING`).
 ///
-/// When the display is powered on, entering AOT switches both the panel link (`hostlink::power_mode(2)` -> `IDPW`
+/// When the display is powered on, entering AOT switches both the panel link (`IDPW`
 /// 1 Hz LTPO) and `brightness.sock` (`MSG_POWER(2)` -> OLED AOD dim) without blanking the panel or sleeping the touch
-/// IC; exiting AOT restores active `DISPLAY_POWER_ON (1)`.
+/// IC; exiting AOT restores active `DISPLAY_POWER_ON (1)`. During an AOD hold iOS believes the display is off, so
+/// AOT changes only arm the next wake and never light the panel to 120 Hz.
 fn on_aot_enabled(enabled: bool, source: AotSource) {
     let sh = shared_ptr();
     // SAFETY: sh points to valid Shared; guarded by shm::Lock.
@@ -1745,16 +1768,19 @@ fn on_aot_enabled(enabled: bool, source: AotSource) {
         (*sh).aot = enabled.then_some(source);
         let next_mode = if enabled { DISPLAY_POWER_AOD } else { DISPLAY_POWER_ON };
         // While off, only arm the next wake. A change of source alone needs no power frame.
-        if !(*sh).display_on || (*sh).power_mode.get() == next_mode {
+        if (*sh).aod_hold || !(*sh).display_on || (*sh).power_mode.get() == next_mode {
             None
         } else {
+            if next_mode == DISPLAY_POWER_AOD {
+                (*sh).aod_entry_level = (*sh).level_u16;
+                (*sh).aod_entry_linear = (*sh).linear;
+            }
             (*sh).power_mode.set(next_mode);
             (*sh).sent_valid = false;
             Some(next_mode)
         }
     };
     if let Some(mode) = transition {
-        crate::hostlink::power_mode(mode);
         send_power_wire(mode);
         let label = if mode == DISPLAY_POWER_AOD { c"AOD" } else { c"ON" };
         let source = match source {
@@ -1765,34 +1791,78 @@ fn on_aot_enabled(enabled: bool, source: AotSource) {
     }
 }
 
+/// Resolves a guest power request against the AOD state: the mode to send, and whether the request started an AOD
+/// hold.
+///
+/// - Off while AOD shows and AOT is armed: keep the panel lit at 1 Hz, including repeated requests.
+///   A late AOT clear alone never flashes the active screen. Another Off after that clear is a real Off.
+/// - Off with no AOD: a true off. AOT is cleared, so a disabled AOD setting still turns the panel off.
+/// - On: the hold ends. AOT still armed keeps AOD, otherwise the panel wakes to 120 Hz.
+/// - AOD: the hold ends and the panel stays in AOD.
+///
+/// # Safety
+/// `sh` must point to valid `Shared`, and the caller must hold its lock.
+unsafe fn resolve_power(sh: *mut Shared, req_mode: u8) -> (u8, bool) {
+    // SAFETY: the caller's contract.
+    unsafe {
+        let showing_aod = (*sh).display_on && (*sh).power_mode.get() == DISPLAY_POWER_AOD;
+        match req_mode {
+            DISPLAY_POWER_OFF if showing_aod && (*sh).aot.is_some() => {
+                let started = !(*sh).aod_hold;
+                (*sh).aod_hold = true;
+                (DISPLAY_POWER_AOD, started)
+            }
+            DISPLAY_POWER_OFF => {
+                (*sh).aod_hold = false;
+                (*sh).aot = None;
+                (DISPLAY_POWER_OFF, false)
+            }
+            // QuartzCore can keep RequestPowerChange(1) while AOTEnable requests AOD.
+            DISPLAY_POWER_ON if (*sh).aot.is_some() => {
+                (*sh).aod_hold = false;
+                (DISPLAY_POWER_AOD, false)
+            }
+            _ => {
+                (*sh).aod_hold = false;
+                (req_mode, false)
+            }
+        }
+    }
+}
+
 /// Notifies brightness state of an `IOMobileFramebuffer` `RequestPowerChange` transition (selector 12).
 ///
 /// `mode` is `DISPLAY_POWER_OFF` (0), `DISPLAY_POWER_ON` (1), or `DISPLAY_POWER_AOD` (2).
 /// Sends the same effective state to the panel and brightness drivers.
 /// Clears the resend-dedup cache (matching `obl_sent_stale` in `OneiOSBacklight.cpp`) so the next level after display
 /// wake is always transmitted to the host.
+///
+/// With AOD showing, an off request keeps the panel in AOD (see [`resolve_power`]). iOS fades its brightness to the
+/// floor before that request, so the hold sends the level from AOD entry again. The host caps it to the AOD dim level.
 pub fn on_display_power_mode(mode: u8) {
     let req_mode = mode.min(DISPLAY_POWER_AOD);
     let sh = shared_ptr();
     // SAFETY: sh points to valid Shared; guarded by shm::Lock.
-    let effective_mode = unsafe {
+    let (effective_mode, restore) = unsafe {
         let _hold = shm::Hold::new(&(*sh).lock);
-        let eff = match req_mode {
-            DISPLAY_POWER_OFF => {
-                (*sh).aot = None;
-                DISPLAY_POWER_OFF
-            }
-            // QuartzCore can keep RequestPowerChange(1) while AOTEnable requests AOD.
-            DISPLAY_POWER_ON if (*sh).aot.is_some() => DISPLAY_POWER_AOD,
-            _ => req_mode,
-        };
+        let (eff, hold_started) = resolve_power(sh, req_mode);
+        if eff == DISPLAY_POWER_AOD && (*sh).power_mode.get() != DISPLAY_POWER_AOD {
+            (*sh).aod_entry_level = (*sh).level_u16;
+            (*sh).aod_entry_linear = (*sh).linear;
+        }
         (*sh).power_mode.set(eff);
         (*sh).display_on = eff != DISPLAY_POWER_OFF;
         (*sh).sent_valid = false;
-        eff
+        (eff, hold_started.then(|| ((*sh).aod_entry_level, (*sh).aod_entry_linear)))
     };
-    crate::hostlink::power_mode(effective_mode);
     send_power_wire(effective_mode);
+    if let Some((level, linear)) = restore {
+        send_level_wire(level, 0, linear);
+        logf!(
+            "ikernel: brightness: display off asked during AOD -> panel stays in AOD (level %u/65535) until wake",
+            c_uint::from(level)
+        );
+    }
 }
 
 /// Boolean wrapper around [`on_display_power_mode`] (`false` -> `DISPLAY_POWER_OFF`, `true` -> `DISPLAY_POWER_ON`).
@@ -1800,14 +1870,26 @@ pub fn on_display_power(on: bool) {
     on_display_power_mode(if on { DISPLAY_POWER_ON } else { DISPLAY_POWER_OFF });
 }
 
-/// Current display power mode (`DISPLAY_POWER_OFF`, `DISPLAY_POWER_ON`, or `DISPLAY_POWER_AOD`).
+/// The shared panel word is also read from the swap and VSync paths, without a brightness lock.
+fn panel_power() -> &'static PanelPower {
+    // SAFETY: allocated before the first fork and never freed, or the static fallback in tests.
+    unsafe { &(*shared_ptr()).power_mode }
+}
+
+/// Current effective display power mode, including any AOD hold.
 pub fn display_power_mode() -> u8 {
-    current_snapshot().power_mode
+    panel_power().get()
+}
+
+/// A mode change on either power path interrupts the wait in every process. Even a
+/// transition just before FUTEX_WAIT is visible via the expected-value comparison.
+pub(crate) fn wait_for_power_change(mode: u8, timeout_ns: i64) -> bool {
+    shm::wait(&panel_power().mode, u32::from(mode), timeout_ns, None)
 }
 
 /// Returns `true` when the display is currently in Always-On Display (`DISPLAY_POWER_AOD`) mode.
 pub fn is_aod_active() -> bool {
-    current_snapshot().power_mode == DISPLAY_POWER_AOD
+    display_power_mode() == DISPLAY_POWER_AOD
 }
 
 // ---- Ambient Light Sensor (ALS) state & IOHIDEvent binary builder --------------------------------------------------
@@ -1986,16 +2068,14 @@ fn reset_test_state() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shm::TEST_LOCK as TEST_GUARD;
     use std::ffi::CString;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
-    use std::sync::Mutex;
-
-    /// Serializes tests that touch the global brightness state.
-    static TEST_GUARD: Mutex<()> = Mutex::new(());
 
     #[test]
     fn poster_idle_grace_and_wake_cover_both_low_power_modes() {
+        let _g = TEST_GUARD.lock().unwrap();
         let power = PanelPower::new();
         assert_eq!(power.poster_wait_mode(u64::MAX), None);
         power.set(DISPLAY_POWER_AOD);
@@ -2011,6 +2091,34 @@ mod tests {
             assert!(waiter.join().unwrap());
         });
         assert_eq!(power.poster_wait_mode(u64::MAX), None);
+    }
+
+    #[test]
+    fn a_power_transition_in_another_guest_process_wakes_idle_clients() {
+        let _g = TEST_GUARD.lock().unwrap();
+        shm::init();
+        let old = SHARED.load(Ordering::Acquire);
+        init();
+        panel_power().set(DISPLAY_POWER_OFF);
+        for mode in [DISPLAY_POWER_AOD, DISPLAY_POWER_ON, DISPLAY_POWER_AOD, DISPLAY_POWER_OFF] {
+            let from = display_power_mode();
+            // SAFETY: only atomics, the monotonic clock and futex wake in the child, then _exit.
+            let pid = unsafe { libc::fork() };
+            assert!(pid >= 0);
+            if pid == 0 {
+                panel_power().set(mode);
+                // SAFETY: never return through the parent's test harness.
+                unsafe { libc::_exit(0) };
+            }
+            let woke = wait_for_power_change(from, 2_000_000_000);
+            let mut status = 0;
+            // SAFETY: pid is this test's child, and status is writable.
+            assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+            assert_eq!(status, 0);
+            assert!(woke, "missed {from} -> {mode}");
+            assert_eq!(display_power_mode(), mode);
+        }
+        SHARED.store(old, Ordering::Release);
     }
 
     #[test]
@@ -2328,13 +2436,26 @@ mod tests {
         assert!(on_set_properties(&aot_off));
         assert_eq!(display_power_mode(), DISPLAY_POWER_ON);
 
-        // 5. Re-enter AOD via AOTEnable=true, then full Off via RequestPowerChange(0) clears aot_enabled.
+        // 5. Re-enter AOD via AOTEnable=true. RequestPowerChange(0) now keeps the panel in AOD (a hold).
         assert!(on_set_properties(&aot_on));
         assert_eq!(display_power_mode(), DISPLAY_POWER_AOD);
         on_display_power_mode(DISPLAY_POWER_OFF);
+        assert_eq!(display_power_mode(), DISPLAY_POWER_AOD);
+        assert!(current_snapshot().display_on);
+        assert!(current_snapshot().aod_hold);
+        // FlipBook exit during the hold must not light the panel at 120 Hz: iOS still believes it is off.
+        assert!(on_set_properties(&aot_off));
+        assert_eq!(display_power_mode(), DISPLAY_POWER_AOD);
+        // A wake ends the hold. With AOT clear, the panel returns to ON.
+        on_display_power(true);
+        assert_eq!(display_power_mode(), DISPLAY_POWER_ON);
+        assert!(!current_snapshot().aod_hold);
+
+        // 6. Off with no AOD (the AOD setting off) is a true off, and clears AOT.
+        on_display_power_mode(DISPLAY_POWER_OFF);
         assert_eq!(display_power_mode(), DISPLAY_POWER_OFF);
         assert!(!current_snapshot().display_on);
-        assert!(!current_snapshot().aot_enabled);
+        assert!(!current_snapshot().aod_hold);
 
         // While off, AOT only arms the next wake. No transient ON frame may reach the panel.
         assert!(on_set_properties(&aot_on));
@@ -2343,6 +2464,7 @@ mod tests {
         assert!(current_snapshot().aot_enabled);
         on_display_power(true);
         assert_eq!(display_power_mode(), DISPLAY_POWER_AOD);
+        assert!(on_set_properties(&aot_off));
         on_display_power(false);
         on_display_power(true);
         assert_eq!(display_power_mode(), DISPLAY_POWER_ON);
@@ -2361,10 +2483,109 @@ mod tests {
                 DISPLAY_POWER_AOD, // Boot 31 lock, including the power-saving hint toggles
                 DISPLAY_POWER_ON,  // service exit
                 DISPLAY_POWER_AOD, // AOTEnable=true
-                DISPLAY_POWER_OFF, // RequestPowerChange(0)
+                DISPLAY_POWER_AOD, // RequestPowerChange(0) during AOD: the hold
+                DISPLAY_POWER_ON,  // wake after the hold, AOT clear
+                DISPLAY_POWER_OFF, // RequestPowerChange(0) with no AOD
                 DISPLAY_POWER_AOD, // wake with AOT armed while off
-                DISPLAY_POWER_OFF, // clear AOT again
+                DISPLAY_POWER_ON,  // AOTEnable=false
+                DISPLAY_POWER_OFF, // off with AOT clear
                 DISPLAY_POWER_ON,  // ordinary wake
+            ]
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn display_off_during_aod_holds_the_panel_in_aod_until_wake() {
+        let _g = TEST_GUARD.lock().unwrap();
+        reset_test_state();
+
+        let dir = std::env::temp_dir().join(format!("oneios-ik-guest-aod-hold-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock_path = dir.join("brightness.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        // Records (MSG_POWER, mode) and (MSG_SET, level) in order.
+        let server = std::thread::spawn(move || {
+            let (mut peer, _) = listener.accept().unwrap();
+            let mut frames = Vec::new();
+            let mut req = [0u8; WIRE_FRAME_LEN];
+            while peer.read_exact(&mut req).is_ok() {
+                assert_eq!(&req[0..4], &WIRE_MAGIC);
+                match req[4] {
+                    MSG_GET => {
+                        let mut st = [0u8; WIRE_FRAME_LEN];
+                        st[0..4].copy_from_slice(&WIRE_MAGIC);
+                        st[4] = MSG_STATE;
+                        st[5] = STATE_DISPLAY_ON | STATE_HAS_PANEL | STATE_HAS_ALS;
+                        st[8..10].copy_from_slice(&32_768u16.to_le_bytes());
+                        st[10..12].copy_from_slice(&2_000u16.to_le_bytes());
+                        st[20..24].copy_from_slice(&500u32.to_le_bytes());
+                        peer.write_all(&st).unwrap();
+                    }
+                    MSG_POWER => frames.push((MSG_POWER, u16::from(req[8]))),
+                    MSG_SET => frames.push((MSG_SET, u16::from_le_bytes([req[8], req[9]]))),
+                    _ => {}
+                }
+            }
+            frames
+        });
+
+        let cs = CString::new(sock_path.display().to_string()).unwrap();
+        set_socket(&cs);
+        ensure_synced();
+        let set = |level: u16| apply_level(level, 0, false, c"test");
+        let aot = |on: bool| {
+            let props = encode_bin(&PropVal::Dict(vec![(b"AOTEnable".to_vec(), PropVal::Bool(on))]));
+            assert!(on_set_properties(&props));
+        };
+
+        // Lock with Always On Display: AOD at the active level, then iOS's own AOD level.
+        set(20_000);
+        aot(true);
+        assert!(is_aod_active());
+        set(3_000);
+        // iOS fades to its floor, then asks for the display off. The panel stays in AOD at the entry level.
+        set(6);
+        on_display_power_mode(DISPLAY_POWER_OFF);
+        assert!(is_aod_active());
+        assert!(current_snapshot().display_on);
+        assert!(current_snapshot().aod_hold);
+        // Levels iOS sets while it believes the display is off are kept but not sent. A repeat off keeps the hold.
+        set(0);
+        assert_eq!(current_level_u16(), 0);
+        on_display_power_mode(DISPLAY_POWER_OFF);
+        aot(false);
+        assert!(is_aod_active());
+        // A power-key wake ends the hold at full power, and later levels reach the host again.
+        on_display_power(true);
+        assert_eq!(display_power_mode(), DISPLAY_POWER_ON);
+        assert!(!current_snapshot().aod_hold);
+        set(21_000);
+
+        // With AOD off in Settings, iOS never sets AOTEnable, so the same off request turns the panel off.
+        on_display_power_mode(DISPLAY_POWER_OFF);
+        assert_eq!(display_power_mode(), DISPLAY_POWER_OFF);
+        assert!(!current_snapshot().aod_hold);
+
+        close_conn();
+        let frames = server.join().unwrap();
+        let p = |m: u8| (MSG_POWER, u16::from(m));
+        assert_eq!(
+            frames,
+            vec![
+                (MSG_SET, 20_000),
+                p(DISPLAY_POWER_AOD), // AOTEnable=true
+                (MSG_SET, 3_000),
+                (MSG_SET, 6),
+                p(DISPLAY_POWER_AOD), // off during AOD: the hold
+                (MSG_SET, 20_000),    // the AOD entry level again
+                p(DISPLAY_POWER_AOD), // a repeat off keeps the hold
+                p(DISPLAY_POWER_ON),  // wake
+                (MSG_SET, 21_000),
+                p(DISPLAY_POWER_OFF), // AOD disabled: a true off
             ]
         );
 

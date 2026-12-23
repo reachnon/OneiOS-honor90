@@ -11,21 +11,22 @@
 //! - `--display RELAY`: exact port of `display_out.hpp`, sending `AHardwareBuffer` handles and fences to iDroid's
 //!   Android app over the relay subprocess (`display_link.rs`).
 
-use std::collections::{BTreeMap, HashSet};
-use std::ffi::{c_int, c_void, CString};
+use std::collections::{BTreeMap, HashSet, VecDeque};
+use std::ffi::{c_int, c_void, CString, OsStr};
 use std::os::fd::{FromRawFd, OwnedFd, RawFd};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use crate::display_link::{
-    Packet as DisplayPacket, ACQUIRE_FENCE, BUFFER, FRAME, PACKET_SIZE, RELEASED, RELEASE_FENCE, RELEASE_FENCES,
-    SHOWING, VERSION,
+    parse_refresh_packet, refresh_mhz_to_period_ns, Packet as DisplayPacket, ACQUIRE_FENCE, BUFFER, FRAME, PACKET_SIZE,
+    REFRESH, RELEASED, RELEASE_FENCE, RELEASE_FENCES, SHOWING, VERSION,
 };
 use crate::ndk::{
     self, AHardwareBuffer, AHardwareBufferDesc, AImage, AImageReader, AImageReaderImageListener, ANativeWindow,
-    ImageDeleteAsyncFn, Ndk, AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE,
-    AIMAGE_FORMAT_RGBA_8888, AMEDIA_OK,
+    ImageDeleteAsyncFn, Ndk, AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY, AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN,
+    AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT, AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE, AIMAGE_FORMAT_RGBA_8888,
+    AMEDIA_OK,
 };
 use crate::rvg;
 use crate::scanout::{self, Layout, Scanout};
@@ -34,6 +35,108 @@ use crate::scanout_window::{gralloc_modifier, scanout_usage, ScanoutWindow};
 /// 120 Hz presentation with async release-fence feedback can legitimately keep 5-6 images in flight at once
 /// (`app/jni/display.c` caches up to `kBuffers = 16`).
 const K_RELAY_IMAGES: i32 = 8;
+/// Monotonic wait window for PanVK acquire fences on MediaTek SurfaceFlinger (iDroid #3591): long enough for heavy
+/// 3D frames on 2-core Mali-G57 GPUs while still timing out wedged fences.
+const K_PANVK_FENCE_TIMEOUT: Duration = Duration::from_millis(500);
+
+fn is_panvk_driver(name: Option<&OsStr>) -> bool {
+    name == Some(OsStr::new("libvulkan_panfrost.so"))
+}
+
+/// On ARM Mali with PanVK over `mali_kbase`, `COMPOSER_OVERLAY` selects vendor AFBC/tiled layouts that
+/// SurfaceFlinger shows black; linear uncompressed buffers stay zero-copy (iDroid #730).
+fn relay_reader_usage(panvk: bool) -> u64 {
+    if panvk {
+        AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT
+            | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
+            | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
+    } else {
+        AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY
+    }
+}
+
+/// Polls an acquire fence against a monotonic deadline (`ceil` milliseconds) so `EINTR` retries never reset the wait
+/// window (iDroid #3591).
+fn poll_acquire_fence_with(timeout: Duration, mut poll_once: impl FnMut(c_int) -> (c_int, i16, c_int)) -> (c_int, i16) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return (0, 0);
+        }
+        let rem = deadline.saturating_duration_since(now);
+        let rem_ms = rem.as_nanos().div_ceil(1_000_000).clamp(1, c_int::MAX as u128) as c_int;
+        let (waited, revents, err) = poll_once(rem_ms);
+        if waited < 0 && err == libc::EINTR {
+            continue;
+        }
+        return (waited, revents);
+    }
+}
+
+fn poll_acquire_fence(fence: RawFd, timeout: Duration) -> (c_int, i16) {
+    poll_acquire_fence_with(timeout, |rem_ms| {
+        let mut p = libc::pollfd { fd: fence, events: libc::POLLIN, revents: 0 };
+        let waited = unsafe { libc::poll(&mut p, 1, rem_ms) };
+        let err = if waited < 0 { scanout::errno() } else { 0 };
+        (waited, p.revents, err)
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum PanvkPollOutcome {
+    Ready,
+    TimedOut(c_int),
+    ReaderRetired,
+}
+
+/// Unlocks `lock` while polling PanVK's acquire fence so release-fence handling (`relay_loop`) and `note_presented`
+/// stay unblocked, tracks active unlocked polls in `panvk_polling` so `replace_reader` waits before deleting a
+/// discarded `AImageReader`, and re-checks reader ownership after re-locking (iDroid #3591).
+fn poll_panvk_fence_unlocked<'a>(
+    lock: &'a Mutex<RelayState>,
+    image_released: &Condvar,
+    mut s: MutexGuard<'a, RelayState>,
+    source: *mut AImageReader,
+    poll_fn: impl FnOnce() -> (c_int, i16),
+) -> (MutexGuard<'a, RelayState>, PanvkPollOutcome) {
+    s.panvk_polling += 1;
+    drop(s);
+    let (waited, revents) = poll_fn();
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    s.panvk_polling -= 1;
+    image_released.notify_all();
+    if waited <= 0 || (revents & libc::POLLIN) == 0 {
+        return (s, PanvkPollOutcome::TimedOut(waited));
+    }
+    if source != s.next_reader && (source != s.reader || s.retired) {
+        return (s, PanvkPollOutcome::ReaderRetired);
+    }
+    (s, PanvkPollOutcome::Ready)
+}
+
+/// Completes a reader swap under `lock` and waits for any unlocked PanVK acquire-fence polls on the discarded reader
+/// to finish before returning the reader to delete (iDroid #3591).
+fn finish_replace_reader(
+    lock: &Mutex<RelayState>,
+    image_released: &Condvar,
+    next: *mut AImageReader,
+    replaced: bool,
+) -> *mut AImageReader {
+    let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+    s.next_reader = std::ptr::null_mut();
+    let discard = if replaced {
+        let old = s.reader;
+        s.reader = next;
+        s.held.clear(); // AImageReader_delete also deletes each acquired image.
+        s.retired = false;
+        old
+    } else {
+        next
+    };
+    let _s = image_released.wait_while(s, |s| s.panvk_polling > 0).unwrap_or_else(|e| e.into_inner());
+    discard
+}
 
 /// Minimum scanout ring depth when running against OneiOS's direct gralloc `ScanoutWindow` (which allocates 6 buffers):
 /// matching the scanout ring to at least 6 avoids artificial `wait_slot` stalls during 120 Hz bursts.
@@ -109,6 +212,7 @@ struct RelayState {
     dropped: u32,
     waited: u32,
     failures: u32,
+    panvk_polling: usize,
 }
 
 // SAFETY: all raw pointers (`AImageReader*`, `AImage*`) are owned by `DisplayOut` and accessed only under `lock`.
@@ -126,6 +230,7 @@ unsafe impl Send for ScanoutState {}
 enum Backend {
     Relay {
         relay: String,
+        panvk: bool,
         lock: Mutex<RelayState>,
         image_released: Condvar,
     },
@@ -138,6 +243,313 @@ enum Backend {
     },
 }
 
+pub type PaceReleaseFn = Arc<dyn Fn(u64, u64) + Send + Sync>;
+pub type PaceAdmitFn = Arc<dyn Fn(u64) -> bool + Send + Sync>;
+
+#[derive(Clone, Copy)]
+struct PaceItem {
+    guest_ns: i64,
+    name: u64,
+    value: u64,
+}
+
+#[derive(Default)]
+struct PaceState {
+    release_fn: Option<PaceReleaseFn>,
+    admit_fn: Option<PaceAdmitFn>,
+    live_period_ns: i64,
+    active: bool,
+    stop: bool,
+    in_flight: usize,
+    in_flight_names: Vec<u64>,
+    closing: HashSet<u64>,
+    last_release: Option<Instant>,
+    pending: VecDeque<PaceItem>,
+    worker: Option<std::thread::JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct PaceInner {
+    lock: Mutex<PaceState>,
+    changed: Condvar,
+}
+
+/// Release pacer for [`DisplayOut`] (port of iDroid `gpu/host/display_pace.hpp`, #4240):
+/// when the physical panel's live refresh drops below the guest's nominal rate by >12.5%
+/// (e.g. 120 -> 60 Hz thermal/power cap), paces swap surface releases asynchronously to the
+/// live period without blocking the swap RPC thread. Flushes FIFO immediately on rate recovery,
+/// display hide/disconnect, or event-port teardown, and passes through with zero added latency
+/// whenever the live refresh matches the guest refresh.
+pub(crate) struct DisplayPace {
+    inner: Arc<PaceInner>,
+}
+
+impl Default for DisplayPace {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for DisplayPace {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
+impl DisplayPace {
+    pub(crate) fn new() -> Self {
+        Self { inner: Arc::new(PaceInner::default()) }
+    }
+
+    /// Active only when the physical panel is meaningfully slower than the guest's nominal rate
+    /// (>12.5%, e.g. 120 -> 90/60 Hz, ignoring minor refresh jitter).
+    pub(crate) const fn is_throttled(guest_period_ns: i64, live_period_ns: i64) -> bool {
+        guest_period_ns > 0 && live_period_ns > guest_period_ns.saturating_add(guest_period_ns / 8)
+    }
+
+    pub(crate) fn set_release_callback(&self, release_fn: PaceReleaseFn, admit_fn: Option<PaceAdmitFn>) {
+        let mut s = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.release_fn = Some(release_fn);
+        s.admit_fn = admit_fn;
+    }
+
+    pub(crate) fn set_period(&self, live_period_ns: i64) {
+        {
+            let mut s = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if s.live_period_ns == live_period_ns {
+                return;
+            }
+            s.live_period_ns = live_period_ns;
+            if live_period_ns <= 0 {
+                s.last_release = None;
+            }
+        }
+        self.inner.changed.notify_all();
+    }
+
+    pub(crate) fn set_active(&self, active: bool) {
+        let wake = {
+            let mut s = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if s.active == active {
+                return;
+            }
+            s.active = active;
+            if !active {
+                s.last_release = None;
+                true
+            } else {
+                false
+            }
+        };
+        if wake {
+            self.inner.changed.notify_all();
+        }
+    }
+
+    /// Schedules a swap surface release when the panel is throttled below the guest rate.
+    /// Returns `true` if queued for paced asynchronous release (the caller skips its immediate
+    /// signal), or `false` if the caller should signal immediately. Before returning `false`,
+    /// guarantees all earlier queued or in-flight releases have finished so shared-event values
+    /// are never posted out of order.
+    pub(crate) fn defer_release(&self, guest_period_ns: u64, name: u64, value: u64) -> bool {
+        let guest_ns = i64::try_from(guest_period_ns).unwrap_or(0);
+        let mut s = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if s.closing.contains(&name) {
+            let _s = self
+                .inner
+                .changed
+                .wait_while(s, |s| s.in_flight_names.contains(&name))
+                .unwrap_or_else(|e| e.into_inner());
+            return false;
+        }
+        if s.stop
+            || guest_ns <= 0
+            || s.release_fn.is_none()
+            || !s.active
+            || !Self::is_throttled(guest_ns, s.live_period_ns)
+        {
+            s.last_release = None;
+            let _s = Self::flush_all_locked(&self.inner, s);
+            return false;
+        }
+        if s.admit_fn.as_ref().is_some_and(|admit| !admit(name)) {
+            let _s = self
+                .inner
+                .changed
+                .wait_while(s, |s| s.in_flight_names.contains(&name))
+                .unwrap_or_else(|e| e.into_inner());
+            return false;
+        }
+        let now = Instant::now();
+        let period = Duration::from_nanos(s.live_period_ns as u64);
+        if s.pending.is_empty() && s.last_release.is_none_or(|last| now.saturating_duration_since(last) >= period) {
+            // Wait for any in-flight release callback so the caller's immediate signal stays FIFO.
+            s = self.inner.changed.wait_while(s, |s| s.in_flight > 0).unwrap_or_else(|e| e.into_inner());
+            if s.closing.contains(&name) || s.admit_fn.as_ref().is_some_and(|admit| !admit(name)) {
+                return false;
+            }
+            if s.stop || !s.active || !Self::is_throttled(guest_ns, s.live_period_ns) {
+                s.last_release = None;
+                let _s = Self::flush_all_locked(&self.inner, s);
+                return false;
+            }
+            if s.pending.is_empty() {
+                let after = Instant::now();
+                let period = Duration::from_nanos(s.live_period_ns as u64);
+                s.last_release = match s.last_release {
+                    None => Some(after),
+                    Some(last) if after.saturating_duration_since(last) >= period * 2 => Some(after),
+                    Some(last) => Some(last + period),
+                };
+                return false;
+            }
+        }
+        s.pending.push_back(PaceItem { guest_ns, name, value });
+        Self::ensure_worker_locked(&self.inner, &mut s);
+        self.inner.changed.notify_all();
+        true
+    }
+
+    /// Blocks new deferred admissions for `name` and flushes any queued or in-flight releases for
+    /// `name` before its event port is erased. Returns immediately without waiting on unrelated
+    /// in-flight releases when `name` has nothing pending or emitting.
+    pub(crate) fn begin_unname(&self, name: u64) {
+        let mut s = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.closing.insert(name);
+        let has_pending = s.pending.iter().any(|item| item.name == name);
+        let in_flight = s.in_flight_names.contains(&name);
+        if !has_pending && !in_flight {
+            return;
+        }
+        s = self.inner.changed.wait_while(s, |s| s.in_flight_names.contains(&name)).unwrap_or_else(|e| e.into_inner());
+        let mut matched = Vec::new();
+        let mut remaining = VecDeque::with_capacity(s.pending.len());
+        while let Some(item) = s.pending.pop_front() {
+            if item.name == name {
+                matched.push(item);
+            } else {
+                remaining.push_back(item);
+            }
+        }
+        s.pending = remaining;
+        if matched.is_empty() {
+            return;
+        }
+        let _s = Self::emit_locked(&self.inner, s, matched);
+    }
+
+    /// Clears the closing guard after the caller has erased `name` from its registry.
+    pub(crate) fn end_unname(&self, name: u64) {
+        let mut s = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+        s.closing.remove(&name);
+    }
+
+    /// Synchronously flushes any queued releases and stops the background worker.
+    pub(crate) fn stop(&self) {
+        let worker = {
+            let mut s = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if s.stop {
+                return;
+            }
+            s.stop = true;
+            s.worker.take()
+        };
+        self.inner.changed.notify_all();
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+        let s = self.inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+        let _s = Self::flush_all_locked(&self.inner, s);
+    }
+
+    fn emit_locked<'a>(
+        inner: &'a PaceInner,
+        mut s: MutexGuard<'a, PaceState>,
+        items: Vec<PaceItem>,
+    ) -> MutexGuard<'a, PaceState> {
+        let Some(release_fn) = s.release_fn.clone() else { return s };
+        if items.is_empty() {
+            return s;
+        }
+        s.in_flight += 1;
+        for item in &items {
+            s.in_flight_names.push(item.name);
+        }
+        drop(s);
+        for item in &items {
+            release_fn(item.name, item.value);
+        }
+        let mut s = inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+        for item in &items {
+            if let Some(pos) = s.in_flight_names.iter().position(|&n| n == item.name) {
+                s.in_flight_names.remove(pos);
+            }
+        }
+        s.in_flight -= 1;
+        inner.changed.notify_all();
+        s
+    }
+
+    fn flush_all_locked<'a>(inner: &'a PaceInner, mut s: MutexGuard<'a, PaceState>) -> MutexGuard<'a, PaceState> {
+        s = inner.changed.wait_while(s, |s| s.in_flight > 0).unwrap_or_else(|e| e.into_inner());
+        if s.pending.is_empty() {
+            return s;
+        }
+        let all: Vec<PaceItem> = s.pending.drain(..).collect();
+        Self::emit_locked(inner, s, all)
+    }
+
+    fn ensure_worker_locked(inner: &Arc<PaceInner>, s: &mut PaceState) {
+        if s.worker.is_some() || s.stop {
+            return;
+        }
+        let worker_inner = Arc::clone(inner);
+        if let Ok(handle) =
+            std::thread::Builder::new().name("display-pace".into()).spawn(move || Self::worker_loop(worker_inner))
+        {
+            s.worker = Some(handle);
+        }
+    }
+
+    fn worker_loop(inner: Arc<PaceInner>) {
+        let mut s = inner.lock.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            // Wait for in_flight == 0 even during shutdown so a concurrent begin_unname callback
+            // can reacquire lock and finish instead of spinning on stop.
+            s = inner
+                .changed
+                .wait_while(s, |s| !((s.stop && s.pending.is_empty()) || (!s.pending.is_empty() && s.in_flight == 0)))
+                .unwrap_or_else(|e| e.into_inner());
+            if s.stop && s.pending.is_empty() {
+                return;
+            }
+            let front = s.pending[0];
+            if s.stop || !s.active || !Self::is_throttled(front.guest_ns, s.live_period_ns) {
+                s.last_release = None;
+                let all: Vec<PaceItem> = s.pending.drain(..).collect();
+                s = Self::emit_locked(&inner, s, all);
+                continue;
+            }
+            let period = Duration::from_nanos(s.live_period_ns as u64);
+            let now = Instant::now();
+            let due = s.last_release.map_or(now, |last| last + period);
+            if now >= due {
+                let item = s.pending.pop_front().unwrap();
+                s.last_release = match s.last_release {
+                    None => Some(now),
+                    Some(last) if now.saturating_duration_since(last) >= period * 2 => Some(now),
+                    Some(last) => Some(last + period),
+                };
+                s = Self::emit_locked(&inner, s, vec![item]);
+            } else {
+                let wait = due.saturating_duration_since(now);
+                let (guard, _) = inner.changed.wait_timeout(s, wait).unwrap_or_else(|e| e.into_inner());
+                s = guard;
+            }
+        }
+    }
+}
+
 /// The GPU host's display output: owns the `AImageReader` whose `ANativeWindow` `libreims_vgpu` presents into.
 pub struct DisplayOut {
     say: fn(&str),
@@ -146,6 +558,9 @@ pub struct DisplayOut {
     height: u32,
     /// Initial window pointer, used only for graphics device creation (`rvg_android_set_native_window`).
     window: usize,
+    pace: DisplayPace,
+    display_period_ns: AtomicI64,
+    hidden: AtomicBool,
     backend: Backend,
 }
 
@@ -164,14 +579,19 @@ impl DisplayOut {
                 return None;
             }
         };
+        let panvk = is_panvk_driver(std::env::var_os("IDROID_VULKAN_DRIVER_NAME").as_deref());
         let out = Arc::new(DisplayOut {
             say,
             ndk,
             width,
             height,
             window: 0,
+            pace: DisplayPace::new(),
+            display_period_ns: AtomicI64::new(0),
+            hidden: AtomicBool::new(false),
             backend: Backend::Relay {
                 relay,
+                panvk,
                 lock: Mutex::new(RelayState {
                     reader: std::ptr::null_mut(),
                     next_reader: std::ptr::null_mut(),
@@ -189,6 +609,7 @@ impl DisplayOut {
                     dropped: 0,
                     waited: 0,
                     failures: 0,
+                    panvk_polling: 0,
                 }),
                 image_released: Condvar::new(),
             },
@@ -256,6 +677,9 @@ impl DisplayOut {
                 width,
                 height,
                 window,
+                pace: DisplayPace::new(),
+                display_period_ns: AtomicI64::new(0),
+                hidden: AtomicBool::new(false),
                 backend: Backend::Scanout {
                     scanout: scanout.clone(),
                     modifier,
@@ -264,6 +688,7 @@ impl DisplayOut {
                     lock: Mutex::new(ScanoutState { reader: std::ptr::null_mut(), failures: 0, dmabuf_failures: 0 }),
                 },
             });
+            Self::attach_scanout_pace(&out, &scanout);
             scanout.ensure_link();
             return Some(out);
         }
@@ -273,6 +698,9 @@ impl DisplayOut {
             width,
             height,
             window: 0,
+            pace: DisplayPace::new(),
+            display_period_ns: AtomicI64::new(0),
+            hidden: AtomicBool::new(false),
             backend: Backend::Scanout {
                 scanout: scanout.clone(),
                 modifier,
@@ -290,8 +718,67 @@ impl DisplayOut {
         if let Backend::Scanout { ref lock, .. } = out.backend {
             lock.lock().unwrap_or_else(|e| e.into_inner()).reader = reader;
         }
+        Self::attach_scanout_pace(&out, &scanout);
         scanout.ensure_link();
         Some(out)
+    }
+
+    fn attach_scanout_pace(out: &Arc<Self>, scanout: &Scanout) {
+        let weak = Arc::downgrade(out);
+        scanout.set_state_observer(Arc::new(move |showing, live_refresh_mhz| {
+            let Some(display) = weak.upgrade() else { return };
+            let period_ns = refresh_mhz_to_period_ns(live_refresh_mhz);
+            display.display_period_ns.store(period_ns, Ordering::Relaxed);
+            display.pace.set_period(period_ns);
+            display.pace.set_active(showing && !display.hidden.load(Ordering::Acquire));
+        }));
+    }
+
+    /// Registers the release-signal and admission callbacks used by [`DisplayPace`] when throttling swaps.
+    pub fn set_release_callback(&self, release_fn: PaceReleaseFn, admit_fn: Option<PaceAdmitFn>) {
+        self.pace.set_release_callback(release_fn, admit_fn);
+    }
+
+    /// Schedules a swap surface release on the physical display's live period when the panel is capped below
+    /// the guest's nominal rate. Returns `true` if deferred, or `false` when the caller should signal now.
+    pub fn defer_release(&self, guest_period_ns: u64, name: u64, value: u64) -> bool {
+        self.pace.defer_release(guest_period_ns, name, value)
+    }
+
+    /// Serializes event-port teardown with paced release admission and flushes queued releases for `name`.
+    pub fn begin_unname(&self, name: u64) {
+        self.pace.begin_unname(name);
+    }
+
+    pub fn end_unname(&self, name: u64) {
+        self.pace.end_unname(name);
+    }
+
+    /// Never ask ADPF for a shorter work duration than the live physical panel refresh period allows.
+    pub fn clamp_period_ns(&self, guest_period_ns: i64) -> i64 {
+        if guest_period_ns <= 0 {
+            return guest_period_ns;
+        }
+        guest_period_ns.max(self.display_period_ns.load(Ordering::Relaxed))
+    }
+
+    /// Marks the display layer hidden (blanked) and immediately flushes any queued paced swap releases.
+    pub fn hide(&self) {
+        if !self.hidden.swap(true, Ordering::AcqRel) {
+            self.pace.set_active(false);
+        }
+    }
+
+    fn sync_pace_active(&self) {
+        let hidden = self.hidden.load(Ordering::Acquire);
+        let showing = match &self.backend {
+            Backend::Relay { lock, .. } => {
+                let s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                s.link >= 0 && s.showing && !s.retired
+            }
+            Backend::Scanout { scanout, .. } => scanout.showing(),
+        };
+        self.pace.set_active(showing && !hidden);
     }
 
     pub fn window(&self) -> *mut c_void {
@@ -360,26 +847,37 @@ impl DisplayOut {
 
     /// Count a present request and record its swap timestamp for scanout.
     pub fn note_presented(&self, swap_ns: u64) {
+        let unhid = self.hidden.swap(false, Ordering::AcqRel);
         match &self.backend {
             Backend::Relay { lock, .. } => {
-                lock.lock().unwrap_or_else(|e| e.into_inner()).presented += 1;
+                let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
+                s.presented += 1;
+                if unhid {
+                    let active = s.link >= 0 && s.showing && !s.retired;
+                    drop(s);
+                    self.pace.set_active(active);
+                }
             }
             Backend::Scanout { scanout, last_swap_ns, .. } => {
                 if swap_ns != 0 {
                     last_swap_ns.store(swap_ns, Ordering::Release);
                 }
                 scanout.note_presented();
+                if unhid {
+                    self.sync_pace_active();
+                }
             }
         }
     }
 
     fn make_reader(self: &Arc<Self>, max_images: i32) -> Option<(*mut AImageReader, *mut ANativeWindow)> {
-        let usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
+        let base_usage = AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY;
         let usage = match &self.backend {
+            Backend::Relay { panvk, .. } => relay_reader_usage(*panvk),
             Backend::Scanout { modifier: Some(scanout::DRM_FORMAT_MOD_LINEAR), .. } => {
-                scanout_usage(usage, AIMAGE_FORMAT_RGBA_8888 as u32, Some(scanout::DRM_FORMAT_MOD_LINEAR))
+                scanout_usage(base_usage, AIMAGE_FORMAT_RGBA_8888 as u32, Some(scanout::DRM_FORMAT_MOD_LINEAR))
             }
-            _ => usage,
+            Backend::Scanout { .. } => base_usage,
         };
         let mut reader: *mut AImageReader = std::ptr::null_mut();
         let result = unsafe {
@@ -414,7 +912,7 @@ impl DisplayOut {
     /// The old images are still acquired. Once the window thread has destroyed its producer, deleting that reader
     /// cannot return them to a live swapchain.
     fn replace_reader(self: &Arc<Self>) -> bool {
-        let Backend::Relay { ref lock, .. } = self.backend else { return false };
+        let Backend::Relay { ref lock, ref image_released, .. } = self.backend else { return false };
         let Some((next, next_window)) = self.make_reader(K_RELAY_IMAGES) else { return false };
         {
             lock.lock().unwrap_or_else(|e| e.into_inner()).next_reader = next;
@@ -422,19 +920,7 @@ impl DisplayOut {
         let replaced = rvg::loaded()
             .and_then(|r| r.android_replace_native_window)
             .is_some_and(|f| unsafe { f(next_window as *mut c_void) });
-        let discard = {
-            let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
-            s.next_reader = std::ptr::null_mut();
-            if replaced {
-                let old = s.reader;
-                s.reader = next;
-                s.held.clear(); // AImageReader_delete also deletes each acquired image.
-                s.retired = false;
-                old
-            } else {
-                next
-            }
-        };
+        let discard = finish_replace_reader(lock, image_released, next, replaced);
         unsafe { (self.ndk.image_reader_delete)(discard) };
         replaced
     }
@@ -516,7 +1002,7 @@ impl DisplayOut {
 
     /// The reader's thread (`--display`): a frame the library presented, sent to iDroid's Android app.
     fn image_available_relay(&self, source: *mut AImageReader) {
-        let Backend::Relay { ref lock, ref image_released, .. } = self.backend else { return };
+        let Backend::Relay { panvk, ref lock, ref image_released, .. } = self.backend else { return };
         let mut s = lock.lock().unwrap_or_else(|e| e.into_inner());
         if source == s.reader && s.held.len() == K_RELAY_IMAGES as usize {
             // SurfaceFlinger may still be scanning out the oldest image.
@@ -539,6 +1025,36 @@ impl DisplayOut {
                 (self.say)(&format!("the display: no image of a presented frame ({r})"));
             }
             return;
+        }
+        // PanVK's acquire fence is not always signalled cleanly across MediaTek SurfaceFlinger; wait here without
+        // holding `lock` so release-fence feedback and `note_presented` stay unblocked, then publish without a fence
+        // only once the fence has signalled (iDroid #3591).
+        if panvk && fence >= 0 {
+            let (guard, outcome) = poll_panvk_fence_unlocked(lock, image_released, s, source, || {
+                poll_acquire_fence(fence, K_PANVK_FENCE_TIMEOUT)
+            });
+            s = guard;
+            match outcome {
+                PanvkPollOutcome::Ready => {
+                    unsafe { libc::close(fence) };
+                    fence = -1;
+                }
+                PanvkPollOutcome::TimedOut(waited) => {
+                    s.failures += 1;
+                    if s.failures <= 5 {
+                        (self.say)(&format!("the display: PanVK acquire fence did not signal ({waited})"));
+                    }
+                    unsafe { (self.ndk.image_delete_async)(image, fence) };
+                    s.dropped += 1;
+                    return;
+                }
+                PanvkPollOutcome::ReaderRetired => {
+                    unsafe { libc::close(fence) };
+                    unsafe { (self.ndk.image_delete_async)(image, -1) };
+                    s.dropped += 1;
+                    return;
+                }
+            }
         }
         let mut buffer: *mut AHardwareBuffer = std::ptr::null_mut();
         let got_buf = unsafe { (self.ndk.image_get_hardware_buffer)(image, &mut buffer) };
@@ -612,7 +1128,7 @@ impl DisplayOut {
     /// The relay, for as long as it lives, again and again: the app may come and go (`display_out.hpp::link_loop`).
     fn relay_loop(self: Arc<Self>) {
         boost_display_thread();
-        let Backend::Relay { ref relay, ref lock, ref image_released } = self.backend else { return };
+        let Backend::Relay { ref relay, ref lock, ref image_released, .. } = self.backend else { return };
         loop {
             let mut sv: [RawFd; 2] = [-1, -1];
             if unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) }
@@ -685,6 +1201,20 @@ impl DisplayOut {
                         // Losing the layer does not release submitted images. The app can still acknowledge them.
                         s.release_fences = compatible && p.b != 0;
                         s.showing = showing;
+                        let active = s.link >= 0 && s.showing && !s.retired && !self.hidden.load(Ordering::Acquire);
+                        drop(s);
+                        self.pace.set_active(active);
+                    } else if p.magic == REFRESH {
+                        drop(s);
+                        if let Some(period_ns) = parse_refresh_packet(&p) {
+                            if self.display_period_ns.swap(period_ns, Ordering::Relaxed) != period_ns {
+                                self.pace.set_period(period_ns);
+                                (self.say)(&format!(
+                                    "the display: live refresh {:.1} Hz ({period_ns} ns)",
+                                    1e9 / period_ns as f64
+                                ));
+                            }
+                        }
                     }
                 }
                 if fence >= 0 {
@@ -708,6 +1238,9 @@ impl DisplayOut {
                 image_released.notify_one();
                 ret
             };
+            self.display_period_ns.store(0, Ordering::Relaxed);
+            self.pace.set_period(0);
+            self.pace.set_active(false);
             unsafe { libc::close(sv[0]) };
             let mut status: c_int = 0;
             let ended = loop {
@@ -871,5 +1404,312 @@ mod tests {
         assert_eq!(scanout_ring_images(6), 6);
         assert_eq!(scanout_ring_images(8), 8);
         assert_eq!(scanout_ring_images(12), 8);
+    }
+
+    fn empty_relay_state(reader: *mut AImageReader) -> RelayState {
+        RelayState {
+            reader,
+            next_reader: std::ptr::null_mut(),
+            link: -1,
+            showing: true,
+            release_fences: true,
+            retired: false,
+            sent: HashSet::new(),
+            held: BTreeMap::new(),
+            seq: 0,
+            since: None,
+            frames: 0,
+            presented: 0,
+            released: 0,
+            dropped: 0,
+            waited: 0,
+            failures: 0,
+            panvk_polling: 0,
+        }
+    }
+
+    #[test]
+    fn panvk_driver_detection_and_linear_usage() {
+        assert!(is_panvk_driver(Some(OsStr::new("libvulkan_panfrost.so"))));
+        assert!(!is_panvk_driver(Some(OsStr::new("libvulkan_freedreno.so"))));
+        assert!(!is_panvk_driver(None));
+        assert_eq!(
+            relay_reader_usage(true),
+            AHARDWAREBUFFER_USAGE_GPU_COLOR_OUTPUT
+                | AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE
+                | AHARDWAREBUFFER_USAGE_CPU_READ_OFTEN
+        );
+        assert_eq!(
+            relay_reader_usage(false),
+            AHARDWAREBUFFER_USAGE_GPU_SAMPLED_IMAGE | AHARDWAREBUFFER_USAGE_COMPOSER_OVERLAY
+        );
+    }
+
+    #[test]
+    fn panvk_fence_poll_uses_monotonic_deadline_across_eintr() {
+        // Ready pipe signals immediately.
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        assert_eq!(unsafe { libc::write(pipe[1], [1u8].as_ptr().cast(), 1) }, 1);
+        let (waited, revents) = poll_acquire_fence(pipe[0], Duration::from_millis(50));
+        assert_eq!(waited, 1);
+        assert_ne!(revents & libc::POLLIN, 0);
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+
+        // Empty pipe times out near the requested deadline.
+        let mut pipe = [0; 2];
+        assert_eq!(unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) }, 0);
+        let t0 = Instant::now();
+        let (waited, revents) = poll_acquire_fence(pipe[0], Duration::from_millis(20));
+        assert_eq!((waited, revents), (0, 0));
+        assert!(t0.elapsed() >= Duration::from_millis(15));
+        unsafe {
+            libc::close(pipe[0]);
+            libc::close(pipe[1]);
+        }
+
+        // Repeated EINTR retries shrink the remaining timeout instead of resetting it.
+        let mut timeouts = Vec::new();
+        let mut calls = 0;
+        let (waited, revents) = poll_acquire_fence_with(Duration::from_millis(40), |rem_ms| {
+            timeouts.push(rem_ms);
+            calls += 1;
+            if calls <= 2 {
+                std::thread::sleep(Duration::from_millis(15));
+                (-1, 0, libc::EINTR)
+            } else {
+                (1, libc::POLLIN, 0)
+            }
+        });
+        assert_eq!((waited, revents), (1, libc::POLLIN));
+        assert_eq!(timeouts.len(), 3);
+        assert!(timeouts[0] <= 40 && timeouts[2] < timeouts[0], "timeouts did not shrink: {timeouts:?}");
+    }
+
+    #[test]
+    fn panvk_acquire_fence_poll_releases_display_lock_and_blocks_replace_reader() {
+        let old_addr: usize = 0x1000;
+        let new_addr: usize = 0x2000;
+        let lock = Arc::new(Mutex::new(empty_relay_state(old_addr as *mut AImageReader)));
+        let cv = Arc::new(Condvar::new());
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_poll_tx, release_poll_rx) = std::sync::mpsc::channel();
+
+        let lock_p = Arc::clone(&lock);
+        let cv_p = Arc::clone(&cv);
+        let poller = std::thread::spawn(move || {
+            let s = lock_p.lock().unwrap();
+            let (s, outcome) = poll_panvk_fence_unlocked(&lock_p, &cv_p, s, old_addr as *mut AImageReader, || {
+                entered_tx.send(()).unwrap();
+                release_poll_rx.recv().unwrap();
+                (1, libc::POLLIN)
+            });
+            assert_eq!(s.panvk_polling, 0);
+            outcome
+        });
+
+        entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+        // While the poll is in flight, other threads can lock RelayState without blocking (note_presented / releases).
+        {
+            let mut s = lock.lock().unwrap();
+            assert_eq!(s.panvk_polling, 1);
+            s.presented += 1;
+            s.next_reader = new_addr as *mut AImageReader;
+        }
+
+        // replace_reader must wait until the unlocked poll finishes before returning the discarded reader.
+        let (replaced_tx, replaced_rx) = std::sync::mpsc::channel();
+        let lock_r = Arc::clone(&lock);
+        let cv_r = Arc::clone(&cv);
+        let replacer = std::thread::spawn(move || {
+            let discard = finish_replace_reader(&lock_r, &cv_r, new_addr as *mut AImageReader, true);
+            replaced_tx.send(discard as usize).unwrap();
+        });
+
+        assert!(
+            replaced_rx.recv_timeout(Duration::from_millis(40)).is_err(),
+            "replace_reader must wait while panvk_polling > 0"
+        );
+
+        // Once the fence signals, poller detects the reader was replaced and replace_reader unblocks.
+        release_poll_tx.send(()).unwrap();
+        assert_eq!(poller.join().unwrap(), PanvkPollOutcome::ReaderRetired);
+        assert_eq!(replaced_rx.recv_timeout(Duration::from_secs(2)).unwrap(), old_addr);
+        replacer.join().unwrap();
+
+        let s = lock.lock().unwrap();
+        assert_eq!(s.reader, new_addr as *mut AImageReader);
+        assert_eq!(s.presented, 1);
+        assert_eq!(s.panvk_polling, 0);
+    }
+
+    #[test]
+    fn display_pace_throttles_under_cap_passes_through_at_native_and_flushes_fifo() {
+        const K_120HZ: u64 = 8_333_333;
+        const K_90HZ: i64 = 11_111_111;
+        const K_60HZ: i64 = 16_666_666;
+        const K_110HZ: i64 = 9_090_909;
+
+        // 1) Threshold check (>12.5% slower than guest nominal period).
+        assert!(!DisplayPace::is_throttled(K_120HZ as i64, 0));
+        assert!(!DisplayPace::is_throttled(K_120HZ as i64, K_120HZ as i64));
+        assert!(!DisplayPace::is_throttled(K_120HZ as i64, K_110HZ));
+        assert!(DisplayPace::is_throttled(K_120HZ as i64, K_90HZ));
+        assert!(DisplayPace::is_throttled(K_120HZ as i64, K_60HZ));
+        assert!(!DisplayPace::is_throttled(K_60HZ, K_60HZ));
+        assert!(!DisplayPace::is_throttled(K_60HZ, K_120HZ as i64));
+        assert!(!DisplayPace::is_throttled(0, K_60HZ));
+
+        #[derive(Default)]
+        struct Sink {
+            events: Mutex<Vec<(u64, u64, Instant)>>,
+            cv: Condvar,
+        }
+        impl Sink {
+            fn push(&self, name: u64, value: u64) {
+                self.events.lock().unwrap().push((name, value, Instant::now()));
+                self.cv.notify_all();
+            }
+            fn wait_count(&self, n: usize, timeout: Duration) -> Vec<(u64, u64, Instant)> {
+                let guard = self.events.lock().unwrap();
+                let (guard, _) = self.cv.wait_timeout_while(guard, timeout, |v| v.len() < n).unwrap();
+                guard.clone()
+            }
+            fn clear(&self) {
+                self.events.lock().unwrap().clear();
+            }
+        }
+
+        let sink = Arc::new(Sink::default());
+        let pace = DisplayPace::new();
+        let s_cb = Arc::clone(&sink);
+        pace.set_release_callback(Arc::new(move |n, v| s_cb.push(n, v)), None);
+
+        // 2) Zero latency pass-through at native refresh or when inactive.
+        assert!(!pace.defer_release(K_120HZ, 1, 1));
+        pace.set_active(true);
+        pace.set_period(K_120HZ as i64);
+        assert!(!pace.defer_release(K_120HZ, 1, 2));
+        assert!(!pace.defer_release(K_120HZ, 1, 3));
+
+        // 3) Under a cap: first swap passes through (anchors schedule), subsequent swaps defer and release on cadence.
+        let cap_ns = 35_000_000i64; // 35 ms for deterministic host timing
+        pace.set_period(cap_ns);
+        sink.clear();
+        let t0 = Instant::now();
+        assert!(!pace.defer_release(K_120HZ, 10, 1), "first frame after idle passes through immediately");
+        assert!(pace.defer_release(K_120HZ, 10, 2), "second frame within period defers");
+        assert!(pace.defer_release(K_120HZ, 10, 3), "third frame within period defers");
+        assert!(t0.elapsed() < Duration::from_millis(20), "defer_release never blocks the swap RPC thread");
+
+        let ev = sink.wait_count(2, Duration::from_secs(2));
+        assert_eq!(ev.len(), 2);
+        assert_eq!((ev[0].0, ev[0].1), (10, 2));
+        assert_eq!((ev[1].0, ev[1].1), (10, 3));
+        assert!(ev[0].2.duration_since(t0) >= Duration::from_millis(25), "second release paced by live period");
+        assert!(ev[1].2.duration_since(ev[0].2) >= Duration::from_millis(25), "third release spaced by live period");
+
+        // 4) Rate recovery flushes pending items immediately in strict FIFO order.
+        let long_cap_ns = 500_000_000i64;
+        pace.set_period(long_cap_ns);
+        sink.clear();
+        std::thread::sleep(Duration::from_millis(40));
+        // Anchor on a new burst (reset by cycling period -> 0 -> long_cap).
+        pace.set_period(0);
+        pace.set_period(long_cap_ns);
+        assert!(!pace.defer_release(K_120HZ, 20, 1));
+        assert!(pace.defer_release(K_120HZ, 20, 2));
+        assert!(pace.defer_release(K_120HZ, 20, 3));
+        let recover_t = Instant::now();
+        pace.set_period(K_120HZ as i64);
+        let ev = sink.wait_count(2, Duration::from_millis(200));
+        assert_eq!(ev.len(), 2);
+        assert_eq!((ev[0].0, ev[0].1, ev[1].0, ev[1].1), (20, 2, 20, 3));
+        assert!(recover_t.elapsed() < Duration::from_millis(150), "recovery flushes immediately");
+
+        // 5) Hide (set_active(false)) flushes pending items immediately in strict FIFO order.
+        pace.set_period(long_cap_ns);
+        sink.clear();
+        assert!(!pace.defer_release(K_120HZ, 30, 1));
+        assert!(pace.defer_release(K_120HZ, 30, 2));
+        assert!(pace.defer_release(K_120HZ, 30, 3));
+        let hide_t = Instant::now();
+        pace.set_active(false);
+        let ev = sink.wait_count(2, Duration::from_millis(200));
+        assert_eq!(ev.len(), 2);
+        assert_eq!((ev[0].0, ev[0].1, ev[1].0, ev[1].1), (30, 2, 30, 3));
+        assert!(hide_t.elapsed() < Duration::from_millis(150), "hide flushes immediately");
+
+        // 6) begin_unname/end_unname serialize with admission and flush only matching name without blocking unrelated.
+        let live = Arc::new(Mutex::new(HashSet::from([50u64, 60u64])));
+        let blocked = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let guarded = DisplayPace::new();
+        let s_cb = Arc::clone(&sink);
+        let blk_cb = Arc::clone(&blocked);
+        let live_admit = Arc::clone(&live);
+        guarded.set_release_callback(
+            Arc::new(move |n, v| {
+                if n == 50 && v == 2 {
+                    let (m, cv) = &*blk_cb;
+                    let mut g = m.lock().unwrap();
+                    g.0 = true;
+                    cv.notify_all();
+                    let _g = cv.wait_while(g, |g| !g.1).unwrap();
+                }
+                s_cb.push(n, v);
+            }),
+            Some(Arc::new(move |n| live_admit.lock().unwrap().contains(&n))),
+        );
+        guarded.set_active(true);
+        guarded.set_period(long_cap_ns);
+        sink.clear();
+
+        assert!(!guarded.defer_release(K_120HZ, 50, 1));
+        assert!(guarded.defer_release(K_120HZ, 50, 2));
+        assert!(guarded.defer_release(K_120HZ, 60, 1));
+        assert!(guarded.defer_release(K_120HZ, 50, 3));
+
+        let guarded = Arc::new(guarded);
+        let g_un = Arc::clone(&guarded);
+        let live_un = Arc::clone(&live);
+        let unname_50 = std::thread::spawn(move || {
+            g_un.begin_unname(50);
+            live_un.lock().unwrap().remove(&50);
+            g_un.end_unname(50);
+        });
+
+        // Wait for begin_unname(50) to enter the release callback for (50, 2).
+        {
+            let (m, cv) = &*blocked;
+            let g = m.lock().unwrap();
+            let (g, _) = cv.wait_timeout_while(g, Duration::from_millis(500), |g| !g.0).unwrap();
+            assert!(g.0, "begin_unname(50) starts flushing queued release");
+        }
+
+        // Unrelated begin_unname(70) returns immediately while 50 is in flight.
+        let t_unrel = Instant::now();
+        guarded.begin_unname(70);
+        guarded.end_unname(70);
+        assert!(t_unrel.elapsed() < Duration::from_millis(50));
+
+        // New admission for closing port 50 is rejected.
+        // Release the blocked callback, then stop() flushes 60 cleanly without deadlock.
+        let g_stop = Arc::clone(&guarded);
+        let stopper = std::thread::spawn(move || g_stop.stop());
+        {
+            let (m, cv) = &*blocked;
+            m.lock().unwrap().1 = true;
+            cv.notify_all();
+        }
+        unname_50.join().unwrap();
+        stopper.join().unwrap();
+
+        assert!(!guarded.defer_release(K_120HZ, 50, 4), "erased port cannot defer");
+        let ev = sink.events.lock().unwrap().clone();
+        assert_eq!(ev.iter().map(|&(n, v, _)| (n, v)).collect::<Vec<_>>(), vec![(50, 2), (50, 3), (60, 1)]);
     }
 }

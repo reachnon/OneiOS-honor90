@@ -66,7 +66,7 @@ mode and wire requests are preserved until on-device batching is validated.
 | `sns.rs` | the SEE client protocol: QMI framing (7-byte header, TLVs), `SNS_CLIENT_REQ` (0x20), reports (0x21, jumbo 0x22); SUID lookup (512/768), attributes (1/128), stream config (513), on-change (514), disable (10), samples (1025), proximity events (`SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT`, 769), errors (130, `error_name`), and `pick_rate` |
 | `qrtr.rs` | Linux's QRTR datagram socket: the name server's lookup (`NEW_LOOKUP` to the control port, `NEW_SERVER` answers, an empty one at the end), `sendto`/`recvfrom`, `poll` |
 | `mod.rs` | the hub: [`Hub::open`] (service 400, SUID + attributes for accel, gyro, mag, front light, pressure, proximity), [`Hub::start`] / [`Hub::start_with`] (`Listeners` with barometer & proximity callbacks), [`display`] (pause while iOS's display is off, re-send cached light/barometer/proximity on wake), the 60 s line; guest unit conversions (`pascals`, `kpa_fixed16`, `proximity_near_from_distance`) |
-| `tests.rs` | host tests (8 tests including barometer, proximity 769 + 1025 fallback, `pick_rate`, and `error_name`) |
+| `tests.rs` | Host tests for display demand, worker transitions, sensor decoding and guest delivery |
 | `../tools/sensorctl.rs` | `sensorctl qrtr [--sensors]` (read only, probes 9 types including `rgb`) and `sensorctl stream [--seconds N] [--hz N]` (streams motion, light, barometer, and proximity) |
 
 Ported from [DenialOfGravity/ios-redfin](https://github.com/DenialOfGravity/ios-redfin) 23019ab4 `phone/sensors/`
@@ -129,16 +129,38 @@ brightness bridge's listener (`Bright::als_feed`: a change of a tenth or 1 lux, 
 Samples and physical-rate reports are accepted only from the stream's selected SUID. An SSC error from a different
 SUID is reported with its source and the receiving client instead of being attributed to the selected sensor.
 
-- **Pause:** iOS's display off (the bridge device's `OB_BRIGHT_POWER`) stops every stream on the hub (`disable`), its
-  display on asks for them again and re-sends the last light reading at once.
+- **Display off** stops every stream on the hub. On wake the worker resubscribes to the requested sensors and
+  immediately replays cached light, pressure and proximity readings.
 - **Close:** at xnuhost's stop every stream is disabled and the sockets closed (a SIGKILL closes them too).
 - **A failed socket** (the hub's restart, `ENETRESET`): that sensor streams no more, one error line. [I] An ADSP restart
   during a session is rare; the next session finds it again.
 
-**CPU:** about 125 wake-ups a second of the bridge's thread while iOS's display is on (50 accelerometer, 50 gyroscope,
-25 magnetometer reports; the light a few a second at most), each a `recvfrom` and a protobuf parse of under 200 bytes,
-and 50 frames a second to the guest (10 virtio-input events each); one wake-up a minute while the display is off. No
-timer, no busy loop. [I] well under 1 % of one core; the `oneios-cpu` and `oneios-top` lines of a session show it.
+At the default interactive rates the hub requests 50 accelerometer, 50 gyroscope and up to 25 magnetometer samples
+per second. SSC can report a higher physical rate or batch several samples together. With the display off, the
+worker waits for its eventfd and the existing one-minute statistics deadline.
+
+### Always-on display
+
+The iKernel host uses `display_with_motion(true, demand)` while the always-on display is visible.
+The existing worker keeps light, barometer and proximity subscriptions running. It requests only
+the motion inputs needed by iOS. Orientation uses the accelerometer. A gyroscope or magnetometer
+request also keeps the accelerometer as the clock for aggregate motion frames. Magnetometer calibration
+follows the magnetometer. With no motion request the worker stops all four motion subscriptions.
+
+The worker receives changes through its eventfd. Equivalent requests cause no wake or new SSC request.
+Each stopped channel releases its QRTR port, cached readings and any pending aggregate frame. A resumed
+channel uses a fresh port and its existing rate and batch settings. If opening that port fails,
+the next demand change can retry it. Changing only motion demand does not replay cached
+environmental readings. `display(true)` restores the configured streams for interactive
+use. `display(false)` stops every stream. The native raw-motion owner controls its own activation.
+
+Before this change an S23 Ultra reported 12,748 gyroscope and 3,000 magnetometer samples in a full
+minute of 1 Hz AOD with only orientation requested. On an S24 Ultra the guest stopped DeviceMotion
+before entering 1 Hz AOD for 48 seconds. Both one-minute windows overlapping that interval still
+reported 14,223 gyroscope and 3,000 magnetometer samples.
+The change is host-tested only. On a device, check a full `sensors: 60 s` interval with only orientation
+requested during AOD. Expect accelerometer readings, zero gyroscope and magnetometer samples, and
+working ambient light changes. Check that a new motion request or wake restores the corresponding streams.
 
 ### Units and frame
 
@@ -194,15 +216,14 @@ takes the hub` and `ok`; a closed one `qrtr: socket(AF_QIPCRTR): ...` or `qrtr: 
 
 ```sh
 cd runtime
-cargo test -p onebridges sensors::      # 8 tests: protobuf coder, redfin byte vectors, responses/lookups/attributes/
-                                        # samples/errors, QRTR control packets, guest units, front light selection,
-                                        # barometer + proximity (769 & 1025 fallback) + pick_rate + error_name,
-                                        # listener fan-out and 60 s stats line
-cargo test -p onebridges brightness::external_light   # the hub's light through the brightness bridge
+cargo test --locked -p onebridges --lib -- sensors:: brightness::tests::external_light
 cargo test -p xnuhost motion            # the guest's motion device: its frames, the drop when the guest is behind
 ```
 
-Not tested on the host: a real hub (no QRTR on the build laptop). The stand-in phone tests `oneios-tool phone qrtr`
+The worker test uses local datagram pairs and the real eventfd to check subscription messages, orientation,
+the gyroscope and compass heartbeat, and uninterrupted light delivery during motion changes. Other tests cover
+discarding pending frames, calibration and late packets, native feed ownership, cadence and the SSC protocol.
+A real hub needs a phone with QRTR. The stand-in phone tests `oneios-tool phone qrtr`
 (`tools/oneios-tool/tests/phone/qrtr.sh`).
 
 ### Reuse outside the hosted XNU runtime

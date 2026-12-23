@@ -108,9 +108,7 @@ fn mach_msg2(c: &mut Ctx, a: &[u64]) -> u64 {
             m.options = options & !1u64;
             m.buf = v0[1];
             m.rcv_name = (a[5] >> 32) as u32;
-            if aux_rcv != 0 {
-                put::<u64>(aux_rcv, 0);
-            }
+            m.aux = aux_rcv;
             return if options & 2 != 0 { ipc::mach_msg(c, &m) } else { 0 };
         }
     } else {
@@ -126,9 +124,7 @@ fn mach_msg2(c: &mut Ctx, a: &[u64]) -> u64 {
     m.id = (a[4] >> 32) as u32;
     m.rcv_name = (a[5] >> 32) as u32;
     m.timeout_ms = a[7];
-    if aux_rcv != 0 {
-        put::<u64>(aux_rcv, 0); // no auxiliary data
-    }
+    m.aux = aux_rcv;
     ipc::mach_msg(c, &m)
 }
 
@@ -167,16 +163,18 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
             n as u64
         }
         M__kernelrpc_mach_port_allocate_trap => {
-            let n = ipc::port_allocate(a[1] as u32);
-            if n == 0 {
-                return KERN_INVALID_ARGUMENT;
+            match ipc::try_port_allocate(a[1] as u32) {
+                Ok(n) => put::<u32>(a[2], n),
+                Err(kr) => return kr as u64,
             }
-            put::<u32>(a[2], n);
             KERN_SUCCESS
         }
         M__kernelrpc_mach_port_construct_trap => {
             // (task, options*, context, name*)
-            put::<u32>(a[3], ipc::port_construct(a[1], a[2]));
+            match ipc::port_construct(a[1], a[2]) {
+                Ok(n) => put::<u32>(a[3], n),
+                Err(kr) => return kr as u64,
+            }
             KERN_SUCCESS
         }
         M__kernelrpc_mach_port_destruct_trap => {
@@ -269,18 +267,21 @@ pub fn mach(c: &mut Ctx, n: c_int, a: &[u64]) -> u64 {
         M_mach_msg2_trap => mach_msg2(c, a),
         M_mach_msg_trap | M_mach_msg_overwrite_trap => {
             // mach_msg(msg, option, send_size, rcv_size, rcv_name, timeout, notify)
+            // A receive-only call never reads its destination as a header.
+            let header = if a[1] & 1 != 0 { get::<[u32; 6]>(a[0]) } else { [0; 6] };
             let m = ipc::MsgArgs {
                 options: a[1] as u32 as u64,
-                bits: get::<u32>(a[0]),
+                bits: header[0],
                 send_size: a[2] as u32,
-                remote: get::<u32>(a[0] + 8),
-                local: get::<u32>(a[0] + 12),
-                voucher: get::<u32>(a[0] + 16),
-                id: get::<u32>(a[0] + 20),
+                remote: header[2],
+                local: header[3],
+                voucher: header[4],
+                id: header[5],
                 buf: a[0],
                 rcv_size: a[3] as u32,
                 rcv_name: a[4] as u32,
                 timeout_ms: a[5] as u32 as u64,
+                aux: 0,
             };
             ipc::mach_msg(c, &m)
         }
@@ -438,6 +439,33 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn msg2_vector_only_writes_aux_after_a_successful_receive() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        crate::proc::init_first(1);
+        let mut c = Ctx { uc: std::ptr::null_mut(), th: std::ptr::null_mut() };
+        let port = ipc::port_allocate(1);
+        let mut recv = [0u8; 64];
+        let send = [0u8; 24];
+        let mut aux = [0xa5u8; 16];
+        let vec = [send.as_ptr() as u64, recv.as_mut_ptr() as u64, 64 << 32 | 24, 0, aux.as_mut_ptr() as u64, 16 << 32];
+        let mut args =
+            [vec.as_ptr() as u64, 0x100000000 | 2 | 0x100, 2 << 32 | 20, port as u64, 0, (port as u64) << 32, 2, 0];
+        assert_eq!(mach_msg2(&mut c, &args), ipc::MACH_RCV_TIMED_OUT as u64);
+        assert_eq!(aux, [0xa5; 16]);
+        args[1] = 0x100000000 | 1;
+        assert_eq!(mach_msg2(&mut c, &args), 0);
+        assert_eq!(aux, [0xa5; 16]);
+        args[1] = 0x100000000 | 2 | 0x100;
+        assert_eq!(mach_msg2(&mut c, &args), 0);
+        assert_eq!(&aux[..8], &[0; 8]);
+        assert_eq!(&aux[8..], &[0xa5; 8]);
+        assert_eq!(ipc::kernel_send(port, 20, &[0; 24], 0), 0);
+        assert_eq!(mach(&mut c, M_mach_msg_trap, &[1, 2, 0, 64, port as u64, 0, 0]), ipc::MACH_RCV_INVALID_DATA as u64);
+    }
 
     #[test]
     fn semaphore_handoff_validates_both_rights_and_timespec_before_mutating_counts() {

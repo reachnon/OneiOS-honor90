@@ -629,46 +629,6 @@ pub fn merge_dyld_insert_libraries(existing: Option<&str>, inserts: &[&str]) -> 
     }
 }
 
-/// Parsed `#!` shebang command (porting PR #1381 `kernel/proc.cpp` script execution support).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ShebangCommand {
-    pub interpreter: String,
-    pub optional_arg: Option<String>,
-}
-
-/// Parses a `#!` header and resolves `/bin/sh`, `/bin/bash`, or `/usr/bin/env` to their
-/// `/var/jb/...` equivalents when the stock path is absent and `jailbreak_enabled` is `true`.
-pub fn resolve_shebang(header: &[u8], root: &Path, jailbreak_enabled: bool) -> Option<ShebangCommand> {
-    if header.len() < 2 || header[0] != b'#' || header[1] != b'!' {
-        return None;
-    }
-    let line_end = header.iter().position(|&b| b == b'\n' || b == b'\r' || b == 0).unwrap_or(header.len());
-    let rest = std::str::from_utf8(&header[2..line_end]).ok()?.trim_start_matches([' ', '\t']);
-    if rest.is_empty() {
-        return None;
-    }
-    let mut split = rest.splitn(2, [' ', '\t']);
-    let interp = split.next()?;
-    if interp.is_empty() || !interp.starts_with('/') {
-        return None;
-    }
-    let opt = split.next().map(|s| s.trim_matches([' ', '\t'])).filter(|s| !s.is_empty()).map(str::to_owned);
-
-    let mut resolved = interp.to_owned();
-    if jailbreak_enabled && !guest_file_exists(root, interp) {
-        let fallback = match interp {
-            "/bin/sh" => Some("/var/jb/bin/sh"),
-            "/bin/bash" => Some("/var/jb/bin/bash"),
-            "/usr/bin/env" => Some("/var/jb/usr/bin/env"),
-            _ => None,
-        };
-        if let Some(fb) = fallback.filter(|p| guest_file_exists(root, p)) {
-            resolved = fb.to_owned();
-        }
-    }
-    Some(ShebangCommand { interpreter: resolved, optional_arg: opt })
-}
-
 /// Normalizes a guest path by collapsing duplicate slashes, verifying it is absolute, and rejecting
 /// any `..` traversal component or NUL byte.
 pub fn normalize_safe_guest_path(path: &str) -> Option<String> {
@@ -1150,10 +1110,7 @@ mod tests {
     }
 
     #[test]
-    fn codesign_paths_shebang_and_utimes_helpers() {
-        let root = TempRoot::new("helpers");
-        root.write("private/var/jb/bin/sh", b"#!/bin/sh\n");
-
+    fn codesign_paths_and_utimes_helpers() {
         // Codesign status relaxation is scoped strictly to managed tweak_injected processes.
         assert_eq!(cs_status_flags(CS_BASE_PLATFORM_FLAGS, false), CS_BASE_PLATFORM_FLAGS);
         let relaxed = cs_status_flags(CS_BASE_PLATFORM_FLAGS, true);
@@ -1177,12 +1134,6 @@ mod tests {
         assert!(!allow_var_jb_chown("/var/jb/Library/dpkg/status", true));
         assert!(allow_var_jb_chown("/var/jb/tmp/work", true));
         assert!(!allow_var_jb_chown("/var/jb/tmp/work", false));
-
-        // Shebang fallback resolves /bin/sh -> /var/jb/bin/sh only when jailbreak is enabled.
-        let sb_on = resolve_shebang(b"#!/bin/sh -e\necho hi\n", &root.0, true).unwrap();
-        assert_eq!(sb_on, ShebangCommand { interpreter: "/var/jb/bin/sh".into(), optional_arg: Some("-e".into()) });
-        let sb_off = resolve_shebang(b"#!/bin/sh -e\necho hi\n", &root.0, false).unwrap();
-        assert_eq!(sb_off, ShebangCommand { interpreter: "/bin/sh".into(), optional_arg: Some("-e".into()) });
 
         // Darwin 32-bit tv_usec decoding ignores garbage in upper 4 padding bytes.
         let mut raw = [0u8; 32];

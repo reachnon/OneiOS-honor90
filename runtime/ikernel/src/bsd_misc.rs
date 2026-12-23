@@ -752,12 +752,30 @@ fn iopolicysys(cmd: u64, addr: u64) -> Sys {
     Sys::ok(0)
 }
 
+const MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES: u32 = 2;
 const MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB: u32 = 28;
 
+fn set_priority_properties(pid: i32, flags: u32, addr: u64, size: u64) -> Sys {
+    // Darwin memorystatus_priority_properties_t on arm64 has an i32 band, four
+    // bytes of padding and a u64 user_data cookie. Only the band controls reclaim.
+    const MEMORYSTATUS_SET_PRIORITY_ASSERTION: u32 = 1;
+    let mut properties = [0i32; 4];
+    if pid == 0 || flags & !MEMORYSTATUS_SET_PRIORITY_ASSERTION != 0 || addr == 0 || size != 16 {
+        return Sys::fail(d::EINVAL_);
+    }
+    if !crate::trap::copy_in(properties.as_mut_ptr().cast(), addr, size_of_val(&properties)) {
+        return Sys::fail(d::EFAULT_);
+    }
+    proc::set_jetsam_priority(pid, properties[0])
+}
+
 /// Returns true if n is one of the calls here, with its result in *out (declared in bsd.cpp).
-pub fn misc_call(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
+pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     *out = match n {
         B_memorystatus_available_memory => Sys::ok(crate::mig::self_limit_bytes_remaining()),
+        B_memorystatus_control if a[0] as u32 == MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES => {
+            set_priority_properties(a[1] as i32, a[2] as u32, a[3], a[4])
+        }
         B_memorystatus_control if a[0] as u32 == MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB => {
             // RunningBoard passes the signed MiB limit in flags. Non-positive
             // values request the task default, even when the task is idle.
@@ -798,6 +816,18 @@ pub fn misc_call(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
         | B_coalition_ledger
         | B_objc_bp_assist_cfg_np
         | B_pid_shutdown_sockets => Sys::ok(0),
+        B_audit => {
+            // No guest audit trail is configured. Match XNU's disabled-audit
+            // path so a valid au_close from shutdown(8) can reach launchd.
+            // No copyin and no host audit or power operation.
+            if proc::cred_copy().euid != 0 {
+                Sys::fail(d::EPERM_)
+            } else if a[1] > 32767 {
+                Sys::fail(d::EINVAL_)
+            } else {
+                Sys::ok(0)
+            }
+        }
         B_auditon => auditon(a[0] as i32, a[1], a[2] as u32 as usize),
         B_setaudit_addr => setaudit_addr(a[0], a[1]),
         B_identitysvc => {
@@ -889,27 +919,47 @@ pub fn misc_call(_c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
             Sys::ok(0)
         }
         B_gethostuuid => {
-            const UUID: [u8; 16] =
-                [0x6B, 0x0E, 0x3C, 0x9A, 0x1D, 0x27, 0x4F, 0x2A, 0x9C, 0x11, 0xD2, 0x7A, 0x00, 0x00, 0x00, 0x01];
-            // SAFETY: guest supplies a 16-byte uuid_t buffer.
-            unsafe { write_guest(a[0], UUID) };
-            Sys::ok(0)
+            if a[0] == 0 {
+                Sys::fail(d::EFAULT_)
+            } else {
+                let uuid = *crate::device_id::uuid_bytes(identity::mac());
+                // SAFETY: guest supplies a 16-byte uuid_t buffer.
+                unsafe { write_guest(a[0], uuid) };
+                Sys::ok(0)
+            }
         }
         B_getrusage => {
+            // RUSAGE_SELF (0) and RUSAGE_CHILDREN (-1), as Linux numbers them. A guest process is a host process:
+            // its own usage is Linux's. Its children's is what its wait4 and waitid collected of its guest
+            // children, not Linux's, which also counts ikernel's own helper processes.
+            let ru = match a[0] as libc::c_int {
+                libc::RUSAGE_CHILDREN => proc::children_usage(),
+                libc::RUSAGE_SELF => {
+                    // SAFETY: an all-zero rusage is valid, and getrusage fills it.
+                    let mut ru: libc::rusage = unsafe { core::mem::zeroed() };
+                    if unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut ru) } != 0 {
+                        *out = Sys::fail(d::err(errno()));
+                        return true;
+                    }
+                    ru
+                }
+                _ => {
+                    *out = Sys::fail(d::EINVAL_);
+                    return true;
+                }
+            };
             if a[1] != 0 {
                 // SAFETY: guest supplies a 144-byte struct rusage buffer.
-                unsafe { gp::<u8>(a[1]).write_bytes(0, 144) };
+                unsafe { write_guest(a[1], d::rusage_from_linux(ru)) };
             }
             Sys::ok(0)
         }
         B_setrlimit => Sys::ok(0),
-        B_sigpending => {
-            if a[0] != 0 {
-                // SAFETY: guest supplies a writable 4-byte sigset_t pointer.
-                unsafe { write_guest(a[0], 0u32) };
-            }
-            Sys::ok(0)
-        }
+        B_sigpending => match crate::signals::guest_sigpending(c.th) {
+            Ok(set) if crate::trap::copy_out(a[0], ptr::from_ref(&set).cast(), size_of::<u32>()) => Sys::ok(0),
+            Ok(_) => Sys::fail(d::EFAULT_),
+            Err(e) => Sys::fail(e),
+        },
         B_task_read_for_pid | B_task_inspect_for_pid => Sys::fail(d::EPERM_),
         _ => return false,
     };
@@ -930,6 +980,60 @@ mod tests {
     use crate::shm;
     use std::io::{Read, Write};
     use std::os::unix::net::UnixStream;
+
+    #[test]
+    fn sigpending_writes_exactly_one_guest_mask_and_checks_the_destination() {
+        let page = crate::vm::test_guest_page();
+        // SAFETY: zeroed ThreadHost is an empty test fixture. The six bytes
+        // below are in this test's own guest page.
+        let mut th: crate::signals::ThreadHost = unsafe { core::mem::zeroed() };
+        let usr2 = 1u32 << 30;
+        th.pending_sigs = usr2 | 1;
+        th.guest_sigmask = usr2;
+        let query = |th: &mut crate::signals::ThreadHost, addr| {
+            let mut ctx = Ctx { uc: ptr::null_mut(), th };
+            let mut out = Sys::default();
+            assert!(misc_call(&mut ctx, B_sigpending, &[addr], &mut out));
+            out
+        };
+        // SAFETY: the mapping is private and writable until mprotect below.
+        unsafe {
+            write_guest(page, [0xa5u8; 6]);
+            assert_eq!(query(&mut th, page + 1), Sys::ok(0));
+            assert_eq!(read_guest::<u32>(page + 1), usr2);
+            assert_eq!((read_guest::<u8>(page), read_guest::<u8>(page + 5)), (0xa5, 0xa5));
+            assert_eq!(th.pending_sigs, usr2 | 1);
+            th.guest_sigmask = 0;
+            assert_eq!(query(&mut th, page + 1), Sys::ok(0));
+            assert_eq!(read_guest::<u32>(page + 1), 0);
+            assert_eq!(query(&mut th, 0), Sys::fail(d::EFAULT_));
+            assert_eq!(query(&mut th, crate::vm::kGuestHi - 3), Sys::fail(d::EFAULT_));
+            let len = crate::vm::kPage as usize;
+            assert_eq!(libc::mprotect(page as *mut _, len, libc::PROT_READ), 0);
+            assert_eq!(query(&mut th, page), Sys::fail(d::EFAULT_));
+            assert_eq!(libc::munmap(page as *mut _, len), 0);
+        }
+    }
+
+    #[test]
+    fn audit_record_observes_effective_identity_and_xnu_size_limit_without_reading_bytes() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        proc::init_first(27);
+        let submit = |len| {
+            let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            let mut out = Sys::default();
+            assert!(misc_call(&mut ctx, B_audit, &[1, len], &mut out));
+            out
+        };
+        assert_eq!(submit(32767), Sys::ok(0));
+        assert_eq!(submit(32768), Sys::fail(d::EINVAL_));
+        assert_eq!(submit(u64::MAX), Sys::fail(d::EINVAL_));
+        assert_eq!(proc::assume_identity(501, 20), 0);
+        let identity_results = [submit(1), submit(32768)];
+        assert_eq!(proc::assume_identity(proc::kAuthIdNone, 0), 0);
+        assert_eq!(identity_results, [Sys::fail(d::EPERM_); 2]);
+    }
 
     #[test]
     fn runningboard_converts_signed_memory_limits_for_live_tasks() {

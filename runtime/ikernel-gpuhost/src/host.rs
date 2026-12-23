@@ -33,6 +33,7 @@ use crate::rvg::{
 use crate::scanout;
 use crate::wire::*;
 
+mod affinity;
 mod peer_watch;
 use peer_watch::{PeerWait, Watcher, Watches};
 
@@ -69,6 +70,15 @@ const K_DISPLAY_RING: u32 = 0x4000;
 const K_RECORD_MAGIC: u32 = 0x5644_4749;
 const K_PRESENT_COPIED: u32 = 0x4944_4350; // IDCP, CompleteAnswer::android_copy_notice
 const K_PRESENT_DRAWN_MS: u64 = 50;
+
+/// The event a frame's render signals, as the device knows it.
+#[derive(Clone, Copy)]
+struct FrameWait {
+    event: u64,
+    value: u64,
+    timeout_ms: u32,
+}
+
 const K_SIZE_CACHE_GEN_MAX: usize = 8192;
 const K_REFUSAL_CACHE_TTL: Duration = Duration::from_secs(30);
 
@@ -176,7 +186,7 @@ fn native_queue_priority(enabled: bool, compositor: bool, draws_poster: bool, na
 }
 
 #[cfg(target_os = "android")]
-fn configure_reims(rvg: &Rvg, refresh_mhz: u32, caps: u32, enabled: &AtomicU32) -> bool {
+fn configure_reims(rvg: &Rvg, refresh_mhz: u32, caps: u32, turn: u32, enabled: &AtomicU32) -> bool {
     // The loader uses RTLD_LOCAL. Resolve the optional entry point from the exact DSO it opened.
     unsafe {
         let mut info: libc::Dl_info = std::mem::zeroed();
@@ -191,6 +201,20 @@ fn configure_reims(rvg: &Rvg, refresh_mhz: u32, caps: u32, enabled: &AtomicU32) 
         if !setter.is_null() {
             let set_refresh: unsafe extern "C" fn(u32) = std::mem::transmute(setter);
             set_refresh(refresh_mhz);
+        }
+        // The direct window's turn (issue 396): a sideways panel's drawable is the panel's KMS mode, and the
+        // guest's picture is drawn turned into it. Only a phone that needs the turn requires the entry point.
+        if turn != 0 {
+            let turner = libc::dlsym(handle, c"rvg_android_set_panel_turn".as_ptr());
+            if turner.is_null() {
+                libc::dlclose(handle);
+                return false;
+            }
+            let set_turn: unsafe extern "C" fn(u32) -> bool = std::mem::transmute(turner);
+            if !set_turn(turn) {
+                libc::dlclose(handle);
+                return false;
+            }
         }
         if caps != 0 {
             let callback = libc::dlsym(handle, c"rvg_android_set_kms_draw".as_ptr());
@@ -247,11 +271,13 @@ pub struct HostConfig {
     pub trace_draws: bool,
     pub batch: bool,
     pub frame_hint: bool,
+    /// Degrees clockwise the picture is turned in the scanout's window (0, 90, 270).
+    pub scanout_turn: u32,
 }
 
 impl Default for HostConfig {
     fn default() -> Self {
-        Self { verbose: false, trace: false, trace_draws: false, batch: true, frame_hint: true }
+        Self { verbose: false, trace: false, trace_draws: false, batch: true, frame_hint: true, scanout_turn: 0 }
     }
 }
 
@@ -299,7 +325,7 @@ pub fn peer_gone(fd: RawFd) -> bool {
     false
 }
 
-fn monotonic_ns() -> u64 {
+pub(crate) fn monotonic_ns() -> u64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     (ts.tv_sec as u64).saturating_mul(1_000_000_000).saturating_add(ts.tv_nsec as u64)
@@ -404,11 +430,29 @@ fn sched_setattr_uclamp(tid: i32, util_min: u32) -> bool {
     unsafe { libc::syscall(libc::SYS_sched_setattr, tid, &raw const attr, 0u32) == 0 }
 }
 
+const K_COMPILE_NICE: i32 = 4;
+
+fn strip_comm_newline(comm: &[u8]) -> &[u8] {
+    comm.strip_suffix(b"\n").unwrap_or(comm)
+}
+
+fn is_worker_comm(comm: &[u8], prefix: &[u8]) -> bool {
+    strip_comm_newline(comm).strip_prefix(prefix).is_some_and(|rest| rest.is_empty() || rest.starts_with(b"-"))
+}
+
+fn is_indexed_comm(comm: &[u8], prefix: &[u8]) -> bool {
+    strip_comm_newline(comm)
+        .strip_prefix(prefix)
+        .is_some_and(|rest| !rest.is_empty() && rest.iter().all(u8::is_ascii_digit))
+}
+
 /// Whether a `/proc/self/task/<tid>/comm` name belongs to a hot per-frame GPU/display thread that should run with
 /// `nice -8` + `uclamp.min = 768` on Big/Prime cores. Matches the `<= 15`-byte Android `PR_SET_NAME` comms given to
-/// Reims's control, vblank refresh, ring-0, and compositor queue/lane threads (`rgfx-ctrl`, `rgfx-vbl`, `rgfx-ring0`,
-/// `rgfx-q-ui`, `rgfx-lane-ui`), while never matching `"reims-vgpu.grap"` (the shader compile pool) or background
-/// queue/lane workers (`rgfx-q-bg`, `rgfx-lane-bg`).
+/// Reims's control, vblank refresh, ring-0, compositor queue/lane, helper, surface, completion-handoff, staged-copy,
+/// and indexed views workers (`rgfx-ctrl`, `rgfx-vbl`, `rgfx-ring0`, `rgfx-q-ui`, `rgfx-lane-ui`, `reims-vgpu.rt-h`,
+/// `rvg-into-pages-`, `reims-vgpu.page`, `rvg-views-<digits>`, `rvg-helper`, `rvg-surfaces-*`), while never matching
+/// `"reims-vgpu.grap"` (ambiguous pre-rename prefix), `"rvg-compile-*"`, `"rvg-views-age"`, `"rvg-views-let-g"`, or
+/// background queue/lane workers (`rgfx-q-bg`, `rgfx-lane-bg`).
 pub(crate) fn is_hot_gpu_thread_comm(comm: &[u8]) -> bool {
     comm.starts_with(b"reims-vgpu.wind")
         || comm.starts_with(b"m2v-submit")
@@ -421,6 +465,19 @@ pub(crate) fn is_hot_gpu_thread_comm(comm: &[u8]) -> bool {
         || comm.starts_with(b"rgfx-ring0")
         || comm.starts_with(b"rgfx-q-ui")
         || comm.starts_with(b"rgfx-lane-ui")
+        || comm.starts_with(b"reims-vgpu.rt-h")
+        || comm.starts_with(b"rvg-into-pages-")
+        || comm.starts_with(b"reims-vgpu.page")
+        || is_indexed_comm(comm, b"rvg-views-")
+        || is_worker_comm(comm, b"rvg-helper")
+        || comm.starts_with(b"rvg-surfaces-")
+}
+
+/// Whether a `/proc/self/task/<tid>/comm` name belongs to a background shader compile worker (`rvg-compile-*`),
+/// deprioritized to `nice +4` without P-core affinity pinning so shader compiles never steal Prime/Big cores from
+/// UI frames (iDroid #3226). Leaves ambiguous `reims-vgpu.grap` untouched before its `rvg-*` rename.
+pub(crate) fn is_compile_thread_comm(comm: &[u8]) -> bool {
+    comm.starts_with(b"rvg-compile-")
 }
 
 /// Normal-CFS `(nice, uclamp_min, pin_p_cores)` profile for a `gpulink` connection thread based on the guest client.
@@ -445,147 +502,108 @@ fn client_thread_profile(compositor: bool, draws_poster: bool, name: &str) -> (i
 struct PlacementScan {
     last: Option<Instant>,
     placed: HashMap<i32, Vec<u8>>,
+    background: HashMap<i32, Vec<u8>>,
+    bg_refused: HashMap<i32, Vec<u8>>,
 }
 
 impl PlacementScan {
     fn refresh<I: Iterator<Item = (i32, Vec<u8>)>>(
         &mut self,
         now: Instant,
+        refresh_plan: impl FnOnce() -> bool,
         discover: impl FnOnce() -> std::io::Result<I>,
         mut place: impl FnMut(i32) -> bool,
+        mut deprioritize_compile: impl FnMut(i32) -> Result<(), i32>,
+        mut on_bg_refused: impl FnMut(i32, &[u8], i32),
     ) {
         if self.last.is_some_and(|last| now.duration_since(last) < Duration::from_millis(500)) {
             return;
         }
         self.last = Some(now);
+        if refresh_plan() {
+            self.placed.clear();
+        }
         let Ok(threads) = discover() else { return };
-        self.placed = threads
-            .filter(|(tid, comm)| is_hot_gpu_thread_comm(comm) && (self.placed.get(tid) == Some(comm) || place(*tid)))
-            .collect();
+        let mut next_placed = HashMap::new();
+        let mut next_background = HashMap::new();
+        let mut next_bg_refused = HashMap::new();
+        for (tid, comm) in threads {
+            if is_hot_gpu_thread_comm(&comm) {
+                if self.placed.get(&tid) == Some(&comm) || place(tid) {
+                    next_placed.insert(tid, comm);
+                }
+            } else if is_compile_thread_comm(&comm) {
+                if self.background.get(&tid) == Some(&comm) {
+                    next_background.insert(tid, comm);
+                } else {
+                    match deprioritize_compile(tid) {
+                        Ok(()) => {
+                            next_background.insert(tid, comm);
+                        }
+                        Err(err) => {
+                            if self.bg_refused.get(&tid) != Some(&comm) {
+                                on_bg_refused(tid, &comm, err);
+                            }
+                            next_bg_refused.insert(tid, comm);
+                        }
+                    }
+                }
+            }
+        }
+        self.placed = next_placed;
+        self.background = next_background;
+        self.bg_refused = next_bg_refused;
     }
 }
 
 /// The big.LITTLE placement of this process's render/display threads: a thread that wakes per frame gets the render
 /// priority (`SCHED_OTHER` nice + `uclamp.min`, never realtime), and on a heterogeneous CPU the performance cores.
+/// Background shader compile workers (`rvg-compile-*`) are lowered to `nice +4` without P-core affinity pinning.
 struct GpuPerf {
-    has_p_cores: AtomicBool,
-    p_mask: Mutex<libc::cpu_set_t>,
+    say: fn(&str),
+    plan: Mutex<Option<affinity::Plan>>,
     scan_lock: Mutex<PlacementScan>,
 }
 
 impl GpuPerf {
-    fn new() -> Self {
-        Self {
-            has_p_cores: AtomicBool::new(false),
-            p_mask: Mutex::new(unsafe { std::mem::zeroed() }),
-            scan_lock: Mutex::default(),
-        }
+    fn new(say: fn(&str)) -> Self {
+        Self { say, plan: Mutex::default(), scan_lock: Mutex::default() }
     }
 
     fn init(&self) {
-        struct Pol {
-            max_khz: i64,
-            mask: libc::cpu_set_t,
-        }
-        let mut pols: Vec<Pol> = Vec::new();
-        let mut min_khz: i64 = 0;
-        let mut max_khz: i64 = 0;
-        if let Ok(entries) = std::fs::read_dir("/sys/devices/system/cpu/cpufreq") {
-            for e in entries.flatten() {
-                if pols.len() >= 16 {
-                    break;
-                }
-                let name = e.file_name();
-                let name = name.to_string_lossy();
-                if !name.starts_with("policy") {
-                    continue;
-                }
-                let max_path = format!("/sys/devices/system/cpu/cpufreq/{name}/cpuinfo_max_freq");
-                let Ok(max_str) = std::fs::read_to_string(&max_path) else { continue };
-                let Ok(khz) = max_str.trim().parse::<i64>() else { continue };
-                if khz <= 0 {
-                    continue;
-                }
-                let rel_path = format!("/sys/devices/system/cpu/cpufreq/{name}/related_cpus");
-                let Ok(rel_str) = std::fs::read_to_string(&rel_path) else { continue };
-                let mut mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-                unsafe { libc::CPU_ZERO(&mut mask) };
-                let mut count = 0;
-                for tok in rel_str.split(|c: char| c.is_ascii_whitespace() || c == ',') {
-                    if tok.is_empty() {
-                        continue;
-                    }
-                    let (a, b) = if let Some((lo, hi)) = tok.split_once('-') {
-                        let Ok(a) = lo.parse::<i64>() else { continue };
-                        let Ok(b) = hi.parse::<i64>() else { continue };
-                        (a, b)
-                    } else {
-                        let Ok(a) = tok.parse::<i64>() else { continue };
-                        (a, a)
-                    };
-                    for c in a..=b {
-                        if c >= 0 && (c as usize) < libc::CPU_SETSIZE as usize {
-                            unsafe {
-                                if !libc::CPU_ISSET(c as usize, &mask) {
-                                    libc::CPU_SET(c as usize, &mut mask);
-                                    count += 1;
-                                }
-                            }
-                        }
-                    }
-                }
-                if count > 0 {
-                    if min_khz == 0 || khz < min_khz {
-                        min_khz = khz;
-                    }
-                    if khz > max_khz {
-                        max_khz = khz;
-                    }
-                    pols.push(Pol { max_khz: khz, mask });
-                }
-            }
-        }
-        if pols.len() >= 2 && max_khz > min_khz + min_khz / 10 {
-            let mut p_mask: libc::cpu_set_t = unsafe { std::mem::zeroed() };
-            unsafe { libc::CPU_ZERO(&mut p_mask) };
-            let mut p_cpus = 0;
-            for pol in &pols {
-                if pol.max_khz <= min_khz + min_khz / 20 {
-                    continue;
-                }
-                for c in 0..(libc::CPU_SETSIZE as usize) {
-                    unsafe {
-                        if libc::CPU_ISSET(c, &pol.mask) && !libc::CPU_ISSET(c, &p_mask) {
-                            libc::CPU_SET(c, &mut p_mask);
-                            p_cpus += 1;
-                        }
-                    }
-                }
-            }
-            *self.p_mask.lock().unwrap_or_else(|e| e.into_inner()) = p_mask;
-            self.has_p_cores.store(p_cpus >= 4, Ordering::Release);
-        }
+        *self.plan.lock().unwrap_or_else(|e| e.into_inner()) = Some(affinity::Plan::read());
     }
 
     fn boost_tid(&self, tid: i32, nice_val: i32, uclamp_min: u32, pin_p: bool) -> bool {
         unsafe {
             let mut placed = libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, nice_val) == 0;
             placed &= sched_setattr_uclamp(tid, uclamp_min);
-            if pin_p && self.has_p_cores.load(Ordering::Acquire) {
-                let mask = *self.p_mask.lock().unwrap_or_else(|e| e.into_inner());
-                placed &= libc::sched_setaffinity(tid, std::mem::size_of::<libc::cpu_set_t>(), &mask) == 0;
+            if pin_p {
+                if let Some(mask) = self.plan.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.mask) {
+                    placed &= libc::sched_setaffinity(tid, std::mem::size_of_val(&mask), &mask) == 0;
+                }
             }
             placed
         }
     }
 
+    fn deprioritize_compile_tid(tid: i32) -> Result<(), i32> {
+        // SAFETY: setpriority on a live thread id has no memory safety preconditions.
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, K_COMPILE_NICE) } == 0 {
+            Ok(())
+        } else {
+            Err(crate::scanout::errno())
+        }
+    }
+
     /// Each thread of this process whose work is a frame's: its window draw, its submissions and their completions.
-    /// Never `"reims-vgpu.grap"`: Linux truncates a thread's comm to 15 bytes, so the background shader compile pool
-    /// (`"reims-vgpu.graphics-compile-0..3"`) shares that prefix and is no part of a frame.
+    /// Background shader compile workers (`rvg-compile-*`) receive `nice +4` without P-core pinning; `"reims-vgpu.grap"`
+    /// is left untouched before its `rvg-*` rename.
     fn apply_placement(&self) {
         let mut scan = self.scan_lock.lock().unwrap_or_else(|e| e.into_inner());
         scan.refresh(
             Instant::now(),
+            || self.plan.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(affinity::Plan::refresh),
             || {
                 Ok(std::fs::read_dir("/proc/self/task")?.filter_map(|entry| {
                     let entry = entry.ok()?;
@@ -595,6 +613,14 @@ impl GpuPerf {
                 }))
             },
             |tid| self.boost_tid(tid, -8, 768, true),
+            Self::deprioritize_compile_tid,
+            |tid, comm, err| {
+                let name = String::from_utf8_lossy(strip_comm_newline(comm));
+                (self.say)(&format!(
+                    "the CPU placement: the background priority for {name} ({err}) on tid {tid} was refused; \
+                     the next scan tries it again"
+                ));
+            },
         );
     }
 }
@@ -724,8 +750,18 @@ struct SurfaceBlock {
 struct EventPort {
     exporting: bool,
     exported: bool,
+    display_ready: bool,
     display_obj: u64,
     value: u64,
+}
+
+impl EventPort {
+    fn imported(&mut self, initial: u64) {
+        if self.value < initial {
+            self.value = initial;
+        }
+        self.display_ready = true;
+    }
 }
 
 /// Immutable/atomic identity + condvar of a guest client, held by every connection thread serving it.
@@ -787,7 +823,10 @@ impl Client {
     }
 }
 
+const RETURN_LIMIT: u64 = 4 * 1024 * 1024;
+const RETURN_SLOTS: u32 = 8;
 struct Waiter {
+    release: Option<(u64, u64)>,
     ready: Arc<Condvar>,
     type_: u32,
     reply: Vec<u8>,
@@ -890,6 +929,9 @@ struct HostState {
     next_context: u32,
     id_owners: IdOwners,
     events: BTreeMap<u64, EventPort>,
+    /// Reverse index (`display_obj -> port name`) so `take_display_ring` resolves listen-queue signals in O(1)
+    /// instead of scanning every `EventPort` (iDroid #3107).
+    display_events: HashMap<u64, u64>,
     event_names: u64,
     display_context: u32,
     display_queue: u64,
@@ -909,10 +951,53 @@ impl HostState {
             next_context: 1,
             id_owners: [0; RGFX_RESOURCE_ID_SMALL_CHUNKS as usize],
             events: BTreeMap::new(),
+            display_events: HashMap::new(),
             event_names: 0,
             display_context: 0,
             display_queue: 0,
         }
+    }
+
+    fn link_display_event(&mut self, name: u64, obj: u64) -> bool {
+        let Some(e) = self.events.get_mut(&name) else { return false };
+        if !e.exported {
+            return false;
+        }
+        if e.display_obj != 0 {
+            self.display_events.remove(&e.display_obj);
+        }
+        e.display_obj = obj;
+        e.display_ready = false;
+        self.display_events.insert(obj, name);
+        true
+    }
+
+    fn unlink_display_event(&mut self, name: u64) {
+        if let Some(e) = self.events.get_mut(&name) {
+            if e.display_obj != 0 {
+                self.display_events.remove(&e.display_obj);
+            }
+            e.display_obj = 0;
+            e.display_ready = false;
+        }
+    }
+
+    fn remove_event(&mut self, name: u64) -> Option<EventPort> {
+        let e = self.events.remove(&name)?;
+        if e.display_obj != 0 {
+            self.display_events.remove(&e.display_obj);
+        }
+        Some(e)
+    }
+
+    fn advance_display_event(&mut self, obj: u64, value: u64) -> bool {
+        let Some(&name) = self.display_events.get(&obj) else { return false };
+        let Some(e) = self.events.get_mut(&name) else { return false };
+        if e.display_obj != obj || e.value >= value {
+            return false;
+        }
+        e.value = value;
+        true
     }
 
     /// Whether the buffer `seqno` of queue `queue` still runs (`lock` held): not where the queue is gone.
@@ -994,7 +1079,6 @@ enum PresentReply {
 #[derive(Default)]
 struct PresentState {
     replies: BTreeMap<u64, Option<PresentReply>>,
-    present_ids: u32,
     presents: BTreeMap<u64, (u32, u64)>,
     shown_surface: u32,
     shown_seqno: u64,
@@ -1067,6 +1151,8 @@ pub struct Host {
     trace_lock: Mutex<TraceState>,
 
     blocks_lock: Mutex<FreeBlocks>,
+    returns: OnceLock<std::sync::mpsc::SyncSender<(u64, u64)>>,
+    returning: AtomicU32,
     lock: Arc<Mutex<HostState>>,
     peer_watcher: OnceLock<Option<Watcher>>,
     queues_changed: Condvar,
@@ -1075,12 +1161,16 @@ pub struct Host {
     display_lock: Mutex<DisplayState>,
     display_complete: AtomicU64,
     display_consumed: AtomicU64,
+    /// Last guest nominal refresh period (ns) observed on `PRESENT`, used by `DisplayPace` on `EVENT_SIGNAL`.
+    guest_period_ns: AtomicU64,
 
     surface_lock: Mutex<SurfaceState>,
     surface_changed: Condvar,
 
     presents_not_drawn: AtomicU64,
     frame_hint: FrameHint,
+    // Serialize submissions and last-holder blanking independently of IRQ replies.
+    present_submit: Mutex<u32>,
     present_lock: Mutex<PresentState>,
     copy_changed: Condvar,
 
@@ -1116,6 +1206,8 @@ impl Host {
             post_lock: Mutex::new(PostState { produced: 0, seqno: 0 }),
             trace_lock: Mutex::new(TraceState::default()),
             blocks_lock: Mutex::new(FreeBlocks::default()),
+            returns: OnceLock::new(),
+            returning: AtomicU32::new(0),
             lock: Arc::new(Mutex::new(HostState::new())),
             peer_watcher: OnceLock::new(),
             queues_changed: Condvar::new(),
@@ -1123,14 +1215,16 @@ impl Host {
             display_lock: Mutex::new(DisplayState { failed: false, ids: 1 }),
             display_complete: AtomicU64::new(0),
             display_consumed: AtomicU64::new(0),
+            guest_period_ns: AtomicU64::new(0),
             surface_lock: Mutex::new(SurfaceState::default()),
             surface_changed: Condvar::new(),
             presents_not_drawn: AtomicU64::new(0),
             frame_hint: FrameHint::new(say_fn),
+            present_submit: Mutex::new(0),
             present_lock: Mutex::new(PresentState::default()),
             copy_changed: Condvar::new(),
             size_cache_lock: Mutex::new(SizeCache::default()),
-            perf: GpuPerf::new(),
+            perf: GpuPerf::new(say_fn),
             pipelines_refused: AtomicU32::new(0),
         })
     }
@@ -1169,6 +1263,7 @@ impl Host {
             rvg,
             display.as_ref().map_or(0, |d| d.startup_refresh_mhz()),
             display.as_ref().map_or(0, |d| d.direct_hdr_caps()),
+            display.as_ref().map_or(0, |_| self.config.scanout_turn),
             &self.kms_transfers,
         ) {
             self.say(
@@ -1185,8 +1280,10 @@ impl Host {
         let mut config =
             RvgGraphicsDeviceConfig { callbacks: &cb, guest_arch: RVG_GUEST_ARCH_ARM64, ..Default::default() };
         if let Some(ref d) = display {
-            window.mode_width = d.width() as u16;
-            window.mode_height = d.height() as u16;
+            let (width, height) =
+                if self.config.scanout_turn == 0 { (d.width(), d.height()) } else { (d.height(), d.width()) };
+            window.mode_width = width as u16;
+            window.mode_height = height as u16;
             if let Some(set_win) = rvg.android_set_native_window {
                 unsafe { set_win(d.window()) };
             }
@@ -1301,6 +1398,19 @@ impl Host {
             && (features & RGFX_FEATURE_SURFACE_PAGES) != 0
             && (features & RGFX_FEATURE_SURFACE_CACHE) != 0;
 
+        if let Some(ref display_out) = display {
+            let weak_rel = Arc::downgrade(self);
+            let weak_admit = Arc::downgrade(self);
+            display_out.set_release_callback(
+                Arc::new(move |name, value| {
+                    if let Some(host) = weak_rel.upgrade() {
+                        let _ = host.display_signal(name, value);
+                    }
+                }),
+                Some(Arc::new(move |name| weak_admit.upgrade().is_some_and(|host| host.display_event_admit(name)))),
+            );
+        }
+
         let started = Started {
             device,
             region: region as usize,
@@ -1324,6 +1434,9 @@ impl Host {
             blocks.free.insert(RGFX_CONTEXT_ALLOCATIONS_OFFSET, end - RGFX_CONTEXT_ALLOCATIONS_OFFSET);
         }
 
+        if surfaces_in_place {
+            self.start_returns();
+        }
         self.perf.init();
         let this = Arc::clone(self);
         let _service = std::thread::Builder::new()
@@ -1535,6 +1648,12 @@ impl Host {
                     let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                     if let Some(w) = st.waiters.get_mut(&seqno) {
                         if w.type_ == h_type {
+                            if let Some((offset, size)) = w.release {
+                                st.waiters.remove(&seqno);
+                                drop(st);
+                                self.finish_return(offset, size, status_of(bytes));
+                                continue;
+                            }
                             if len <= small.len() {
                                 w.reply.clear();
                                 w.reply.extend_from_slice(&small[..len]);
@@ -1593,6 +1712,27 @@ impl Host {
         let ring = unsafe { s.region().add(at as usize) };
         let mut display_consumed = self.display_consumed.load(Ordering::Relaxed);
         let ring_size = K_DISPLAY_RING as u64;
+        let mut signals = [(0u64, 0u64); 64];
+        let mut count = 0usize;
+        let flush_signals = |signals: &[(u64, u64); 64], count: &mut usize| {
+            if *count == 0 {
+                return;
+            }
+            let advanced = {
+                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                let mut advanced = false;
+                for &(obj, val) in &signals[..*count] {
+                    if st.advance_display_event(obj, val) {
+                        advanced = true;
+                    }
+                }
+                advanced
+            };
+            *count = 0;
+            if advanced {
+                self.events_changed.notify_all();
+            }
+        };
         loop {
             let produced = unsafe { load64(ring.add(K_PRODUCER)) };
             while display_consumed != produced {
@@ -1603,6 +1743,7 @@ impl Host {
                 let w0 = u32::from_le_bytes(words[0..4].try_into().unwrap());
                 let w1 = u32::from_le_bytes(words[4..8].try_into().unwrap());
                 if w1 < 8 || w1 % 8 != 0 || (w1 as u64) > ring_size - (display_consumed % ring_size) {
+                    flush_signals(&signals, &mut count); // the valid prefix has already been consumed
                     self.say(&format!("a broken record on the display's ring (type {w0}, size {w1})"));
                     self.display_complete.store(0, Ordering::Release);
                     return;
@@ -1615,24 +1756,18 @@ impl Host {
                     sig_obj = get(&buf, RgfxEventSignalled_obj_id);
                     sig_val = get(&buf, RgfxEventSignalled_value);
                 }
+                if sig_obj != 0 {
+                    signals[count] = (sig_obj, sig_val); // snapshot before publishing reusable ring space
+                    count += 1;
+                }
                 display_consumed += w1 as u64;
                 self.display_consumed.store(display_consumed, Ordering::Relaxed);
                 unsafe { store64(ring.add(K_CONSUMER), display_consumed) };
-                if sig_obj == 0 {
-                    continue;
-                }
-                let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-                let mut advanced = false;
-                for e in st.events.values_mut() {
-                    if e.display_obj == sig_obj && e.value < sig_val {
-                        e.value = sig_val;
-                        advanced = true;
-                    }
-                }
-                if advanced {
-                    self.events_changed.notify_all();
+                if count == signals.len() {
+                    flush_signals(&signals, &mut count);
                 }
             }
+            flush_signals(&signals, &mut count); // wake dependents before arming or taking another producer snapshot
             unsafe { store32(ring.add(K_ARMED), 1) };
             std::sync::atomic::fence(Ordering::SeqCst);
             if unsafe { load64(ring.add(K_PRODUCER)) } == display_consumed {
@@ -1684,13 +1819,80 @@ impl Host {
         }
     }
 
+    // The guest unmapped the pages before Free. Publish in caller order, then
+    // let the IRQ route the matching answer to one off-frame reclamation worker.
+    fn start_returns(self: &Arc<Self>) {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, u64)>(RETURN_SLOTS as usize);
+        let weak = Arc::downgrade(self);
+        if std::thread::Builder::new()
+            .name("gpu-return".into())
+            .spawn(move || {
+                while let Ok((offset, bytes)) = rx.recv() {
+                    let Some(host) = weak.upgrade() else { break };
+                    let mut blocks = host.blocks_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    blocks.give_block(host.started().region(), offset, bytes);
+                    host.returning.fetch_sub(1, Ordering::Release);
+                }
+            })
+            .is_ok()
+        {
+            let _ = self.returns.set(tx);
+        }
+    }
+
+    fn reserve_return(&self, offset: u64, bytes: u64) -> bool {
+        if self.returns.get().is_none() || offset == 0 || bytes > RETURN_LIMIT {
+            return false;
+        }
+        let Ok(blocks) = self.blocks_lock.try_lock() else { return false };
+        let spare = blocks.free.last_key_value().map_or(0, |(_, n)| *n);
+        let alignment = offset & offset.wrapping_neg();
+        if spare < (RETURN_LIMIT * u64::from(RETURN_SLOTS + 1)).saturating_add(alignment) {
+            return false;
+        }
+        self.returning.try_update(Ordering::AcqRel, Ordering::Relaxed, |n| (n < RETURN_SLOTS).then_some(n + 1)).is_ok()
+    }
+
+    fn finish_return(&self, offset: u64, bytes: u64, status: u32) {
+        if status == RGFX_STATUS_OK && self.returns.get().is_some_and(|tx| tx.try_send((offset, bytes)).is_ok()) {
+            return;
+        }
+        self.returning.fetch_sub(1, Ordering::Release);
+        self.say(&format!("block {offset:#x} stays held after deferred release (status {status})"));
+    }
     fn post_with<G: FnMut() -> bool>(
+        &self,
+        msg: Vec<u8>,
+        reply_type: u32,
+        reply_out: Option<&mut Vec<u8>>,
+        out_seqno: Option<&mut u64>,
+        gone: G,
+    ) -> i32 {
+        self.post_internal(msg, reply_type, reply_out, out_seqno, gone, None, None)
+    }
+
+    fn post_with_closed<G: FnMut() -> bool>(
+        &self,
+        msg: Vec<u8>,
+        reply_type: u32,
+        reply_out: Option<&mut Vec<u8>>,
+        out_seqno: Option<&mut u64>,
+        gone: G,
+        closed: &AtomicBool,
+    ) -> i32 {
+        self.post_internal(msg, reply_type, reply_out, out_seqno, gone, None, Some(closed))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn post_internal<G: FnMut() -> bool>(
         &self,
         mut msg: Vec<u8>,
         reply_type: u32,
         mut reply_out: Option<&mut Vec<u8>>,
         out_seqno: Option<&mut u64>,
         mut gone: G,
+        release: Option<(u64, u64)>,
+        closed: Option<&AtomicBool>,
     ) -> i32 {
         let s = self.started();
         let data = RGFX_CONTROL_RING_DATA_SIZE;
@@ -1736,7 +1938,14 @@ impl Host {
                 let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
                 st.waiters.insert(
                     seqno,
-                    Waiter { ready: Arc::clone(ready), type_: reply_type, reply: msg, done: false, sent_type: h_type },
+                    Waiter {
+                        release,
+                        ready: Arc::clone(ready),
+                        type_: reply_type,
+                        reply: msg,
+                        done: false,
+                        sent_type: h_type,
+                    },
                 );
             }
             self.publish_posts(&posting);
@@ -1744,10 +1953,18 @@ impl Host {
         if let Some(o) = out_seqno {
             *o = seqno;
         }
+        if release.is_some() {
+            return K_IO_RETURN_SUCCESS;
+        }
         let Some(ready) = ready else { return K_IO_RETURN_SUCCESS };
         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut r = K_IO_RETURN_SUCCESS;
         while !st.waiters.get(&seqno).is_some_and(|w| w.done) {
+            // Detach may have notified after waiter registration and before this wait, or while gone() ran (iDroid #3065).
+            if closed.is_some_and(|c| c.load(Ordering::Acquire)) {
+                r = K_IO_RETURN_ABORTED;
+                break;
+            }
             let (guard, _) = ready.wait_timeout(st, Duration::from_millis(200)).unwrap_or_else(|e| e.into_inner());
             st = guard;
             if st.waiters.get(&seqno).is_some_and(|w| w.done) {
@@ -1756,8 +1973,10 @@ impl Host {
             drop(st); // (the caller's question may post)
             let is_gone = gone();
             st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            if is_gone && !st.waiters.get(&seqno).is_some_and(|w| w.done) {
-                r = K_IO_RETURN_ABORTED;
+            if is_gone {
+                if !st.waiters.get(&seqno).is_some_and(|w| w.done) {
+                    r = K_IO_RETURN_ABORTED;
+                }
                 break;
             }
         }
@@ -1779,48 +1998,52 @@ impl Host {
         self.post_with(msg, reply_type, Some(reply), None, || false)
     }
 
-    /// Posts `count` consecutive messages with type and size set and no control waiter.
-    /// Return the last sequence for present tracking. Publish once per batch when
-    /// there is room and release the lock when the ring fills.
+    /// Publish once per batch when there is room and release the lock when the ring fills.
     fn post_run(&self, mut messages: &[u8], count: u32) -> u64 {
-        let s = self.started();
-        let data = RGFX_CONTROL_RING_DATA_SIZE;
         let mut posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
         for _ in 0..count {
-            let h_type = get32(messages, RgfxMsgHeader_type);
-            let h_size = get32(messages, RgfxMsgHeader_size) as usize;
+            let size = get32(messages, RgfxMsgHeader_size) as usize;
             let pad;
-            (posting, pad) = self.post_room(posting, h_size as u64);
-            posting.seqno += 1;
-            let seqno = posting.seqno;
-            if pad != 0 {
-                let mut words = [0u8; 8];
-                words[0..4].copy_from_slice(&RGFX_MSG_PAD.to_le_bytes());
-                words[4..8].copy_from_slice(&(pad as u32).to_le_bytes());
-                unsafe {
-                    std::ptr::copy_nonoverlapping(
-                        words.as_ptr(),
-                        s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize),
-                        8,
-                    );
-                }
-                posting.produced += pad;
-            }
-            unsafe {
-                let at = s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize);
-                let mut hdr = [0u8; SIZEOF_RgfxMsgHeader];
-                set(&mut hdr, RgfxMsgHeader_type, h_type as u64);
-                set(&mut hdr, RgfxMsgHeader_size, h_size as u64);
-                set(&mut hdr, RgfxMsgHeader_seqno, seqno);
-                std::ptr::copy_nonoverlapping(hdr.as_ptr(), at, SIZEOF_RgfxMsgHeader);
-                let payload = &messages[SIZEOF_RgfxMsgHeader..h_size];
-                std::ptr::copy_nonoverlapping(payload.as_ptr(), at.add(SIZEOF_RgfxMsgHeader), payload.len());
-            }
-            posting.produced += h_size as u64;
-            messages = &messages[h_size..];
+            (posting, pad) = self.post_room(posting, size as u64);
+            self.write_record(&mut posting, pad, &messages[..size]);
+            messages = &messages[size..];
         }
         self.publish_posts(&posting);
         posting.seqno
+    }
+
+    /// Copy one record into space reserved by post_room. The caller publishes it.
+    fn write_record(&self, posting: &mut PostState, pad: u64, messages: &[u8]) {
+        let s = self.started();
+        let data = RGFX_CONTROL_RING_DATA_SIZE;
+        let h_type = get32(messages, RgfxMsgHeader_type);
+        let h_size = messages.len();
+        posting.seqno += 1;
+        let seqno = posting.seqno;
+        if pad != 0 {
+            let mut words = [0u8; 8];
+            words[0..4].copy_from_slice(&RGFX_MSG_PAD.to_le_bytes());
+            words[4..8].copy_from_slice(&(pad as u32).to_le_bytes());
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    words.as_ptr(),
+                    s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize),
+                    8,
+                );
+            }
+            posting.produced += pad;
+        }
+        unsafe {
+            let at = s.ring0_submit().add(RGFX_RING_HEADER_SIZE as usize + (posting.produced % data) as usize);
+            let mut hdr = [0u8; SIZEOF_RgfxMsgHeader];
+            set(&mut hdr, RgfxMsgHeader_type, h_type as u64);
+            set(&mut hdr, RgfxMsgHeader_size, h_size as u64);
+            set(&mut hdr, RgfxMsgHeader_seqno, seqno);
+            std::ptr::copy_nonoverlapping(hdr.as_ptr(), at, SIZEOF_RgfxMsgHeader);
+            let payload = &messages[SIZEOF_RgfxMsgHeader..h_size];
+            std::ptr::copy_nonoverlapping(payload.as_ptr(), at.add(SIZEOF_RgfxMsgHeader), payload.len());
+        }
+        posting.produced += h_size as u64;
     }
 
     // ---- Size cache ---------------------------------------------------------------------------------------------
@@ -1963,7 +2186,7 @@ impl Host {
                     rp.result = self.display_wait(fd, rq.input[0], rq.input[1], rq.input[2], &mut rp.out[0]);
                 }
                 gpulink::EVENT_SIGNAL => {
-                    rp.result = self.display_signal(rq.input[0], rq.input[1]);
+                    rp.result = self.display_signal_paced(rq.input[0], rq.input[1]);
                 }
                 gpulink::PRESENT => {
                     if !thread_boosted {
@@ -1975,25 +2198,65 @@ impl Host {
                     let since_ns = if rq.scalars_in > 1 { rq.input[1] } else { 0 };
                     let period_ns = if rq.scalars_in > 2 { rq.input[2] } else { 0 };
                     let transfer = match (rq.scalars_in, rq.input[3]) {
-                        (4, v @ (2 | 4)) if rq.input[0] != 0 => v as u32 & self.kms_transfers.load(Ordering::Acquire),
+                        (4 | 7, v @ (2 | 4)) if rq.input[0] != 0 => {
+                            v as u32 & self.kms_transfers.load(Ordering::Acquire)
+                        }
                         _ => 0,
                     };
-                    rp.result = self.present(fd, rq.input[0] as u32, &mut rp.out[0], since_ns, period_ns, transfer);
+                    let render = (rq.scalars_in == 7).then(|| [rq.input[4], rq.input[5], rq.input[6]]);
+                    let surface = rq.input[0] as u32;
+                    if surface == 0 {
+                        if let Some(ref display_out) = s.display_out {
+                            display_out.hide();
+                        }
+                    } else if period_ns != 0 {
+                        self.guest_period_ns.store(period_ns, Ordering::Release);
+                    }
+                    rp.result = self.present_swap(fd, surface, &mut rp.out[0], since_ns, period_ns, transfer, render);
                 }
                 gpulink::SURFACE_RAM => {
                     if !s.surfaces_in_place {
                         rp.result = K_IO_RETURN_UNSUPPORTED;
                     } else {
-                        rp.scalars_out = 1;
+                        rp.scalars_out = 2;
                         rp.out[0] = s.ram_size;
+                        rp.out[1] = gpulink::SURFACE_POLLING;
                         pass_fd = s.ram_fd;
                     }
                 }
                 gpulink::SURFACE_LOCK => {
                     rp.result = self.surface_lock(fd, rq.input[0] as u32, rq.input[1] != 0);
                 }
+                gpulink::SURFACE_POLL => {
+                    // Even a making, releasing or quarantined block still owns the pages.
+                    let surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
+                    rp.scalars_out = 1;
+                    for (i, &id) in rq.input[..rq.scalars_in as usize].iter().enumerate() {
+                        if !surf.surfaces.contains_key(&(id as u32)) {
+                            rp.out[0] |= 1 << i;
+                        }
+                    }
+                }
+                gpulink::SURFACE_CLIENT_GONE => {
+                    let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+                    let id = rq.input[0];
+                    if rq.scalars_in != 1 || id == 0 || id > st.client_ids {
+                        rp.result = K_IO_RETURN_BAD_ARGUMENT;
+                    } else {
+                        // detach removes the final connection only after close_context.
+                        rp.scalars_out = 1;
+                        if !st.clients.contains_key(&id) {
+                            rp.out[0] = id;
+                        }
+                    }
+                }
                 gpulink::SURFACE_GONE => {
                     rp.result = self.surface_gone(fd, rq.input[0] as u32);
+                }
+                gpulink::FRAME_THREAD => {
+                    let tid = if rq.scalars_in > 0 { i32::try_from(rq.input[0]).unwrap_or(0) } else { 0 };
+                    let compositor = rq.scalars_in > 1 && rq.input[1] == 1;
+                    rp.result = self.frame_thread(fd, tid, compositor);
                 }
                 gpulink::EVENT_EXPORT | gpulink::EVENT_IMPORT | gpulink::METHOD => {
                     if let Some(ref c) = client {
@@ -2059,6 +2322,31 @@ impl Host {
             };
             n == (gpulink::REPLY_SIZE + struct_out.len()) as isize
         }
+    }
+
+    /// Closes any active frame hint sessions (called on SIGHUP when return to One UI begins and on SIGTERM).
+    pub fn close_frame_hint(&self) {
+        self.frame_hint.close();
+    }
+
+    /// A thread of iOS's that carries the frame (`gpulink::FRAME_THREAD`), the caller's own, `compositor` where it
+    /// gives the compositor's swaps: it joins the frame hint (`frame_hint.rs`).
+    fn frame_thread(&self, fd: RawFd, tid: i32, compositor: bool) -> i32 {
+        let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
+        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+        let ok = unsafe {
+            libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut c_void, &mut len) == 0
+        };
+        if tid <= 0 || !ok || cred.pid <= 0 {
+            return K_IO_RETURN_BAD_ARGUMENT;
+        }
+        if !std::path::Path::new(&format!("/proc/{}/task/{tid}", cred.pid)).exists() {
+            return K_IO_RETURN_BAD_ARGUMENT;
+        }
+        if self.config.frame_hint {
+            self.frame_hint.add_guest(tid, compositor);
+        }
+        K_IO_RETURN_SUCCESS
     }
 
     // ---- Clients ------------------------------------------------------------------------------------------------
@@ -2539,6 +2827,17 @@ impl Host {
                     (bytes, cl.context)
                 };
                 let release = block_release(context, offset, bytes);
+                if self.reserve_return(offset, bytes) {
+                    return self.post_internal(
+                        release,
+                        RGFX_EVT_COMPLETE,
+                        None,
+                        None,
+                        || false,
+                        Some((offset, bytes)),
+                        None,
+                    );
+                }
                 let mut reply = Vec::new();
                 let mut asked = false;
                 self.post_with(release, RGFX_EVT_COMPLETE, Some(&mut reply), None, || {
@@ -2794,7 +3093,7 @@ impl Host {
                 }
                 let mut reply = Vec::new();
                 let mut seqno = 0u64;
-                let r = self.post_with(msg, reply_type, Some(&mut reply), Some(&mut seqno), gone);
+                let r = self.post_with_closed(msg, reply_type, Some(&mut reply), Some(&mut seqno), gone, &c.closed);
                 let closed_since = c.closed.load(Ordering::Acquire);
                 if rgfx_submit_destroys_behind(type_, true, r == K_IO_RETURN_ABORTED, closed_since) {
                     self.post_fire(object_destroy(obj_id));
@@ -3147,12 +3446,13 @@ impl Host {
         };
         let mut reply = Vec::new();
         if exporting {
-            let r = self.post_with(
+            let r = self.post_with_closed(
                 rgfx_shared_event_name_message(event, name, listen),
                 RGFX_EVT_COMPLETE,
                 Some(&mut reply),
                 None,
                 gone,
+                &c.closed,
             );
             let status = if r == K_IO_RETURN_SUCCESS { status_of(&reply) } else { RGFX_STATUS_REFUSED };
             let named = r == K_IO_RETURN_SUCCESS && status == RGFX_STATUS_OK;
@@ -3170,12 +3470,13 @@ impl Host {
             rp.out[0] = status as u64;
             return r;
         }
-        let r = self.post_with(
+        let r = self.post_with_closed(
             rgfx_shared_event_import_message(event, name, listen),
             RGFX_EVT_SHARED_EVENT_VALUE,
             Some(&mut reply),
             None,
             gone,
+            &c.closed,
         );
         if r == K_IO_RETURN_ABORTED {
             self.post_fire(object_destroy(event));
@@ -3192,13 +3493,28 @@ impl Host {
     }
 
     fn event_unname(&self, name: u64) {
-        let _display = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let e = {
+        let display_out = self.started.get().and_then(|s| s.display_out.as_ref());
+        if let Some(display_out) = display_out {
+            display_out.begin_unname(name);
+        }
+        let removed = {
             let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(e) = st.events.remove(&name) else { return };
-            self.events_changed.notify_all();
-            e
+            let removed = st.remove_event(name);
+            if removed.is_some() {
+                self.events_changed.notify_all();
+            }
+            removed
         };
+        if let Some(display_out) = display_out {
+            display_out.end_unname(name);
+        }
+        let Some(e) = removed else { return };
+        if e.display_obj == 0 && !e.exported && !e.exporting {
+            return;
+        }
+        // Invalidate the host port and wake its waiters before waiting for an unrelated display operation.
+        // Its device object still lives until this lock orders the destroy after any signal already being published.
+        let _display = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
         if e.display_obj != 0 {
             self.post_fire(object_destroy(e.display_obj));
         }
@@ -3755,6 +4071,17 @@ impl Host {
     }
 
     fn display_event(&self, name: u64) -> u64 {
+        // Reject host-only names and return already-ready imports without waiting on display_lock (iDroid #3107).
+        {
+            let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(e) = st.events.get(&name) else { return 0 };
+            if !e.exported {
+                return 0;
+            }
+            if e.display_ready {
+                return e.display_obj;
+            }
+        }
         let mut disp = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
         {
             let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -3777,9 +4104,7 @@ impl Host {
         let obj = ((display_context as u64) << RGFX_CONTEXT_OBJ_ID_SHIFT) | disp.ids;
         {
             let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(e) = st.events.get_mut(&name) {
-                e.display_obj = obj;
-            } else {
+            if !st.link_display_event(name, obj) {
                 return 0;
             }
         }
@@ -3795,27 +4120,42 @@ impl Host {
             (RGFX_STATUS_INVALID_ARGUMENT, 0)
         };
         let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(e) = st.events.get_mut(&name) else { return 0 };
-        if reply.len() < SIZEOF_RgfxSharedEventValue || status != RGFX_STATUS_OK {
-            self.say(&format!("the display: no event of port {name} (status {status})"));
-            e.display_obj = 0;
+        if !st.events.get(&name).is_some_and(|e| e.display_obj == obj) {
             return 0;
         }
-        if e.value < val {
-            e.value = val;
+        if reply.len() < SIZEOF_RgfxSharedEventValue || status != RGFX_STATUS_OK {
+            self.say(&format!("the display: no event of port {name} (status {status})"));
+            st.unlink_display_event(name);
+            return 0;
         }
+        st.events.get_mut(&name).unwrap().imported(val);
         self.verbose(&format!("the display: event {obj:#x} of port {name}, at {val}"));
         obj
     }
 
+    fn display_event_admit(&self, name: u64) -> bool {
+        let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        st.events.get(&name).is_some_and(|e| e.exported && e.display_ready)
+    }
+
+    fn display_event_ready(&self, name: u64) -> bool {
+        self.display_event_admit(name) || self.display_event(name) != 0
+    }
+
     fn display_wait(&self, fd: RawFd, name: u64, value: u64, timeout_ms: u64, now_val: &mut u64) -> i32 {
-        if self.display_event(name) == 0 {
-            return K_IO_RETURN_NOT_READY;
+        // An unrelated import can hold display_lock across a control-ring reply.
+        // Once imported, both the value and the port's lifetime are covered by self.lock (iDroid #3107).
+        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+        if !st.events.get(&name).is_some_and(|e| e.display_ready) {
+            drop(st);
+            if self.display_event(name) == 0 {
+                return K_IO_RETURN_NOT_READY;
+            }
+            st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         }
         let deadline = Instant::now() + Duration::from_millis(timeout_ms);
         let mut wait = PeerWait::new(fd, &self.events_changed, Some(deadline));
         let mut disconnected = false;
-        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             let Some(e) = st.events.get(&name) else { return K_IO_RETURN_ABORTED };
             *now_val = e.value;
@@ -3832,52 +4172,136 @@ impl Host {
         }
     }
 
+    fn display_signal_paced(&self, name: u64, value: u64) -> i32 {
+        let guest_period_ns = self.guest_period_ns.load(Ordering::Acquire);
+        if guest_period_ns != 0 {
+            if let Some(ref display_out) = self.started().display_out {
+                if self.display_event_ready(name) && display_out.defer_release(guest_period_ns, name, value) {
+                    return K_IO_RETURN_SUCCESS;
+                }
+            }
+        }
+        self.display_signal(name, value)
+    }
+
     fn display_signal(&self, name: u64, value: u64) -> i32 {
-        let obj = self.display_event(name);
+        let mut obj = {
+            let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(e) = st.events.get(&name) else { return K_IO_RETURN_NOT_READY };
+            if !e.exported {
+                return K_IO_RETURN_NOT_READY;
+            }
+            // A ready import needs no second display-lock round trip. The snapshot still has to pass
+            // the lifetime check below before anything is posted.
+            if e.display_ready {
+                e.display_obj
+            } else {
+                0
+            }
+        };
+        if obj == 0 {
+            obj = self.display_event(name);
+        }
         if obj == 0 {
             return K_IO_RETURN_NOT_READY;
+        }
+        // The port can be unnamed after the lookup releases display_lock. Keep its imported object
+        // alive until the set is posted, in the same lock order as event_unname's destroy (iDroid #3107).
+        let _disp = self.display_lock.lock().unwrap_or_else(|e| e.into_inner());
+        {
+            let st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if !st.events.get(&name).is_some_and(|e| e.display_ready && e.display_obj == obj) {
+                return K_IO_RETURN_NOT_READY;
+            }
         }
         let mut msg = message(RGFX_CMD_SHARED_EVENT_SET_VALUE, SIZEOF_RgfxSharedEventSetValue);
         set(&mut msg, RgfxSharedEventSetValue_obj_id, obj);
         set(&mut msg, RgfxSharedEventSetValue_value, value);
         self.post_fire(msg);
-        let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(e) = st.events.get_mut(&name) {
-            if e.value < value {
-                e.value = value;
+        {
+            let mut st = self.lock.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(e) = st.events.get_mut(&name) {
+                if e.display_obj == obj && e.value < value {
+                    e.value = value;
+                }
             }
         }
         self.events_changed.notify_all();
         K_IO_RETURN_SUCCESS
     }
 
-    fn present(&self, fd: RawFd, surface: u32, copied: &mut u64, since_ns: u64, period_ns: u64, transfer: u32) -> i32 {
+    /// A swap's present: `render` is the event and value its picture comes with, and how long that may take, as the
+    /// display names it. It goes with the present; only a present the device declines waits for it here, as its pages
+    /// are read then.
+    #[allow(clippy::too_many_arguments)]
+    fn present_swap(
+        &self,
+        fd: RawFd,
+        surface: u32,
+        copied: &mut u64,
+        since_ns: u64,
+        period_ns: u64,
+        transfer: u32,
+        render: Option<[u64; 3]>,
+    ) -> i32 {
+        let Some([name, value, timeout_ms]) = render else {
+            return self.present(fd, surface, copied, since_ns, period_ns, transfer, None);
+        };
+        let wait = FrameWait { event: self.display_event(name), value, timeout_ms: timeout_ms.min(60_000) as u32 };
+        if wait.event == 0 {
+            return K_IO_RETURN_NOT_READY;
+        }
+        let shown = self.present(fd, surface, copied, since_ns, period_ns, transfer, Some(wait));
+        if shown != K_IO_RETURN_UNSUPPORTED {
+            return shown;
+        }
+        match self.display_wait(fd, name, value, timeout_ms, &mut 0) {
+            K_IO_RETURN_SUCCESS => shown,
+            failed => failed,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn present(
+        &self,
+        fd: RawFd,
+        surface: u32,
+        copied: &mut u64,
+        since_ns: u64,
+        period_ns: u64,
+        transfer: u32,
+        render: Option<FrameWait>,
+    ) -> i32 {
         *copied = 0;
         let Some(ref display_out) = self.started().display_out else { return K_IO_RETURN_UNSUPPORTED };
         if surface != 0 && !display_out.showing() && !display_out.wait_showing_if_scanout(Duration::from_millis(50)) {
             self.present_none(Some("the app shows nothing"), 0);
             return K_IO_RETURN_UNSUPPORTED;
         }
-        let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let seqno = match self.post_present_locked(&mut p, surface, transfer) {
-            Some(seqno) => seqno,
-            None => return K_IO_RETURN_UNSUPPORTED,
+        let seqno = {
+            let mut id = self.present_submit.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(seqno) = self.post_present_locked(&mut id, surface, transfer, render, None) else {
+                return K_IO_RETURN_UNSUPPORTED;
+            };
+            seqno
         };
-        p.replies.insert(seqno, None);
         if surface != 0 {
             display_out.note_presented(since_ns);
         }
+        // The copy runs behind the frame's render on the GPU, so it may take as long as that and its own time.
+        let drawn_ms = K_PRESENT_DRAWN_MS + render.map_or(0, |w| u64::from(w.timeout_ms));
+        let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
         let pending = |p: &mut PresentState| p.replies.get(&seqno).is_some_and(Option::is_none);
         let (guard, timeout) = self
             .copy_changed
-            .wait_timeout_while(p, Duration::from_millis(K_PRESENT_DRAWN_MS), pending)
+            .wait_timeout_while(p, Duration::from_millis(drawn_ms), pending)
             .unwrap_or_else(|e| e.into_inner());
         p = guard;
         if timeout.timed_out() {
             let n = self.presents_not_drawn.fetch_add(1, Ordering::Relaxed) + 1;
             if n <= 10 || n.is_multiple_of(256) {
                 self.say(&format!(
-                    "the display: surface {surface}'s present is still in flight after {K_PRESENT_DRAWN_MS} ms ({n} so far)"
+                    "the display: surface {surface}'s present is still in flight after {drawn_ms} ms ({n} so far)"
                 ));
             }
             // SwapEnd is asynchronous. Keep this RPC and the guest's surface hold until Reims
@@ -3897,13 +4321,13 @@ impl Host {
         drop(p);
         match reply {
             Some(PresentReply::Rejected) => K_IO_RETURN_UNSUPPORTED,
-            Some(PresentReply::Shown) => K_IO_RETURN_SUCCESS,
-            Some(PresentReply::Copied) => {
-                *copied = 1;
-                if since_ns != 0 && period_ns != 0 && self.config.frame_hint {
+            Some(answer @ (PresentReply::Shown | PresentReply::Copied)) => {
+                *copied = u64::from(answer == PresentReply::Copied);
+                if surface != 0 && since_ns != 0 && period_ns != 0 && self.config.frame_hint {
                     let now = monotonic_ns();
                     if now > since_ns {
-                        self.frame_hint.report((now - since_ns) as i64, period_ns as i64);
+                        let hint_period_ns = display_out.clamp_period_ns(period_ns as i64);
+                        self.frame_hint.report((now - since_ns) as i64, hint_period_ns, *copied != 0);
                     }
                 }
                 K_IO_RETURN_SUCCESS
@@ -3917,21 +4341,31 @@ impl Host {
     }
 
     fn present_none_if(&self, why: Option<&str>, matches: impl Fn(u32, u64) -> bool) -> bool {
-        let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if p.blank_seqno.is_some() {
-            return false;
-        }
-        let (surface, block) = p.release_target();
+        let mut id = self.present_submit.lock().unwrap_or_else(|e| e.into_inner());
+        let (surface, block) = {
+            let p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+            if p.blank_seqno.is_some() {
+                return false;
+            }
+            p.release_target()
+        };
         if surface == 0 || !matches(surface, block) {
             return false;
         }
         if let Some(w) = why {
             self.verbose(&format!("the display lets go of surface {surface}: {w}"));
         }
-        self.post_present_locked(&mut p, 0, 0).is_some()
+        self.post_present_locked(&mut id, 0, 0, None, Some((surface, block))).is_some()
     }
 
-    fn post_present_locked(&self, p: &mut PresentState, surface: u32, transfer: u32) -> Option<u64> {
+    fn post_present_locked(
+        &self,
+        id: &mut MutexGuard<'_, u32>,
+        surface: u32,
+        transfer: u32,
+        render: Option<FrameWait>,
+        blank_target: Option<(u32, u64)>,
+    ) -> Option<u64> {
         let mut block = 0;
         let mut cpu_gen = 0;
         if surface != 0 {
@@ -3945,26 +4379,55 @@ impl Host {
             }
         }
         let cached = block != 0;
-        p.present_ids = p.present_ids.wrapping_add(1);
-        // The ring takes a copy and present_lock already protects replies. Avoid allocating
+        // The ring takes a copy. Avoid allocating
         // a request Vec per frame, including when the surface has a generation trailer.
         const WITH_GEN: usize = RGFX_PRESENT_SURFACE_GEN_OFFSET as usize + SIZEOF_RgfxPresentSurfaceGen;
-        let mut storage = [0u8; WITH_GEN];
-        let msg_size = if cached { WITH_GEN } else { SIZEOF_RgfxPresentSurface };
+        const WITH_WAIT: usize = RGFX_PRESENT_SURFACE_WAIT_OFFSET as usize + SIZEOF_RgfxPresentSurfaceWait;
+        let mut storage = [0u8; WITH_WAIT];
+        let msg_size = match (render, cached) {
+            (Some(_), _) => WITH_WAIT,
+            (None, true) => WITH_GEN,
+            (None, false) => SIZEOF_RgfxPresentSurface,
+        };
         let msg = &mut storage[..msg_size];
         set(msg, RgfxMsgHeader_type, RGFX_CMD_PRESENT_SURFACE as u64);
         set(msg, RgfxMsgHeader_size, msg_size as u64);
         set(msg, RgfxPresentSurface_iosurface_id, surface as u64);
         set(msg, RgfxPresentSurface_flags, u64::from(transfer));
-        set(msg, RgfxPresentSurface_transaction_id, p.present_ids as u64);
+        let transaction = id.wrapping_add(1);
+        set(msg, RgfxPresentSurface_transaction_id, u64::from(transaction));
         if cached {
             set(&mut msg[RGFX_PRESENT_SURFACE_GEN_OFFSET as usize..], RgfxPresentSurfaceGen_cpu_gen, cpu_gen);
         }
-        let seqno = self.post_run(msg, 1);
+        if let Some(wait) = render {
+            let to = &mut msg[RGFX_PRESENT_SURFACE_WAIT_OFFSET as usize..];
+            set(to, RgfxPresentSurfaceWait_event_obj_id, wait.event);
+            set(to, RgfxPresentSurfaceWait_value, wait.value);
+            set(to, RgfxPresentSurfaceWait_timeout_ms, u64::from(wait.timeout_ms));
+            // A generation of 0 in its place would still fill a cache that holds none yet.
+            set(to, RgfxPresentSurfaceWait_flags, if cached { 0 } else { u64::from(RGFX_PRESENT_WAIT_NO_GEN) });
+        }
+        // The IRQ thread needs present_lock even for ordinary RGFX_EVT_COMPLETE
+        // replies. Never keep it across surface lookup, ring space waits or the
+        // doorbell. Register the waiter before Reims can see the new producer.
+        let posting = self.post_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut posting, pad) = self.post_room(posting, msg.len() as u64);
+        let mut p = self.present_lock.lock().unwrap_or_else(|e| e.into_inner());
+        if blank_target.is_some_and(|target| p.release_target() != target) {
+            return None; // A rejected frame exposed a different source while we waited.
+        }
+        **id = transaction;
+        self.write_record(&mut posting, pad, msg);
+        let seqno = posting.seqno;
         p.presents.insert(seqno, (surface, block));
         if surface == 0 {
             p.blank_seqno = Some(seqno);
         }
+        if blank_target.is_none() {
+            p.replies.insert(seqno, None);
+        }
+        drop(p);
+        self.publish_posts(&posting);
         Some(seqno)
     }
 
@@ -4094,7 +4557,13 @@ impl Host {
             let parent = get(msg, RgfxTextureView_parent_obj_id);
             let pf = get32(msg, RgfxTextureView_pixel_format);
             let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(&sz) = tr.sizes.get(&parent) {
+            let sz = tr.sizes.get(&parent).copied();
+            if tr.sizes.len() > 200_000 || tr.formats.len() > 200_000 || tr.kinds.len() > 200_000 {
+                tr.sizes.clear();
+                tr.formats.clear();
+                tr.kinds.clear();
+            }
+            if let Some(sz) = sz {
                 tr.sizes.insert(obj_id, sz);
             }
             tr.formats.insert(obj_id, pf);
@@ -4104,7 +4573,7 @@ impl Host {
             return;
         }
         let mut tr = self.trace_lock.lock().unwrap_or_else(|e| e.into_inner());
-        if tr.sizes.len() > 200_000 {
+        if tr.sizes.len() > 200_000 || tr.formats.len() > 200_000 || tr.kinds.len() > 200_000 {
             tr.sizes.clear();
             tr.formats.clear();
             tr.kinds.clear();
@@ -5765,6 +6234,42 @@ mod tests {
     }
 
     #[test]
+    fn deferred_return_waits_for_ack_before_clearing_and_reuse() {
+        let h = TestHarness::new(RGFX_FEATURE_SURFACE_PAGES | RGFX_FEATURE_SURFACE_CACHE, true);
+        let host = &h.host;
+        let offset = host.blocks_lock.lock().unwrap().take_block(K_PAGE, K_PAGE).unwrap();
+        assert!(!host.reserve_return(offset, K_PAGE), "synchronous under pressure");
+        let (tx, rx) = std::sync::mpsc::channel();
+        host.blocks_lock.lock().unwrap().before_reclaim = Some(Box::new(move || tx.send(()).unwrap()));
+        let (post, posted) = std::sync::mpsc::channel();
+        let dev = Arc::downgrade(&h.dev);
+        *h.dev.on_control_doorbell.lock().unwrap() =
+            Some(Box::new(move || dev.upgrade().unwrap().drain_control(|_, seq, _| post.send(seq).unwrap())));
+        host.returning.store(1, Ordering::Release);
+        host.post_internal(
+            block_release(1, offset, K_PAGE),
+            RGFX_EVT_COMPLETE,
+            None,
+            None,
+            || false,
+            Some((offset, K_PAGE)),
+            None,
+        );
+        let seq = posted.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(rx.try_recv().is_err());
+        let mut reply = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+        set(&mut reply, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+        set(&mut reply, RgfxMsgHeader_seqno, seq);
+        set(&mut reply, RgfxComplete_status, RGFX_STATUS_OK as u64);
+        h.dev.push_control_reply(host, &reply);
+        rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(host.blocks_lock.lock().unwrap().take_block(K_PAGE, K_PAGE), Some(offset));
+        assert_eq!(host.returning.load(Ordering::Acquire), 0);
+        host.returning.store(1, Ordering::Release);
+        host.finish_return(offset, K_PAGE, RGFX_STATUS_REFUSED);
+        assert_ne!(host.blocks_lock.lock().unwrap().take_block(K_PAGE, K_PAGE), Some(offset));
+    }
+    #[test]
     fn control_replies_route_out_of_order_and_preserve_the_full_payload() {
         let h = TestHarness::new(0, false);
         let (tx, rx) = std::sync::mpsc::channel();
@@ -5988,11 +6493,11 @@ mod tests {
             .unwrap()
             .surfaces
             .insert(77, SurfaceBlock { offset: 4096, cpu_gen: generation, ..Default::default() });
-        let mut p = h.host.present_lock.lock().unwrap();
-        let frame = h.host.post_present_locked(&mut p, 77, scanout::PQ).unwrap();
-        p.replies.insert(frame, Some(PresentReply::Copied));
-        let blank = h.host.post_present_locked(&mut p, 0, 0).unwrap();
-        drop(p);
+        let mut id = h.host.present_submit.lock().unwrap();
+        let frame = h.host.post_present_locked(&mut id, 77, scanout::PQ, None, None).unwrap();
+        h.host.present_lock.lock().unwrap().replies.insert(frame, Some(PresentReply::Copied));
+        let blank = h.host.post_present_locked(&mut id, 0, 0, None, Some((77, 4096))).unwrap();
+        drop(id);
         let mut seen = Vec::new();
         h.dev.drain_control(|kind, seq, msg| {
             assert_eq!(kind, RGFX_CMD_PRESENT_SURFACE);
@@ -6012,6 +6517,35 @@ mod tests {
         assert_eq!(seen, [frame, blank]);
         assert!(h.host.present_answered(frame, RGFX_STATUS_OK));
         assert_eq!(h.host.present_lock.lock().unwrap().replies[&frame], Some(PresentReply::Copied));
+    }
+
+    /// iDroid #3422: the event of the frame's render goes with the present, after the generation's place.
+    #[test]
+    fn a_swaps_render_event_goes_with_its_present() {
+        let h = TestHarness::new(0, false);
+        let block = SurfaceBlock { offset: 4096, cpu_gen: 5, ..Default::default() };
+        h.host.surface_lock.lock().unwrap().surfaces.insert(77, block);
+        let wait = FrameWait { event: 0x55, value: 9, timeout_ms: 1000 };
+        let mut id = h.host.present_submit.lock().unwrap();
+        for surface in [77, 78] {
+            h.host.post_present_locked(&mut id, surface, 0, Some(wait), None).unwrap();
+        }
+        drop(id);
+        let mut seen = Vec::new();
+        h.dev.drain_control(|_, _, msg| {
+            let at = &msg[RGFX_PRESENT_SURFACE_WAIT_OFFSET as usize..];
+            assert_eq!((msg.len(), at.len()), (64, SIZEOF_RgfxPresentSurfaceWait));
+            assert_eq!(get(at, RgfxPresentSurfaceWait_event_obj_id), 0x55);
+            assert_eq!(get(at, RgfxPresentSurfaceWait_value), 9);
+            assert_eq!(get32(at, RgfxPresentSurfaceWait_timeout_ms), 1000);
+            let gen = get(&msg[RGFX_PRESENT_SURFACE_GEN_OFFSET as usize..], RgfxPresentSurfaceGen_cpu_gen);
+            seen.push((gen, get32(at, RgfxPresentSurfaceWait_flags)));
+        });
+        // A surface with no block of its own says that it has no generation.
+        assert_eq!(seen, [(5, 0), (0, RGFX_PRESENT_WAIT_NO_GEN)]);
+        // A name that is no event is no frame to show.
+        let mut copied = 0;
+        assert_eq!(h.host.present_swap(-1, 77, &mut copied, 0, 0, 0, Some([12345, 1, 10])), K_IO_RETURN_NOT_READY);
     }
 
     #[test]
@@ -6086,6 +6620,7 @@ mod tests {
         );
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
         assert_eq!(rp.out[0], 1024 * 1024);
+        assert_eq!((rp.scalars_out, rp.out[1]), (2, gpulink::SURFACE_POLLING));
         assert!(ram_fd.is_some());
 
         // OPEN + OpenContext
@@ -6147,6 +6682,27 @@ mod tests {
         assert!(!h.host.surface_lock.lock().unwrap().surfaces[&77].written);
         assert!(h.host.surface_lock.lock().unwrap().writers.is_empty());
 
+        let mut poll = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::SURFACE_POLL,
+            scalars_in: 2,
+            scalars_out: 1,
+            ..Default::default()
+        };
+        poll.input[..2].copy_from_slice(&[77, 78]);
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &poll, &[]);
+        assert_eq!((rp.result, rp.scalars_out, rp.out[0]), (0, 1, 2));
+        let mut gone = gpulink::Request {
+            magic: gpulink::MAGIC,
+            op: gpulink::SURFACE_CLIENT_GONE,
+            scalars_in: 1,
+            scalars_out: 1,
+            ..Default::default()
+        };
+        assert_eq!(h.rpc(client_fd.as_raw_fd(), &gone, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+        gone.input[0] = 1;
+        let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &gone, &[]);
+        assert_eq!((rp.result, rp.out[0]), (0, 0));
         // SurfaceBlockRelease + SurfaceGone
         let mut rq = gpulink::Request {
             magic: gpulink::MAGIC,
@@ -6159,6 +6715,7 @@ mod tests {
         let (rp, _, _) = h.rpc(client_fd.as_raw_fd(), &rq, &[]);
         assert_eq!(rp.result, K_IO_RETURN_SUCCESS);
 
+        assert_eq!(h.rpc(client_fd.as_raw_fd(), &poll, &[]).0.out[0], 3);
         let mut rq =
             gpulink::Request { magic: gpulink::MAGIC, op: gpulink::SURFACE_GONE, scalars_in: 1, ..Default::default() };
         rq.input[0] = 77;
@@ -6673,6 +7230,9 @@ mod tests {
 
     #[test]
     fn native_priority_marks_compositor_poster_and_rollback() {
+        // Report #60's delivery histogram does not imply wallpaper pacing.
+        assert_eq!(native_queue_priority(true, false, false, "7259 MediaRemoteUI", 1), 1);
+        assert_eq!(client_thread_profile(false, false, "7259 MediaRemoteUI"), (0, 0, false));
         assert_eq!(native_queue_priority(true, true, false, "92 backboardd", 1), K_QUEUE_COMPOSITOR);
         assert_eq!(native_queue_priority(true, false, false, "93 SpringBoard", 1), K_QUEUE_COMPOSITOR);
         assert_eq!(native_queue_priority(true, false, true, "94 MercuryPosterEx", 1), K_QUEUE_POSTER);
@@ -6683,6 +7243,78 @@ mod tests {
         assert_eq!(native_queue_priority(true, false, false, "98 SpringBoardHelper", 1), 1);
         assert_eq!(native_queue_priority(true, false, false, "99 Preferences", K_QUEUE_BACKGROUND), 0);
         assert_eq!(native_queue_priority(false, true, false, "92 backboardd", 1), 1);
+    }
+
+    #[test]
+    fn rejected_source_during_blank_selection_preserves_previous_frame() {
+        let h = TestHarness::new(0, false);
+        {
+            let mut p = h.host.present_lock.lock().unwrap();
+            p.note_shown(1, 77, 4096);
+            p.presents.insert(2, (78, 8192));
+        }
+        // The IRQ can reject the pending frame while the last-holder check
+        // consults the surface map. The older frame must stay displayed.
+        assert!(!h.host.present_none_if(None, |surface, block| {
+            assert_eq!((surface, block), (78, 8192));
+            assert!(h.host.present_lock.try_lock().is_ok());
+            assert!(h.host.present_answered(2, RGFX_STATUS_REFUSED));
+            true
+        }));
+        let p = h.host.present_lock.lock().unwrap();
+        assert_eq!(p.release_target(), (77, 4096));
+        assert!(p.blank_seqno.is_none());
+        assert!(p.replies.is_empty());
+        drop(p);
+        h.dev.drain_control(|_, _, _| panic!("stale blank posted"));
+    }
+
+    #[test]
+    fn full_control_ring_does_not_block_earlier_present_replies() {
+        let h = TestHarness::new(0, false);
+        // Simulate a previous frame and a completely full control ring.
+        let ring = h.host.started().ring0_submit();
+        {
+            let mut p = h.host.present_lock.lock().unwrap();
+            p.presents.insert(1, (77, 4096));
+            p.replies.insert(1, None);
+            let mut posting = h.host.post_lock.lock().unwrap();
+            posting.seqno = 1;
+            posting.produced = RGFX_CONTROL_RING_DATA_SIZE;
+        }
+        let (waiting, started) = std::sync::mpsc::channel();
+        let host = Arc::downgrade(&h.host);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            let host = host.upgrade().unwrap();
+            if unsafe { load32(host.started().ring0_submit().add(K_PRODUCER_WAITING)) } != 0 {
+                let _ = waiting.send(());
+            }
+        }));
+        let writer = h.host.clone();
+        let pending = std::thread::spawn(move || writer.present_none(None, 4096));
+        started.recv_timeout(Duration::from_secs(2)).unwrap();
+        let mut reply = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+        set(&mut reply, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+        set(&mut reply, RgfxMsgHeader_seqno, 1);
+        set(&mut reply, RgfxComplete_status, RGFX_STATUS_OK as u64);
+        h.dev.push_control_reply(&h.host, &reply);
+        let reader = h.host.clone();
+        let (done, seen) = std::sync::mpsc::channel();
+        let observer = std::thread::spawn(move || {
+            let p = reader.present_lock.lock().unwrap();
+            let (p, _) =
+                reader.copy_changed.wait_timeout_while(p, Duration::from_secs(5), |p| p.replies[&1].is_none()).unwrap();
+            let _ = done.send(p.replies[&1]);
+        });
+        let before_room = seen.recv_timeout(Duration::from_secs(2));
+        // Always release the submitter, even if the regression returns.
+        unsafe {
+            store64(ring.add(K_CONSUMER), RGFX_CONTROL_RING_DATA_SIZE);
+            libc::syscall(libc::SYS_futex, ring.add(K_CONSUMER).cast::<u32>(), libc::FUTEX_WAKE, i32::MAX);
+        }
+        assert!(pending.join().unwrap());
+        observer.join().unwrap();
+        assert_eq!(before_room, Ok(Some(PresentReply::Shown)));
     }
 
     #[test]
@@ -6733,6 +7365,35 @@ mod tests {
     }
 
     #[test]
+    fn placement_restricted_cpuset_burst_skips_thread_discovery_during_cooldown() {
+        let mut scan = PlacementScan::default();
+        let start = Instant::now();
+        let mut discoveries = Vec::new();
+        let mut attempts = Vec::new();
+        for ms in (0..=300).step_by(10).chain([499, 500]) {
+            scan.refresh(
+                start + Duration::from_millis(ms),
+                || {
+                    assert!(matches!(ms, 0 | 500), "no mask reads inside the cooldown");
+                    false
+                },
+                || {
+                    discoveries.push(ms);
+                    Ok([(100, b"gpu-service".to_vec()), (101, b"rgfx-q-bg".to_vec())].into_iter())
+                },
+                |tid| {
+                    attempts.push((ms, tid));
+                    true
+                },
+                |_| Ok(()),
+                |_, _, _| {},
+            );
+        }
+        assert_eq!(discoveries, [0, 500]);
+        assert_eq!(attempts, [(0, 100)]);
+    }
+
+    #[test]
     fn placement_limits_discovery_and_retries_incomplete_or_changed_threads() {
         let mut scan = PlacementScan::default();
         let start = Instant::now();
@@ -6741,6 +7402,10 @@ mod tests {
             scan.refresh(
                 start + Duration::from_millis(ms),
                 || {
+                    assert_ne!(ms, 499, "a burst must not read affinity masks");
+                    ms == 2500
+                },
+                || {
                     assert_ne!(ms, 499, "a burst must not open /proc");
                     Ok([(1, name.to_vec()), (2, b"m2v-submit".to_vec()), (3, b"rgfx-q-bg".to_vec())].into_iter())
                 },
@@ -6748,6 +7413,8 @@ mod tests {
                     attempts.push((ms, tid));
                     tid != 2 || ms != 0
                 },
+                |_| Ok(()),
+                |_, _, _| {},
             );
         };
         refresh(0, b"gpu-service");
@@ -6756,7 +7423,77 @@ mod tests {
         refresh(1000, b"rgfx-q-ui");
         refresh(1500, b"rgfx-q-bg");
         refresh(2000, b"rgfx-q-ui");
-        assert_eq!(attempts, [(0, 1), (0, 2), (500, 2), (1000, 1), (2000, 1)]);
+        refresh(2500, b"rgfx-q-ui");
+        assert_eq!(attempts, [(0, 1), (0, 2), (500, 2), (1000, 1), (2000, 1), (2500, 1), (2500, 2)]);
+    }
+
+    #[test]
+    fn placement_deprioritizes_compile_workers_to_nice_4_without_p_core_pinning() {
+        for i in 0..=3 {
+            let comm = format!("rvg-compile-{i}\n");
+            assert!(is_compile_thread_comm(comm.as_bytes()), "{comm}");
+            assert!(!is_hot_gpu_thread_comm(comm.as_bytes()), "{comm}");
+        }
+        assert!(!is_compile_thread_comm(b"reims-vgpu.grap\n"));
+        assert!(!is_compile_thread_comm(b"rvg-control\n"));
+        assert_eq!(K_COMPILE_NICE, 4);
+
+        let mut scan = PlacementScan::default();
+        let start = Instant::now();
+        let mut hot_placed = Vec::new();
+        let mut compile_niced = Vec::new();
+        let mut refusals = Vec::new();
+
+        let base = vec![
+            (100, &b"gpu-service\n"[..]),
+            (200, b"rvg-compile-0\n"),
+            (201, b"rvg-compile-1\n"),
+            (202, b"rvg-compile-2\n"),
+            (203, b"rvg-compile-3\n"),
+            (300, b"reims-vgpu.grap\n"),
+        ];
+
+        // Scan 0: rvg-compile-0..3 get deprioritized (tid 201 refused once), hot tid 100 gets placed,
+        // ambiguous reims-vgpu.grap (tid 300) is untouched.
+        for (ms, threads, refuse_tid) in [
+            (0u64, base.clone(), Some(201)),
+            (500, base.clone(), Some(201)),
+            (1000, base.clone(), None),
+            (1500, base, None),
+            (2000, vec![(100, b"gpu-service\n"), (200, b"reims-vgpu.rt-h\n"), (300, b"rvg-compile-4\n")], None),
+        ] {
+            scan.refresh(
+                start + Duration::from_millis(ms),
+                || false,
+                || Ok(threads.into_iter().map(|(t, c)| (t, c.to_vec()))),
+                |tid| {
+                    hot_placed.push((ms, tid));
+                    true
+                },
+                |tid| {
+                    compile_niced.push((ms, tid));
+                    if refuse_tid == Some(tid) {
+                        Err(libc::EPERM)
+                    } else {
+                        Ok(())
+                    }
+                },
+                |tid, comm, err| refusals.push((ms, tid, comm.to_vec(), err)),
+            );
+            if ms == 0 {
+                assert_eq!(hot_placed, [(0, 100)]);
+                assert_eq!(compile_niced, [(0, 200), (0, 201), (0, 202), (0, 203)]);
+                assert_eq!(refusals, [(0, 201, b"rvg-compile-1\n".to_vec(), libc::EPERM)]);
+            } else if ms == 500 {
+                assert_eq!(hot_placed, [(0, 100)]);
+                assert_eq!(compile_niced, [(0, 200), (0, 201), (0, 202), (0, 203), (500, 201)]);
+                assert_eq!(refusals.len(), 1, "refusal logged once per (tid, comm)");
+            } else if ms == 1500 {
+                assert_eq!(compile_niced, [(0, 200), (0, 201), (0, 202), (0, 203), (500, 201), (1000, 201)]);
+            }
+        }
+        assert_eq!(hot_placed, [(0, 100), (2000, 200)]);
+        assert_eq!(compile_niced.last().copied(), Some((2000, 300)));
     }
 
     #[test]
@@ -6772,8 +7509,21 @@ mod tests {
         assert!(is_hot_gpu_thread_comm(b"rgfx-ring0\n"));
         assert!(is_hot_gpu_thread_comm(b"rgfx-q-ui\n"));
         assert!(is_hot_gpu_thread_comm(b"rgfx-lane-ui\n"));
-        // Shader compiler pool and poster/background queue workers must stay unboosted.
+        // No-import vGPU workers, helpers, and surfaces (iDroid #4390).
+        assert!(is_hot_gpu_thread_comm(b"reims-vgpu.rt-h\n"));
+        assert!(is_hot_gpu_thread_comm(b"rvg-into-pages-\n"));
+        assert!(is_hot_gpu_thread_comm(b"reims-vgpu.page\n"));
+        assert!(is_hot_gpu_thread_comm(b"rvg-views-0\n"));
+        assert!(is_hot_gpu_thread_comm(b"rvg-views-12\n"));
+        assert!(is_hot_gpu_thread_comm(b"rvg-helper\n"));
+        assert!(is_hot_gpu_thread_comm(b"rvg-helper-0\n"));
+        assert!(is_hot_gpu_thread_comm(b"rvg-surfaces-0\n"));
+        // Shader compiler pool, age/let-go view timers, and poster/background queue workers stay unboosted.
         assert!(!is_hot_gpu_thread_comm(b"reims-vgpu.grap\n"));
+        assert!(!is_hot_gpu_thread_comm(b"rvg-compile-0\n"));
+        assert!(!is_hot_gpu_thread_comm(b"rvg-views-age\n"));
+        assert!(!is_hot_gpu_thread_comm(b"rvg-views-let-g\n"));
+        assert!(!is_hot_gpu_thread_comm(b"rvg-views-\n"));
         assert!(!is_hot_gpu_thread_comm(b"rgfx-q-bg\n"));
         assert!(!is_hot_gpu_thread_comm(b"rgfx-lane-bg\n"));
         assert!(!is_hot_gpu_thread_comm(b"rgfx-q-app\n"));
@@ -6862,5 +7612,223 @@ mod tests {
 
         assert!(h.host.prepare_surface_texture(1, &msg));
         assert_eq!(get32(bytes(&msg, RgfxTextureFromIOSurface_desc), RgfxTextureDescriptor_swizzle), K_RGBA);
+    }
+
+    #[test]
+    fn frame_thread_validates_peer_tid_and_gates_on_config() {
+        let tid = unsafe { libc::syscall(libc::SYS_gettid) as i32 };
+        assert!(tid > 0);
+        // Enabled: accepts calling process's live thread, rejects missing/invalid/foreign tids.
+        let h = TestHarness::new(0, false);
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        let client = unsafe { OwnedFd::from_raw_fd(sv[0]) };
+        let host = Arc::clone(&h.host);
+        let server = std::thread::spawn(move || host.serve(sv[1]));
+
+        let bad_missing = gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, ..Default::default() };
+        assert_eq!(h.rpc(client.as_raw_fd(), &bad_missing, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+
+        let mut bad_zero =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 1, ..Default::default() };
+        bad_zero.input[0] = 0;
+        assert_eq!(h.rpc(client.as_raw_fd(), &bad_zero, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+
+        let mut bad_overflow =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 1, ..Default::default() };
+        bad_overflow.input[0] = (1u64 << 32) | (tid as u64);
+        assert_eq!(h.rpc(client.as_raw_fd(), &bad_overflow, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+
+        let mut bad_foreign =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 1, ..Default::default() };
+        bad_foreign.input[0] = i32::MAX as u64;
+        assert_eq!(h.rpc(client.as_raw_fd(), &bad_foreign, &[]).0.result, K_IO_RETURN_BAD_ARGUMENT);
+        assert!(h.host.frame_hint.pending_guests().is_empty());
+
+        let mut app =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 1, ..Default::default() };
+        app.input[0] = tid as u64;
+        assert_eq!(h.rpc(client.as_raw_fd(), &app, &[]).0.result, K_IO_RETURN_SUCCESS);
+
+        let mut comp =
+            gpulink::Request { magic: gpulink::MAGIC, op: gpulink::FRAME_THREAD, scalars_in: 2, ..Default::default() };
+        comp.input[0] = tid as u64;
+        comp.input[1] = 1;
+        assert_eq!(h.rpc(client.as_raw_fd(), &comp, &[]).0.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(h.host.frame_hint.pending_guests(), vec![(tid, false), (tid, true)]);
+
+        // Closing frame hints blocks further additions and marks closing.
+        h.host.close_frame_hint();
+        assert!(h.host.frame_hint.is_closing());
+        assert_eq!(h.rpc(client.as_raw_fd(), &app, &[]).0.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(h.host.frame_hint.pending_guests().len(), 2);
+
+        drop(client);
+        server.join().unwrap();
+
+        // Disabled (--no-frame-hint): still validates and returns success without queuing guests.
+        let disabled = Host::new(HostConfig { frame_hint: false, ..HostConfig::default() }, |_| {});
+        let mut sv = [0; 2];
+        assert_eq!(
+            unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
+            0
+        );
+        assert_eq!(disabled.frame_thread(sv[1], tid, true), K_IO_RETURN_SUCCESS);
+        assert!(disabled.frame_hint.pending_guests().is_empty());
+        assert_eq!(disabled.frame_thread(sv[1], i32::MAX, true), K_IO_RETURN_BAD_ARGUMENT);
+        unsafe {
+            libc::close(sv[0]);
+            libc::close(sv[1]);
+        }
+    }
+
+    #[test]
+    fn display_events_reverse_index_batches_signals_and_skips_display_lock_on_ready_wait() {
+        let h = TestHarness::new(RGFX_FEATURE_SHARED_EVENT_NAMES, false);
+        let ring_off = RGFX_CONTEXT_ALLOCATIONS_OFFSET;
+        h.host.display_complete.store(ring_off, Ordering::Release);
+
+        // Link two exported events into the O(1) reverse index.
+        {
+            let mut st = h.host.lock.lock().unwrap();
+            st.events.insert(10, EventPort { exported: true, ..Default::default() });
+            st.events.insert(20, EventPort { exported: true, ..Default::default() });
+            assert!(st.link_display_event(10, 0x1001));
+            assert!(st.link_display_event(20, 0x1002));
+            st.events.get_mut(&10).unwrap().imported(1);
+            st.events.get_mut(&20).unwrap().imported(1);
+            assert_eq!(st.display_events.get(&0x1001), Some(&10));
+            assert_eq!(st.display_events.get(&0x1002), Some(&20));
+        }
+
+        // Write two valid signalled records followed by a broken record on the display ring:
+        // take_display_ring must flush the valid prefix before disabling the ring.
+        let ring = unsafe { h.host.started().region().add(ring_off as usize) };
+        let mut prod = 0u64;
+        for (obj, val) in [(0x1001u64, 7u64), (0x1002u64, 9u64)] {
+            let mut rec = message(RGFX_EVT_EVENT_SIGNALLED, SIZEOF_RgfxEventSignalled);
+            set(&mut rec, RgfxMsgHeader_size, SIZEOF_RgfxEventSignalled as u64);
+            set(&mut rec, RgfxEventSignalled_obj_id, obj);
+            set(&mut rec, RgfxEventSignalled_value, val);
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    rec.as_ptr(),
+                    ring.add(RGFX_RING_HEADER_SIZE as usize + prod as usize),
+                    rec.len(),
+                );
+            }
+            prod += rec.len() as u64;
+        }
+        // Append a malformed zero-size record after the valid prefix.
+        let bad = [0u8; 8];
+        unsafe {
+            std::ptr::copy_nonoverlapping(bad.as_ptr(), ring.add(RGFX_RING_HEADER_SIZE as usize + prod as usize), 8);
+            store64(ring.add(K_PRODUCER), prod + 8);
+        }
+
+        h.host.take_display_ring();
+        assert_eq!(h.host.display_complete.load(Ordering::Acquire), 0);
+
+        // Ready display_wait and host-only event_unname must succeed even while display_lock is held.
+        let _hold_display = h.host.display_lock.lock().unwrap();
+        let mut now_val = 0;
+        assert_eq!(h.host.display_wait(-1, 10, 7, 10, &mut now_val), K_IO_RETURN_SUCCESS);
+        assert_eq!(now_val, 7);
+        assert_eq!(h.host.display_wait(-1, 20, 9, 10, &mut now_val), K_IO_RETURN_SUCCESS);
+        assert_eq!(now_val, 9);
+        assert_eq!(h.host.display_event(999), 0, "unknown port rejected before display_lock");
+        {
+            let mut st = h.host.lock.lock().unwrap();
+            st.events.insert(30, EventPort::default());
+        }
+        h.host.event_unname(30); // host-only port does not acquire display_lock
+        assert!(!h.host.lock.lock().unwrap().events.contains_key(&30));
+        drop(_hold_display);
+
+        // Unnaming an imported event removes it from both events and display_events.
+        h.host.event_unname(10);
+        let st = h.host.lock.lock().unwrap();
+        assert!(!st.events.contains_key(&10));
+        assert!(!st.display_events.contains_key(&0x1001));
+        assert_eq!(st.display_events.get(&0x1002), Some(&20));
+    }
+
+    #[test]
+    fn post_with_closed_exits_without_sleeping_when_closed_and_keeps_delivered_reply() {
+        let h = TestHarness::new(0, false);
+        let closed = AtomicBool::new(true);
+        let mut gone_calls = 0usize;
+        let t0 = Instant::now();
+        let mut reply = Vec::new();
+        let r = h.host.post_with_closed(
+            object_destroy(1),
+            RGFX_EVT_COMPLETE,
+            Some(&mut reply),
+            None,
+            || {
+                gone_calls += 1;
+                true
+            },
+            &closed,
+        );
+        assert_eq!(r, K_IO_RETURN_ABORTED);
+        assert_eq!(gone_calls, 0, "closed check must exit before sleeping or polling gone()");
+        assert!(t0.elapsed() < Duration::from_millis(50), "closed client must not sleep 200 ms");
+
+        // Drain the aborted request before installing the synchronous-reply hook for the next post.
+        h.dev.drain_control(|_, _, _| {});
+
+        // When the reply is delivered synchronously before post_internal enters the wait loop,
+        // the delivered answer wins even if `closed` is already true.
+        let dev = Arc::downgrade(&h.dev);
+        let host = Arc::downgrade(&h.host);
+        *h.dev.on_control_doorbell.lock().unwrap() = Some(Box::new(move || {
+            let (Some(dev), Some(host)) = (dev.upgrade(), host.upgrade()) else { return };
+            dev.drain_control(|_, seqno, _| {
+                let mut rep = message(RGFX_EVT_COMPLETE, SIZEOF_RgfxComplete);
+                set(&mut rep, RgfxMsgHeader_size, SIZEOF_RgfxComplete as u64);
+                set(&mut rep, RgfxMsgHeader_seqno, seqno);
+                set(&mut rep, RgfxComplete_status, RGFX_STATUS_OK as u64);
+                dev.push_control_reply(&host, &rep);
+                // Wait for service_loop to mark the waiter done before publish_posts returns,
+                // guaranteeing `w.done == true` when post_internal checks `closed`.
+                let mut st = host.lock.lock().unwrap();
+                if let Some(ready) = st.waiters.get(&seqno).map(|w| Arc::clone(&w.ready)) {
+                    while !st.waiters.get(&seqno).is_some_and(|w| w.done) {
+                        st = ready.wait(st).unwrap();
+                    }
+                }
+            });
+        }));
+        let mut reply = Vec::new();
+        let r = h.host.post_with_closed(object_destroy(2), RGFX_EVT_COMPLETE, Some(&mut reply), None, || true, &closed);
+        assert_eq!(r, K_IO_RETURN_SUCCESS);
+        assert_eq!(status_of(&reply), RGFX_STATUS_OK);
+    }
+
+    #[test]
+    fn note_texture_bounds_formats_and_kinds_for_texture_views() {
+        let host = Host::new(HostConfig { trace: true, ..HostConfig::default() }, quiet);
+        {
+            let mut tr = host.trace_lock.lock().unwrap();
+            for id in 1..=200_001u64 {
+                tr.formats.insert(id, 80);
+                tr.kinds.insert(id, b'v');
+            }
+            assert!(tr.sizes.is_empty());
+        }
+        let mut view = message(RGFX_CMD_TEXTURE_VIEW, SIZEOF_RgfxTextureView);
+        view[SIZEOF_RgfxMsgHeader..SIZEOF_RgfxMsgHeader + 8].copy_from_slice(&999_999u64.to_le_bytes());
+        set(&mut view, RgfxTextureView_parent_obj_id, 1);
+        set(&mut view, RgfxTextureView_pixel_format, 81);
+        host.note_texture(&view);
+        let tr = host.trace_lock.lock().unwrap();
+        assert_eq!(tr.formats.len(), 1);
+        assert_eq!(tr.kinds.len(), 1);
+        assert_eq!(tr.formats.get(&999_999), Some(&81));
+        assert_eq!(tr.kinds.get(&999_999), Some(&b'v'));
     }
 }

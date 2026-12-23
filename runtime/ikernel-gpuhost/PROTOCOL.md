@@ -12,17 +12,34 @@ owns the DRM device and flips the panel itself with atomic KMS. The scanout link
 dma-buf file descriptors, each with its layout and an acquire fence, so xnuhost imports each buffer once as a DRM
 framebuffer and flips it with `IN_FENCE_FD`. Nothing reads, writes or copies a pixel on the CPU on either side.
 
+### Automatic profile startup
+
+With `ONEIOS_REQUIRE_METAL=1`, xnuhost waits for
+`gpu-host: hardware Metal ready on @oneios-ikernel-gpu` before it starts iKernel.
+The GPU host sends that line immediately before the ordinary listening line and
+only after it has a scanout window, Reims has opened a hardware Vulkan device
+for Metal, and the graphics device has completed its startup handshake.
+The selected Vulkan loader can be Turnip or Android's driver. Reims filters
+software and virtual devices before choosing a GPU. An older library without
+the hardware confirmation API fails this check. Install the GPU host and
+Reims library together from the same runtime.
+
+The readiness line proves device creation. To confirm on a phone, check for
+`reims-vgpu: hardware Metal via Vulkan on` with the GPU name, the readiness
+line and a presented frame, then verify the display and return to Android.
+Sessions without the requirement keep the ordinary listening handshake.
+
 ### Reims and guest connections
 
-[Reims 35ae0d81](https://github.com/steelbrain/reims-vgpu/commit/35ae0d81e4ed4563c852cbee201f7913cca32817)
-adds an optional `scanout_written` callback for framebuffer dirty tracking. OneiOS leaves it unset.
+[Reims e343e4c1](https://github.com/steelbrain/reims-vgpu/commit/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1)
+has an optional `scanout_written` callback for framebuffer dirty tracking. OneiOS leaves it unset.
 The KMS link still uses the presented surfaces and fences described below.
 
 Reims batches 48-byte `RGFX_CMD_BUFFER_CREATE` records with other lifecycle commands.
 The host checks each record's type, size and context before posting any part of the batch.
 A rejected batch blocks the next synchronous pipeline creation while the guest flushes
 pending work. The [wire test](tests/wire.rs) compares each lifecycle command's accepted
-batch size with the [Reims gate](https://github.com/steelbrain/reims-vgpu/blob/35ae0d81e4ed4563c852cbee201f7913cca32817/guest/kext/src/RgfxSubmitGate.hpp),
+batch size with the [Reims gate](https://github.com/steelbrain/reims-vgpu/blob/e343e4c18365b9e0fcd17b6f6b4bdc8f9fa9fbf1/guest/kext/src/RgfxSubmitGate.hpp),
 including the zero size for commands that must be sent separately.
 
 A guest GPU socket has its own lifetime. The [disconnect watcher](https://github.com/tiann/iDroid/pull/1829)
@@ -208,3 +225,19 @@ ikernel-gpuhost [-v] --scanout SOCKET [--mode WxH] [--scanout-images N] [--scano
 `--display RELAY` (iDroid's Android app link) stays available; `--scanout` and `--display` are exclusive. The
 GPU host's log lines for the link start with `the scanout:`; once a second while frames flow:
 `the scanout: N frames to the panel in T s (P presents asked, R released, D dropped, W waits for release, H held)`.
+
+The wire header check covers the optional present wait record, including
+its offset, the no-generation flag, event ID, value, timeout and flags.
+Run it from the GPU host crate with
+`REIMS_VGPU_SRC=/path/to/patched/reims-vgpu cargo test --test wire -- --ignored`.
+
+### Optional surface retirement
+
+SURFACE_RAM returns the size in out[0] and optionally advertises polling
+as bit 0 of out[1]. SURFACE_POLL (18) accepts up to 16 IOSurface IDs
+after their last release. Bit i in out[0] is set only when input i has no
+host block, including blocks being made, released or quarantined.
+SURFACE_CLIENT_GONE (19) takes one previously issued client ID and echoes
+it in out[0] after disconnect and context cleanup, returning zero while
+live. A missing capability keeps SURFACE_GONE synchronous. An unsuccessful
+or malformed query never allows page reuse.

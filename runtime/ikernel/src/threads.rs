@@ -12,13 +12,15 @@ use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 
 use crate::darwin;
+use crate::features::{self, Feature};
 use crate::global::{cbuf, Global};
 use crate::ipc;
 use crate::kevent;
 use crate::lock::{futex_call, Hold, Lock};
+use crate::qos;
 use crate::signals::{
-    create_host_thread, current_thread, guest_signals_set_mask, thread_prepare, thread_retire, threads_retired_reset,
-    ThreadHost,
+    create_host_thread, current_thread, end_if_terminating, guest_signals_set_mask, log_stragglers, set_pthread_made,
+    stop_exec_siblings, thread_prepare, thread_retire, threads_retired_reset, ThreadHost,
 };
 use crate::sys::{FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 use crate::trap::{Ctx, Sys};
@@ -131,6 +133,10 @@ pub fn classify_process_sched_tier(path: &[u8]) -> ProcessSchedTier {
     ProcessSchedTier::Default
 }
 
+pub fn current_process_is_app() -> bool {
+    current_process_sched_tier() == ProcessSchedTier::ForegroundApp
+}
+
 fn current_process_sched_tier() -> ProcessSchedTier {
     // SAFETY: g_exe_path is updated at exec before guest threads run and NUL-terminated.
     let path = cbuf(unsafe { &*crate::g_exe_path.get() }).to_bytes();
@@ -223,24 +229,12 @@ fn nice_for_upcall_flags(tier: ProcessSchedTier, flags: u32) -> c_int {
 /// (not a demoted background creator's nice) so `backboardd`'s Metal/render/completion pthreads
 /// always run at nice -8.
 pub fn nice_for_bsdthread_create(tier: ProcessSchedTier, flags: u32) -> c_int {
-    if (flags & kPthreadStartQosClass) != 0 {
-        let qos_bits = (flags >> 8) & 0x3fff;
-        let qos = if qos_bits != 0 { qos_bits.trailing_zeros() + 1 } else { kQosLegacy };
-        return nice_for_qos(tier, qos, false);
+    let state = qos::decode_bsdthread_create_state(flags);
+    if state != 0 {
+        return nice_for_state(tier, state, tier.baseline_nice());
     }
-    if (flags & kPthreadStartSetSched) != 0 {
-        let importance = (flags & 0xffff) as i32;
-        if importance >= 45 {
-            return nice_for_qos(tier, kQosUserInteractive, false);
-        } else if importance >= 37 {
-            return nice_for_qos(tier, kQosUserInitiated, false);
-        } else if importance >= kBasePriDefault {
-            return tier.baseline_nice();
-        } else if importance >= 20 {
-            return nice_for_qos(tier, kQosUtility, false);
-        } else {
-            return nice_for_qos(tier, kQosBackground, false);
-        }
+    if (flags & kPthreadStartQosClass) != 0 {
+        return nice_for_qos(tier, kQosLegacy, false);
     }
     tier.baseline_nice()
 }
@@ -262,6 +256,119 @@ pub fn apply_qos_nice_for_priority(pp: u64) {
     set_thread_nice(0, nice);
 }
 
+/// Maps a packed XNU importance (relative to `BASEPRI_DEFAULT = 31`) to a Linux nice value
+/// within the process's tier (iDroid #4428): XNU priority `48..=63` (`BASEPRI_CONTROL..=MAXPRI_USER`)
+/// runs at `-5` (strictly ahead of UI `-4`, behind RT `-6` and compositor/host `-8`).
+fn nice_for_importance(tier: ProcessSchedTier, imp: i32, base: c_int) -> c_int {
+    let pri = (kBasePriDefault + imp).clamp(0, qos::kMaxPriUser);
+    if pri >= 48 {
+        let best = nice_for_qos(tier, kQosUserInteractive, false);
+        if tier == ProcessSchedTier::BackgroundPoster {
+            best
+        } else {
+            best.min(-5)
+        }
+    } else if pri >= 45 {
+        nice_for_qos(tier, kQosUserInteractive, false)
+    } else if pri >= 37 {
+        nice_for_qos(tier, kQosUserInitiated, false)
+    } else if pri >= kBasePriDefault {
+        base
+    } else if pri >= 20 {
+        nice_for_qos(tier, kQosUtility, false)
+    } else {
+        nice_for_qos(tier, kQosBackground, false)
+    }
+}
+
+/// The nice of a thread that set its own QoS or had a Mach policy set on it (iDroid #3177, #4428):
+/// background first, then realtime, then its QoS, then its fixed/precedence importance, else what it
+/// started with. Realtime (-6) and high-priority fixed/precedence (-5) stay ahead of UI (-4) while
+/// leaving poster extensions behind what is on the screen.
+pub fn nice_for_state(tier: ProcessSchedTier, state: u32, base: c_int) -> c_int {
+    if qos::background(state) {
+        nice_for_qos(tier, kQosBackground, false)
+    } else if qos::realtime(state) {
+        let best = nice_for_qos(tier, kQosUserInteractive, false);
+        if tier == ProcessSchedTier::BackgroundPoster {
+            best
+        } else {
+            best.min(-6)
+        }
+    } else if qos::qos(state) != 0 {
+        nice_for_qos(tier, qos::qos(state), false)
+    } else if qos::importance(state) != 0 {
+        nice_for_importance(tier, qos::importance(state), base)
+    } else {
+        base
+    }
+}
+
+fn change_state(th: &ThreadHost, change: qos::Change) {
+    let mut was = th.sched_state.load(Ordering::SeqCst);
+    while let Err(now) =
+        th.sched_state.compare_exchange(was, qos::apply(was, change), Ordering::SeqCst, Ordering::SeqCst)
+    {
+        was = now;
+    }
+    loop {
+        // Again if another change came meanwhile: the last nice set is the last state's.
+        let state = th.sched_state.load(Ordering::SeqCst);
+        let nice = nice_for_state(current_process_sched_tier(), state, th.base_nice.load(Ordering::SeqCst));
+        set_thread_nice(th.host_tid, nice);
+        if th.sched_state.load(Ordering::SeqCst) == state {
+            return;
+        }
+    }
+}
+
+/// The calling thread asks for `change`.
+pub fn change_own_state(change: qos::Change) {
+    // SAFETY: the calling thread's own block, or none.
+    if let Some(th) = unsafe { current_thread().as_ref() } {
+        change_state(th, change);
+    }
+}
+
+/// thread_policy_set on the thread `port` names, in this process. Another process's thread is left alone.
+pub fn change_thread_state(port: u32, change: qos::Change) -> bool {
+    crate::signals::with_thread(port, |th| change_state(th, change))
+}
+
+/// The calling thread starts over with packed policy state `state` above `base`.
+fn start_state_packed(state: u32, base: c_int) {
+    // SAFETY: the calling thread's own block, or none.
+    if let Some(th) = unsafe { current_thread().as_ref() } {
+        th.base_nice.store(base, Ordering::SeqCst);
+        th.sched_state.store(state, Ordering::SeqCst);
+    }
+}
+
+/// The calling thread starts over with QoS `qos` (0: none) above `base`: a new thread, a worker at its next request,
+/// a process after fork.
+fn start_state(qos: u32, base: c_int) {
+    start_state_packed(qos::state_of(qos), base);
+}
+
+/// fork: the process's one thread runs at the program's own nice, whatever the thread it comes from asked for.
+pub fn reset_own_state() {
+    reset_own_state_with_qos(0);
+}
+
+/// exec: initialize the main thread's QoS state and host nice from its advertised main-thread class (iDroid #4230).
+pub fn reset_own_state_exec() {
+    reset_own_state_with_qos(qos::main_class(current_process_is_app()));
+}
+
+pub fn reset_own_state_with_qos(initial_qos: u32) {
+    let tier = current_process_sched_tier();
+    let base = tier.baseline_nice();
+    let state = qos::state_of(initial_qos);
+    let nice = nice_for_state(tier, state, base);
+    set_thread_nice(0, nice);
+    start_state_packed(state, base);
+}
+
 struct Start {
     regs: GuestRegs,
     port: ipc::ThreadPort,
@@ -269,6 +376,27 @@ struct Start {
     worker: *mut Worker,
     sigmask: u32, // creator's Darwin signal mask (0 for workqueue threads)
     initial_nice: c_int,
+    initial_state: u32,
+    pthread_made: bool, // XNU's thread_terminate refuses it
+}
+
+/// Threads started and not in the live table yet: exec waits for them too (stop_exec_siblings cannot see them).
+static g_starting: AtomicI32 = AtomicI32::new(0);
+
+/// Starts the host thread of `s`. On failure `s` is freed.
+fn start_thread(s: Start) -> c_int {
+    let s = Box::into_raw(Box::new(s));
+    g_starting.fetch_add(1, Ordering::SeqCst);
+    let e = detached_attr(|attr| {
+        let mut t: libc::pthread_t = 0;
+        create_host_thread(&mut t, attr, host_thread_main, s.cast())
+    });
+    if e != 0 {
+        g_starting.fetch_sub(1, Ordering::SeqCst);
+        // SAFETY: thread creation failed so host_thread_main never took ownership of s.
+        unsafe { drop(Box::from_raw(s)) };
+    }
+    e
 }
 
 thread_local! {
@@ -280,8 +408,20 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
     // SAFETY: arg is the Box<Start> spawn/start_worker leaked for this thread.
     let mut s = unsafe { *Box::from_raw(arg.cast::<Start>()) };
     let th = thread_prepare();
+    g_starting.fetch_sub(1, Ordering::SeqCst);
+    if s.pthread_made {
+        set_pthread_made(th);
+    }
     guest_signals_set_mask(th, s.sigmask);
     let port = s.port.restore();
+    if s.worker.is_null() {
+        // Explicit initial nice so plain pthreads spawned from a demoted background worker still get their
+        // process/QoS tier, and background pthreads do not inherit nice -8 / -4. Before the port is published: from
+        // then on another thread can find this one and set a policy on it.
+        let base = current_process_sched_tier().baseline_nice();
+        set_thread_nice(0, s.initial_nice);
+        start_state_packed(s.initial_state, base);
+    }
     // SAFETY: thread_prepare returns this thread's live block.
     let host_tid = unsafe {
         (*th).set_thread_port(port);
@@ -301,13 +441,8 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
             sync_worker_port(th, s.worker);
             s.kevent_flags = 0;
         }
-    } else {
-        if s.regs.x[1] == s.port.name as u64 {
-            s.regs.x[1] = port.name as u64;
-        }
-        // Explicit initial nice so plain pthreads spawned from a demoted background worker still
-        // get their process/QoS tier, and background pthreads do not inherit nice -8 / -4.
-        set_thread_nice(0, s.initial_nice);
+    } else if s.regs.x[1] == s.port.name as u64 {
+        s.regs.x[1] = port.name as u64;
     }
     // SAFETY: th is this thread's block; x18 is the new thread's TSD base.
     unsafe {
@@ -338,6 +473,7 @@ const kPthreadTOffset: u64 = 12 * 1024;
 struct Request {
     upcall_flags: u32, // priority and overcommit bits; KEVENT for event delivery
     wl_id: u64,        // WORKLOOP: the workloop to serve
+    sched_qos: u32,    // the QoS it is scheduled at: its own, or the override's it carries (0: its own)
 }
 const kFlagWorkloop: u32 = 0x00400000; // WQ_FLAG_THREAD_WORKLOOP
 const kFlagKevent: u32 = 0x00080000;
@@ -377,6 +513,8 @@ struct Wq {
     constrained: c_int,
     pending: [Request; kMaxPending],
     npending: c_int,
+    /// exec: from kill_others until the new image registers its thread functions, no request starts or wakes a worker.
+    draining: bool,
 }
 
 // XNU's admission: constrained requests (neither overcommit nor event delivery) run on
@@ -392,8 +530,9 @@ static g_wq: Global<Wq> = Global::new(Wq {
     nworkers: 0,
     spawning: 0,
     constrained: 0,
-    pending: [Request { upcall_flags: 0, wl_id: 0 }; kMaxPending],
+    pending: [Request { upcall_flags: 0, wl_id: 0, sched_qos: 0 }; kMaxPending],
     npending: 0,
+    draining: false,
 });
 
 /// # Safety
@@ -471,6 +610,24 @@ fn dequeue_best_pending(pending: &mut [Request], npending: &mut c_int, constrain
     pending.copy_within(i + 1..n, i);
     *npending -= 1;
     Some(rq)
+}
+
+/// The QoS a request is scheduled at, its override included (0: the one of its flags).
+fn requested_qos(pp: u32) -> u32 {
+    if features::on(Feature::QosPolicy) {
+        qos::request_qos(pp)
+    } else {
+        0
+    }
+}
+
+/// A request's flags as its nice is chosen: the override's QoS in place of its own, which stays what libdispatch reads.
+fn scheduled_flags(flags: u32, sched_qos: u32) -> u32 {
+    if sched_qos != 0 && flags & 0x00004000 /*PRIO_QOS*/ != 0 {
+        (flags & !0xfff) | sched_qos
+    } else {
+        flags
+    }
 }
 
 fn upcall_from_priority(pp: u64) -> u32 {
@@ -577,8 +734,18 @@ fn wq_regs(w: *mut Worker, flags: u32, reuse: bool, out: &mut GuestRegs, changes
     // Update this worker thread's Linux CFS nice lazily when entering/restarting guest work
     // (skip flags == 0, which is a workq_apply-only cleanup call right before parking).
     if flags != 0 {
-        let want_nice = nice_for_upcall_flags(current_process_sched_tier(), flags);
-        if w.last_nice.load(Ordering::Relaxed) != want_nice {
+        let tier = current_process_sched_tier();
+        let want_nice = nice_for_upcall_flags(tier, scheduled_flags(flags, w.req.sched_qos));
+        // What the last request's work set on this thread ends with it.
+        // SAFETY: the worker's own thread runs this, with its live block (a host test has none).
+        let touched = unsafe { current_thread().as_ref() }
+            .is_some_and(|th| th.sched_state.load(Ordering::SeqCst) & qos::kTouched != 0);
+        if touched {
+            start_state(0, want_nice);
+        } else if let Some(th) = unsafe { current_thread().as_ref() } {
+            th.base_nice.store(want_nice, Ordering::SeqCst);
+        }
+        if touched || w.last_nice.load(Ordering::Relaxed) != want_nice {
             set_thread_nice(0, want_nice);
             w.last_nice.store(want_nice, Ordering::Release);
         }
@@ -626,7 +793,7 @@ fn detached_attr(f: impl FnOnce(*const libc::pthread_attr_t) -> c_int) -> c_int 
 /// IPC port creation, pthread_create, setpriority, futex_wake) run outside `g_wq_lock`.
 fn dispatch_worker_request(rq: &Request) {
     let constrained = is_constrained(rq);
-    let want_nice = nice_for_upcall_flags(current_process_sched_tier(), rq.upcall_flags);
+    let want_nice = nice_for_upcall_flags(current_process_sched_tier(), scheduled_flags(rq.upcall_flags, rq.sched_qos));
 
     enum Action {
         Done,
@@ -638,7 +805,9 @@ fn dispatch_worker_request(rq: &Request) {
         let _h = Hold::new(wq_lock());
         // SAFETY: under g_wq_lock.
         let q = unsafe { wq() };
-        if constrained && q.constrained >= kMaxConstrained {
+        if q.draining {
+            Action::Done
+        } else if constrained && q.constrained >= kMaxConstrained {
             if !enqueue_pending(&mut q.pending, &mut q.npending, *rq) {
                 logf!("ikernel: workqueue: constrained request dropped (queue full)");
             }
@@ -706,30 +875,28 @@ fn dispatch_worker_request(rq: &Request) {
                 (*w).port
             };
             {
+                // Counted as starting before `spawning` goes down: exec sees the worker in one of the two.
+                g_starting.fetch_add(1, Ordering::SeqCst);
                 let _h = Hold::new(wq_lock());
                 // SAFETY: under g_wq_lock.
                 let q = unsafe { wq() };
                 q.spawning -= 1;
                 q.nworkers += 1;
             }
-            let s = Box::into_raw(Box::new(Start {
+            let _counted = StartingGuard;
+            let e = start_thread(Start {
                 regs: GuestRegs::default(),
                 port,
                 kevent_flags: rq.upcall_flags,
                 worker: w,
                 sigmask: 0,
                 initial_nice: want_nice,
-            }));
-            let e = detached_attr(|attr| {
-                let mut t: libc::pthread_t = 0;
-                create_host_thread(&mut t, attr, host_thread_main, s.cast())
+                initial_state: 0,
+                pthread_made: true,
             });
             if e != 0 {
-                // SAFETY: the failed start never published either allocation to a worker.
-                let worker = unsafe {
-                    drop(Box::from_raw(s));
-                    Box::from_raw(w)
-                };
+                // SAFETY: the failed start never published the worker.
+                let worker = unsafe { Box::from_raw(w) };
                 port.terminate(port.name);
                 vm::deallocate(worker.stack_base, kWqStackSize + vm::kPage + kPthreadTOffset + reg().pthread_size);
                 {
@@ -790,8 +957,13 @@ fn park_until_request(w: *mut Worker) {
     }
     // SAFETY: workers are never freed; wake is atomic.
     let wake = unsafe { &(*w).wake };
+    // A request often follows soon after the last (a workloop's next message): watched for,
+    // it costs start_worker no wake of this thread on another CPU (tiann/iDroid #3547).
     while wake.load(Ordering::Acquire) == 0 {
-        futex(wake, FUTEX_WAIT_PRIVATE, 0);
+        end_if_terminating();
+        if !crate::shm::spin_for_change_i32(crate::shm::SpinSite::Worker, 0, wake, 0, None) {
+            futex(wake, FUTEX_WAIT_PRIVATE, 0);
+        }
     }
 }
 
@@ -877,33 +1049,104 @@ pub fn workloop_request(id: u64, qos: i32) {
         q = qos_bits.trailing_zeros() + 1;
     }
     ilog!(kTrap, "  workq: workloop %#llx request qos %u", id as libc::c_ulonglong, q);
-    let rq = Request { upcall_flags: 0x00040000 | 0x00004000 | q | kFlagKevent | kFlagWorkloop, wl_id: id };
+    let rq = Request {
+        upcall_flags: 0x00040000 | 0x00004000 | q | kFlagKevent | kFlagWorkloop,
+        wl_id: id,
+        sched_qos: requested_qos(qos as u32),
+    };
     dispatch_worker_request(&rq);
 }
 
 /// In a new process (fork) or after exec: forget the workqueue and workers of
 /// the old image (their host threads are gone).
 pub fn reset_after_fork() {
-    CURRENT_WORKER.with(|c| c.set(ptr::null_mut()));
-    // SAFETY: a forked child or a fresh image runs one thread: nothing holds or reads the lock.
+    // SAFETY: a forked child runs one thread: nothing holds or reads the lock.
     unsafe {
         ptr::write(g_wq_lock.get(), Lock::new());
-        let q = wq();
-        q.idle = ptr::null_mut();
-        q.nworkers = 0;
-        q.spawning = 0;
-        q.constrained = 0;
-        q.npending = 0;
+        wq().draining = false;
+        g_execing.store(false, Ordering::SeqCst);
+        reset_workers(wq());
     }
-    g_kevent_requested[0].store(false, Ordering::SeqCst);
-    g_kevent_requested[1].store(false, Ordering::SeqCst);
-    g_manager_busy.store(false, Ordering::SeqCst);
     threads_retired_reset();
 }
 
-/// exec: other guest threads of the process end.
+/// Forgets the old image's workers. Called with g_wq_lock held, or in a process with one thread.
+fn reset_workers(q: &mut Wq) {
+    CURRENT_WORKER.with(|c| c.set(ptr::null_mut()));
+    g_starting.store(0, Ordering::SeqCst);
+    q.idle = ptr::null_mut();
+    q.nworkers = 0;
+    q.spawning = 0;
+    q.constrained = 0;
+    q.npending = 0;
+    g_kevent_requested[0].store(false, Ordering::SeqCst);
+    g_kevent_requested[1].store(false, Ordering::SeqCst);
+    g_manager_busy.store(false, Ordering::SeqCst);
+}
+
+/// The image registered its thread functions (bsdthread_register): workers may start.
+pub fn registered() {
+    let _h = Hold::new(wq_lock());
+    // SAFETY: under g_wq_lock.
+    unsafe { wq() }.draining = false;
+}
+
+/// exec: the other guest threads of the process end, before anything of the old image goes. The host's own helper
+/// threads (kevent, timers) stay: until the new image registers, what they request starts no worker.
 pub fn kill_others() {
-    ilog!(kMissing, "execve: other threads of the old image are not stopped");
+    if g_execing.swap(true, Ordering::SeqCst) {
+        // Another thread is replacing the image, and ends this one.
+        loop {
+            end_if_terminating();
+            // SAFETY: plain pause; the request's signal, sent again until it is taken, ends it.
+            unsafe { libc::pause() };
+        }
+    }
+    {
+        let _h = Hold::new(wq_lock());
+        // SAFETY: under g_wq_lock.
+        unsafe { wq() }.draining = true;
+    }
+    let alone = || {
+        let spawning = {
+            let _h = Hold::new(wq_lock());
+            // SAFETY: under g_wq_lock.
+            unsafe { wq() }.spawning
+        };
+        // In this order: a thread leaves each count only after it is in the next.
+        spawning <= 0 && g_starting.load(Ordering::SeqCst) <= 0
+    };
+    let tick = libc::timespec { tv_sec: 0, tv_nsec: 2 * 1000 * 1000 };
+    let mut ended = false;
+    for _ in 0..kExecDrainTries {
+        if stop_exec_siblings() && alone() && stop_exec_siblings() {
+            ended = true;
+            break;
+        }
+        // SAFETY: plain nanosleep.
+        unsafe { libc::nanosleep(&tick, ptr::null_mut()) };
+    }
+    if !ended {
+        // Each still has its request, so it ends before it runs guest code again.
+        log_stragglers();
+    }
+    let _h = Hold::new(wq_lock());
+    // SAFETY: under g_wq_lock.
+    reset_workers(unsafe { wq() });
+    g_execing.store(false, Ordering::SeqCst);
+}
+
+static g_execing: AtomicBool = AtomicBool::new(false); // one thread replaces the image
+
+/// 2 ms each: a thread in a long host call (a file read) gets 4 s to return from it.
+const kExecDrainTries: c_int = 2000;
+
+/// The second count of a thread being started, dropped once start_thread has made its own.
+struct StartingGuard;
+impl Drop for StartingGuard {
+    fn drop(&mut self) {
+        g_starting.fetch_sub(1, Ordering::SeqCst);
+    }
 }
 
 /// The workqueue kqueue has deliverable events: make sure a worker will collect them.
@@ -911,8 +1154,18 @@ pub fn kevent_request(manager: bool) {
     if manager && g_manager_busy.load(Ordering::SeqCst) {
         return; // the busy manager collects on return
     }
+
     if g_kevent_requested[manager as usize].compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;
+    }
+    {
+        let _h = Hold::new(wq_lock());
+        // SAFETY: under g_wq_lock.
+        if unsafe { wq() }.draining {
+            // No worker would come to clear the reservation.
+            g_kevent_requested[manager as usize].store(false, Ordering::SeqCst);
+            return;
+        }
     }
     ilog!(kTrap, "  workq: kevent request%s", if manager { c" (manager)" } else { c"" }.as_ptr());
     // The manager thread carries no QoS; a kevent thread runs at default QoS (4).
@@ -923,11 +1176,18 @@ pub fn kevent_request(manager: bool) {
             0x00040000 | 0x00004000 | 4 | kFlagKevent
         },
         wl_id: 0,
+        sched_qos: 0,
     };
     dispatch_worker_request(&rq);
 }
 
-fn spawn_with_nice(r: &GuestRegs, thread_port: ipc::ThreadPort, initial_nice: c_int) {
+fn spawn_with_nice(
+    r: &GuestRegs,
+    thread_port: ipc::ThreadPort,
+    initial_nice: c_int,
+    initial_state: u32,
+    pthread_made: bool,
+) {
     let cur = current_thread();
     let sigmask = if !cur.is_null() {
         // SAFETY: cur is the calling thread's live ThreadHost block.
@@ -935,27 +1195,21 @@ fn spawn_with_nice(r: &GuestRegs, thread_port: ipc::ThreadPort, initial_nice: c_
     } else {
         0
     };
-    let s = Box::into_raw(Box::new(Start {
+    start_thread(Start {
         regs: *r,
         port: thread_port,
         kevent_flags: 0,
         worker: ptr::null_mut(),
         sigmask,
         initial_nice,
-    }));
-    let e = detached_attr(|attr| {
-        let mut t: libc::pthread_t = 0;
-        create_host_thread(&mut t, attr, host_thread_main, s.cast())
+        initial_state,
+        pthread_made,
     });
-    if e != 0 {
-        // SAFETY: thread creation failed so host_thread_main never took ownership of s.
-        unsafe { drop(Box::from_raw(s)) };
-    }
 }
 
 /// Starts a host thread that enters guest code with these registers.
 pub fn spawn(r: &GuestRegs, thread_port: u32) {
-    spawn_with_nice(r, ipc::ThreadPort::from_name(thread_port), current_process_sched_tier().baseline_nice());
+    spawn_with_nice(r, ipc::ThreadPort::from_name(thread_port), current_process_sched_tier().baseline_nice(), 0, false);
 }
 
 /// bsdthread_create(func, func_arg, stack, pthread, flags)
@@ -982,8 +1236,9 @@ pub fn bsdthread_create(c: &mut Ctx, a: &[u64]) -> Sys {
     // to tell a running thread from an exited one.
     // SAFETY: a[3] is the guest's pthread_t, mapped by libpthread before the call.
     unsafe { set_port_slot(r.x18, port.name) };
+    let initial_state = qos::decode_bsdthread_create_state(raw_flags);
     let initial_nice = nice_for_bsdthread_create(current_process_sched_tier(), raw_flags);
-    spawn_with_nice(&r, port, initial_nice);
+    spawn_with_nice(&r, port, initial_nice, initial_state, true);
     // SAFETY: as above.
     let sig = unsafe { (a[3] as *const u64).read_unaligned() };
     ilog!(
@@ -1017,6 +1272,7 @@ pub fn bsdthread_terminate(c: &mut Ctx, a: &[u64]) -> Sys {
             // The main thread (dispatch_main): a host leader that exits turns the process into
             // a zombie in /proc while its threads run on. Park it instead.
             loop {
+                end_if_terminating();
                 libc::pause();
             }
         }
@@ -1036,7 +1292,8 @@ pub fn workq_kernreturn(c: &mut Ctx, a: &[u64]) -> Sys {
         0x020 | 0x030 => {
             // WQOPS_QUEUE_REQTHREADS(n = a[2], priority = a[3])
             let n = a[2] as c_int;
-            let rq = Request { upcall_flags: upcall_from_priority(a[3]), wl_id: 0 };
+            let rq =
+                Request { upcall_flags: upcall_from_priority(a[3]), wl_id: 0, sched_qos: requested_qos(a[3] as u32) };
             for _ in 0..n {
                 dispatch_worker_request(&rq);
             }
@@ -1144,6 +1401,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_policy_moves_a_thread_within_its_programs_tier() {
+        use ProcessSchedTier::*;
+        let nice = |tier, change| nice_for_state(tier, qos::apply(0, change), 0);
+        for tier in [CompositorOrShell, ForegroundApp, BackgroundPoster, Default] {
+            let rt = nice(tier, qos::Change::Realtime);
+            assert!(rt <= nice_for_qos(tier, kQosUserInteractive, false) && rt >= kNiceFloor);
+            assert_eq!(nice(tier, qos::Change::Background(true)), nice_for_qos(tier, kQosBackground, false));
+            assert_eq!(nice(tier, qos::Change::Qos(3)), nice_for_qos(tier, 3, false));
+            let both = qos::apply(qos::apply(0, qos::Change::Realtime), qos::Change::Background(true));
+            assert_eq!(nice_for_state(tier, both, 0), nice_for_qos(tier, kQosBackground, false));
+            assert_eq!(nice_for_state(tier, qos::apply(both, qos::Change::Background(false)), 0), rt);
+            assert_eq!(nice_for_state(tier, 0, -3), -3, "nothing asked for: as it started");
+        }
+        assert_eq!(nice(CompositorOrShell, qos::Change::Realtime), -8);
+        assert_eq!(nice(Default, qos::Change::Realtime), -6);
+        assert_eq!(nice(BackgroundPoster, qos::Change::Realtime), 4);
+    }
+
+    #[test]
+    fn a_policy_reaches_the_thread_its_port_names() {
+        use std::sync::mpsc::channel;
+        // The port must stay in this task's IPC table for the lifetime of the
+        // worker. Other tests replace the task or deliberately fill its table.
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        crate::proc::init_first(1);
+        let (port_tx, port_rx) = channel();
+        let (go, wait) = channel::<()>();
+        let t = std::thread::spawn(move || {
+            let th = thread_prepare();
+            start_state(0, 0);
+            let port = ipc::ThreadPort::create();
+            // SAFETY: this thread's live block.
+            let tid = unsafe {
+                (*th).set_thread_port(port);
+                (*th).host_tid
+            };
+            port_tx.send((port.name, tid)).unwrap();
+            wait.recv().unwrap();
+            port.terminate(port.name);
+            thread_retire();
+        });
+        let (port, tid) = port_rx.recv().unwrap();
+        // SAFETY: plain query of a live thread.
+        let nice = || unsafe { libc::getpriority(libc::PRIO_PROCESS, tid as libc::id_t) };
+        assert!(change_thread_state(port, qos::Change::Background(true)));
+        assert_eq!(nice(), 10);
+        // SAFETY: plain query of this process.
+        let may_raise = unsafe {
+            let mut rl: libc::rlimit = core::mem::zeroed();
+            libc::getrlimit(libc::RLIMIT_NICE, &mut rl);
+            rl.rlim_cur >= 20 || libc::geteuid() == 0
+        };
+        if may_raise {
+            assert!(change_thread_state(port, qos::Change::Background(false)));
+            assert_eq!(nice(), 0);
+        }
+        go.send(()).unwrap();
+        t.join().unwrap();
+        assert!(!change_thread_state(port, qos::Change::Realtime), "the thread is gone");
+    }
+
+    #[test]
+    fn a_request_keeps_its_own_qos_for_libdispatch() {
+        let flags = 0x00044000 | kQosBackground | kFlagKevent;
+        assert_eq!(scheduled_flags(flags, 6), 0x00044000 | 6 | kFlagKevent);
+        assert_eq!(scheduled_flags(flags, 0), flags);
+        let manager = 0x00040000 | kFlagKevent | kFlagManager;
+        assert_eq!(scheduled_flags(manager, 6), manager);
+    }
+
+    #[test]
     fn upcall_flags_from_priority() {
         // QoS class bit 3 (USER_INITIATED, 1 << (8 + 3)) -> qos 4; overcommit; cooperative.
         assert_eq!(upcall_from_priority(0x800), 0x00040000 | 0x00004000 | 4);
@@ -1154,10 +1484,102 @@ mod tests {
 
     #[test]
     fn constrained_requests() {
-        assert!(is_constrained(&Request { upcall_flags: 0x00044004, wl_id: 0 }));
-        assert!(!is_constrained(&Request { upcall_flags: 0x00010000, wl_id: 0 }));
-        assert!(!is_constrained(&Request { upcall_flags: kFlagKevent, wl_id: 0 }));
-        assert!(!is_constrained(&Request { upcall_flags: kFlagWorkloop, wl_id: 0 }));
+        assert!(is_constrained(&Request { upcall_flags: 0x00044004, wl_id: 0, ..Default::default() }));
+        assert!(!is_constrained(&Request { upcall_flags: 0x00010000, wl_id: 0, ..Default::default() }));
+        assert!(!is_constrained(&Request { upcall_flags: kFlagKevent, wl_id: 0, ..Default::default() }));
+        assert!(!is_constrained(&Request { upcall_flags: kFlagWorkloop, wl_id: 0, ..Default::default() }));
+    }
+
+    /// What a test's guest thread waits in. Each must end once the thread is asked to.
+    fn blocked_in(which: usize) {
+        static WORD: [u64; 2] = [0; 2];
+        let mut c = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+        let word = WORD.as_ptr() as u64;
+        let r = match which {
+            0 => crate::bsd::bsd(&mut c, 301, &[word, 0, 0, 0, 0, 0, 0, 0]).err,
+            1 | 2 => crate::bsd::bsd(&mut c, 305 + which as c_int, &[word, 0x100, 0, 0, 0, 0, 0, 0]).err,
+            3 => {
+                let mut size = 0;
+                let mut buf = [0u8; 256];
+                ipc::receive(ipc::port_allocate(1), 2, buf.as_mut_ptr(), 256, -1, &mut size) as c_int
+            }
+            _ => {
+                let mut ends = [0; 2];
+                ipc::eventlink_create(&mut ends);
+                assert_eq!(ipc::eventlink_associate(ends[0], 1), 0);
+                ipc::eventlink_wait(ends[0], &mut 0, false, None) as c_int
+            }
+        };
+        let want = [darwin::EINTR_, darwin::EINTR_, darwin::EINTR_, ipc::MACH_RCV_INTERRUPTED as c_int, 37];
+        assert_eq!(r, want[which.min(4)], "wait {which}");
+        ENDED.fetch_add(1, Ordering::SeqCst);
+        end_if_terminating();
+    }
+    static ENDED: AtomicI32 = AtomicI32::new(0);
+    static READY: AtomicI32 = AtomicI32::new(0); // the thread port of the last one started
+
+    extern "C" fn blocked_main(which: *mut c_void) -> *mut c_void {
+        let th = thread_prepare();
+        let port = ipc::ThreadPort::create();
+        // SAFETY: this thread's live block.
+        unsafe { (*th).set_thread_port(port) };
+        let which = which as usize;
+        if which >= 100 {
+            set_pthread_made(th);
+        }
+        READY.store(port.name as c_int, Ordering::SeqCst);
+        futex(&READY, FUTEX_WAKE_PRIVATE, 1);
+        blocked_in(which % 100);
+        panic!("thread {which} went on after it was asked to end");
+    }
+
+    extern "C" fn no_op(_: c_int) {}
+
+    #[test]
+    fn exec_and_thread_terminate_end_threads_in_their_waits() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        ipc::init(1);
+        crate::proc::init_first(1);
+        // SAFETY: the kernel's own handler is not installed in a host test; this one only interrupts.
+        unsafe {
+            let mut sa: libc::sigaction = core::mem::zeroed();
+            sa.sa_sigaction = no_op as *const () as usize;
+            libc::sigaction(crate::signals::kTerminateSignal, &sa, ptr::null_mut());
+        }
+        let start = |which: usize| {
+            READY.store(0, Ordering::SeqCst);
+            let mut t: libc::pthread_t = 0;
+            assert_eq!(create_host_thread(&mut t, ptr::null(), blocked_main, which as *mut c_void), 0);
+            while READY.load(Ordering::SeqCst) == 0 {
+                futex(&READY, FUTEX_WAIT_PRIVATE, 0);
+            }
+            READY.load(Ordering::SeqCst) as u32
+        };
+        let first = start(0);
+        assert_eq!(crate::signals::thread_terminate_port(first), 0);
+        assert_eq!(ENDED.load(Ordering::SeqCst), 1);
+        assert_eq!(crate::signals::thread_terminate_port(first), 4);
+        let pthread = start(100);
+        assert_eq!(crate::signals::thread_terminate_port(pthread), 53);
+        for which in 1..5 {
+            start(which);
+        }
+        kill_others();
+        assert_eq!(ENDED.load(Ordering::SeqCst), 6);
+        assert!(stop_exec_siblings());
+        // Until the new image registers, an event starts no worker and reserves none.
+        kevent_request(false);
+        assert!(!g_kevent_requested[0].load(Ordering::SeqCst));
+        // SAFETY: one thread.
+        assert!(unsafe { wq() }.draining);
+        registered();
+        assert!(!unsafe { wq() }.draining);
+        // An image that never registered can be replaced too.
+        kill_others();
+        kill_others();
     }
 
     #[test]
@@ -1269,11 +1691,15 @@ mod tests {
     fn pending_queue_prioritizes_interactive_and_event_work_over_background() {
         let mut pending = [Request::default(); 4];
         let mut n: c_int = 0;
-        let bg = Request { upcall_flags: 0x00044000 | kQosBackground, wl_id: 1 };
-        let util = Request { upcall_flags: 0x00044000 | kQosUtility, wl_id: 2 };
-        let ui = Request { upcall_flags: 0x00044000 | kQosUserInteractive, wl_id: 3 };
-        let wl = Request { upcall_flags: 0x00044000 | kQosUserInteractive | kFlagKevent | kFlagWorkloop, wl_id: 4 };
-        let mgr = Request { upcall_flags: 0x00040000 | kFlagKevent | kFlagManager, wl_id: 5 };
+        let bg = Request { upcall_flags: 0x00044000 | kQosBackground, wl_id: 1, ..Default::default() };
+        let util = Request { upcall_flags: 0x00044000 | kQosUtility, wl_id: 2, ..Default::default() };
+        let ui = Request { upcall_flags: 0x00044000 | kQosUserInteractive, wl_id: 3, ..Default::default() };
+        let wl = Request {
+            upcall_flags: 0x00044000 | kQosUserInteractive | kFlagKevent | kFlagWorkloop,
+            wl_id: 4,
+            ..Default::default()
+        };
+        let mgr = Request { upcall_flags: 0x00040000 | kFlagKevent | kFlagManager, wl_id: 5, ..Default::default() };
 
         assert!(enqueue_pending(&mut pending, &mut n, bg));
         assert!(enqueue_pending(&mut pending, &mut n, util));
@@ -1307,5 +1733,26 @@ mod tests {
         let (got, pol) = handle.join().unwrap();
         assert_eq!(got, 10);
         assert_eq!(pol, crate::sys::SCHED_OTHER);
+    }
+
+    #[test]
+    fn high_priority_fixed_and_precedence_map_to_minus_five() {
+        // XNU priority 48..=63 (importance +17..=+32) maps to -5 on ForegroundApp/Default,
+        // stays at -8 on CompositorOrShell, and stays demoted on BackgroundPoster (iDroid #4428).
+        let prec_48 = qos::apply(0, qos::Change::Precedence(17));
+        assert_eq!(nice_for_state(ProcessSchedTier::Default, prec_48, 0), -5);
+        assert_eq!(nice_for_state(ProcessSchedTier::ForegroundApp, prec_48, -4), -5);
+        assert_eq!(nice_for_state(ProcessSchedTier::CompositorOrShell, prec_48, -8), -8);
+        assert_eq!(nice_for_state(ProcessSchedTier::BackgroundPoster, prec_48, 4), 4);
+
+        // PTHREAD_START_SETSCHED with priority 48 maps to -5 on Default/ForegroundApp.
+        assert_eq!(nice_for_bsdthread_create(ProcessSchedTier::Default, 0x0100_0000 | kPthreadStartSetSched | 48), -5);
+        assert_eq!(
+            nice_for_bsdthread_create(ProcessSchedTier::ForegroundApp, 0x0100_0000 | kPthreadStartSetSched | 63),
+            -5
+        );
+        // Legacy MIG_thread_policy (POLICY_FIFO pri=50 -> importance +19 -> -5).
+        let leg = qos::apply(0, qos::decode_thread_policy(4, &[50]).unwrap());
+        assert_eq!(nice_for_state(ProcessSchedTier::Default, leg, 0), -5);
     }
 }

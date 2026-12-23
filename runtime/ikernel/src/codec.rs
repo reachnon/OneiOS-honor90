@@ -37,6 +37,7 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
 mod avc;
+mod bits;
 
 // ---- Public IOKit Registry Metadata ------------------------------------------------------------------------
 
@@ -1165,6 +1166,12 @@ fn frame_options(msg: &[u8], codec: u32, properties: &EncoderProperties) -> Fram
     for (key, value) in entries {
         match key {
             "EncoderForceKeyframe" => options.force_key |= list.boolean(value) == Some(true),
+            // avconferenced reports the slices an AirPlay receiver kept. An empty
+            // report means it lost the entire picture. MediaCodec cannot refresh
+            // individual slices, so use the existing in-flight recovery request.
+            "EncoderFirstMbInRecvSlices" => {
+                options.restore |= list.object(value).is_some_and(|(marker, _)| marker != 0);
+            }
             // A VideoProcessing discard rolls the guest back to an older set
             // of references. MediaCodec cannot import a guest DPB. Start a
             // clean prediction chain without draining or restarting the codec.
@@ -1185,6 +1192,12 @@ fn frame_options(msg: &[u8], codec: u32, properties: &EncoderProperties) -> Fram
     }
     options
 }
+
+const AIRPLAY_NEGOTIATION: &str = "NegotiationDetails";
+const AIRPLAY_HEVC_ID: &str = "com.apple.videotoolbox.videoencoder.hevc";
+// OCDC and the encoder helper reserve the word below "default" for
+// video-range HEVC mirroring. Numeric GOPs stop at i32::MAX.
+const AIRPLAY_SCREEN_GOP: u32 = u32::MAX - 1;
 
 // Hosted edit 13 (OneiOSCodecProps.h). The same table drives esup, eset/emul and ecop.
 // An array (DataRateLimits) has no PropertyType entry in the supported dictionary.
@@ -1213,16 +1226,42 @@ struct EncoderProperties {
     numbers: HashMap<&'static str, f64>,
     hints: HashMap<&'static str, String>,
     limit_bps: u32,
+    // Only the HEVC mirroring client can negotiate a per-picture trailer.
+    airplay_flags: Option<bool>,
 }
 
 impl EncoderProperties {
+    fn number(&self, key: &str) -> f64 {
+        self.numbers.get(key).copied().unwrap_or(match (self.airplay_flags, key) {
+            (Some(_), "ExpectedFrameRate") => 60.0,
+            (Some(_), "AverageBitRate") => 10_000_000.0,
+            _ => 0.0,
+        })
+    }
+
     fn set(&mut self, codec: u32, name: &str, list: &PropertyList<'_>, index: usize) {
+        if name == AIRPLAY_NEGOTIATION {
+            if let Some(enabled) = &mut self.airplay_flags {
+                // FLS alone means an empty feature list. The value can exceed
+                // the 128-byte limit for property names. No allocation needed.
+                *enabled = list.collection(index, 5, 1).is_some_and(|s| !s.is_empty() && s != b"FLS")
+                    || list.collection(index, 6, 2).is_some_and(|s| !s.is_empty() && s != b"\0F\0L\0S");
+            }
+            return;
+        }
         let Some((key, kind)) = encoder_properties(codec).find(|&(key, _)| key == name) else {
             return;
         };
         match kind {
             "Number" => {
                 if let Some(n) = list.number(index) {
+                    // A sender can report an unknown rate after a usable one.
+                    if self.airplay_flags.is_some()
+                        && ((key == "ExpectedFrameRate" && !(1.0..=240.0).contains(&n))
+                            || (key == "AverageBitRate" && n < 1.0))
+                    {
+                        return;
+                    }
                     self.numbers.insert(key, n);
                 }
             }
@@ -1247,7 +1286,7 @@ impl EncoderProperties {
     fn copy(&self, codec: u32, name: &str, p: &mut Plist) -> Option<usize> {
         let (key, kind) = encoder_properties(codec).find(|&(key, _)| key == name)?;
         Some(match kind {
-            "Number" => p.integer(self.numbers.get(key).copied().unwrap_or_default().round() as i64),
+            "Number" => p.integer(self.number(key).round() as i64),
             "Boolean" => p.boolean(
                 key != "AllowFrameReordering"
                     && self
@@ -1272,7 +1311,7 @@ impl EncoderProperties {
     }
 
     fn controls(&self) -> EncoderControls {
-        let number = |key: &str| self.numbers.get(key).copied().unwrap_or_default();
+        let number = |key: &str| self.number(key);
         let rounded = |key: &str| number(key).round() as u32;
         let fps = rounded("ExpectedFrameRate").min(240);
         let constant = rounded("ConstantBitRate");
@@ -1293,7 +1332,10 @@ impl EncoderProperties {
         if self.numbers.get("AllowTemporalCompression") == Some(&0.0) {
             gop = 1;
         }
-        EncoderControls { bitrate: bitrate.min(i32::MAX as u32), fps, gop, mode: if constant > 0 { 2 } else { 1 } }
+        // AVConference sends pictures immediately. Keep a burst of complex
+        // frames within its live target even when it supplies AverageBitRate.
+        let mode = if constant > 0 || self.airplay_flags.is_some() { 2 } else { 1 };
+        EncoderControls { bitrate: bitrate.min(i32::MAX as u32), fps, gop, mode }
     }
 }
 
@@ -1936,6 +1978,66 @@ fn extract_raw_stream_headers(d: &ImageDescription<'_>) -> Option<(usize, Vec<u8
     Some((0, rec.body[4..].to_vec()))
 }
 
+/// Assemble the fixed part of HEVCDecoderConfigurationRecord from the
+/// actual stream. A P010 request may have fallen back to an 8-bit encoder.
+/// HEVC 7.3.2.2.1 and 7.3.3 place the bit depths after the optional
+/// sublayer information, picture dimensions and conformance window.
+fn hevc_config_header(sps: &[u8]) -> Option<[u8; 23]> {
+    if sps.len() < 3 || sps[0] & 0xfe != 0x42 || sps[1] & 7 == 0 {
+        return None;
+    }
+    let mut r = bits::Bits::new(&sps[2..]);
+    r.read(4)?; // sps_video_parameter_set_id
+    let sublayers = r.read(3)? as usize;
+    if sublayers > 6 {
+        return None;
+    }
+    let nested = r.bit()?;
+    let mut header = [0u8; 23];
+    header[0] = 1;
+    for byte in &mut header[1..13] {
+        *byte = r.read(8)? as u8; // profile_tier_level after emulation prevention
+    }
+    if sublayers > 0 {
+        let mut flags = [0u32; 6];
+        for flag in &mut flags[..sublayers] {
+            *flag = r.read(2)?;
+        }
+        r.read(2 * (8 - sublayers as u32))?; // reserved_zero_2bits
+        for flag in &flags[..sublayers] {
+            if flag & 2 != 0 {
+                for _ in 0..11 {
+                    r.read(8)?; // sub_layer_profile
+                }
+            }
+            if flag & 1 != 0 {
+                r.read(8)?; // sub_layer_level_idc
+            }
+        }
+    }
+    r.bounded(15)?; // sps_seq_parameter_set_id
+    let chroma = r.bounded(3)? as u8;
+    if chroma == 3 {
+        r.bit()?; // separate_colour_plane_flag
+    }
+    if r.ue()? == 0 || r.ue()? == 0 {
+        return None;
+    }
+    if r.bit()? {
+        for _ in 0..4 {
+            r.ue()?; // conformance_window offsets
+        }
+    }
+    header[13] = 0xf0; // no minimum spatial segmentation specified
+    header[15] = 0xfc; // unknown parallelism
+    header[16] = 0xfc | chroma;
+    header[17] = 0xf8 | r.bounded(7)? as u8;
+    header[18] = 0xf8 | r.bounded(7)? as u8;
+    header[21] = ((sublayers as u8 + 1) << 3) | (u8::from(nested) << 2) | 3;
+    header[22] = 3; // one VPS, one SPS, one PPS
+    Some(header)
+}
+
 /// Builds an `avcC` or `hvcC` configuration record from Annex-B parameter sets.
 /// For HEVC, strips emulation prevention bytes (`00 00 03 -> 00 00`) while reading the 12-byte
 /// `profile_tier_level` from the SPS (hosted `staged/codec.rs` edit 1).
@@ -1958,35 +2060,12 @@ pub fn build_config_record(hevc: bool, vps: &[u8], sps: &[u8], pps: &[u8]) -> Op
         out.extend_from_slice(pps);
         return Some(out);
     }
-    if sps.len() < 15 || vps.is_empty() || pps.is_empty() {
+    if [vps, sps, pps].iter().any(|p| p.is_empty() || p.len() > u16::MAX as usize) {
         return None;
     }
-    let mut ptl = [0u8; 12];
-    let mut zeros = 0u32;
-    let mut payload = 0usize;
-    let mut taken = 0usize;
-    for &byte in &sps[2..] {
-        if zeros >= 2 && byte == 3 {
-            zeros = 0;
-            continue;
-        }
-        zeros = if byte == 0 { zeros + 1 } else { 0 };
-        if payload >= 1 {
-            ptl[taken] = byte;
-            taken += 1;
-            if taken == 12 {
-                break;
-            }
-        }
-        payload += 1;
-    }
-    if taken < 12 {
-        return None;
-    }
+    let header = hevc_config_header(sps)?;
     let mut out = Vec::with_capacity(38 + vps.len() + sps.len() + pps.len());
-    out.push(1);
-    out.extend_from_slice(&ptl);
-    out.extend_from_slice(&[0xf0, 0x00, 0xfc, 0xfd, 0xf8, 0xf8, 0x00, 0x00, 0x0f, 3]);
+    out.extend_from_slice(&header);
     for (nal_type, nal) in [(32u8, vps), (33u8, sps), (34u8, pps)] {
         out.push(0x80 | nal_type);
         out.extend_from_slice(&1u16.to_be_bytes());
@@ -2361,6 +2440,8 @@ enum SessionEvent {
 struct EncodeFrameItem {
     force_key: bool,
     restore: bool,
+    airplay_flags: bool,
+    sync_interval: u32,
     bitrate: u32,
     frame_id: i64,
     host_pts_us: i64,
@@ -2421,6 +2502,7 @@ struct Session {
     encode_open_error: i32,
     properties: EncoderProperties,
     bitrate: u32,
+    sync_interval: u32,
     color_matrix: ColorMatrix,
     nal_length: usize,
     parameter_sets: Vec<u8>,
@@ -2447,6 +2529,7 @@ impl Session {
             encode_open_error: 0,
             properties: EncoderProperties::default(),
             bitrate: 0,
+            sync_interval: u32::MAX,
             color_matrix: ColorMatrix::Rec709,
             nal_length: 4,
             parameter_sets: Vec::new(),
@@ -3159,6 +3242,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
     let mut last_pts_us = None;
     let mut bitrate = arg.controls.bitrate;
     let mut request_sync = true;
+    let mut since_sync = 0u32;
     let mut pending_restore = None;
     let mut restores = 0u64;
     let mut drain_at = Instant::now();
@@ -3234,7 +3318,12 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 let pack_buf = &mut bytes[OCDC_HEADER_LEN..];
                 pack_buf[0..8].copy_from_slice(&item.host_pts_us.to_le_bytes());
                 let restore = item.restore && pending_restore.is_none();
-                let flags = u32::from(item.force_key || request_sync || restore);
+                // VideoToolbox gives an exact number of pictures, which can
+                // change mid-stream and need not be a whole second.
+                let due = arg.controls.gop == AIRPLAY_SCREEN_GOP
+                    && item.sync_interval != u32::MAX
+                    && since_sync >= item.sync_interval;
+                let flags = u32::from(item.force_key || request_sync || restore || due);
                 pack_buf[8..12].copy_from_slice(&flags.to_le_bytes());
                 let copied = host_bridge::with_surface(item.surface_id, true, |layout, base| {
                     copy_surface_to_encoder(
@@ -3269,6 +3358,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     bitrate = item.bitrate;
                 }
                 if arg.io.send(packet.clone()) {
+                    since_sync = if flags != 0 { 1 } else { since_sync.saturating_add(1) };
                     if restore {
                         pending_restore = Some(item.host_pts_us);
                         restores += 1;
@@ -3284,6 +3374,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
             }
             SessionEvent::EncodedPacket { pts, flags, data } => {
                 let mut avcc = Vec::with_capacity(data.len() + 64);
+                let mut last_nal = 0;
                 let mut picture = false;
                 let mut first_slice = None;
                 let mut idr = false;
@@ -3354,6 +3445,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                             key = true;
                         }
                     }
+                    last_nal = avcc.len();
                     avcc.extend_from_slice(&(nal.len() as u32).to_be_bytes());
                     avcc.extend_from_slice(nal);
                 }
@@ -3363,10 +3455,18 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         g.enc_frames.iter().position(|f| f.host_pts_us == pts).and_then(|pos| g.enc_frames.remove(pos))
                     };
                     if let Some(frame) = matched {
+                        if frame.airplay_flags {
+                            // The receiver strips a flags byte from the last NAL.
+                            // Include it in that NAL's length or it strips picture
+                            // data instead. A zero advertises no optional fields.
+                            let length = avcc.len() - last_nal - 4 + 1;
+                            avcc[last_nal..last_nal + 4].copy_from_slice(&(length as u32).to_be_bytes());
+                            avcc.push(0);
+                        }
                         if pending_restore.is_some_and(|t| pts >= t) {
-                            // Coalesce while a sync request is in flight. Retry
-                            // if a vendor returned an inter picture instead.
-                            request_sync |= !idr;
+                            // AVC SetDPB needs an IDR. A HEVC receiver can also
+                            // restart at a clean random-access picture (CRA).
+                            request_sync |= if hevc { !key } else { !idr };
                             pending_restore = None;
                         }
                         if !described {
@@ -3453,6 +3553,7 @@ struct Client {
     queue: Arc<Mutex<GuestQueue>>,
     decode_codecs: u32,
     encode_codecs: u32,
+    avconferenced: bool,
     backend_name: String,
     pool: Arc<ReadonlyPool>,
     io: Arc<LinkIo>,
@@ -3462,7 +3563,7 @@ struct Client {
 }
 
 impl Client {
-    fn open(socket_path: &[u8]) -> Result<Self, i32> {
+    fn open(socket_path: &[u8], sender: &CStr) -> Result<Self, i32> {
         let sock = connect_unix_stream(socket_path).ok_or(kIOReturnNoDevice)?;
         if !send_all_blocking(sock.as_raw_fd(), &ocdc_message(MSG_HELLO, 0, &OCDC_VERSION.to_le_bytes())) {
             return Err(kIOReturnError);
@@ -3519,6 +3620,7 @@ impl Client {
             queue: Arc::new(Mutex::new(GuestQueue { queue_addr: 0, notify_port: 0 })),
             decode_codecs,
             encode_codecs,
+            avconferenced: sender == c"/usr/libexec/avconferenced",
             backend_name,
             pool,
             io,
@@ -3678,7 +3780,9 @@ impl Client {
                         }
                     }
                 }
-                s.bitrate = s.properties.controls().bitrate;
+                let controls = s.properties.controls();
+                s.bitrate = controls.bitrate;
+                s.sync_interval = controls.gop;
                 self.reply_status(&h, 0);
             }
             x if x == cc(b"dset") || x == cc(b"dmul") || x == cc(b"epfr") => {
@@ -3827,7 +3931,9 @@ impl Client {
             let k3 = p.string("VTRating");
             let v3 = p.integer(400);
             let k4 = p.string("CMClassImplementationID");
-            let v4 = p.string(id);
+            // AVConference asks for this exact HEVC implementation by name.
+            // The codec mask above still requires a working host encoder.
+            let v4 = p.string(if self.avconferenced && is_hevc(*fourcc) { AIRPLAY_HEVC_ID } else { id });
             entries.push(p.dict(&[(k0, v0), (k1, v1), (k2, v2), (k3, v3), (k4, v4)]));
         }
         let list = p.array(&entries);
@@ -3923,6 +4029,7 @@ impl Client {
         let s = self.sessions.entry(h.uuid).or_insert_with(|| Session::new(codec, encoder));
         s.codec = codec;
         s.encoder = encoder;
+        s.properties.airplay_flags = (self.avconferenced && encoder && is_hevc(codec)).then_some(false);
         let mut p = Plist::default();
         let k = p.string("VTHostBuildVersion");
         let label = format!("OneiOS ikernel ({})", self.backend_name);
@@ -3950,7 +4057,8 @@ impl Client {
         let mut entries = vec![(name, desc)];
         if let Some(s) = self.sessions.get(&h.uuid).filter(|s| encoder && s.encoder) {
             let rw = p.string("ReadWrite");
-            for (key, kind) in encoder_properties(s.codec) {
+            let negotiation = s.properties.airplay_flags.map(|_| (AIRPLAY_NEGOTIATION, ""));
+            for (key, kind) in encoder_properties(s.codec).chain(negotiation) {
                 let name = p.string(key);
                 let desc = if kind.is_empty() {
                     p.dict(&[(k_rw, rw)])
@@ -4165,7 +4273,8 @@ impl Client {
         0
     }
 
-    fn open_encoder_session(&mut self, uuid: &[u8; 16], ten_bit: bool) -> i32 {
+    fn open_encoder_session(&mut self, uuid: &[u8; 16], fmt: u32) -> i32 {
+        let ten_bit = surface_sample_bytes(fmt) == 2;
         let Some(s) = self.sessions.get_mut(uuid) else {
             return VT_INVALID_SESSION;
         };
@@ -4184,6 +4293,15 @@ impl Client {
 
         Self::teardown_session(&self.io, s);
         let mut controls = if tiles { EncoderControls::TILE } else { s.properties.controls() };
+        // The screen helper describes video-range BT.709. Leave full-range,
+        // 10-bit, and SD BGRA (converted with BT.601) on their original path.
+        if s.properties.airplay_flags.is_some()
+            && !tiles
+            && controls.gop != 1
+            && (fmt == cc(b"420v") || (fmt == PIXEL_FORMAT_BGRA && (w.max(h) > 720 || w.min(h) > 576)))
+        {
+            controls.gop = AIRPLAY_SCREEN_GOP;
+        }
         // SAFETY: the process executable name is fixed after guest startup.
         let exe = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
         let mirror_rate = MirrorRate::open(&mut controls, codec, exe);
@@ -4292,17 +4410,17 @@ impl Client {
         0
     }
 
-    fn ensure_encoder(&mut self, uuid: &[u8; 16], ten_bit: bool) -> i32 {
+    fn ensure_encoder(&mut self, uuid: &[u8; 16], fmt: u32) -> i32 {
         let Some(s) = self.sessions.get(uuid) else {
             return VT_INVALID_SESSION;
         };
         if s.encode_open_error != 0 {
             return s.encode_open_error;
         }
-        if s.host_session != 0 && (!ten_bit || s.ten_bit || s.tiles) {
+        if s.host_session != 0 && (surface_sample_bytes(fmt) != 2 || s.ten_bit || s.tiles) {
             return 0;
         }
-        let err = self.open_encoder_session(uuid, ten_bit);
+        let err = self.open_encoder_session(uuid, fmt);
         if err != 0 {
             if let Some(s) = self.sessions.get_mut(uuid) {
                 s.encode_open_error = err;
@@ -4321,7 +4439,7 @@ impl Client {
         if pts_p.value.len() < 24 || uui_p.value.len() < 16 {
             return VT_PARAMETER_ERR;
         }
-        let (w, h, ten_bit) = {
+        let (w, h, fmt) = {
             let Some(s) = self.sessions.get(uuid) else { return VT_INVALID_SESSION };
             if !s.encoder || s.tiles || s.width == 0 {
                 return VT_INVALID_SESSION;
@@ -4331,9 +4449,9 @@ impl Client {
             if sample_bytes == 0 && (fmt != PIXEL_FORMAT_BGRA || s.output_sample_bytes != 1) {
                 return VT_PARAMETER_ERR;
             }
-            (s.width, s.height, sample_bytes == 2)
+            (s.width, s.height, fmt)
         };
-        let err = self.ensure_encoder(uuid, ten_bit);
+        let err = self.ensure_encoder(uuid, fmt);
         if err != 0 {
             return err;
         }
@@ -4361,6 +4479,8 @@ impl Client {
         g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
             force_key: options.force_key,
             restore: options.restore,
+            airplay_flags: s.properties.airplay_flags == Some(true),
+            sync_interval: s.sync_interval,
             bitrate: s.bitrate,
             frame_id,
             host_pts_us: 0,
@@ -4406,7 +4526,7 @@ impl Client {
         if sample_bytes == 0 {
             return VT_PARAMETER_ERR;
         }
-        let err = self.ensure_encoder(uuid, sample_bytes == 2);
+        let err = self.ensure_encoder(uuid, fmt);
         if err != 0 {
             return err;
         }
@@ -4421,6 +4541,8 @@ impl Client {
         g.events.push_back(SessionEvent::EncodeFrame(EncodeFrameItem {
             force_key: true,
             restore: false,
+            airplay_flags: false,
+            sync_interval: u32::MAX,
             bitrate: 0,
             frame_id: tile_id,
             host_pts_us: tile_id,
@@ -4557,6 +4679,12 @@ pub fn reset_after_fork() {
 
 /// Opens an `AppleVideoToolboxParavirtualizationUserClient` (`IOServiceOpen` type `0`).
 pub fn open_user_client(connect_type: u32) -> Result<u64, i32> {
+    // SAFETY: the executable path is set before guest code opens IOKit.
+    let sender = crate::global::cbuf(unsafe { &*crate::g_exe_path.get() });
+    open_client_for_sender(connect_type, sender)
+}
+
+fn open_client_for_sender(connect_type: u32, sender: &CStr) -> Result<u64, i32> {
     if connect_type != 0 {
         return Err(kIOReturnBadArgument);
     }
@@ -4564,7 +4692,7 @@ pub fn open_user_client(connect_type: u32) -> Result<u64, i32> {
     if path.is_empty() {
         return Err(kIOReturnNoDevice);
     }
-    let client = Client::open(&path)?;
+    let client = Client::open(&path, sender)?;
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     clients_table().lock().unwrap_or_else(PoisonError::into_inner).insert(handle, Arc::new(Mutex::new(client)));
     Ok(handle)
@@ -4850,6 +4978,50 @@ mod tests {
     }
 
     #[test]
+    fn airplay_flags_require_negotiated_features_and_are_session_local() {
+        let mut p = Plist::default();
+        let long = p.string(&"FLS1".repeat(40));
+        let empty = p.string("");
+        let bare = p.string("FLS");
+        let invalid = p.integer(42);
+        let mut receiver = EncoderProperties { airplay_flags: Some(false), ..Default::default() };
+        let mut ordinary = EncoderProperties::default();
+        for (id, expected) in
+            [(long, true), (empty, false), (long, true), (bare, false), (long, true), (invalid, false)]
+        {
+            let bytes = p.encode(id).unwrap();
+            let list = PropertyList::parse(&bytes).unwrap();
+            receiver.set(cc(b"hvc1"), "NegotiationDetails", &list, id);
+            ordinary.set(cc(b"hvc1"), "NegotiationDetails", &list, id);
+            assert_eq!(receiver.airplay_flags, Some(expected));
+            assert_eq!(ordinary.airplay_flags, None);
+        }
+    }
+
+    #[test]
+    fn airplay_missing_slices_request_recovery_even_when_no_slice_survived() {
+        let mut p = Plist::default();
+        let loss = p.string("EncoderFirstMbInRecvSlices");
+        let key = p.string("EncoderForceKeyframe");
+        let no = p.boolean(false);
+        let first = p.integer(0);
+        let received = [p.array(&[]), p.array(&[first]), p.data(&[])];
+        let options = |p: &Plist, top, codec| {
+            let mut frame = VtWriter::new(cc(b"efrm"), FLAG_REQUEST, &[0; 16], 1);
+            assert!(frame.plist(cc(b",fpr"), p, top));
+            frame_options(&frame.into_bytes(), codec, &EncoderProperties::default())
+        };
+        for value in received {
+            let top = p.dict(&[(loss, value), (key, no)]);
+            for codec in [cc(b"hvc1"), cc(b"hev1"), cc(b"avc1")] {
+                assert_eq!(options(&p, top, codec), FrameOptions { restore: true, ..Default::default() });
+            }
+        }
+        let top = p.dict(&[(key, no)]);
+        assert_eq!(options(&p, top, cc(b"hvc1")), FrameOptions::default());
+    }
+
+    #[test]
     fn avc_recovery_honors_frame_rate_limits_and_restore_requests() {
         let mut props = EncoderProperties { limit_bps: 6_000_000, ..Default::default() };
         let mut p = Plist::default();
@@ -4946,6 +5118,36 @@ mod tests {
     }
 
     #[test]
+    fn airplay_hevc_opens_at_the_screen_rate_and_honours_later_limits() {
+        let mut props = EncoderProperties { airplay_flags: Some(false), ..Default::default() };
+        let set = |props: &mut EncoderProperties, key, n| {
+            let mut p = Plist::default();
+            let top = p.integer(n);
+            let raw = p.encode(top).unwrap();
+            props.set(cc(b"hvc1"), key, &PropertyList::parse(&raw).unwrap(), top);
+        };
+        for (name, n) in [("AverageBitRate", 10_000_000), ("ExpectedFrameRate", 60)] {
+            let mut p = Plist::default();
+            let val = props.copy(cc(b"hvc1"), name, &mut p).unwrap();
+            let raw = p.encode(val).unwrap();
+            assert_eq!(PropertyList::parse(&raw).unwrap().number(val), Some(n as f64));
+        }
+        assert_eq!(props.controls(), EncoderControls { bitrate: 10_000_000, fps: 60, mode: 2, gop: u32::MAX });
+        set(&mut props, "AverageBitRate", 7_500_000);
+        set(&mut props, "ExpectedFrameRate", 48);
+        set(&mut props, "ExpectedFrameRate", 0);
+        set(&mut props, "ExpectedFrameRate", 241);
+        set(&mut props, "AverageBitRate", 0);
+        set(&mut props, "MaxKeyFrameInterval", 36);
+        assert_eq!(props.controls(), EncoderControls { bitrate: 7_500_000, fps: 48, mode: 2, gop: 36 });
+        props.limit_bps = 5_000_000;
+        set(&mut props, "ConstantBitRate", 6_000_000);
+        assert_eq!(props.controls().bitrate, 5_000_000);
+        set(&mut props, "MaxKeyFrameInterval", 0);
+        assert_eq!(props.controls().gop, u32::MAX);
+    }
+
+    #[test]
     fn encoder_properties_are_bounded_and_follow_hosted_rate_and_gop_rules() {
         let mut p = Plist::default();
         let constant = p.string("ConstantBitRate");
@@ -5001,12 +5203,13 @@ mod tests {
     /// Starts a mock `codec_link` server answering HELLO (4 decoders + 2 encoders), OPEN, FEED -> FRAME,
     /// DRAIN -> EOS, ENC_OPEN, ENC_FEED -> ENC_CODED, ENC_DRAIN -> ENC_EOS.
     fn spawn_mock_host(path: &str) -> std::thread::JoinHandle<()> {
-        spawn_mock_host_with_gate(path, None)
+        spawn_mock_host_with_gate(path, None, false)
     }
 
     fn spawn_mock_host_with_gate(
         path: &str,
         frame_gate: Option<std::sync::mpsc::Receiver<()>>,
+        airplay: bool,
     ) -> std::thread::JoinHandle<()> {
         let _ = std::fs::remove_file(path);
         let listener = UnixListener::bind(path).unwrap();
@@ -5047,6 +5250,7 @@ mod tests {
             let mut enc_feeds = 0;
             let mut changed = false;
             let mut tiles = false;
+            let mut mirroring = false;
             let mut dec_w = 0u32;
             let mut dec_h = 0u32;
             while let Some((h, p)) = recv_ocdc(fd) {
@@ -5089,10 +5293,20 @@ mod tests {
                     }
                     MSG_ENC_OPEN => {
                         tiles = p[8..12] == 96u32.to_le_bytes();
-                        assert_eq!(p[0..4], u32::from(tiles).to_le_bytes());
+                        mirroring = !tiles && p[0..4] == 1u32.to_le_bytes();
+                        assert_eq!(p[0..4], u32::from(tiles || mirroring).to_le_bytes());
                         let config: Vec<_> =
                             p[16..].as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
-                        assert_eq!(config, if tiles { [0, 1, 0, 0, 2] } else { [8_000_000, 90, 60, 1, 2] });
+                        let expected = if tiles {
+                            [0, 1, 0, 0, 2]
+                        } else if airplay {
+                            [10_000_000, u32::MAX - 1, 60, 2, 2]
+                        } else if mirroring {
+                            [0, u32::MAX, 0, 1, 2]
+                        } else {
+                            [8_000_000, 90, 60, 1, 2]
+                        };
+                        assert_eq!(config, expected);
                         assert_eq!(p[4..8], if tiles { MEDIA_PIXFMT_P010 } else { MEDIA_PIXFMT_NV12 }.to_le_bytes());
                         let mut r = [0u8; 12];
                         r[0..4].copy_from_slice(&h.session.to_le_bytes());
@@ -5109,18 +5323,32 @@ mod tests {
                     MSG_ENC_FEED => {
                         let pts = i64::from_le_bytes(p[0..8].try_into().unwrap());
                         enc_feeds += 1;
-                        assert_eq!(p[8..12], u32::from(matches!(enc_feeds, 1 | 2 | 4)).to_le_bytes());
+                        let sync = if mirroring {
+                            // Loss on the third picture, then a retry because the
+                            // codec ignored the first request. No restart after CRA.
+                            matches!(enc_feeds, 1 | 3 | 4 | 5) || (airplay && enc_feeds == 7)
+                        } else {
+                            matches!(enc_feeds, 1 | 2 | 4)
+                        };
+                        assert_eq!(p[8..12], u32::from(sync).to_le_bytes(), "sync on feed {enc_feeds}");
                         if tiles {
                             assert_eq!(p.len(), 12 + 96 * 96 * 3);
                         }
-                        if enc_feeds == 6 {
+                        if mirroring {
+                            assert_eq!(p.len(), 12 + 128 * 128 * 3 / 2);
+                            assert_eq!(changed, enc_feeds > 1);
+                            let (luma, chroma) = p[12..].split_at(128 * 128);
+                            assert!(luma.iter().all(|&v| v == 82));
+                            assert!(chroma.chunks_exact(2).all(|pair| pair == [90, 240]));
+                        }
+                        if enc_feeds == 6 && !mirroring {
                             continue;
                         } // outstanding until the test's failed drain
-                        if enc_feeds == 5 {
+                        if enc_feeds == 5 && !mirroring {
                             // The guest has queued its completions and the next frame before this P-frame arrives.
                             frame_gate.as_ref().unwrap().recv_timeout(HOST_WAIT_TIMEOUT).unwrap();
                         }
-                        if enc_feeds == 2 {
+                        if enc_feeds == 2 && !mirroring {
                             assert!(changed);
                             assert_eq!(pts, 1_250_000);
                             // A delayed duplicate of frame 0 must not consume frame 501.
@@ -5136,12 +5364,19 @@ mod tests {
                         let mut coded = Vec::new();
                         coded.extend_from_slice(&pts.to_le_bytes());
                         coded.extend_from_slice(&0u32.to_le_bytes()); // infer sync from the actual IDR
-                        if tiles {
-                            coded.extend_from_slice(&[0, 0, 1, 0x40, 1, 0x0c, 1]);
-                            coded.extend_from_slice(&[
-                                0, 0, 1, 0x42, 1, 1, 2, 0x60, 0, 0, 3, 0, 0, 0x90, 0, 0, 3, 0, 0, 3, 0, 153, 0xa0, 2,
-                            ]);
-                            coded.extend_from_slice(&[0, 0, 1, 0x44, 1, 0xc1, 0x72]);
+                        if mirroring && enc_feeds > 1 {
+                            // CRA on retry, the next loss and a guest interval.
+                            // All other non-initial pictures are TRAIL_R.
+                            let nal = if matches!(enc_feeds, 4 | 5 | 7) { 21 } else { 1 };
+                            if enc_feeds == 3 {
+                                coded.extend_from_slice(&[0, 0, 0, 1, 2, 1, 0x11]);
+                            }
+                            coded.extend_from_slice(&[0, 0, 1, nal << 1, 1, 0xaa]);
+                        } else if tiles || mirroring {
+                            for nal in hevc_sets(if tiles { HVCC_TILE } else { HVCC_MIRROR }) {
+                                coded.extend_from_slice(&[0, 0, 1]);
+                                coded.extend_from_slice(nal);
+                            }
                             coded.extend_from_slice(&[0, 0, 1, 0x26, 1, 0xaa]);
                         } else if enc_feeds == 5 {
                             coded.extend_from_slice(&[0, 0, 0, 1, 0x41, 0x88, 0x84, 0x21]);
@@ -5169,6 +5404,74 @@ mod tests {
         })
     }
 
+    // hvcC from six testsrc2 pictures encoded with libx265 at 30 fps,
+    // no B frames. Match the guest fixtures' dimensions and source depths.
+    const HVCC_MIRROR: &[u8] = &[
+        0x01, 0x01, 0x60, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0xf0, 0x00, 0xfc, 0xfd, 0xf8,
+        0xf8, 0x00, 0x00, 0x0f, 0x03, 0xa0, 0x00, 0x01, 0x00, 0x18, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x01, 0x60,
+        0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x92, 0x80, 0x90, 0xa1, 0x00,
+        0x01, 0x00, 0x28, 0x42, 0x01, 0x01, 0x01, 0x60, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x1e, 0xa0, 0x10, 0x20, 0x20, 0x59, 0x64, 0xa9, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0x00, 0x00,
+        0x03, 0x00, 0x80, 0x00, 0x00, 0x0f, 0x04, 0xa2, 0x00, 0x01, 0x00, 0x07, 0x44, 0x01, 0xc1, 0x72, 0xb4, 0x22,
+        0x40,
+    ];
+    const HVCC_TILE: &[u8] = &[
+        0x01, 0x02, 0x20, 0x00, 0x00, 0x00, 0x90, 0x00, 0x00, 0x00, 0x00, 0x00, 0x1e, 0xf0, 0x00, 0xfc, 0xfd, 0xfa,
+        0xfa, 0x00, 0x00, 0x0f, 0x03, 0xa0, 0x00, 0x01, 0x00, 0x18, 0x40, 0x01, 0x0c, 0x01, 0xff, 0xff, 0x02, 0x20,
+        0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, 0x1e, 0x92, 0x80, 0x90, 0xa1, 0x00,
+        0x01, 0x00, 0x28, 0x42, 0x01, 0x01, 0x02, 0x20, 0x00, 0x00, 0x03, 0x00, 0x90, 0x00, 0x00, 0x03, 0x00, 0x00,
+        0x03, 0x00, 0x1e, 0xa0, 0x30, 0x81, 0x84, 0xd9, 0x64, 0xa9, 0x24, 0xca, 0xf0, 0x16, 0x80, 0x80, 0x00, 0x00,
+        0x03, 0x00, 0x80, 0x00, 0x00, 0x0f, 0x04, 0xa2, 0x00, 0x01, 0x00, 0x07, 0x44, 0x01, 0xc1, 0x72, 0xb4, 0x22,
+        0x40,
+    ];
+
+    fn hevc_sets(record: &[u8]) -> [&[u8]; 3] {
+        let mut arrays = &record[23..];
+        std::array::from_fn(|_| {
+            let n = be16(&arrays[3..5]) as usize;
+            let (nal, rest) = arrays[5..].split_at(n);
+            arrays = rest;
+            nal
+        })
+    }
+
+    #[test]
+    fn hevc_rebuilds_main_and_main10_screen_format_descriptions() {
+        for (expected, width) in [(HVCC_MIRROR, 128), (HVCC_TILE, 96)] {
+            let [vps, sps, pps] = hevc_sets(expected);
+            let record = build_config_record(true, vps, sps, pps).unwrap();
+            assert_eq!(record[17..19], expected[17..19], "luma and chroma bit depths");
+            assert_eq!(record, expected);
+            let desc = build_image_desc(b"hvc1", width, width, b"hvcC", &record);
+            let image = parse_image_description(&desc).unwrap();
+            assert!(decodable_format(&image));
+            let (length, data) = extract_parameter_sets(&image).unwrap();
+            assert_eq!(length, 4);
+            let start = &[0, 0, 0, 1][..];
+            assert_eq!(data, [start, vps, start, sps, start, pps].concat());
+        }
+    }
+
+    #[test]
+    fn hevc_header_handles_sublayers_and_rejects_truncated_or_oversized_sets() {
+        let [vps, sps, pps] = hevc_sets(HVCC_TILE);
+        let mut layers = sps.to_vec();
+        layers[2] = 2; // two temporal layers, non-nested
+                       // One sublayer with its own profile and level, following general_level_idc.
+        layers.splice(18..18, [0xc0, 0].into_iter().chain([0x55; 12]));
+        let record = build_config_record(true, vps, &layers, pps).unwrap();
+        assert_eq!(&record[16..19], &[0xfd, 0xfa, 0xfa]);
+        assert_eq!(record[21], 0x13);
+        for len in 0..32 {
+            assert_eq!(hevc_config_header(&layers[..len]), None);
+        }
+        layers[2] = 14; // reserved sublayer count
+        assert!(hevc_config_header(&layers).is_none());
+        let huge = vec![0; 1 << 16];
+        assert!(build_config_record(true, &huge, sps, pps).is_none());
+        assert!(build_config_record(true, vps, sps, &huge).is_none());
+    }
+
     #[test]
     fn hvcc_strips_emulation_prevention_bytes() {
         // Real HEVC Main SPS with `60 00 00 03 00` emulation prevention inside compatibility flags
@@ -5181,7 +5484,7 @@ mod tests {
             0x60, 0x00, 0x00, 0x03, 0x00, // compatibility_flags (4 bytes -> 60 00 00 00)
             0x90, 0x00, 0x00, 0x03, 0x00, 0x00, 0x03, 0x00, // constraint_flags (6 bytes -> 90 00 00 00 00 00)
             153,  // general_level_idc = 5.1
-            0xa0, 0x02,
+            0xa0, 0x18, 0x20, 0x71, 0xf7, 0x96, 0x4a,
         ];
         let pps = [0x44, 0x01, 0xc1, 0x72];
         let hvcc = build_config_record(true, &vps, &sps, &pps).expect("hvcC");
@@ -5346,12 +5649,17 @@ mod tests {
         w_frm.s64(cc(b",frm"), 101);
         w_frm.para(cc(b",sbf"), cc(b"=sbf"), &sbuf.buf);
         send_guest_msg(handle, send_addr, &w_frm.into_bytes(), &[]);
-        let r_frm = dequeue_guest(queue_addr);
+        // The worker can request a buffer as soon as the host processes FEED,
+        // independently of when the request handler queues the frame reply.
+        let mut r_frm = dequeue_guest(queue_addr);
+        let mut dbuf = dequeue_guest(queue_addr);
+        if parse_vt_header(&r_frm).unwrap().msg_type == cc(b"Dbuf") {
+            std::mem::swap(&mut r_frm, &mut dbuf);
+        }
         assert_eq!(parse_vt_header(&r_frm).unwrap().msg_type, cc(b"dfrm"));
         assert_eq!(param_s32(&r_frm, cc(b",err")), Some(0));
 
         // Worker asks `Dbuf` -> guest replies with IOSurface 9001 -> worker copies NV12 & sends `Demt`.
-        let dbuf = dequeue_guest(queue_addr);
         let h_dbuf = parse_vt_header(&dbuf).unwrap();
         assert_eq!(h_dbuf.msg_type, cc(b"Dbuf"));
         let mut r_dbuf = VtWriter::new(cc(b"Dbuf"), FLAG_GUEST_REPLY, &uuid, h_dbuf.request);
@@ -5396,15 +5704,10 @@ mod tests {
         server.join().unwrap();
     }
 
-    #[test]
-    fn encoder_session_lifecycle_emits_efds_and_eemt() {
-        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-        let path = temp_sock_path("enc");
-        let (release_frame, gate) = std::sync::mpsc::channel();
-        let server = spawn_mock_host_with_gate(&path, Some(gate));
-        let cpath = CString::new(path.clone()).unwrap();
+    fn open_streaming_test_client(path: &str, sender: &CStr) -> (u64, u64, u64) {
+        let cpath = CString::new(path).unwrap();
         set_socket(&cpath);
-        let handle = open_user_client(0).expect("open_user_client");
+        let handle = open_client_for_sender(0, sender).expect("open_user_client");
 
         let req0 = MethodRequest {
             selector: 0,
@@ -5421,6 +5724,169 @@ mod tests {
         let send_addr = resp0.scalars[1];
         let queue_addr = resp0.scalars[2];
         assert_eq!(register_notification_port(handle, 0, 0x1004), kIOReturnSuccess);
+        (handle, send_addr, queue_addr)
+    }
+
+    fn install_streaming_test_surface(surf_id: u32) {
+        let bpr = 256u64;
+        let y_bytes = bpr * 128;
+        let uv_bytes = bpr * 64;
+        // Video-range red with padding in both planes. The packed socket
+        // frame must retain chroma and leave out the row padding.
+        let mut pixels = vec![0xcdu8; (y_bytes + uv_bytes) as usize];
+        let (y, uv) = pixels.split_at_mut(y_bytes as usize);
+        for row in y.chunks_exact_mut(bpr as usize) {
+            row[..128].fill(82);
+        }
+        let red_uv = [90, 240].repeat(64);
+        for row in uv.chunks_exact_mut(bpr as usize) {
+            row[..128].copy_from_slice(&red_uv);
+        }
+        host_bridge::test_surfaces().lock().unwrap().insert(
+            surf_id,
+            host_bridge::TestSurface {
+                layout: SurfaceLayout {
+                    alloc_size: y_bytes + uv_bytes,
+                    pixel_format: cc(b"420v"),
+                    plane_count: 2,
+                    planes: [
+                        SurfacePlane { width: 128, height: 128, offset: 0, bytes_per_row: bpr },
+                        SurfacePlane { width: 64, height: 64, offset: y_bytes, bytes_per_row: bpr },
+                    ],
+                },
+                pixels,
+                seed: 7,
+                locks: 0,
+                unlocks: 0,
+            },
+        );
+    }
+
+    #[test]
+    fn airplay_hevc_retries_lost_slices_and_returns_independent_samples() {
+        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        verify_hevc_stream(c"/usr/libexec/avconferenced", true);
+        verify_hevc_stream(c"/usr/libexec/replayd", false);
+    }
+
+    fn verify_hevc_stream(sender: &CStr, airplay: bool) {
+        let path = temp_sock_path("mirror");
+        let server = spawn_mock_host_with_gate(&path, None, airplay);
+        let (handle, send, queue) = open_streaming_test_client(&path, sender);
+        let uuid = [0x38; 16];
+        let surface = 9006;
+        install_streaming_test_surface(surface);
+        send_guest_msg(handle, send, &VtWriter::new(cc(b"encs"), FLAG_REQUEST, &uuid, 0).into_bytes(), &[]);
+        let encs = dequeue_guest(queue);
+        let names = find_param(&encs, cc(b",enc")).unwrap().value;
+        let id = b"com.apple.videotoolbox.videoencoder.hevc";
+        assert_eq!(names.windows(id.len()).any(|name| name == id), airplay);
+        let mut add = VtWriter::new(cc(b"+enc"), FLAG_REQUEST, &uuid, 1);
+        add.s32(cc(b",cod"), cc(b"hvc1") as i32);
+        send_guest_msg(handle, send, &add.into_bytes(), &[]);
+        assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+        let mut start = VtWriter::new(cc(b"esta"), FLAG_REQUEST, &uuid, 2);
+        start.size32(cc(b",vdi"), 128, 128);
+        send_guest_msg(handle, send, &start.into_bytes(), &[]);
+        assert_eq!(parse_vt_header(&dequeue_guest(queue)).unwrap().msg_type, cc(b"Epba"));
+        assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+        send_guest_msg(handle, send, &VtWriter::new(cc(b"esup"), FLAG_REQUEST, &uuid, 4).into_bytes(), &[]);
+        let supported = dequeue_guest(queue);
+        let props = PropertyList::parse(find_param(&supported, cc(b",sup")).unwrap().value).unwrap();
+        assert_eq!(props.dictionary().unwrap().any(|(k, _)| k == "NegotiationDetails"), airplay);
+        let acknowledge = |msg: &[u8], kind| {
+            let h = parse_vt_header(msg).unwrap();
+            assert_eq!(h.msg_type, kind);
+            let mut reply = VtWriter::new(kind, FLAG_GUEST_REPLY, &uuid, h.request);
+            reply.s32(cc(b",err"), 0);
+            send_guest_msg(handle, send, &reply.into_bytes(), &[]);
+        };
+        // IDR, inter, ignored sync request, retry gets CRA, another loss
+        // immediately gets CRA, ordinary inter. Then exercise a two-frame
+        // AVConference interval and turn it off just before the next refresh.
+        for id in 1..=if airplay { 9 } else { 6 } {
+            let mut properties = Plist::default();
+            if id == 2 || id == 5 {
+                // A list containing just the FLS marker negotiates no features.
+                let key = properties.string("NegotiationDetails");
+                let value = properties.string(if id == 2 { "FLS1" } else { "FLS" });
+                let set = if id == 2 {
+                    let mut set = VtWriter::new(cc(b"emul"), FLAG_REQUEST, &uuid, 5);
+                    let entries = properties.dict(&[(key, value)]);
+                    assert!(set.plist(cc(b",pro"), &properties, entries));
+                    set
+                } else {
+                    let mut set = VtWriter::new(cc(b"eset"), FLAG_REQUEST, &uuid, 6);
+                    assert!(set.plist(cc(b",key"), &properties, key));
+                    assert!(set.plist(cc(b",val"), &properties, value));
+                    set
+                };
+                send_guest_msg(handle, send, &set.into_bytes(), &[]);
+                assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+            }
+            if id == 2 || (airplay && matches!(id, 6 | 9)) {
+                let key = properties.string(if id == 2 { "AverageBitRate" } else { "MaxKeyFrameInterval" });
+                let value = properties.integer(match id {
+                    2 => 4_000_000,
+                    6 => 2,
+                    _ => 0,
+                });
+                let mut set = VtWriter::new(cc(b"eset"), FLAG_REQUEST, &uuid, 20 + id as u64);
+                assert!(set.plist(cc(b",key"), &properties, key));
+                assert!(set.plist(cc(b",val"), &properties, value));
+                send_guest_msg(handle, send, &set.into_bytes(), &[]);
+                assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+            }
+            let mut frame = VtWriter::new(cc(b"efrm"), FLAG_REQUEST, &uuid, 10 + id as u64);
+            frame.s64(cc(b",frm"), id);
+            frame.para(cc(b",pts"), cc(b"=tim"), &test_time(id, 60, 1));
+            frame.uuid(cc(b",uui"), &[0x39; 16]);
+            if matches!(id, 3 | 5) {
+                let key = properties.string("EncoderFirstMbInRecvSlices");
+                let empty = properties.array(&[]);
+                let loss = properties.dict(&[(key, empty)]);
+                assert!(frame.plist(cc(b",fpr"), &properties, loss));
+            }
+            send_guest_msg(handle, send, &frame.into_bytes(), &[surface]);
+            assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+            if id == 1 {
+                let description = dequeue_guest(queue);
+                assert_eq!(param_s32(&description, cc(b",cod")), Some(cc(b"hvc1") as i32));
+                let ext = find_param(&description, cc(b",ext")).unwrap().value;
+                assert!(ext.windows(HVCC_MIRROR.len()).any(|v| v == HVCC_MIRROR));
+                acknowledge(&description, cc(b"Efds"));
+            }
+            let msg = dequeue_guest(queue);
+            assert_eq!(param_s64(&msg, cc(b",frm")), Some(id));
+            assert_eq!(param_s32(&msg, cc(b",err")), Some(0));
+            let sample = sample_body(&msg);
+            let depends = !matches!(id, 1 | 4 | 5 | 7);
+            assert_eq!(sample_flag(sample, "DependsOnOthers"), Some(depends));
+            assert_eq!(sample_flag(sample, "NotSync"), depends.then_some(true));
+            let payload = find_atom(sample, cc(b"sdat")).unwrap().body;
+            assert_eq!(find_atom(sample, cc(b"ssiz")).unwrap().body, (payload.len() as u32).to_le_bytes());
+            let mut last = payload;
+            if id == 3 {
+                assert_eq!(&payload[..7], &[0, 0, 0, 3, 2, 1, 0x11]);
+                last = &payload[7..];
+            }
+            assert_eq!(be32(last) as usize, last.len() - 4);
+            let trailer = airplay && (2..=4).contains(&id);
+            assert_eq!(&last[6..], if trailer { &[0xaa, 0][..] } else { &[0xaa][..] });
+            acknowledge(&msg, cc(b"Eemt"));
+        }
+        assert_eq!(close_user_client(handle), kIOReturnSuccess);
+        server.join().unwrap();
+        host_bridge::test_surfaces().lock().unwrap().remove(&surface);
+    }
+
+    #[test]
+    fn encoder_session_lifecycle_emits_efds_and_eemt() {
+        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = temp_sock_path("enc");
+        let (release_frame, gate) = std::sync::mpsc::channel();
+        let server = spawn_mock_host_with_gate(&path, Some(gate), false);
+        let (handle, send_addr, queue_addr) = open_streaming_test_client(&path, c"/usr/libexec/replayd");
 
         let uuid = [0x33u8; 16];
         // `encs` lists H.264 & HEVC; `jcap` returns -12908.
@@ -5468,27 +5934,7 @@ mod tests {
 
         // Submit `efrm` with a 128x128 `420v` surface -> receive `Efds` + `Eemt`.
         let surf_id = 9002u32;
-        let bpr = 256u64;
-        let y_bytes = bpr * 128;
-        let uv_bytes = bpr * 64;
-        host_bridge::test_surfaces().lock().unwrap().insert(
-            surf_id,
-            host_bridge::TestSurface {
-                layout: SurfaceLayout {
-                    alloc_size: y_bytes + uv_bytes,
-                    pixel_format: cc(b"420v"),
-                    plane_count: 2,
-                    planes: [
-                        SurfacePlane { width: 128, height: 128, offset: 0, bytes_per_row: bpr },
-                        SurfacePlane { width: 64, height: 64, offset: y_bytes, bytes_per_row: bpr },
-                    ],
-                },
-                pixels: vec![0x42u8; (y_bytes + uv_bytes) as usize],
-                seed: 7,
-                locks: 0,
-                unlocks: 0,
-            },
-        );
+        install_streaming_test_surface(surf_id);
 
         let mut w_frm = VtWriter::new(cc(b"efrm"), FLAG_REQUEST, &uuid, 5);
         w_frm.s64(cc(b",frm"), 500);
@@ -5754,7 +6200,8 @@ mod tests {
         let tecd = dequeue_guest(queue_addr);
         let h_tecd = parse_vt_header(&tecd).unwrap();
         assert_eq!(h_tecd.msg_type, cc(b"TEcd"));
-        assert!(find_param(&tecd, cc(b",ext")).unwrap().value.windows(4).any(|v| v == b"hvcC"));
+        let ext = find_param(&tecd, cc(b",ext")).unwrap().value;
+        assert!(ext.windows(HVCC_TILE.len()).any(|v| v == HVCC_TILE));
         let mut r_tecd = VtWriter::new(cc(b"TEcd"), FLAG_GUEST_REPLY, &uuid, h_tecd.request);
         r_tecd.s32(cc(b",err"), 0);
         send_guest_msg(handle, send_addr, &r_tecd.into_bytes(), &[]);

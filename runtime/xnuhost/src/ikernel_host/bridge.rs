@@ -239,6 +239,7 @@ impl Bridge {
     pub fn new_with_control(cpus: usize, paths: Paths, control: Option<ControlReporter>) -> Arc<Bridge> {
         let rates = Arc::new(Rates::default());
         let r = rates.clone();
+        let power_rates = rates.clone();
         let bright: Arc<Mutex<Option<Arc<Bright>>>> = Arc::new(Mutex::new(None));
         let br = bright.clone();
         let kgsl: Arc<Mutex<Option<Arc<KgslBoost>>>> = Arc::new(Mutex::new(None));
@@ -249,6 +250,7 @@ impl Bridge {
             Box::new(move |s, us| Sensors::on_rate(&r, s, us)),
             Box::new(move |on, hz| {
                 let mode = super::panel::classify_power(on, hz);
+                power_rates.display(mode);
                 if let Some(c) = &control_power {
                     let is_aod = matches!(mode, super::panel::PowerMode::Aod);
                     let is_off = matches!(mode, super::panel::PowerMode::Off);
@@ -414,7 +416,7 @@ impl Bridge {
         *self.input.lock().unwrap_or_else(|e| e.into_inner()) =
             Reader::start(self.panel.clone(), on_power_key, boost.clone(), self.paths.touch_wake, rim);
         if self.paths.pen_enabled {
-            let kg_pen = boost;
+            let kg_pen = boost.clone();
             let on_pen_touch = Box::new(move || {
                 if let Some(k) = &kg_pen {
                     k.on_touch();
@@ -494,6 +496,7 @@ impl Bridge {
             cap_dwell_ms: self.paths.thermal_cap_dwell_ms,
             bg_backoff: true,
             control: self.control.clone(),
+            kgsl: boost,
         };
         *self.thermal_als.lock().unwrap_or_else(|e| e.into_inner()) =
             Some(ThermalAlsLink::start_with_als_cb(self.environment.clone(), bright_arc.clone(), false, tcfg, on_als));

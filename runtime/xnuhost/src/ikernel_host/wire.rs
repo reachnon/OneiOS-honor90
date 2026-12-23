@@ -24,6 +24,8 @@ pub const IDPW: u32 = tag(b"IDPW");
 pub const IDSR: u32 = tag(b"IDSR");
 pub const IDCX: u32 = tag(b"IDCX");
 pub const IDTC: u32 = tag(b"IDTC");
+pub const IDTP: u32 = tag(b"IDTP");
+pub const IDPT: u32 = tag(b"IDPT");
 pub const IDTM: u32 = tag(b"IDTM");
 pub const IDKY: u32 = tag(b"IDKY");
 pub const IDCR: u32 = tag(b"IDCR");
@@ -89,7 +91,8 @@ impl Sensor {
     }
 }
 
-/// HID usage pages and usages of the phone's buttons ('IDKY').
+/// HID usage pages and usages of the phone's buttons and external keyboards ('IDKY').
+pub const PAGE_KEYBOARD: u16 = 0x07;
 pub const PAGE_CONSUMER: u32 = 0x0c;
 pub const PAGE_TELEPHONY: u32 = 0x0b;
 pub const USAGE_POWER: u32 = 0x30;
@@ -227,6 +230,17 @@ pub fn touch(finger: u32, phase: Phase, x: f32, y: f32) -> [u8; 20] {
     record(IDTC, [finger, phase as u32, x.to_bits(), y.to_bits()])
 }
 
+/// 'IDTP': a trackpad finger's change (macOS); x and y are 0..1 across the surface from its top left.
+pub fn trackpad(finger: u32, phase: Phase, x: f32, y: f32) -> [u8; 20] {
+    record(IDTP, [finger, phase as u32, x.to_bits(), y.to_bits()])
+}
+
+/// 'IDPT': a desktop pointer event (macOS); `buttons` is a 5-bit button mask (bit 0 left, 1 right, 2 middle, 3 side,
+/// 4 extra), `absolute` selects normalized 0..1 coordinates (`true`) vs relative deltas (`false`).
+pub fn pointer(buttons: u32, absolute: bool, x: f32, y: f32) -> [u8; 20] {
+    record(IDPT, [buttons & 0x1f, u32::from(absolute), x.to_bits(), y.to_bits()])
+}
+
 /// 'IDTM': when the touches and samples that follow happened, CLOCK_MONOTONIC nanoseconds (0: when they arrive).
 pub fn time(ns: u64) -> [u8; 20] {
     record(IDTM, [ns as u32, (ns >> 32) as u32, 0, 0])
@@ -237,9 +251,14 @@ pub fn key(page: u32, usage: u32, down: bool) -> [u8; 20] {
     record(IDKY, [page, usage, u32::from(down), 0])
 }
 
-/// 'IDCR': a wheel's turn.
+/// 'IDCR': a wheel's vertical turn (backward compatible with `wheel_xy(amount, 0.0)`).
 pub fn wheel(amount: f32) -> [u8; 20] {
-    record(IDCR, [amount.to_bits(), 0, 0, 0])
+    wheel_xy(amount, 0.0)
+}
+
+/// 'IDCR': a wheel's vertical (`dy`) and horizontal (`dx`) turn.
+pub fn wheel_xy(dy: f32, dx: f32) -> [u8; 20] {
+    record(IDCR, [dy.to_bits(), dx.to_bits(), 0, 0])
 }
 
 /// 'IDSN': a sample in iOS's axes and units.
@@ -295,9 +314,12 @@ pub fn compass_motion(m: &CompassSample) -> [u8; 80] {
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ClientMsg {
     Touch { finger: u32, phase: u32, x: f32, y: f32 },
+    Trackpad { finger: u32, phase: u32, x: f32, y: f32 },
+    Pointer { buttons: u32, absolute: bool, x: f32, y: f32 },
     Time(u64),
     Key { page: u32, usage: u32, down: bool },
     Wheel(f32),
+    WheelXy { dy: f32, dx: f32 },
     Sensor { sensor: u32, xyz: [f32; 3] },
     DeviceMotion(DeviceMotion),
     CompassMotion(CompassSample),
@@ -315,9 +337,17 @@ impl ClientMsg {
         let f = |i| f32::from_bits(word(b, i));
         let m = match w(0) {
             IDTC => ClientMsg::Touch { finger: w(1), phase: w(2), x: f(3), y: f(4) },
+            IDTP => ClientMsg::Trackpad { finger: w(1), phase: w(2), x: f(3), y: f(4) },
+            IDPT => ClientMsg::Pointer { buttons: w(1) & 0x1f, absolute: w(2) != 0, x: f(3), y: f(4) },
             IDTM => ClientMsg::Time(u64::from(w(1)) | u64::from(w(2)) << 32),
             IDKY => ClientMsg::Key { page: w(1), usage: w(2), down: w(3) != 0 },
-            IDCR => ClientMsg::Wheel(f(1)),
+            IDCR => {
+                if w(2) == 0 {
+                    ClientMsg::Wheel(f(1))
+                } else {
+                    ClientMsg::WheelXy { dy: f(1), dx: f(2) }
+                }
+            }
             IDSN => ClientMsg::Sensor { sensor: w(1), xyz: [f(2), f(3), f(4)] },
             IDNP => ClientMsg::NoPictures(w(1) != 0),
             IDCO => ClientMsg::ColorOptIn(w(1) != 0),
@@ -549,7 +579,10 @@ mod tests {
         assert_eq!(IDFB, 0x4246_4449);
         assert_eq!(IDPW, 0x5750_4449);
         assert_eq!(IDTC, 0x4354_4449);
+        assert_eq!(IDTP, 0x5054_4449);
+        assert_eq!(IDPT, 0x5450_4449);
         assert_eq!(IDKY, 0x594b_4449);
+        assert_eq!(PAGE_KEYBOARD, 0x07);
         assert_eq!(IDCR, 0x5243_4449);
         assert_eq!(IDTM, 0x4d54_4449);
         assert_eq!(IDNP, 0x504e_4449);
@@ -613,6 +646,26 @@ mod tests {
         assert_eq!(ClientMsg::decode(&color_opt_in(true)), Ok(Some((ClientMsg::ColorOptIn(true), 20))));
         assert_eq!(ClientMsg::decode(&color_opt_in(false)), Ok(Some((ClientMsg::ColorOptIn(false), 20))));
         assert_eq!(ClientMsg::decode(&wheel(1.5)), Ok(Some((ClientMsg::Wheel(1.5), 20))));
+        assert_eq!(ClientMsg::decode(&wheel_xy(-2.0, 3.5)), Ok(Some((ClientMsg::WheelXy { dy: -2.0, dx: 3.5 }, 20))));
+        let tp = trackpad(1, Phase::Move, 0.4, 0.6);
+        assert_eq!(&tp[..4], b"IDTP");
+        assert_eq!(
+            ClientMsg::decode(&tp),
+            Ok(Some((ClientMsg::Trackpad { finger: 1, phase: Phase::Move as u32, x: 0.4, y: 0.6 }, 20)))
+        );
+        let pt_rel = pointer(0x3f, false, -4.5, 8.25);
+        assert_eq!(&pt_rel[..4], b"IDPT");
+        assert_eq!(
+            ClientMsg::decode(&pt_rel),
+            Ok(Some((ClientMsg::Pointer { buttons: 0x1f, absolute: false, x: -4.5, y: 8.25 }, 20)))
+        );
+        let pt_abs = pointer(1, true, 0.5, 0.25);
+        assert_eq!(
+            ClientMsg::decode(&pt_abs),
+            Ok(Some((ClientMsg::Pointer { buttons: 1, absolute: true, x: 0.5, y: 0.25 }, 20)))
+        );
+        let kb = key(u32::from(PAGE_KEYBOARD), 0x04, true);
+        assert_eq!(ClientMsg::decode(&kb), Ok(Some((ClientMsg::Key { page: 0x07, usage: 0x04, down: true }, 20))));
         let m = DeviceMotion {
             attitude: [0.0, 0.0, 0.0, 1.0],
             rotation_rate: [0.1, 0.2, 0.3],

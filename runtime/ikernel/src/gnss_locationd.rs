@@ -563,6 +563,7 @@ mod tests {
 
     #[test]
     fn end_to_end_gnss_sock_to_dev_gnss_to_coregps_pvtm_indication() {
+        let _fix = crate::gnss::TEST_FIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let sock_path = std::env::temp_dir().join(format!(
             "ikernel-gnss-locd-{}-{}.sock",

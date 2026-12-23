@@ -23,14 +23,17 @@
 //! Client to server, 20 bytes each but 'IDDM', 'IDCM' and 'IDPN':
 //!   a touch change: u32 'IDTC', u32 finger, u32 phase (0 down, 1 move, 2 up, 3 cancel), f32 x,
 //!     f32 y (0..1 across the panel, origin top left);
+//!   Mac only: 'IDTP' uses the same fields for a trackpad. 'IDPT' sends the five-button
+//!     mask, absolute flag and two floats (absolute 0..1 or relative deltas).
 //!   when the touch changes and sensor samples that follow happened: u32 'IDTM', u64
 //!     nanoseconds of the host's monotonic clock (CLOCK_MONOTONIC, which Android's input
 //!     events are stamped with), u64 0. A screen gives a frame's samples all at once:
 //!     without their times iOS sees them bunched, and a finger's speed is taken from the
 //!     times. 0, and a client that never says: each happened when it arrived;
 //!   a button change: u32 'IDKY', u32 HID usage page, u32 usage, u32 down, u32 0;
-//!   a wheel's turn: u32 'IDCR', f32 how far (a watch's Digital Crown: positive scrolls
-//!     down, in the units of a scroll event, about a point each), then zeros;
+//!   a wheel's turn: u32 'IDCR', f32 dy (positive scrolls up/down per device, in the units of
+//!     a scroll event, about a point each), f32 dx (horizontal scroll delta; 0 for 1-axis
+//!     callers), then zeros;
 //!   a sensor's sample: u32 'IDSN', u32 sensor (as 'IDSR'), f32 x, f32 y, f32 z, in
 //!     iOS's terms: the device's axes (x to the right, y to the top of the screen, z out of
 //!     it), and g (the phone lying face up reads z -1), radians a second (counterclockwise
@@ -60,7 +63,8 @@
 //! u32 channels, u32 bits per sample), then interleaved PCM, one write per IO cycle while
 //! there is sound. The process that opens the device (audiomxd) serves the socket: a client
 //! gets the 16 bytes, then the samples as they are played. One that does not keep up loses
-//! whole cycles, never part of one.
+//! whole cycles, never part of one. Native microphone input is a separate, demand-driven
+//! FIFO link managed by xnuhost; this TCP speaker link never opens the microphone.
 //!
 //! The battery's fuel gauge uses a Unix socket in the Android app's private directory.
 //! The host's battery (Android's BatteryManager) is the phone's. The client writes one 40-byte
@@ -90,7 +94,9 @@ use crate::global::Global;
 use crate::lock::{Hold, Lock};
 use crate::signals::create_host_thread;
 use crate::sys::{errno, set_errno};
-use crate::{battery, shm, torch};
+use crate::{battery, brightness, shm, torch};
+
+pub(crate) mod pointer;
 
 pub const kDefaultPort: c_int = 27042;
 /// --panel-port; 0: no socket.
@@ -121,6 +127,8 @@ pub mod input {
     pub const kDeviceMotion: Kind = 5;
     pub const kPen: Kind = 6;
     pub const kCompassMotion: Kind = 7;
+    pub const kTrackpad: Kind = 8;
+    pub const kPointer: Kind = 9;
 }
 
 #[repr(C)]
@@ -172,6 +180,8 @@ const NR_PIDFD_OPEN: c_long = 434;
 const kFrameMagic: u32 = 0x42464449; // 'IDFB'
 const kPowerMagic: u32 = 0x57504449; // 'IDPW'
 const kTouchMagic: u32 = 0x43544449; // 'IDTC'
+const kTrackpadMagic: u32 = 0x50544449; // 'IDTP'
+const kPointerMagic: u32 = 0x54504449; // 'IDPT'
 const kKeyMagic: u32 = 0x594b4449; // 'IDKY'
 const kWheelMagic: u32 = 0x52434449; // 'IDCR'
 const kTimeMagic: u32 = 0x4d544449; // 'IDTM'
@@ -191,7 +201,6 @@ static g_audio_owner: AtomicI32 = AtomicI32::new(0); // the process that opened 
 struct PanelState {
     changes: u32,           // changed() calls (under g_lock)
     host_changes: u32,      // those of pictures the GPU's host shows itself (under g_lock)
-    power: u8,              // 0=off, 1=on, 2=aod (under g_lock)
     color_seq: u32,         // 0 until the display is given a colour matrix (under g_lock)
     color_matrix: [f32; 9], // row-major 3x3 linear RGB matrix (under g_lock)
 }
@@ -217,7 +226,12 @@ pub fn init() {
     g_shared_rates.store(shm::make::<SensorRates>(1), Ordering::Release);
 }
 
-/// Tells the panel's clients of a rate another process set.
+/// Wake the panel link even if a different guest process changed AOT or panel power.
+pub fn power_changed() {
+    shm::wake_all(&sensor_rates().changed);
+}
+
+/// Tells the panel's clients of a rate or power mode another process set.
 extern "C" fn sensor_rate_main(_: *mut c_void) -> *mut c_void {
     let rates = sensor_rates();
     loop {
@@ -235,7 +249,7 @@ extern "C" fn sensor_rate_main(_: *mut c_void) -> *mut c_void {
 static g_lock: Global<libc::pthread_mutex_t> = Global::new(libc::PTHREAD_MUTEX_INITIALIZER);
 static g_cond: Global<libc::pthread_cond_t> = Global::new(libc::PTHREAD_COND_INITIALIZER);
 static g_panel: Global<PanelState> =
-    Global::new(PanelState { changes: 0, host_changes: 0, power: 1, color_seq: 0, color_matrix: [0.0; 9] });
+    Global::new(PanelState { changes: 0, host_changes: 0, color_seq: 0, color_matrix: [0.0; 9] });
 static g_scanout_lock: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static g_scanout_unlock: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
 static g_sink: AtomicPtr<()> = AtomicPtr::new(ptr::null_mut());
@@ -282,9 +296,17 @@ unsafe fn write_all(fd: c_int, p: *const u8, mut n: usize) -> bool {
     true
 }
 
-unsafe fn read_all(fd: c_int, p: *mut u8, mut n: usize) -> bool {
+unsafe fn read_all(fd: c_int, p: *mut u8, mut n: usize, desktop: bool) -> bool {
     let mut b = p;
     while n > 0 {
+        if desktop {
+            if let Err(e) = pointer::before_read(fd) {
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return false;
+            }
+        }
         let r = libc::recv(fd, b.cast(), n, 0);
         if r < 0 && errno() == libc::EINTR {
             continue;
@@ -311,25 +333,17 @@ fn load_sink() -> Option<InputSink> {
 
 /// Reads the client's input until it closes the connection.
 extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
-    let client = arg.cast::<PanelClient>();
+    // SAFETY: serve_client owns the connection until this thread has joined.
+    unsafe { read_panel(arg.cast::<PanelClient>(), crate::identity::mac()) }
+}
+
+unsafe fn read_panel(client: *mut PanelClient, desktop: bool) -> *mut c_void {
     unsafe {
         let fd = (*client).fd;
         let mut pkt = [0u8; 20];
-        let mut have = 0usize;
+        let mut source = desktop.then(pointer::Source::default);
         let mut at = 0u64; // when the client's touches happened, as it last said
-        loop {
-            let r = libc::recv(fd, pkt.as_mut_ptr().add(have).cast(), pkt.len() - have, 0);
-            if r < 0 && errno() == libc::EINTR {
-                continue;
-            }
-            if r <= 0 {
-                break;
-            }
-            have += r as usize;
-            if have < pkt.len() {
-                continue;
-            }
-            have = 0;
+        while read_all(fd, pkt.as_mut_ptr(), pkt.len(), desktop) {
             let magic = u32::from_ne_bytes(pkt[0..4].try_into().unwrap());
             let w = [
                 u32::from_ne_bytes(pkt[4..8].try_into().unwrap()),
@@ -338,12 +352,23 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
                 u32::from_ne_bytes(pkt[16..20].try_into().unwrap()),
             ];
             let mut input = Input { source: fd, ..Input::default() };
-            if magic == kTouchMagic {
-                input.kind = input::kTouch;
+            if magic == kTouchMagic || (desktop && matches!(magic, kTrackpadMagic | kPointerMagic)) {
+                input.kind = match magic {
+                    kTrackpadMagic => input::kTrackpad,
+                    kPointerMagic => input::kPointer,
+                    _ => input::kTouch,
+                };
                 input.a = w[0];
                 input.b = w[1];
                 input.x = f32::from_bits(w[2]);
                 input.y = f32::from_bits(w[3]);
+                if desktop && (!input.x.is_finite() || !input.y.is_finite()) {
+                    continue;
+                }
+                if magic == kPointerMagic {
+                    input.a &= 31;
+                    input.b &= 1;
+                }
                 input.time_ns = at;
             } else if magic == kTimeMagic {
                 at = u64::from_ne_bytes(pkt[4..12].try_into().unwrap());
@@ -357,7 +382,7 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
                 input.time_ns = at;
             } else if magic == kDeviceMotionMagic {
                 let mut rest = [0u8; 28];
-                if !read_all(fd, rest.as_mut_ptr(), rest.len()) {
+                if !read_all(fd, rest.as_mut_ptr(), rest.len(), desktop) {
                     break;
                 }
                 input.kind = input::kDeviceMotion;
@@ -370,7 +395,7 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
                 input.time_ns = at;
             } else if magic == kCompassMotionMagic {
                 let mut rest = [0u8; 60];
-                if !read_all(fd, rest.as_mut_ptr(), rest.len()) {
+                if !read_all(fd, rest.as_mut_ptr(), rest.len(), desktop) {
                     break;
                 }
                 input.kind = input::kCompassMotion;
@@ -380,7 +405,7 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
                 input.time_ns = at;
             } else if magic == kPenMagic {
                 let mut rest = [0u8; 20];
-                if !read_all(fd, rest.as_mut_ptr(), rest.len()) {
+                if !read_all(fd, rest.as_mut_ptr(), rest.len(), desktop) {
                     break;
                 }
                 input.kind = input::kPen;
@@ -399,6 +424,8 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
             } else if magic == kWheelMagic {
                 input.kind = input::kWheel;
                 input.y = f32::from_bits(w[0]);
+                input.x = f32::from_bits(w[1]);
+                input.time_ns = at;
             } else if magic == kNoPicturesMagic {
                 libc::pthread_mutex_lock(g_lock.get());
                 (*client).host_shown = w[0] == 0;
@@ -413,14 +440,10 @@ extern "C" fn touch_main(arg: *mut c_void) -> *mut c_void {
             } else {
                 break;
             }
-            if let Some(sink) = load_sink() {
-                sink(&input);
-            }
+            pointer::dispatch(&mut source, input);
         }
         let ended = Input { kind: input::kDisconnected, source: fd, ..Input::default() };
-        if let Some(sink) = load_sink() {
-            sink(&ended);
-        }
+        pointer::dispatch(&mut source, ended);
         libc::pthread_mutex_lock(g_lock.get());
         (*client).gone = true;
         libc::pthread_cond_broadcast(g_cond.get());
@@ -609,14 +632,14 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
             libc::pthread_mutex_lock(g_lock.get());
             while !client.gone
                 && (*g_panel.get()).changes == seen
-                && sent_power == c_int::from((*g_panel.get()).power)
+                && sent_power == c_int::from(brightness::display_power_mode())
                 && find_sensor_changed(&sent_sensor_us).is_none()
                 && !(client.wants_color && sent_color != (*g_panel.get()).color_seq)
             {
                 libc::pthread_cond_wait(g_cond.get(), g_lock.get());
             }
             let gone = client.gone;
-            let cur_power = (*g_panel.get()).power;
+            let cur_power = brightness::display_power_mode();
             let power_changed = !gone && sent_power != c_int::from(cur_power);
             let sensor = if gone || power_changed { None } else { find_sensor_changed(&sent_sensor_us) };
             let color_changed = !gone
@@ -626,9 +649,7 @@ extern "C" fn serve_client(arg: *mut c_void) -> *mut c_void {
                 && sent_color != (*g_panel.get()).color_seq;
             if power_changed {
                 sent_power = c_int::from(cur_power);
-                hdr[0] = kPowerMagic;
-                hdr[1] = u32::from(cur_power != 0);
-                hdr[2] = if cur_power == 2 { 1 } else { g_refresh_hz.load(Ordering::Relaxed) as u32 };
+                hdr = power_header(cur_power, g_refresh_hz.load(Ordering::Relaxed) as u32);
             } else if let Some((sensor, us)) = sensor {
                 sent_sensor_us[sensor] = us;
                 hdr[0] = kSensorRateMagic;
@@ -1954,20 +1975,32 @@ pub fn set_input_sink(sink: InputSink) {
     g_sink.store(sink as *mut (), Ordering::SeqCst);
 }
 
-/// The panel power mode: 0 = off, 1 = on (normal refresh), 2 = AOD (on, dimmed, 1 Hz).
-pub fn power_mode(mode: u8) {
-    unsafe {
-        libc::pthread_mutex_lock(g_lock.get());
-        (*g_panel.get()).power = mode.min(2);
-        libc::pthread_cond_broadcast(g_cond.get());
-        libc::pthread_mutex_unlock(g_lock.get());
-    }
+fn power_header(mode: u8, active_hz: u32) -> [u32; 4] {
+    let hz = if mode == brightness::DISPLAY_POWER_AOD { 1 } else { active_hz };
+    [kPowerMagic, u32::from(mode != brightness::DISPLAY_POWER_OFF), hz, 0]
 }
 
-/// The panel is switched on or off (it starts on).
-#[allow(dead_code)]
-pub fn power(on: bool) {
-    power_mode(u8::from(on));
+/// For an isolated test process only. Exercise the real panel link and its shared
+/// wake path without a TCP listener. The notification worker lives until process exit.
+#[cfg(test)]
+pub(crate) fn test_power_receiver(hz: i32) -> impl FnMut(bool, u32) {
+    use std::io::Read;
+    use std::os::fd::IntoRawFd;
+    use std::os::unix::net::UnixStream;
+    g_refresh_hz.store(hz, Ordering::Relaxed);
+    let (mut phone, guest) = UnixStream::pair().unwrap();
+    phone.set_read_timeout(Some(std::time::Duration::from_secs(3))).unwrap();
+    // SAFETY: same entry points as listen_main. The client owns the socket.
+    unsafe {
+        assert_eq!(start_detached(sensor_rate_main, ptr::null_mut()), 0);
+        assert_eq!(start_detached(serve_client, guest.into_raw_fd() as isize as *mut c_void), 0);
+    }
+    move |lit, rate| {
+        let mut bytes = [0u8; 16];
+        phone.read_exact(&mut bytes).unwrap();
+        let words = bytes.as_chunks::<4>().0;
+        assert_eq!(core::array::from_fn(|i| u32::from_le_bytes(words[i])), [kPowerMagic, u32::from(lit), rate, 0]);
+    }
 }
 
 /// How often iOS wants a motion sensor's samples (microseconds between them, 0: none).
@@ -2072,6 +2105,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn desktop_socket_keeps_relative_deltas_and_flushes_before_disconnect() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        static EVENTS: std::sync::Mutex<Vec<Input>> = std::sync::Mutex::new(Vec::new());
+        let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (mut panel, reader) = UnixStream::pair().unwrap();
+        for (kind, a, b) in [
+            (kTimeMagic, 71, 0),
+            (kPointerMagic, 65, 0),
+            (kPointerMagic, 1, 0),
+            (kTrackpadMagic, 0, 0),
+            (kTrackpadMagic, 0, 1),
+            (kTrackpadMagic, 0, 1),
+        ] {
+            for word in [kind, a, b, 0.4f32.to_bits(), 0.6f32.to_bits()] {
+                panel.write_all(&word.to_ne_bytes()).unwrap();
+            }
+        }
+        drop(panel);
+        let mut client = PanelClient { fd: reader.as_raw_fd(), gone: false, host_shown: true, wants_color: false };
+        let old = g_sink.swap((|e: &Input| EVENTS.lock().unwrap().push(*e)) as InputSink as *mut (), Ordering::SeqCst);
+        // SAFETY: the test owns the reader and panel state for the whole call.
+        unsafe {
+            read_panel(&mut client, true);
+        }
+        g_sink.store(old, Ordering::SeqCst);
+        let got = EVENTS.lock().unwrap();
+        assert!(client.gone);
+        assert_eq!(
+            got.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            [
+                input::kPointer,
+                input::kPointer,
+                input::kTrackpad,
+                input::kTrackpad,
+                input::kTrackpad,
+                input::kDisconnected
+            ]
+        );
+        assert_eq!((got[0].a, got[0].x, got[4].time_ns), (1, 0.4, 71));
+    }
+
+    #[test]
+    fn wheel_decodes_vertical_and_horizontal_deltas_and_keyboard_packets() {
+        use std::io::Write;
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        static EVENTS: std::sync::Mutex<Vec<Input>> = std::sync::Mutex::new(Vec::new());
+        let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        EVENTS.lock().unwrap().clear();
+        let (mut panel, reader) = UnixStream::pair().unwrap();
+        let packets: [[u32; 5]; 4] = [
+            // Timestamp
+            [kTimeMagic, 1234, 0, 0, 0],
+            // 1-axis IDCR (legacy callers leave w[1] = 0)
+            [kWheelMagic, (-2.5f32).to_bits(), 0, 0, 0],
+            // 2-axis IDCR (vertical dy + horizontal dx)
+            [kWheelMagic, 1.25f32.to_bits(), (-3.5f32).to_bits(), 0, 0],
+            // USB HID keyboard key press (page 0x07, usage 0x04 = 'a', down = 1)
+            [kKeyMagic, 0x07, 0x04, 1, 0],
+        ];
+        for words in packets {
+            for word in words {
+                panel.write_all(&word.to_ne_bytes()).unwrap();
+            }
+        }
+        drop(panel);
+        let mut client = PanelClient { fd: reader.as_raw_fd(), gone: false, host_shown: true, wants_color: false };
+        let old = g_sink.swap((|e: &Input| EVENTS.lock().unwrap().push(*e)) as InputSink as *mut (), Ordering::SeqCst);
+        // SAFETY: the test owns the reader and panel state for the whole call.
+        unsafe {
+            read_panel(&mut client, true);
+        }
+        g_sink.store(old, Ordering::SeqCst);
+        let got = EVENTS.lock().unwrap();
+        assert_eq!(
+            got.iter().map(|e| e.kind).collect::<Vec<_>>(),
+            [input::kWheel, input::kWheel, input::kKey, input::kDisconnected]
+        );
+        assert_eq!((got[0].y, got[0].x, got[0].time_ns), (-2.5, 0.0, 1234));
+        assert_eq!((got[1].y, got[1].x, got[1].time_ns), (1.25, -3.5, 1234));
+        assert_eq!((got[2].a, got[2].b), ((0x07 << 16) | 0x04, 1));
+    }
+
+    #[test]
     fn a_compass_sample_and_a_rate_from_another_process() {
         use std::io::Write;
         use std::os::fd::IntoRawFd;
@@ -2129,6 +2248,15 @@ mod tests {
     }
 
     #[test]
+    fn panel_power_reports_a_lit_one_hz_aod_and_restores_the_active_rate() {
+        for hz in [60, 90, 120] {
+            assert_eq!(power_header(brightness::DISPLAY_POWER_ON, hz), [kPowerMagic, 1, hz, 0]);
+            assert_eq!(power_header(brightness::DISPLAY_POWER_AOD, hz), [kPowerMagic, 1, 1, 0]);
+            assert_eq!(power_header(brightness::DISPLAY_POWER_OFF, hz), [kPowerMagic, 0, hz, 0]);
+        }
+    }
+
+    #[test]
     fn color_matrix_opt_in_delivery_and_deduplication() {
         use std::io::{Read, Write};
         use std::os::fd::IntoRawFd;
@@ -2140,7 +2268,17 @@ mod tests {
         let old_rates = g_shared_rates.load(Ordering::Relaxed);
         init();
         // Clear any picture source installed by another test so serve_client emits only IDPW/IDCX.
-        let saved_scanout = g_scanout_lock.swap(ptr::null_mut(), Ordering::SeqCst);
+        struct ScanoutGuard(*mut (), *mut ());
+        impl Drop for ScanoutGuard {
+            fn drop(&mut self) {
+                g_scanout_lock.store(self.0, Ordering::SeqCst);
+                g_scanout_unlock.store(self.1, Ordering::SeqCst);
+            }
+        }
+        let _scanout_guard = ScanoutGuard(
+            g_scanout_lock.swap(ptr::null_mut(), Ordering::SeqCst),
+            g_scanout_unlock.swap(ptr::null_mut(), Ordering::SeqCst),
+        );
         reset_color_matrix_for_test();
         let warm = [1.0f32, 0.0, 0.0, 0.0, 0.85, 0.0, 0.0, 0.0, 0.65];
         assert!(update_color_matrix(&warm));
@@ -2189,7 +2327,6 @@ mod tests {
         drop(phone);
         server.join().unwrap();
         reset_color_matrix_for_test();
-        g_scanout_lock.store(saved_scanout, Ordering::SeqCst);
         g_shared_rates.store(old_rates, Ordering::Relaxed);
     }
 
@@ -2325,6 +2462,17 @@ mod tests {
 
     #[test]
     fn scan_bgra8_and_rgba16f() {
+        let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        struct ScanoutGuard(*mut (), *mut ());
+        impl Drop for ScanoutGuard {
+            fn drop(&mut self) {
+                g_scanout_lock.store(self.0, Ordering::SeqCst);
+                g_scanout_unlock.store(self.1, Ordering::SeqCst);
+            }
+        }
+        let _scanout_guard =
+            ScanoutGuard(g_scanout_lock.load(Ordering::SeqCst), g_scanout_unlock.load(Ordering::SeqCst));
+
         static BGRA_PIXELS: [u8; 8] = [0x10, 0x20, 0x30, 0x40, 0xaa, 0xbb, 0xcc, 0x00];
         fn lock_bgra(p: &mut Picture) -> bool {
             *p = Picture { pixels: BGRA_PIXELS.as_ptr(), width: 2, height: 1, bytes_per_row: 8, rgba16f: false };

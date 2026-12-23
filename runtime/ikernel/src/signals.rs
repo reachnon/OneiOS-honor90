@@ -4,13 +4,13 @@
 //! the probes, and the C entry points entry.S calls (`idroid_thread_host_for_enter`, `idroid_fast_svc_dispatch`,
 //! `idroid_signal_dispatch`). See PORTING.md "The trap path" before writing any of them.
 
-use core::cell::Cell;
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, null, null_mut};
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicPtr, AtomicU32, AtomicU64, Ordering};
 
 use crate::darwin as d;
+use crate::features::{self, Feature};
 use crate::global::{cbuf, Global};
 use crate::ipc::ThreadPort;
 use crate::lock::futex_call;
@@ -18,7 +18,7 @@ use crate::sys::{
     _aarch64_ctx, errno, fpsimd_context, mcontext_t, set_errno, ucontext_t, FPSIMD_MAGIC, FUTEX_WAIT_PRIVATE,
     FUTEX_WAKE_PRIVATE, HWCAP_PACA,
 };
-use crate::{commpage, isa_compat, kevent, loader, memobj, proc, trap, vm};
+use crate::{commpage, isa_compat, kevent, loader, memobj, proc, shm, trap, vm};
 
 /// At the base of every guest thread's 256 KiB-aligned alternate signal stack.
 /// [base, base + kAltStackOffset) sits below sigaltstack so signals can never overwrite
@@ -64,6 +64,16 @@ pub struct ThreadHost {
     pub restart_x16: u64,
     pub restart_pstate: u64,
     thread_port_key: AtomicU64, // appended so the assembly offsets remain unchanged
+    /// Mach thread_terminate and exec: 1 asked (the thread ends where a suspended one would stand, unless the caller
+    /// takes it back), 2 the thread is ending.
+    terminating: AtomicI32,
+    /// Started for a pthread (bsdthread_create, or a workqueue thread): XNU's thread_terminate refuses it.
+    pthread_made: AtomicBool,
+    /// The futex word of wait_interruptibly: a signal changes it, so one that comes just before the wait is not lost.
+    wait_word: AtomicPtr<AtomicU32>,
+    /// What the thread asked the scheduler for (qos.rs), and the nice it has without that (threads.rs).
+    pub(crate) sched_state: AtomicU32,
+    pub(crate) base_nice: AtomicI32,
 }
 
 impl ThreadHost {
@@ -112,14 +122,48 @@ pub const kDumpSignal: c_int = 30; // SIGPWR, which no guest signal maps to
 /// inside the kernel holding a lock.
 pub const kSuspendSignal: c_int = 63; // a real-time signal no guest signal maps to
 
-thread_local! {
-    /// Host-TLS mirror of this thread's ThreadHost so idroid_enter_guest_regs can load
-    /// ThreadHost* into TPIDR_EL0 even when called from a regular host pthread stack.
-    static g_tls_th: Cell<*mut ThreadHost> = const { Cell::new(null_mut()) };
+/// Ends a thread: as kSuspendSignal, and without SA_RESTART, so a wait the thread is blocked in ends too.
+pub const kTerminateSignal: c_int = 62;
+
+const K_TLS_TH_KEY_UNINIT: i64 = -1;
+
+/// Raw pthread key holding this thread's `*mut ThreadHost` (null on non-guest or retired threads).
+///
+/// Unlike Rust's `std::thread_local!` on Android bionic (which lazily allocates a per-thread Box),
+/// `pthread_getspecific` reads bionic/glibc's TLS slot directly with no locks and no allocations, so
+/// it is async-signal-safe and safe on any stack size (including 64 KiB `detached_attr` pthreads,
+/// where masking `sp & !(256 KiB - 1)` lands on the stack's PROT_NONE guard page or unmapped memory).
+static G_TLS_TH_KEY: AtomicI64 = AtomicI64::new(K_TLS_TH_KEY_UNINIT);
+static G_TLS_TH_ONCE: std::sync::Once = std::sync::Once::new();
+
+fn tls_th_key_init() -> libc::pthread_key_t {
+    G_TLS_TH_ONCE.call_once(|| {
+        let mut key: libc::pthread_key_t = 0;
+        // SAFETY: `key` is a valid local; no destructor because `retire` clears the slot explicitly.
+        if unsafe { libc::pthread_key_create(&mut key, None) } != 0 {
+            fatal!("pthread_key_create for ThreadHost TLS");
+        }
+        G_TLS_TH_KEY.store(key as i64, Ordering::Release);
+    });
+    G_TLS_TH_KEY.load(Ordering::Acquire) as libc::pthread_key_t
 }
 
 fn tls_th() -> *mut ThreadHost {
-    g_tls_th.with(|t| t.get())
+    let key = G_TLS_TH_KEY.load(Ordering::Acquire);
+    if key == K_TLS_TH_KEY_UNINIT {
+        return null_mut();
+    }
+    // SAFETY: `key` was created by `pthread_key_create`; `pthread_getspecific` is lock-free and
+    // allocation-free on Android bionic and glibc.
+    unsafe { libc::pthread_getspecific(key as libc::pthread_key_t).cast::<ThreadHost>() }
+}
+
+fn set_tls_th(th: *mut ThreadHost) {
+    let key = tls_th_key_init();
+    // SAFETY: `key` was created by `pthread_key_create`; `th` is null or this thread's live block.
+    if unsafe { libc::pthread_setspecific(key, th.cast::<c_void>()) } != 0 {
+        fatal!("pthread_setspecific for ThreadHost TLS");
+    }
 }
 
 /// A futex word of a ThreadHost as an atomic (the C++ uses __atomic builtins on the plain int).
@@ -145,7 +189,7 @@ fn exe_path() -> *const c_char {
 
 // Darwin POSIX signals that ikernel safely maps to Linux signals for guest delivery/masking.
 // Fault signals (SIGILL/SIGTRAP/SIGFPE/SIGBUS/SIGSEGV/SIGSYS), uncatchable signals
-// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal) are excluded.
+// (SIGKILL/SIGSTOP), and ikernel internal signals (kDumpSignal/kSuspendSignal/kTerminateSignal) are excluded.
 const kDeliverableDarwinSigs: [c_int; 21] = [
     1,  // SIGHUP
     2,  // SIGINT
@@ -174,6 +218,11 @@ fn is_deliverable_darwin_sig(dsig: c_int) -> bool {
     kDeliverableDarwinSigs.contains(&dsig)
 }
 
+/// SIGILL, SIGTRAP, SIGFPE, SIGBUS, SIGSEGV: what a guest instruction's fault raises.
+fn is_fault_darwin_sig(dsig: c_int) -> bool {
+    matches!(dsig, 4 | 5 | 8 | 10 | 11)
+}
+
 fn deliverable_linux_to_darwin(lsig: c_int) -> c_int {
     if lsig == libc::SIGSYS
         || lsig == libc::SIGSEGV
@@ -183,6 +232,7 @@ fn deliverable_linux_to_darwin(lsig: c_int) -> c_int {
         || lsig == libc::SIGFPE
         || lsig == kDumpSignal
         || lsig == kSuspendSignal
+        || lsig == kTerminateSignal
     {
         return 0;
     }
@@ -209,6 +259,7 @@ pub fn create_host_thread(
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, kDumpSignal);
         libc::sigaddset(&mut set, kSuspendSignal);
+        libc::sigaddset(&mut set, kTerminateSignal);
         for dsig in kDeliverableDarwinSigs {
             let lsig = proc::darwin_signal_to_linux(dsig);
             if lsig > 0 {
@@ -216,7 +267,9 @@ pub fn create_host_thread(
             }
         }
         libc::pthread_sigmask(libc::SIG_BLOCK, &set, &mut old);
+        let placement = crate::home_cores::before_clone();
         let r = libc::pthread_create(t, attr, main, arg);
+        drop(placement);
         libc::pthread_sigmask(libc::SIG_SETMASK, &old, null_mut());
         r
     }
@@ -232,6 +285,7 @@ fn dump_signal_mask(how: c_int) {
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, kDumpSignal);
         libc::sigaddset(&mut set, kSuspendSignal);
+        libc::sigaddset(&mut set, kTerminateSignal);
         libc::pthread_sigmask(how, &set, null_mut());
     }
 }
@@ -251,21 +305,18 @@ struct RetiredList {
 }
 static g_retired: Global<RetiredList> =
     Global::new(RetiredList { list: [Retired { base: 0, tid: 0 }; kMaxRetired], n: 0 });
-static g_retired_lock: AtomicI32 = AtomicI32::new(0);
+static g_retired_lock: crate::lock::Lock = crate::lock::Lock::new();
 
 struct RetiredHold;
 impl RetiredHold {
     fn new() -> Self {
-        while g_retired_lock.swap(1, Ordering::Acquire) != 0 {
-            // SAFETY: sched_yield has no precondition.
-            unsafe { libc::sched_yield() };
-        }
+        g_retired_lock.lock();
         RetiredHold
     }
 }
 impl Drop for RetiredHold {
     fn drop(&mut self) {
-        g_retired_lock.store(0, Ordering::Release);
+        g_retired_lock.unlock();
     }
 }
 
@@ -293,6 +344,8 @@ fn take_retired() -> u64 {
 /// The threads that can run guest code, for thread_suspend_port to find by their ports.
 const kMaxLive: usize = 1024;
 static g_live: [AtomicPtr<ThreadHost>; kMaxLive] = [const { AtomicPtr::new(null_mut()) }; kMaxLive];
+/// Threads g_live had no room for.
+static g_unregistered: AtomicI32 = AtomicI32::new(0);
 
 fn live_add(th: *mut ThreadHost) {
     for slot in &g_live {
@@ -300,6 +353,7 @@ fn live_add(th: *mut ThreadHost) {
             return;
         }
     }
+    g_unregistered.fetch_add(1, Ordering::SeqCst);
     // SAFETY: th is the caller's live block.
     let tid = unsafe { (*th).host_tid };
     logf!("ikernel: more than %d threads: thread_suspend will not find thread %d", kMaxLive as c_int, tid);
@@ -311,6 +365,11 @@ fn live_remove(th: *mut ThreadHost) {
             return;
         }
     }
+    g_unregistered.fetch_sub(1, Ordering::SeqCst);
+}
+
+fn live_has(th: *mut ThreadHost) -> bool {
+    g_live.iter().any(|slot| slot.load(Ordering::Acquire) == th)
 }
 
 fn live_find(port: u32) -> *mut ThreadHost {
@@ -328,25 +387,72 @@ fn live_find(port: u32) -> *mut ThreadHost {
     null_mut()
 }
 
+/// Calls `f` on the live thread of this process that `port` names. Its block and its host thread stay while `f` runs:
+/// a thread retires under the same lock before it exits.
+pub(crate) fn with_thread(port: u32, f: impl FnOnce(&ThreadHost)) -> bool {
+    let _h = RetiredHold::new();
+    let th = live_find(port);
+    if th.is_null() {
+        return false;
+    }
+    // SAFETY: a listed block, under the lock its owner takes to leave the list.
+    f(unsafe { &*th });
+    true
+}
+
 fn futex(w: &AtomicI32, op: c_int, val: i32, ts: *const libc::timespec) -> libc::c_long {
     futex_call(w.as_ptr().cast(), op, val, ts)
 }
 
-/// Stands still with the guest registers `uc` while the thread is suspended.
+/// thread_terminate and exec: the thread ends here, never back in guest code. Its port dies, as bsdthread_terminate's
+/// does.
+fn thread_end(th: *mut ThreadHost) -> ! {
+    // SAFETY: th is this thread's live block until thread_retire.
+    unsafe {
+        let port = (*th).thread_port();
+        port.terminate(port.name);
+        let stopped = word(&raw mut (*th).stopped);
+        stopped.store(1, Ordering::SeqCst);
+        futex(stopped, FUTEX_WAKE_PRIVATE, i32::MAX, null());
+        // The main thread: a host leader that exits turns the process into a zombie in /proc.
+        if gettid_() == getpid_() {
+            // The parked leader must never take a signal meant for the new image, which runs on another host thread.
+            let mut all: libc::sigset_t = core::mem::zeroed();
+            libc::sigfillset(&mut all);
+            libc::pthread_sigmask(libc::SIG_BLOCK, &all, null_mut());
+            live_remove(th);
+            loop {
+                libc::sigsuspend(&all);
+            }
+        }
+        retire(th);
+        // (glibc's pthread_exit unwinds, which a test's Rust frames do not allow.)
+        #[cfg(test)]
+        libc::syscall(libc::SYS_exit, 0);
+        libc::pthread_exit(null_mut())
+    }
+}
+
+/// Stands still with the guest registers `uc` while the thread is suspended. Where it would stand, a thread asked to
+/// end ends (the request is taken here, so the caller can no longer take it back).
 fn park(th: *mut ThreadHost, uc: *mut ucontext_t) {
     let saved = errno();
     // SAFETY: th is this thread's live block.
     unsafe {
+        let terminating = &(*th).terminating;
         let stopped = word(&raw mut (*th).stopped);
         let count = word(&raw mut (*th).suspend_count);
         let stopped_uc = AtomicPtr::from_ptr(&raw mut (*th).stopped_uc);
         loop {
+            if terminating.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                thread_end(th);
+            }
             stopped_uc.store(uc, Ordering::Release);
             stopped.store(1, Ordering::SeqCst);
             futex(stopped, FUTEX_WAKE_PRIVATE, i32::MAX, null());
             loop {
                 let c = count.load(Ordering::SeqCst);
-                if c <= 0 {
+                if c <= 0 || terminating.load(Ordering::SeqCst) != 0 {
                     break;
                 }
                 futex(count, FUTEX_WAIT_PRIVATE, c, null());
@@ -354,7 +460,7 @@ fn park(th: *mut ThreadHost, uc: *mut ucontext_t) {
             stopped.store(0, Ordering::SeqCst);
             // A suspend between the count reaching 0 and `stopped` clearing saw the thread stopped:
             // it stays so.
-            if count.load(Ordering::SeqCst) == 0 {
+            if count.load(Ordering::SeqCst) == 0 && terminating.load(Ordering::SeqCst) == 0 {
                 break;
             }
         }
@@ -365,17 +471,17 @@ fn park(th: *mut ThreadHost, uc: *mut ucontext_t) {
 // Darwin arm64 signal ABI structures (public XNU/Darwin layouts for 64-bit arm64).
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
-struct DarwinSigInfo {
-    signo: i32,
-    err: i32,
-    code: i32,
-    pid: i32,
-    uid: u32,
-    status: i32,
-    addr: u64,
-    value: u64,
-    band: i64,
-    pad: [u64; 7],
+pub struct DarwinSigInfo {
+    pub signo: i32,
+    pub err: i32,
+    pub code: i32,
+    pub pid: i32,
+    pub uid: u32,
+    pub status: i32,
+    pub addr: u64,
+    pub value: u64,
+    pub band: i64,
+    pub pad: [u64; 7],
 }
 const _: () = assert!(size_of::<DarwinSigInfo>() == 104);
 
@@ -483,7 +589,7 @@ struct GuestSigAction {
 
 const kNoGuestSigAction: GuestSigAction = GuestSigAction { handler: 0, tramp: 0, mask: 0, flags: 0 };
 static g_guest_actions: Global<[GuestSigAction; 32]> = Global::new([kNoGuestSigAction; 32]);
-static g_sigact_lock: AtomicI32 = AtomicI32::new(0);
+static g_sigact_lock: crate::lock::Lock = crate::lock::Lock::new();
 static g_pending_guest_sigs: AtomicU32 = AtomicU32::new(0);
 static g_sigchld_autoreap: AtomicBool = AtomicBool::new(false);
 static g_sigchld_caught: AtomicBool = AtomicBool::new(false);
@@ -527,16 +633,13 @@ fn translate_sender_pid(lsi: *const libc::siginfo_t) -> i32 {
 struct SigActHold;
 impl SigActHold {
     fn new() -> Self {
-        while g_sigact_lock.swap(1, Ordering::Acquire) != 0 {
-            // SAFETY: sched_yield has no precondition.
-            unsafe { libc::sched_yield() };
-        }
+        g_sigact_lock.lock();
         SigActHold
     }
 }
 impl Drop for SigActHold {
     fn drop(&mut self) {
-        g_sigact_lock.store(0, Ordering::Release);
+        g_sigact_lock.unlock();
     }
 }
 
@@ -693,7 +796,13 @@ fn deliver_guest_signal_frame(
 
         let mut frame = DarwinSigFrame::default();
         frame.si.signo = dsig;
-        if !lsi.is_null() {
+        let fault = !lsi.is_null() && is_fault_darwin_sig(dsig) && (*lsi).si_code > 0;
+        if fault {
+            // The host raised it (si_code above 0): the address, where Linux keeps it over a sender's pid and uid.
+            // One sent by kill or sigqueue keeps its sender's below.
+            frame.si.code = (*lsi).si_code;
+            frame.si.addr = (*lsi).si_addr() as u64;
+        } else if !lsi.is_null() {
             frame.si.err = if (*lsi).si_errno != 0 { d::err((*lsi).si_errno) } else { 0 };
             frame.si.code = (*lsi).si_code;
             frame.si.pid = sender_pid;
@@ -738,7 +847,15 @@ fn deliver_guest_signal_frame(
             }
         }
 
-        ptr::copy_nonoverlapping((&raw const frame).cast::<u8>(), frame_sp as *mut u8, size_of::<DarwinSigFrame>());
+        if fault {
+            // The stack may be what faulted (it ran into its guard page). Then there is no frame, as XNU's sendsig
+            // gives up, and the process ends.
+            if !crate::bsd_sysctl::copy_out(frame_sp, (&raw const frame).cast(), size_of::<DarwinSigFrame>()) {
+                return false;
+            }
+        } else {
+            ptr::copy_nonoverlapping((&raw const frame).cast::<u8>(), frame_sp as *mut u8, size_of::<DarwinSigFrame>());
+        }
 
         let mut new_dmask = saved_dmask | act.mask;
         if (act.flags & kDarwinSaNodefer) == 0 {
@@ -770,6 +887,42 @@ fn deliver_guest_signal_frame(
         m.pstate &= !0xf0000000u64;
         true
     }
+}
+
+/// A fault of guest code that the program catches (a crash reporter; a runtime's implicit null checks): a frame for
+/// its handler, which may go on elsewhere by changing the context it is given. Blocked, ignored or not caught, the
+/// fault ends the process, as on XNU. False: not delivered.
+fn deliver_guest_fault(sig: c_int, si: *const libc::siginfo_t, uc: *mut ucontext_t) -> bool {
+    // SAFETY: si is the live siginfo of this signal, plain data.
+    let mut info = unsafe { ptr::read(si) };
+    // SAFETY: a fault's address; for a sent signal unused.
+    let (sent, addr) = (info.si_code <= 0, unsafe { info.si_addr() } as u64);
+    let mut dsig = proc::linux_signal_to_darwin(sig);
+    if sig == libc::SIGSEGV && vm::fault_is_protection(info.si_code, addr) {
+        info.si_code = libc::BUS_ADRERR;
+        dsig = 10; // SIGBUS
+    }
+    let th = current_thread();
+    if !is_fault_darwin_sig(dsig) || th.is_null() || !features::on(Feature::FaultHandlers) {
+        return false;
+    }
+    // SAFETY: this thread's live block.
+    let mask = unsafe { (*th).guest_sigmask };
+    if mask & (1 << (dsig - 1)) != 0 {
+        return false;
+    }
+    let act = {
+        let _h = SigActHold::new();
+        // SAFETY: guarded by g_sigact_lock, which guest code, where the fault was, never holds.
+        let slot = unsafe { &mut (*g_guest_actions.get())[dsig as usize] };
+        let act = *slot;
+        if act.handler > 1 && act.flags & kDarwinSaResethand != 0 {
+            *slot = kNoGuestSigAction;
+        }
+        act
+    };
+    let sender = if sent { translate_sender_pid(&info) } else { 0 };
+    deliver_guest_signal_frame(th, uc, dsig, &act, &info, sender, mask, true)
 }
 
 #[inline(never)]
@@ -896,7 +1049,9 @@ fn call_leave(th: *mut ThreadHost, uc: *mut ucontext_t) {
 /// Where a system call returns to guest code: stops there while the thread is suspended.
 pub fn stop_if_suspended(th: *mut ThreadHost, uc: *mut ucontext_t) {
     // SAFETY: th is this thread's live block.
-    if word(unsafe { &raw mut (*th).suspend_count }).load(Ordering::SeqCst) > 0 {
+    if unsafe {
+        word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) > 0 || (*th).terminating.load(Ordering::SeqCst) != 0
+    } {
         park(th, uc);
     }
 }
@@ -908,7 +1063,11 @@ pub fn thread_suspend_port(port: u32) -> c_int {
         return 4; // KERN_INVALID_ARGUMENT
     }
     if th == tls_th() {
-        return 4; // suspending oneself: nothing would resume it here
+        // The current syscall must finish its reply. call_leave parks the
+        // caller before re-entering the guest, until resumed or terminated.
+        // SAFETY: th is this thread's live host block.
+        word(unsafe { &raw mut (*th).suspend_count }).fetch_add(1, Ordering::SeqCst);
+        return 0;
     }
     // SAFETY: th is a listed live block.
     let (count, stopped, call_state, host_tid) = unsafe {
@@ -946,6 +1105,193 @@ pub fn thread_suspend_port(port: u32) -> c_int {
     5 // KERN_FAILURE
 }
 
+const kStopTick: libc::timespec = libc::timespec { tv_sec: 0, tv_nsec: 2 * 1000 * 1000 };
+
+/// Mach thread_terminate on a thread of this process. As in XNU, the thread's blocked wait is interrupted and it never
+/// runs guest code again.
+pub fn thread_terminate_port(port: u32) -> c_int {
+    let (th, tid);
+    {
+        // Held while the block is looked at: a thread that ends meanwhile keeps its block (no new thread takes it
+        // over), so the request is the thread's that the port names.
+        let _h = RetiredHold::new();
+        th = live_find(port);
+        if th.is_null() {
+            return 4; // KERN_INVALID_ARGUMENT
+        }
+        // SAFETY: th is a listed live block.
+        unsafe {
+            if (*th).pthread_made.load(Ordering::Relaxed) {
+                return 53; // KERN_DENIED: XNU ends no pthread's thread (the workqueue's included)
+            }
+            if (*th).terminating.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_err() {
+                return 37; // KERN_TERMINATED
+            }
+            // Where a suspended thread would stand, it ends instead (one parked already, now).
+            let count = word(&raw mut (*th).suspend_count);
+            count.fetch_add(1, Ordering::SeqCst);
+            futex(count, FUTEX_WAKE_PRIVATE, i32::MAX, null());
+            tid = (*th).host_tid;
+        }
+    }
+    if th == tls_th() {
+        return 0; // ends as this call returns
+    }
+    // SAFETY: blocks stay mapped while g_retired_lock is held or the thread runs.
+    let (stopped, call_state, count) =
+        unsafe { (word(&raw mut (*th).stopped), word(&raw mut (*th).call_state), word(&raw mut (*th).suspend_count)) };
+    // Gone, or its block another thread's now: it has ended.
+    let ended = || !live_has(th) || unsafe { (*th).host_tid } != tid || stopped.load(Ordering::SeqCst) != 0;
+    for tries in 0..500 {
+        {
+            let _h = RetiredHold::new();
+            if ended() {
+                return 0;
+            }
+            // In a system call it stops as the call returns (call_leave), and the signal ends the wait the call is
+            // blocked in; in guest code it stops in the signal's handler. The last 100 ms send none, so none is still
+            // on its way if the request is taken back.
+            let _ = call_state.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst);
+            // SAFETY: tgkill to a thread of this process.
+            if tries < 450
+                && unsafe { libc::syscall(libc::SYS_tgkill, getpid_(), tid, kTerminateSignal) } != 0
+                && errno() == libc::ESRCH
+            {
+                return 0;
+            }
+        }
+        futex(stopped, FUTEX_WAIT_PRIVATE, 0, &kStopTick);
+    }
+    {
+        let _h = RetiredHold::new();
+        if ended() {
+            return 0;
+        }
+        // SAFETY: as above.
+        if unsafe { (*th).terminating.compare_exchange(1, 0, Ordering::SeqCst, Ordering::SeqCst) }.is_ok() {
+            // Taken back: a wait it is in did not end when interrupted. The thread goes on as before.
+            count.fetch_sub(1, Ordering::SeqCst);
+            futex(count, FUTEX_WAKE_PRIVATE, i32::MAX, null());
+            logf!("ikernel: thread_terminate: thread %d did not stop in a second", tid);
+            return 5; // KERN_FAILURE
+        }
+    }
+    0 // it took the request just now: it is on its way out
+}
+
+/// How wait_interruptibly ended.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Waited {
+    Woken,
+    TimedOut,
+    Interrupted,
+}
+
+/// Waits while `w` holds `expect` (a shared futex; timeout_ns < 0: for ever). A guest signal that is to be delivered,
+/// or the thread's end, interrupts it.
+pub fn wait_interruptibly(w: &AtomicU32, expect: u32, timeout_ns: i64) -> Waited {
+    let th = tls_th();
+    let publish = |p: *mut AtomicU32| {
+        if !th.is_null() {
+            // SAFETY: this thread's live block.
+            unsafe { (*th).wait_word.store(p, Ordering::SeqCst) };
+        }
+    };
+    let pending = || thread_ending() || !th.is_null() && guest_signal_has_pending(th);
+    publish(ptr::from_ref(w).cast_mut());
+    let woken = pending() || shm::wait(w, expect, timeout_ns, None);
+    publish(null_mut());
+    if pending() {
+        Waited::Interrupted
+    } else if woken {
+        Waited::Woken
+    } else {
+        Waited::TimedOut
+    }
+}
+
+/// In a signal handler: the wait this thread is in, or about to enter, ends.
+fn interrupt_wait(th: *mut ThreadHost) {
+    if th.is_null() {
+        return;
+    }
+    // SAFETY: this thread's live block; the word is in the shared arena, which is never unmapped.
+    if let Some(w) = unsafe { (*th).wait_word.load(Ordering::SeqCst).as_ref() } {
+        let saved = errno();
+        w.fetch_add(1, Ordering::SeqCst);
+        shm::futex_wake_all(w);
+        set_errno(saved);
+    }
+}
+
+/// This thread is being ended (thread_terminate, exec): a wait should end without taking anything.
+pub fn thread_ending() -> bool {
+    let th = tls_th();
+    // SAFETY: this thread's live block.
+    !th.is_null() && unsafe { (*th).terminating.load(Ordering::Acquire) } != 0
+}
+
+/// A safe point in a host wait that does not return through call_leave.
+pub fn end_if_terminating() {
+    if thread_ending() {
+        let th = tls_th();
+        // SAFETY: this thread's live block.
+        if unsafe { (*th).terminating.compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst) }.is_ok() {
+            thread_end(th);
+        }
+    }
+}
+
+/// Asks every other guest thread to end, pthreads too, unlike thread_terminate. True once none remain. Their stacks must
+/// stay mapped until then: a trap can still copy out a reply.
+pub fn stop_exec_siblings() -> bool {
+    let _h = RetiredHold::new();
+    // Never replace the mappings on the strength of a partial registry.
+    let mut alone = g_unregistered.load(Ordering::SeqCst) == 0;
+    for slot in &g_live {
+        let th = slot.load(Ordering::SeqCst);
+        if th.is_null() || th == tls_th() {
+            continue;
+        }
+        alone = false;
+        // SAFETY: a listed block's thread cannot retire while g_retired_lock is held.
+        unsafe {
+            if (*th).terminating.compare_exchange(0, 1, Ordering::SeqCst, Ordering::SeqCst).is_ok() {
+                let count = word(&raw mut (*th).suspend_count);
+                count.fetch_add(1, Ordering::SeqCst);
+                futex(count, FUTEX_WAKE_PRIVATE, i32::MAX, null());
+            }
+            if (*th).terminating.load(Ordering::SeqCst) == 2 {
+                continue;
+            }
+            let _ = word(&raw mut (*th).call_state).compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst);
+            libc::syscall(libc::SYS_tgkill, getpid_(), (*th).host_tid, kTerminateSignal);
+        }
+    }
+    alone
+}
+
+/// Logs the threads exec could not stop, with the calls they wait in.
+pub fn log_stragglers() {
+    for slot in &g_live {
+        let th = slot.load(Ordering::SeqCst);
+        if th.is_null() || th == tls_th() {
+            continue;
+        }
+        // SAFETY: a listed block; its call frame is read only while it is in a call.
+        unsafe {
+            let uc = AtomicPtr::from_ptr(&raw mut (*th).in_call).load(Ordering::Acquire);
+            let call = if uc.is_null() { 0 } else { (*uc).uc_mcontext.regs[16] };
+            logf!("ikernel: exec: thread %d did not end (call %lld)", (*th).host_tid, call as libc::c_longlong);
+        }
+    }
+}
+
+pub fn set_pthread_made(th: *mut ThreadHost) {
+    // SAFETY: the caller's live block.
+    unsafe { (*th).pthread_made.store(true, Ordering::Relaxed) };
+}
+
 pub fn thread_resume_port(port: u32) -> c_int {
     let th = live_find(port);
     if th.is_null() {
@@ -970,6 +1316,50 @@ pub fn thread_resume_port(port: u32) -> c_int {
     }
 }
 
+// A polling caller can ask for the same unsupported flavor hundreds of
+// times. Keep the first diagnostic for each pair without a lock across fork.
+struct StateReports {
+    zero: AtomicBool,
+    seen: [AtomicU64; 64],
+}
+
+impl StateReports {
+    const fn new() -> Self {
+        Self { zero: AtomicBool::new(false), seen: [const { AtomicU64::new(0) }; 64] }
+    }
+
+    fn first(&self, flavor: u32, count: u32) -> bool {
+        let key = (u64::from(flavor) << 32) | u64::from(count);
+        if key == 0 {
+            return !self.zero.swap(true, Ordering::Relaxed);
+        }
+        let start = (flavor ^ count) as usize;
+        for i in 0..self.seen.len() {
+            let slot = &self.seen[(start + i) % self.seen.len()];
+            let value = slot.load(Ordering::Relaxed);
+            if value == key {
+                return false;
+            }
+            if value == 0 {
+                match slot.compare_exchange(0, key, Ordering::Relaxed, Ordering::Relaxed) {
+                    Ok(_) => return true,
+                    Err(other) if other == key => return false,
+                    Err(_) => (),
+                }
+            }
+        }
+        false
+    }
+
+    fn reset(&self) {
+        self.zero.store(false, Ordering::Relaxed);
+        for slot in &self.seen {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+}
+static GET_STATE_REPORTS: StateReports = StateReports::new();
+
 /// ARM_THREAD_STATE64 (flavor 6, 68 words) or ARM_THREAD_STATE (1, unified: 70 words) into
 /// `out` (room for `*count` words); `*count` becomes the words written.
 pub fn thread_get_state_port(port: u32, flavor: u32, out: *mut u32, count: &mut u32) -> c_int {
@@ -980,7 +1370,9 @@ pub fn thread_get_state_port(port: u32, flavor: u32, out: *mut u32, count: &mut 
     const kWords: u32 = 68; // ARM_THREAD_STATE64_COUNT
     let head: u32 = if flavor == 1 { 2 } else { 0 };
     if (flavor != 6 && flavor != 1) || *count < head + kWords {
-        logf!("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
+        if GET_STATE_REPORTS.first(flavor, *count) {
+            logf!("ikernel: thread_get_state: flavor %u count %u", flavor, *count);
+        }
         return 4;
     }
     let uc: *mut ucontext_t = if th == tls_th() {
@@ -1031,12 +1423,16 @@ pub fn thread_get_state_port(port: u32, flavor: u32, out: *mut u32, count: &mut 
 /// it is gone.
 pub fn thread_retire() {
     let th = current_thread();
-    if th.is_null() {
-        return;
+    if !th.is_null() {
+        retire(th);
     }
+}
+
+fn retire(th: *mut ThreadHost) {
+    set_tls_th(null_mut());
     dump_signal_mask(libc::SIG_BLOCK);
-    live_remove(th);
     let _h = RetiredHold::new();
+    live_remove(th);
     // SAFETY: under g_retired_lock.
     let r = unsafe { &mut *g_retired.get() };
     if r.n == kMaxRetired {
@@ -1063,13 +1459,17 @@ pub fn thread_retire() {
 pub fn threads_retired_reset() {
     // After fork: the list's lock may have been held by a thread that is not here. The
     // blocks listed are threads' of the parent, gone here: the next new threads take them.
-    g_retired_lock.store(0, Ordering::SeqCst);
+    g_retired_lock.reset();
     // The threads of the parent but this one are not here.
     let me = tls_th();
     for slot in &g_live {
         if slot.load(Ordering::SeqCst) != me {
             slot.store(null_mut(), Ordering::SeqCst);
         }
+    }
+    g_unregistered.store(0, Ordering::SeqCst);
+    if !me.is_null() && !live_has(me) {
+        live_add(me);
     }
 }
 
@@ -1147,8 +1547,13 @@ pub fn thread_prepare() -> *mut ThreadHost {
         (*th).altstack_size = 0;
         (*th).altstack_flags = kDarwinSsDisable;
         (*th).can_restart = 0;
+        (*th).terminating.store(0, Ordering::Relaxed);
+        (*th).pthread_made.store(false, Ordering::Relaxed);
+        (*th).wait_word.store(null_mut(), Ordering::Relaxed);
+        (*th).sched_state.store(0, Ordering::Relaxed);
+        (*th).base_nice.store(0, Ordering::Relaxed);
     }
-    g_tls_th.with(|t| t.set(th));
+    set_tls_th(th);
     live_add(th);
     // SAFETY: sigaltstack points to the upper portion of our owned 256 KiB block.
     let alt_ok = unsafe {
@@ -1194,18 +1599,13 @@ pub fn thread_prepare() -> *mut ThreadHost {
     th
 }
 
-/// Valid inside the signal handler (null on a thread that runs no guest code).
-#[inline(never)]
+/// Returns this thread's live `ThreadHost` block (null on a non-guest or retired thread).
+///
+/// Always reads the raw `pthread_key_t` slot instead of probing `sp & !(ThreadHost::kStackSize - 1)`:
+/// `host_thread_main` and `main` run on regular host stacks (64 KiB for `detached_attr` pthreads),
+/// where masking `sp` down to a 256 KiB boundary faults on bionic's PROT_NONE guard page.
 pub fn current_thread() -> *mut ThreadHost {
-    let probe = 0u8;
-    let sp = core::hint::black_box(&probe) as *const u8 as u64;
-    let th = (sp & !(ThreadHost::kStackSize - 1)) as *mut ThreadHost;
-    // SAFETY: the C++ contract: called on a guest thread's alternate stack or a stack whose aligned base is mapped.
-    if unsafe { (*th).magic } == ThreadHost::kMagic {
-        th
-    } else {
-        null_mut()
-    }
+    tls_th()
 }
 
 /// Logs the return addresses of the guest frames from the frame record at fp outwards.
@@ -1390,8 +1790,25 @@ struct Probes {
     n: usize,
 }
 static g_probes: Global<Probes> = Global::new(Probes { p: [kNoProbe; 64], n: 0 });
+static g_decoder_registration: AtomicBool = AtomicBool::new(false);
+static g_probe_busy: AtomicBool = AtomicBool::new(false);
 const kProbeBrk: u32 = 0xD420FA00; // brk #0x7d0
 const kRearmBrk: u32 = 0xD420FA20; // brk #0x7d1
+
+extern "C" {
+    fn idroid_avc_requested() -> u32;
+    fn idroid_avc_reset();
+    fn idroid_avc_setup_mac(uuid: *const u8, exe: *const u8, exe_len: usize, panel_w: u32, panel_h: u32) -> u64;
+    fn idroid_avc_active_create_session() -> u64;
+    fn idroid_avc_mac_create_session_addr() -> u64;
+}
+
+struct ReleaseProbe;
+impl Drop for ReleaseProbe {
+    fn drop(&mut self) {
+        g_probe_busy.store(false, Ordering::Release);
+    }
+}
 
 fn poke(addr: u64, insn: u32) -> bool {
     vm::write_code(addr, (&raw const insn).cast(), 4)
@@ -1406,25 +1823,64 @@ fn is_branch(i: u32) -> bool {
 }
 
 fn probe_hit(uc: *mut ucontext_t) -> bool {
-    // SAFETY: uc is the live signal frame; the probe table is the C++ global, set before the probes are armed.
-    let (m, probes) = unsafe { (&(*uc).uc_mcontext, &mut *g_probes.get()) };
-    for k in 0..probes.n {
+    // SAFETY: uc is the live signal frame; the probe table is set before the probes are armed.
+    let (m, probes) = unsafe { (&mut (*uc).uc_mcontext, &mut *g_probes.get()) };
+    // The configured addresses are immutable while guest threads run. Don't turn an unrelated
+    // breakpoint into a retry if the probe happens to be busy.
+    let mut i = 0usize;
+    while i < probes.n && m.pc != probes.p[i].addr && m.pc != probes.p[i].addr + 4 {
+        i += 1;
+    }
+    if i == probes.n {
+        return false;
+    }
+
+    // First VTDecompressionSessionCreateWithOptions entry on macOS (signals.cpp:1361-1390).
+    // Two threads can trap before either restores the instruction; update each saved context
+    // before retrying even if the other thread owns the patching step.
+    let mut redirect_mac_create = false;
+    if g_decoder_registration.load(Ordering::Acquire) && crate::identity::mac() {
+        // SAFETY: reads active target set once before probes were armed.
+        let create_session = unsafe { idroid_avc_active_create_session() };
+        if create_session != 0 && m.pc == create_session {
+            redirect_mac_create = true;
+        }
+    }
+    let apply_redirect = |m: &mut mcontext_t| {
+        if redirect_mac_create {
+            // SAFETY: returns static guest-context entry point address.
+            m.pc = unsafe { idroid_avc_mac_create_session_addr() };
+        }
+    };
+    if g_probe_busy.swap(true, Ordering::Acquire) {
+        apply_redirect(m);
+        return true;
+    }
+    let _release = ReleaseProbe;
+    for k in i..probes.n {
         let p = &mut probes.p[k];
         if m.pc == p.addr && p.armed {
-            logf!(
-                "probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
-                p.addr,
-                gettid_(),
-                m.regs[0],
-                m.regs[1],
-                m.regs[2],
-                m.regs[3],
-                m.regs[8],
-                m.regs[9],
-                m.regs[19],
-                m.regs[20],
-                m.regs[30]
-            );
+            if g_decoder_registration.load(Ordering::Acquire) {
+                if redirect_mac_create {
+                    p.hits_left = 1;
+                    logf!("ikernel: registering Android video decoder in %s", exe_path());
+                }
+            } else {
+                logf!(
+                    "probe %#llx tid %d: x0 %#llx x1 %#llx x2 %#llx x3 %#llx x8 %#llx x9 %#llx x19 %#llx x20 %#llx lr %#llx",
+                    p.addr,
+                    gettid_(),
+                    m.regs[0],
+                    m.regs[1],
+                    m.regs[2],
+                    m.regs[3],
+                    m.regs[8],
+                    m.regs[9],
+                    m.regs[19],
+                    m.regs[20],
+                    m.regs[30]
+                );
+            }
             if p.reg >= 0 {
                 let a = m.regs[p.reg as usize].wrapping_add(p.off as u64);
                 let mut v: u64 = 0;
@@ -1446,7 +1902,9 @@ fn probe_hit(uc: *mut ucontext_t) -> bool {
                     v2
                 );
             }
-            poke(p.addr, p.orig);
+            if !poke(p.addr, p.orig) {
+                return false;
+            }
             p.armed = false;
             p.hits_left -= 1;
             if p.hits_left > 0 && !is_branch(p.orig) {
@@ -1454,16 +1912,31 @@ fn probe_hit(uc: *mut ucontext_t) -> bool {
                 p.next_orig = unsafe { core::ptr::read_unaligned((p.addr + 4) as *const u32) };
                 p.rearm_armed = poke(p.addr + 4, kRearmBrk);
             }
+            apply_redirect(m);
             return true;
         }
         if m.pc == p.addr + 4 && p.rearm_armed {
-            poke(p.addr + 4, p.next_orig);
+            if !poke(p.addr + 4, p.next_orig) {
+                return false;
+            }
             p.rearm_armed = false;
             p.armed = poke(p.addr, kProbeBrk);
             return true;
         }
     }
     false
+}
+
+fn sigill_faulting_insn(sig: c_int, si_code: c_int, pc: u64) -> Option<u32> {
+    if sig != libc::SIGILL || si_code != ILL_ILLOPC || (pc & 3) != 0 || !vm::range_in_guest(pc, 4) {
+        return None;
+    }
+    let mut insn: u32 = 0;
+    if read_guest(pc, (&raw mut insn).cast(), size_of::<u32>()) {
+        Some(insn)
+    } else {
+        None
+    }
 }
 
 fn crash_report(sig: c_int, si: *mut libc::siginfo_t, uc: *mut ucontext_t, why: &CStr) {
@@ -1484,6 +1957,9 @@ fn crash_report(sig: c_int, si: *mut libc::siginfo_t, uc: *mut ucontext_t, why: 
         m.sp,
         si_addr
     );
+    if let Some(insn) = sigill_faulting_insn(sig, si_code, m.pc) {
+        logf!("  insn %#010x", insn as core::ffi::c_uint);
+    }
     let mut i = 0usize;
     while i < 30 {
         logf!(
@@ -1605,6 +2081,7 @@ fn dump_guest_threads(si: *mut libc::siginfo_t, uc: *mut ucontext_t) {
         );
         log_guest_frames(m.regs[29]);
     }
+    proc::stack_logged();
     set_errno(saved);
 }
 
@@ -1626,9 +2103,36 @@ static g_probe_traps: AtomicU32 = AtomicU32::new(0);
 /// --probe-after N: arm at the program's Nth trap.
 pub static g_probe_after: AtomicU32 = AtomicU32::new(2000);
 
+fn probes_configured() -> bool {
+    // SAFETY: called during exec setup before guest threads run.
+    unsafe { (*g_probes.get()).n > 0 || (*g_pokes.get()).n > 0 }
+}
+
 pub fn probes_enable(on: bool) {
+    if g_decoder_registration.swap(false, Ordering::AcqRel) {
+        // SAFETY: single-threaded exec reset before new guest image starts.
+        unsafe {
+            idroid_avc_reset();
+            (*g_probes.get()).n = 0;
+        }
+    }
     g_probes_on.store(on, Ordering::Relaxed);
     g_probe_traps.store(0, Ordering::SeqCst); // counted from this program's start
+                                              // macOS VideoToolbox hardware decoder registration (signals.cpp:1948-1954).
+                                              // Strictly gated on identity::mac() so iOS behavior is completely unchanged.
+    if crate::identity::mac() && !probes_configured() && unsafe { idroid_avc_requested() } != 0 {
+        // SAFETY: g_cache and g_exe_path are populated by exec_image before probes_enable().
+        let (uuid, exe) = unsafe { ((*loader::g_cache.get()).uuid, cbuf(&*crate::g_exe_path.get()).to_bytes()) };
+        let pw = crate::iokit::g_panel_width.load(Ordering::Relaxed);
+        let ph = crate::iokit::g_panel_height.load(Ordering::Relaxed);
+        let create_session = unsafe { idroid_avc_setup_mac(uuid.as_ptr(), exe.as_ptr(), exe.len(), pw, ph) };
+        if create_session != 0 {
+            g_decoder_registration.store(true, Ordering::Release);
+            g_probes_on.store(false, Ordering::Relaxed);
+            probe_add(create_session, 1, -1, 0, i64::MIN);
+            probes_arm();
+        }
+    }
 }
 
 /// Every trap: arms the probes at the program's 2000th.
@@ -1666,6 +2170,10 @@ pub fn poke_add(addr: u64, insn: u32) {
 }
 
 pub fn probes_arm() {
+    while g_probe_busy.swap(true, Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
+    let _release = ReleaseProbe;
     // SAFETY: the tables are set before guest code runs; probes_arm runs once per program.
     let (pokes, probes) = unsafe { (&*g_pokes.get(), &mut *g_probes.get()) };
     for k in 0..pokes.n {
@@ -1715,6 +2223,10 @@ pub fn install_signal_handlers() {
     // SAFETY: valid sigaction struct.
     if unsafe { libc::sigaction(kSuspendSignal, &sa, null_mut()) } != 0 {
         fatal!("sigaction %d", kSuspendSignal);
+    }
+    // SAFETY: as above.
+    if unsafe { libc::sigaction(kTerminateSignal, &sa, null_mut()) } != 0 {
+        fatal!("sigaction %d", kTerminateSignal);
     }
     dump_signal_mask(libc::SIG_BLOCK);
 }
@@ -1869,13 +2381,23 @@ pub fn guest_sigprocmask(th: *mut ThreadHost, how: c_int, set_addr: u64, oset_ad
     0
 }
 
-pub fn guest_sigsuspend(th: *mut ThreadHost, mut dmask: u32) -> c_int {
+pub fn guest_sigsuspend(th: *mut ThreadHost, dmask: u32) -> c_int {
+    masked_wait(th, dmask, None);
+    d::EINTR_
+}
+
+pub(crate) fn guest_masked_poll(th: *mut ThreadHost, dmask: u32, fds: &mut [libc::pollfd], timeout: c_int) -> c_int {
+    masked_wait(th, dmask, Some((fds, timeout)))
+}
+
+// An empty fd array is still a pselect wait, with its own timeout.
+fn masked_wait(th: *mut ThreadHost, mut dmask: u32, poll: Option<(&mut [libc::pollfd], c_int)>) -> c_int {
     dmask &= !kUncatchableDarwinMask;
     // SAFETY: th is null or this thread's live ThreadHost block; sigmask/sigsuspend on locals.
     unsafe {
         let old_dmask = if !th.is_null() { (*th).guest_sigmask } else { read_host_sigmask_darwin() };
         // Block all deliverable host signals before checking pending bits so a signal arriving
-        // right before ::sigsuspend cannot be queued without waking the wait (lost wakeup).
+        // right before the wait cannot be queued without waking it (lost wakeup).
         let mut all_deliv: libc::sigset_t = core::mem::zeroed();
         let mut saved_lmask: libc::sigset_t = core::mem::zeroed();
         libc::sigemptyset(&mut all_deliv);
@@ -1890,6 +2412,11 @@ pub fn guest_sigsuspend(th: *mut ThreadHost, mut dmask: u32) -> c_int {
         apply_darwin_mask_to_sigset(dmask, &mut lmask);
 
         loop {
+            if !th.is_null() && (*th).terminating.load(Ordering::Acquire) != 0 {
+                libc::pthread_sigmask(libc::SIG_SETMASK, &saved_lmask, null_mut());
+                set_errno(libc::EINTR);
+                return -1;
+            }
             if (g_need_reap_children.load(Ordering::Acquire) && g_need_reap_children.swap(false, Ordering::AcqRel))
                 || (g_sigchld_autoreap.load(Ordering::Acquire)
                     && !g_sigchld_caught.load(Ordering::Acquire)
@@ -1903,16 +2430,28 @@ pub fn guest_sigsuspend(th: *mut ThreadHost, mut dmask: u32) -> c_int {
                 0
             };
             let gl_pend = g_pending_guest_sigs.load(Ordering::Acquire);
-            if ((th_pend | gl_pend) & !dmask) != 0 {
-                if !th.is_null() {
-                    (*th).sigsuspend_restore_mask = old_dmask;
-                    (*th).sigsuspend_temp_mask = dmask;
-                    (*th).has_sigsuspend_restore = 1;
-                }
-                libc::pthread_sigmask(libc::SIG_SETMASK, &saved_lmask, null_mut());
-                return d::EINTR_;
+            let (result, error) = if (th_pend | gl_pend) & !dmask != 0 {
+                (-1, libc::EINTR)
+            } else if let Some((fds, timeout)) = poll {
+                let ts = libc::timespec { tv_sec: (timeout / 1000) as _, tv_nsec: ((timeout % 1000) * 1_000_000) as _ };
+                let rc = libc::ppoll(fds.as_mut_ptr(), fds.len() as _, if timeout < 0 { null() } else { &ts }, &lmask);
+                (rc, if rc < 0 { errno() } else { 0 })
+            } else {
+                libc::sigsuspend(&lmask);
+                continue;
+            };
+            // call_leave selects the queued guest handler under the temporary mask.
+            // sigreturn then reinstates the original guest mask.
+            if result < 0 && error == libc::EINTR && !th.is_null() {
+                (*th).sigsuspend_restore_mask = old_dmask;
+                (*th).sigsuspend_temp_mask = dmask;
+                (*th).has_sigsuspend_restore = 1;
             }
-            libc::sigsuspend(&lmask);
+            libc::pthread_sigmask(libc::SIG_SETMASK, &saved_lmask, null_mut());
+            if result < 0 {
+                set_errno(error);
+            }
+            return result;
         }
     }
 }
@@ -2058,6 +2597,43 @@ pub fn guest_signal_has_pending(th: *mut ThreadHost) -> bool {
     ((th_pend | gl_pend) & !mask) != 0
 }
 
+/// Darwin sigpending observes the blocked signals without claiming any for delivery.
+/// Linux holds blocked signals that have not reached the guest handler yet.
+pub fn guest_sigpending(th: *mut ThreadHost) -> Result<u32, c_int> {
+    let (blocked, thread) = if th.is_null() {
+        (read_host_sigmask_darwin(), 0)
+    } else {
+        // SAFETY: the caller owns this live thread block. The handler sets pending bits atomically.
+        unsafe { ((*th).guest_sigmask, AtomicU32::from_ptr(&raw mut (*th).pending_sigs).load(Ordering::Acquire)) }
+    };
+    if blocked == 0 {
+        return Ok(0);
+    }
+    let process = g_pending_guest_sigs.load(Ordering::Acquire);
+    // SAFETY: sigpending fills a local sigset_t without changing the signal mask.
+    let mut held: libc::sigset_t = unsafe { core::mem::zeroed() };
+    if unsafe { libc::sigpending(&mut held) } != 0 {
+        return Err(d::err(errno()));
+    }
+    Ok(sigpending_set(thread, process, &held, blocked))
+}
+
+fn sigpending_set(thread: u32, process: u32, held: &libc::sigset_t, blocked: u32) -> u32 {
+    let mut pending = 0;
+    for dsig in kDeliverableDarwinSigs {
+        let bit = 1 << (dsig - 1);
+        if blocked & bit == 0 {
+            continue;
+        }
+        let lsig = proc::darwin_signal_to_linux(dsig);
+        // SAFETY: held is an initialized Linux signal set.
+        if (thread | process) & bit != 0 || (lsig > 0 && unsafe { libc::sigismember(held, lsig) } == 1) {
+            pending |= bit;
+        }
+    }
+    pending
+}
+
 pub fn guest_sigchld_autoreap() -> bool {
     g_sigchld_autoreap.load(Ordering::Acquire)
 }
@@ -2094,7 +2670,8 @@ pub fn guest_signals_reset_default(dmask: u32) {
 }
 
 pub fn guest_signals_on_fork(th: *mut ThreadHost) {
-    g_sigact_lock.store(0, Ordering::Relaxed);
+    GET_STATE_REPORTS.reset();
+    g_sigact_lock.reset();
     g_pending_guest_sigs.store(0, Ordering::Relaxed);
     g_need_reap_children.store(false, Ordering::Relaxed);
     // SAFETY: single-threaded in forked child.
@@ -2105,6 +2682,11 @@ pub fn guest_signals_on_fork(th: *mut ThreadHost) {
             (*th).pending_sigs = 0;
             (*th).has_sigsuspend_restore = 0;
             (*th).can_restart = 0;
+            // The thread that forked may have been suspended, or asked to end: not its copy.
+            (*th).suspend_count = 0;
+            (*th).stopped = 0;
+            (*th).stopped_uc = null_mut();
+            (*th).terminating.store(0, Ordering::Relaxed);
         }
     }
 }
@@ -2219,22 +2801,16 @@ pub fn install_seccomp() {
 // ---- entry.S <-> Rust ----------------------------------------------------------------------------------------------
 
 /// Called by entry.S's idroid_enter_guest_regs before it sets TPIDR_EL0: the calling thread's block.
-/// Always prefer host TLS (set in thread_prepare): calling current_thread() from a
-/// regular bionic pthread stack could probe its guard page at (sp & ~(256KiB - 1)).
 #[no_mangle]
 pub extern "C" fn idroid_thread_host_for_enter() -> *mut ThreadHost {
-    let th = tls_th();
-    if !th.is_null() {
-        return th;
-    }
-    current_thread()
+    tls_th()
 }
 
 /// Called by entry.S's idroid_fast_svc_entry on the ThreadHost's stack, with bionic's TPIDR_EL0 and x18 back.
 #[no_mangle]
 pub extern "C" fn idroid_fast_svc_dispatch(th: *mut ThreadHost, uc: *mut ucontext_t) {
     call_enter(th, uc);
-    trap::dispatch(uc);
+    trap::dispatch(th, uc);
     call_leave(th, uc);
 }
 
@@ -2248,13 +2824,16 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
         dump_guest_threads(si, uc);
         return;
     }
-    if sig == kSuspendSignal {
+    if sig == kSuspendSignal || sig == kTerminateSignal {
         // thread_suspend_port: in guest code the thread stands here; in a call the suspender
         // takes the call's registers (call_state); elsewhere (on the way in or out of a call)
-        // the suspender sends again.
+        // the suspender sends again. One asked to end ends here, and in a call as the call returns.
         let th = current_thread();
         if !th.is_null() && vm::in_guest(pc) {
             stop_if_suspended(th, uc);
+        } else if sig == kTerminateSignal {
+            crate::shm::note_signal();
+            interrupt_wait(tls_th());
         }
         return;
     }
@@ -2266,11 +2845,8 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
         if dsig == 20 /*SIGCHLD*/ && g_sigchld_autoreap.load(Ordering::Acquire) {
             g_need_reap_children.store(true, Ordering::Release);
         }
-        let mut th = current_thread();
-        if th.is_null() {
-            th = tls_th();
-        }
-        if vm::in_guest(pc) && !th.is_null() && g_sigact_lock.swap(1, Ordering::Acquire) == 0 {
+        let th = current_thread();
+        if vm::in_guest(pc) && !th.is_null() && g_sigact_lock.try_lock() {
             // SAFETY: acquired g_sigact_lock.
             let act = unsafe {
                 let actions = &mut *g_guest_actions.get();
@@ -2285,7 +2861,7 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
                 }
                 act
             };
-            g_sigact_lock.store(0, Ordering::Release);
+            g_sigact_lock.unlock();
             if act.handler > 1 && act.tramp != 0 {
                 // SAFETY: th is this thread's live block.
                 let saved_mask = unsafe { (*th).guest_sigmask };
@@ -2295,6 +2871,7 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
             }
             return;
         }
+        crate::shm::note_signal();
         if dsig == 20 && g_sigchld_autoreap.load(Ordering::Acquire) && !g_sigchld_caught.load(Ordering::Acquire) {
             return;
         }
@@ -2316,6 +2893,7 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
         } else {
             g_pending_guest_sigs.fetch_or(bit, Ordering::Release);
         }
+        interrupt_wait(th);
         return;
     }
     // A write into memory that is being made shareable: it waited, and goes again.
@@ -2330,7 +2908,18 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
     if sig == libc::SIGSEGV && si_code == SEGV_ACCERR && pc != addr && memobj::on_write_fault(addr) {
         return;
     }
-    // A fault inside idroid_guest_cas32 (unmapped or read-only guest memory): return -1.
+    // Guest copyout is fallible even after the CoW and remote-mapping paths.
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    if (sig == libc::SIGSEGV || sig == libc::SIGBUS)
+        && pc >= (&raw const idroid_guest_write_fault_lo) as u64
+        && pc < (&raw const idroid_guest_write_fault_hi) as u64
+    {
+        // SAFETY: uc is the live signal frame and entry.S provides the return site.
+        unsafe { (*uc).uc_mcontext.pc = (&raw const idroid_guest_write_recover) as u64 };
+        return;
+    }
+    // The CAS32 and RCpc2 guest-word helpers share a recovery range. An access
+    // that still faults after the mapping and CoW checks returns -1.
     #[cfg(all(target_arch = "aarch64", target_os = "android"))]
     if (sig == libc::SIGSEGV || sig == libc::SIGBUS)
         && pc >= (&raw const idroid_guest_cas32_fault_lo) as u64
@@ -2391,7 +2980,7 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
             if !th.is_null() {
                 call_enter(th, uc);
             }
-            trap::dispatch(uc);
+            trap::dispatch(th, uc);
             if !th.is_null() {
                 call_leave(th, uc);
                 // Linux rt_sigreturn restores uc_sigmask on return from SIGSYS; mirror the
@@ -2406,18 +2995,23 @@ pub extern "C" fn idroid_signal_dispatch(sig: c_int, si: *mut libc::siginfo_t, c
             if si_code == ILL_ILLOPC && unsafe { isa_compat::emulate(uc) } {
                 return;
             }
-            if emulate_sysreg(uc) {
+            if emulate_sysreg(uc) || deliver_guest_fault(sig, si, uc) {
                 return;
             }
             crash_report(sig, si, uc, c"illegal instruction");
         }
         libc::SIGTRAP => {
-            if probe_hit(uc) {
+            if probe_hit(uc) || deliver_guest_fault(sig, si, uc) {
                 return;
             }
             crash_report(sig, si, uc, c"breakpoint (brk)");
         }
-        _ => crash_report(sig, si, uc, c"fault"),
+        _ => {
+            if deliver_guest_fault(sig, si, uc) {
+                return;
+            }
+            crash_report(sig, si, uc, c"fault");
+        }
     }
     trap::guest_crashed(sig);
 }
@@ -2441,6 +3035,10 @@ extern "C" {
     pub static idroid_guest_cas32_fault_lo: [u8; 0];
     pub static idroid_guest_cas32_fault_hi: [u8; 0];
     pub static idroid_guest_cas32_recover: [u8; 0];
+    pub fn idroid_guest_write(dst: *mut u8, src: *const u8, n: usize) -> c_int;
+    static idroid_guest_write_fault_lo: [u8; 0];
+    static idroid_guest_write_fault_hi: [u8; 0];
+    static idroid_guest_write_recover: [u8; 0];
 }
 
 // Host-build stand-ins when entry.S is not assembled (unit tests on x86_64/non-Android).
@@ -2467,7 +3065,7 @@ pub unsafe extern "C" fn idroid_guest_cas32(addr: *mut u32, expected: *mut u32, 
     }
 }
 
-// entry.S is kernel/entry.S verbatim, assembled by build.rs with the NDK clang and linked as libidroid_entry.a.
+// build.rs assembles the adapted entry.S with the NDK clang and links it as libidroid_entry.a.
 
 #[cfg(test)]
 mod tests {
@@ -2537,7 +3135,127 @@ mod tests {
     }
 
     #[test]
+    fn a_caught_guest_fault_gets_a_frame_with_its_address() {
+        let at = vm::allocate(4 * vm::kPage, 0x1300000000, vm::kPage);
+        // SAFETY: the pages just allocated; siginfo and contexts are plain data.
+        unsafe {
+            let sp = libc::mmap(
+                at as *mut c_void,
+                4 * vm::kPage as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            );
+            assert_eq!(sp as u64, at);
+            libc::mprotect(at as *mut c_void, vm::kPage as usize, libc::PROT_NONE);
+            let mut th: ThreadHost = core::mem::zeroed();
+            th.altstack_flags = kDarwinSsDisable;
+            let caught = GuestSigAction { handler: at + 0x100, tramp: at + 0x200, mask: 0, flags: kDarwinSaSiginfo };
+            // The faulting address, or a sender's pid and uid, is at offset 16 of a siginfo.
+            let info = |code: c_int, value: u64| {
+                let mut si: libc::siginfo_t = core::mem::zeroed();
+                si.si_code = code;
+                (&raw mut si).cast::<u8>().add(16).cast::<u64>().write(value);
+                si
+            };
+            let deliver = |th: &mut ThreadHost, dsig: c_int, si: &libc::siginfo_t, sp: u64| {
+                let mut uc: ucontext_t = core::mem::zeroed();
+                uc.uc_mcontext.sp = sp;
+                uc.uc_mcontext.pc = at + 0x40;
+                let ok = deliver_guest_signal_frame(th, &raw mut uc, dsig, &caught, si, 7, 0, true);
+                (ok, uc)
+            };
+            let (ok, uc) = deliver(&mut th, 10, &info(libc::BUS_ADRERR, at + 24), at + 4 * vm::kPage);
+            assert!(ok);
+            assert_eq!((uc.uc_mcontext.pc, uc.uc_mcontext.regs[0]), (caught.tramp, caught.handler));
+            let seen = (uc.uc_mcontext.regs[3] as *const DarwinSigInfo).read_unaligned();
+            assert_eq!((seen.signo, seen.code, seen.addr, seen.pid), (10, libc::BUS_ADRERR, at + 24, 0));
+            assert_eq!(th.guest_sigmask, 1 << 9);
+            // Sent by kill: the sender, no address.
+            let (ok, uc) = deliver(&mut th, 11, &info(0, 1234), at + 4 * vm::kPage);
+            let seen = (uc.uc_mcontext.regs[3] as *const DarwinSigInfo).read_unaligned();
+            assert!(ok);
+            assert_eq!((seen.signo, seen.code, seen.addr, seen.pid), (11, 0, 0, 7));
+            // A stack that ran into its guard page has no room for a frame: refused, not a second fault.
+            let (ok, uc) = deliver(&mut th, 10, &info(libc::BUS_ADRERR, at + 24), at + vm::kPage + 64);
+            assert!(!ok);
+            assert_eq!(uc.uc_mcontext.pc, at + 0x40);
+            libc::munmap(sp, 4 * vm::kPage as usize);
+        }
+        vm::mark(at, 4 * vm::kPage, false);
+    }
+
+    #[test]
+    fn self_suspend_counts_resume_at_the_guest_boundary_and_exited_probes_fail() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        crate::ipc::init(1);
+        proc::init_first(1);
+        let port = ThreadPort::create();
+        // SAFETY: test owns the zero-initialized block through live_remove.
+        let mut th: Box<ThreadHost> = Box::new(unsafe { core::mem::zeroed() });
+        th.set_thread_port(port);
+        let raw = &raw mut *th;
+        let old = tls_th();
+        set_tls_th(raw);
+        live_add(raw);
+        let probe = |name: u32| {
+            crate::bsd::bsd(
+                &mut trap::Ctx { th: raw, uc: null_mut() },
+                crate::gen::B___pthread_kill,
+                &[u64::from(name), 0],
+            )
+        };
+        assert_eq!(probe(port.name), trap::Sys::ok(0));
+        assert_eq!(probe(crate::ipc::port_allocate(1)), trap::Sys::fail(d::ESRCH_));
+        assert_eq!(thread_suspend_port(port.name), 0);
+        assert_eq!(thread_suspend_port(port.name), 0);
+        assert_eq!(th.suspend_count, 2);
+        assert_eq!(thread_resume_port(port.name), 0);
+        let stopped = word(&raw mut th.stopped);
+        let resumer = std::thread::spawn(move || {
+            let limit = libc::timespec { tv_sec: 2, tv_nsec: 0 };
+            // A single wait covers both registration orders. The waker
+            // always resumes before asserting so a failure cannot park us.
+            futex(stopped, FUTEX_WAIT_PRIVATE, 0, &limit);
+            let at_boundary = stopped.load(Ordering::SeqCst);
+            (at_boundary, thread_resume_port(port.name))
+        });
+        stop_if_suspended(raw, null_mut());
+        assert_eq!(resumer.join().unwrap(), (1, 0));
+        assert_eq!(th.suspend_count, 0);
+        assert_eq!(thread_resume_port(port.name), 5);
+        live_remove(raw);
+        set_tls_th(old);
+        assert_eq!(probe(port.name), trap::Sys::fail(d::ESRCH_));
+        port.terminate(port.name);
+    }
+
+    #[test]
+    fn state_diagnostics_are_bounded_per_pair_and_reset_on_fork() {
+        let reports = StateReports::new();
+        assert!(reports.first(0, 0));
+        assert!(!reports.first(0, 0));
+        for n in 1..=64 {
+            assert!(reports.first(n, n));
+            assert!(!reports.first(n, n));
+        }
+        assert!(!reports.first(6, 1));
+        reports.reset();
+        assert!(reports.first(0, 0));
+        std::thread::scope(|s| {
+            let jobs: Vec<_> = (0..8).map(|_| s.spawn(|| reports.first(6, 1))).collect();
+            assert_eq!(jobs.into_iter().map(|j| j.join().unwrap()).filter(|&b| b).count(), 1);
+        });
+    }
+
+    #[test]
     fn suspend_and_state_reject_unknown_port() {
+        // Even an unknown port name is resolved under the shared IPC lock.
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        crate::ipc::init(1);
         assert_eq!(thread_suspend_port(0), 4);
         assert_eq!(thread_resume_port(0), 4);
         let mut out = [0u32; 70];
@@ -2565,6 +3283,7 @@ mod tests {
         assert_eq!(deliverable_linux_to_darwin(libc::SIGSTOP), 0);
         assert_eq!(deliverable_linux_to_darwin(kDumpSignal), 0);
         assert_eq!(deliverable_linux_to_darwin(kSuspendSignal), 0);
+        assert_eq!(deliverable_linux_to_darwin(kTerminateSignal), 0);
         assert_eq!(deliverable_linux_to_darwin(libc::SIGCHLD), 20);
         assert_eq!(deliverable_linux_to_darwin(libc::SIGUSR1), 30);
         assert_eq!(deliverable_linux_to_darwin(libc::SIGUSR2), 31);
@@ -2613,5 +3332,148 @@ mod tests {
         assert_eq!(th.pending_sigs, 0);
         guest_signals_on_exec(&raw mut th);
         assert_eq!(th.altstack_flags, kDarwinSsDisable);
+    }
+
+    #[test]
+    fn sigpending_filters_and_combines_thread_process_and_linux_sets() {
+        let (hup, usr1, usr2) = (1, 1 << 29, 1 << 30);
+        // SAFETY: a local signal set filled with valid Linux signal numbers.
+        let mut held: libc::sigset_t = unsafe { core::mem::zeroed() };
+        unsafe {
+            assert_eq!(libc::sigemptyset(&mut held), 0);
+            assert_eq!(sigpending_set(0, 0, &held, u32::MAX), 0);
+            assert_eq!(sigpending_set(hup, usr2, &held, hup), hup);
+            assert_eq!(sigpending_set(hup, usr2, &held, usr2), usr2);
+            assert_eq!(libc::sigaddset(&mut held, libc::SIGUSR1), 0);
+            assert_eq!(libc::sigaddset(&mut held, kDumpSignal), 0);
+            assert_eq!(libc::sigaddset(&mut held, libc::SIGSYS), 0);
+        }
+        assert_eq!(sigpending_set(hup, usr2, &held, 0), 0);
+        assert_eq!(sigpending_set(0, 0, &held, u32::MAX), usr1);
+        assert_eq!(sigpending_set(hup, usr2, &held, u32::MAX), hup | usr1 | usr2);
+        assert_eq!(sigpending_set(hup | usr1, usr1 | usr2, &held, usr1 | usr2), usr1 | usr2);
+        assert_eq!(sigpending_set(kUncatchableDarwinMask, 1 << 31, &held, !usr1), 0);
+    }
+
+    #[test]
+    fn sigpending_observes_a_real_blocked_linux_signal_without_consuming_it() {
+        struct Restore {
+            old: libc::sigset_t,
+            usr1: libc::sigset_t,
+        }
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                // SAFETY: drain this thread's test signal even on panic, then restore the exact previous mask.
+                unsafe {
+                    let now = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                    libc::sigtimedwait(&self.usr1, null_mut(), &now);
+                    libc::pthread_sigmask(libc::SIG_SETMASK, &self.old, null_mut());
+                }
+            }
+        }
+        let bit = 1 << 29; // Darwin SIGUSR1
+        let before = read_host_sigmask_darwin();
+        // SAFETY: pthread_kill targets this thread only, after SIGUSR1 is blocked.
+        // The test never changes process-wide dispositions or guest queues.
+        unsafe {
+            let mut usr1 = core::mem::zeroed();
+            let mut old = core::mem::zeroed();
+            assert_eq!(libc::sigemptyset(&mut usr1), 0);
+            assert_eq!(libc::sigaddset(&mut usr1, libc::SIGUSR1), 0);
+            assert_eq!(libc::pthread_sigmask(libc::SIG_BLOCK, &usr1, &mut old), 0);
+            let _restore = Restore { old, usr1 };
+            let mut th: ThreadHost = core::mem::zeroed();
+            th.guest_sigmask = bit;
+            assert_eq!(guest_sigpending(&mut th), Ok(0));
+            assert_eq!(libc::pthread_kill(libc::pthread_self(), libc::SIGUSR1), 0);
+            assert_eq!(guest_sigpending(&mut th), Ok(bit));
+            assert_eq!(guest_sigpending(null_mut()).unwrap() & bit, bit);
+            th.guest_sigmask = 0;
+            assert_eq!(guest_sigpending(&mut th), Ok(0));
+            assert_eq!(read_host_sigmask_darwin(), before | bit);
+        }
+        assert_eq!(read_host_sigmask_darwin(), before);
+        assert_eq!(guest_sigpending(null_mut()).unwrap() & bit, 0);
+    }
+
+    #[test]
+    fn sigill_faulting_insn_reads_aligned_guest_opcode_only() {
+        assert_eq!(sigill_faulting_insn(libc::SIGSEGV, ILL_ILLOPC, vm::kGuestLo), None);
+        assert_eq!(sigill_faulting_insn(libc::SIGILL, ILL_ILLOPC + 1, vm::kGuestLo), None);
+        assert_eq!(sigill_faulting_insn(libc::SIGILL, ILL_ILLOPC, vm::kGuestLo + 2), None);
+        assert_eq!(sigill_faulting_insn(libc::SIGILL, ILL_ILLOPC, 0x1000), None);
+        // Map one page inside the guest range to exercise the process_vm_readv path.
+        let hint = (vm::kGuestLo + 0x2000_0000) as *mut c_void;
+        // SAFETY: anonymous RW page owned by this test and unmapped before return.
+        let page = unsafe {
+            libc::mmap(hint, 4096, libc::PROT_READ | libc::PROT_WRITE, libc::MAP_PRIVATE | libc::MAP_ANONYMOUS, -1, 0)
+        };
+        assert_ne!(page, libc::MAP_FAILED);
+        let addr = page as u64;
+        if vm::range_in_guest(addr, 4) {
+            let opcode: u32 = 0xd53b_0000;
+            // SAFETY: page is 4096 bytes of writable memory.
+            unsafe { page.cast::<u32>().write(opcode) };
+            assert_eq!(sigill_faulting_insn(libc::SIGILL, ILL_ILLOPC, addr), Some(opcode));
+            assert_eq!(sigill_faulting_insn(libc::SIGILL, ILL_ILLOPC, addr + 2), None);
+        }
+        // SAFETY: matches the mmap above.
+        unsafe { libc::munmap(page, 4096) };
+    }
+
+    #[test]
+    fn current_thread_safe_on_64k_guarded_pthread_stack() {
+        // Regression for #429 / #430: detached host_thread_main workers use a 64 KiB pthread stack
+        // with a guard page. Masking sp & !(256 KiB - 1) landed on the guard page or unmapped memory
+        // and SIGSEGV'd in wq_regs -> current_thread() on Android bionic.
+        //
+        // Place a PROT_NONE guard page deterministically at a 256 KiB-aligned boundary `base` and
+        // run the pthread stack inside `[base + 4096, base + 256 KiB)` so any `sp & !0x3ffff` probe
+        // would 100% SIGSEGV even on x86_64 glibc host tests.
+        extern "C" fn worker(_: *mut c_void) -> *mut c_void {
+            // Before thread_prepare / set_tls_th: must return null without probing sp & !0x3ffff.
+            assert!(current_thread().is_null());
+            assert!(idroid_thread_host_for_enter().is_null());
+
+            // SAFETY: heap-allocated zeroed ThreadHost block owned by this test thread.
+            let mut boxed: Box<ThreadHost> = Box::new(unsafe { core::mem::zeroed() });
+            boxed.magic = ThreadHost::kMagic;
+            let raw = &raw mut *boxed;
+            set_tls_th(raw);
+            assert_eq!(current_thread(), raw);
+            assert_eq!(idroid_thread_host_for_enter(), raw);
+
+            set_tls_th(null_mut());
+            assert!(current_thread().is_null());
+            null_mut()
+        }
+
+        let k_size = ThreadHost::kStackSize as usize; // 256 KiB
+                                                      // SAFETY: anonymous mapping of 2 * 256 KiB so we always find a 256 KiB-aligned base inside it.
+        let raw_map = unsafe {
+            libc::mmap(
+                null_mut(),
+                2 * k_size,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        assert_ne!(raw_map, libc::MAP_FAILED);
+        let base = ((raw_map as usize) + k_size - 1) & !(k_size - 1);
+        // SAFETY: `base` is page-aligned inside `raw_map`; protect the exact `sp & !0x3ffff` address.
+        assert_eq!(unsafe { libc::mprotect(base as *mut c_void, 4096, libc::PROT_NONE) }, 0);
+        // SAFETY: `pthread_attr_setstack` uses `[base + 4096, base + k_size)` and we join before munmap.
+        unsafe {
+            let mut attr: libc::pthread_attr_t = core::mem::zeroed();
+            assert_eq!(libc::pthread_attr_init(&mut attr), 0);
+            assert_eq!(libc::pthread_attr_setstack(&mut attr, (base + 4096) as *mut c_void, k_size - 4096), 0);
+            let mut tid: libc::pthread_t = 0;
+            assert_eq!(libc::pthread_create(&mut tid, &attr, worker, null_mut()), 0);
+            assert_eq!(libc::pthread_attr_destroy(&mut attr), 0);
+            assert_eq!(libc::pthread_join(tid, null_mut()), 0);
+            assert_eq!(libc::munmap(raw_map, 2 * k_size), 0);
+        }
     }
 }

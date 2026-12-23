@@ -9,7 +9,7 @@ use core::ffi::{c_int, c_void, CStr};
 use core::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, Ordering};
 
 use crate::bsd_if::net_mib;
-use crate::bsd_net::resolve4;
+use crate::bsd_net::{dns4, resolve4};
 use crate::commpage;
 use crate::darwin as d;
 use crate::global::Global;
@@ -23,6 +23,7 @@ use crate::vm;
 /// enum class T plus struct Value: what a getter returns.
 #[derive(Clone, Copy)]
 enum Value {
+    Missing,
     Str(&'static CStr),
     I32(i64),
     I64(i64),
@@ -159,6 +160,7 @@ static kEntries: &[Entry] = &[
         Value::Timeval(timeval32x { sec: (us / 1_000_000) as i64, usec: (us % 1_000_000) as i32, pad: 0 })
     }),
     e!("kern.waketime", [0], || Value::Timeval(kZeroTimeval)),
+    e!("kern.ipc.maxsockbuf", [0], || i32(i64::from(crate::bsd_net::SB_MAX))),
     e!("kern.maxfilesperproc", [1, 29], || i32(10240)),
     e!("kern.maxprocperuid", [1, 30], || i32(1000)),
     e!("kern.usrstack64", [1, 59], || i64(0x170000000)),
@@ -187,6 +189,7 @@ static kEntries: &[Entry] = &[
     e!("kern.wq_max_threads", [0], || i32(512)),
     e!("kern.uuid", [0], || str(c"2E2AB47B-9C29-3D5B-9F11-2F6E6C2C1A27")),
     e!("kern.bootsessionuuid", [0], || str(crate::commpage::boot_session_uuid())),
+    e!("kern.bootuuid", [0], || crate::iokit::boot_volume_uuid().map_or(Value::Missing, str)),
     e!("kern.osvariant_status", [0], || i64(0)),
     e!("kern.dyld_system_flags", [0], || i64(0)),
     e!("kern.monotonicclock", [0], || i32(1)),
@@ -280,6 +283,21 @@ fn by_name(n: &[u8]) -> Option<usize> {
     kEntries.iter().position(|e| e.name.as_bytes() == n)
 }
 
+const OID_NONE: u16 = u16::MAX;
+const OID_TABLE: [[u16; 128]; 10] = {
+    let mut tbl = [[OID_NONE; 128]; 10];
+    let mut i = 0;
+    while i < kEntries.len() {
+        let o0 = kEntries[i].oid[0];
+        let o1 = kEntries[i].oid[1];
+        if o0 > 0 && o0 < 10 && o1 >= 0 && o1 < 128 && tbl[o0 as usize][o1 as usize] == OID_NONE {
+            tbl[o0 as usize][o1 as usize] = i as u16;
+        }
+        i += 1;
+    }
+    tbl
+};
+
 fn by_oid(oid: &[c_int]) -> Option<usize> {
     let n = oid.len();
     if n == 1 && oid[0] >= kSyntheticBase && oid[0] < kSyntheticBase + kCount {
@@ -287,6 +305,10 @@ fn by_oid(oid: &[c_int]) -> Option<usize> {
     }
     if n != 2 {
         return None;
+    }
+    if oid[0] > 0 && oid[0] < 10 && oid[1] >= 0 && oid[1] < 128 {
+        let idx = OID_TABLE[oid[0] as usize][oid[1] as usize];
+        return (idx != OID_NONE).then_some(idx as usize);
     }
     kEntries.iter().position(|e| e.oid[0] == oid[0] && e.oid[1] == oid[1])
 }
@@ -319,6 +341,7 @@ fn table_request(e: &Entry, a: &[u64]) -> Sys {
     let mut src: *const u8;
     let mut len: usize;
     match v {
+        Value::Missing => return Sys::fail(d::ENOENT_),
         Value::Str(s) => {
             src = s.as_ptr().cast();
             len = s.to_bytes().len() + 1;
@@ -379,6 +402,8 @@ const kIfCountName: &[u8] = b"net.link.generic.system.ifcount";
 const kIfCountOid: [c_int; 5] = [4, 18, 0, 1, 1]; // Darwin net/if_mib.h
 const kResolve4Oid: c_int = 0x1fff; // net.idroid.resolve4 (bypassing g_dyn)
 const kResolve4Name: &[u8] = b"net.idroid.resolve4";
+const kDns4Oid: c_int = 0x1ffa; // net.idroid.dns4 (bypassing g_dyn)
+const kDns4Name: &[u8] = b"net.idroid.dns4";
 static g_dyn: Global<[Dyn; 64]> = Global::new([Dyn { name: [0; 96], val: [0; 256], len: 0, set: false }; 64]);
 static g_ndyn: Global<c_int> = Global::new(0);
 
@@ -488,7 +513,7 @@ fn kern_proc_pid(pid: i32, oldp: u64, oldlenp: u64) -> Sys {
     if oldlenp == 0 {
         return if oldp != 0 { Sys::fail(d::EFAULT_) } else { Sys::ok(0) };
     }
-    const kSize: usize = 648;
+    const kSize: usize = kKinfoProcSize;
     let mut info = proc::Info::default();
     let mut len: u64 = if proc::info_of_pid(pid, &mut info) { kSize as u64 } else { 0 };
     if oldp != 0 && len != 0 {
@@ -503,28 +528,124 @@ fn kern_proc_pid(pid: i32, oldp: u64, oldlenp: u64) -> Sys {
             }
             return Sys::fail(d::ENOMEM_);
         }
-        let mut b = [0u8; kSize];
-        let mut put = |off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
-        put(32, 0x4); // p_flag: P_LP64
-        put(40, pid as u32);
-        let cr = info.cred;
-        put(392, cr.ruid); // e_pcred
-        put(396, cr.svuid);
-        put(400, cr.rgid);
-        put(404, cr.svgid);
-        put(420, cr.euid); // e_ucred.cr_uid
-        put(428, cr.egid); // e_ucred.cr_groups[0]
-        put(560, info.ppid as u32); // e_ppid
-        put(564, proc::pgid_of(pid) as u32); // e_pgid
-        b[36] = if info.exited { 5 } else { 2 }; // p_stat: SZOMB until its parent reaps it, else SRUN
-        b[243..243 + info.comm.len()].copy_from_slice(&info.comm); // p_comm
-        let group_count: u16 = 1;
-        b[424..426].copy_from_slice(&group_count.to_ne_bytes()); // e_ucred.cr_ngroups
-        if !copy_out(oldp, b.as_ptr().cast(), kSize) {
+        if !copy_out(oldp, kinfo_proc(&info).as_ptr().cast(), kSize) {
             return Sys::fail(d::EFAULT_);
         }
     }
     if !copy_out_val(oldlenp, &len) {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(0)
+}
+
+const kKinfoProcSize: usize = 648;
+
+fn kinfo_proc(info: &proc::Info) -> [u8; kKinfoProcSize] {
+    let mut b = [0u8; kKinfoProcSize];
+    b[..8].copy_from_slice(&(info.started_us / 1_000_000).to_ne_bytes());
+    b[8..12].copy_from_slice(&((info.started_us % 1_000_000) as u32).to_ne_bytes());
+    let mut put = |off: usize, v: u32| b[off..off + 4].copy_from_slice(&v.to_ne_bytes());
+    put(32, 0x4); // p_flag: P_LP64
+    put(40, info.pid as u32);
+    let cr = info.cred;
+    put(392, cr.ruid); // e_pcred
+    put(396, cr.svuid);
+    put(400, cr.rgid);
+    put(404, cr.svgid);
+    put(420, cr.euid); // e_ucred.cr_uid
+    put(428, cr.egid); // e_ucred.cr_groups[0]
+    put(560, info.ppid as u32); // e_ppid
+    put(564, info.pgid as u32); // e_pgid
+    b[36] = if info.exited { 5 } else { 2 }; // p_stat: SZOMB until its parent reaps it, else SRUN
+    b[243..243 + info.comm.len()].copy_from_slice(&info.comm); // p_comm
+    let group_count: u16 = 1;
+    b[424..426].copy_from_slice(&group_count.to_ne_bytes()); // e_ucred.cr_ngroups
+    b
+}
+
+/// KERN_PROC_ALL, _PGRP, _UID and _RUID: a kinfo_proc for each process that matches, as XNU's sysctl_prochandle
+/// gives them, unreaped ones included. Without a buffer the answer is the list's length with room for five more
+/// processes (KERN_PROCSLOP); a buffer too small for all of them is ENOMEM with a length of 0. The session and
+/// terminal selections match none here. A process that is not root sees itself alone, as iOS has it.
+fn kern_proc_list(op: c_int, arg: u32, oldp: u64, oldlenp: u64) -> Sys {
+    if oldlenp == 0 {
+        return Sys::fail(d::EFAULT_);
+    }
+    let (me, root) = (proc::self_pid(), proc::cred_copy().euid == 0);
+    let procs = proc::infos(|info| {
+        (root || info.pid == me)
+            && match op {
+                0 => true,
+                2 => info.pgid as u32 == arg,
+                5 => info.cred.euid == arg,
+                6 => info.cred.ruid == arg,
+                _ => false,
+            }
+    });
+    let mut len = (procs.len() * kKinfoProcSize) as u64;
+    let mut short = false;
+    if oldp == 0 {
+        len += 5 * kKinfoProcSize as u64;
+    } else {
+        let mut cap = 0u64;
+        if !copy_in((&raw mut cap).cast(), oldlenp, 8) {
+            return Sys::fail(d::EFAULT_);
+        }
+        let room = (cap / kKinfoProcSize as u64) as usize;
+        short = room < procs.len();
+        for (i, info) in procs.iter().take(room).enumerate() {
+            if !copy_out(oldp + (i * kKinfoProcSize) as u64, kinfo_proc(info).as_ptr().cast(), kKinfoProcSize) {
+                return Sys::fail(d::EFAULT_);
+            }
+        }
+        if short {
+            len = 0;
+        }
+    }
+    if !copy_out_val(oldlenp, &len) {
+        return Sys::fail(d::EFAULT_);
+    }
+    if short {
+        Sys::fail(d::ENOMEM_)
+    } else {
+        Sys::ok(0)
+    }
+}
+
+/// Darwin KERN_PROCARGS2. The caller may request just a prefix of the
+/// argument block. The path including its NUL is padded to eight bytes.
+fn kern_procargs2(pid: i32, oldp: u64, oldlenp: u64, newp: u64) -> Sys {
+    if newp != 0 {
+        return Sys::fail(d::EPERM_);
+    }
+    if oldlenp == 0 {
+        return if oldp == 0 { Sys::ok(0) } else { Sys::fail(d::EFAULT_) };
+    }
+    let mut cap = 0u64;
+    if oldp != 0 {
+        if !copy_in(core::ptr::addr_of_mut!(cap).cast(), oldlenp, 8) {
+            return Sys::fail(d::EFAULT_);
+        }
+        if !(5..=1_048_580).contains(&cap) {
+            return Sys::fail(d::EINVAL_);
+        }
+    }
+    let Some((path, saved)) = proc::exec_snapshot(pid) else { return Sys::fail(d::EINVAL_) };
+    let path = crate::global::cbuf(&path).to_bytes_with_nul();
+    let (argc, args) = if saved.argc == 0 { (1, path) } else { (saved.argc, saved.bytes()) };
+    let start = 4 + path.len().next_multiple_of(8);
+    let mut data = [0u8; 4 + 512 + 1024 + 1];
+    data[..4].copy_from_slice(&argc.to_ne_bytes());
+    data[4..4 + path.len()].copy_from_slice(path);
+    data[start..start + args.len()].copy_from_slice(args);
+    let mut size = (start + args.len() + 1) as u64;
+    if oldp != 0 {
+        size = size.min(cap);
+        if !copy_out(oldp, data.as_ptr().cast(), size as usize) {
+            return Sys::fail(d::EFAULT_);
+        }
+    }
+    if !copy_out_val(oldlenp, &size) {
         return Sys::fail(d::EFAULT_);
     }
     Sys::ok(0)
@@ -550,6 +671,9 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
         if nm == kResolve4Name {
             return reply(&[kResolve4Oid]);
         }
+        if nm == kDns4Name {
+            return reply(&[kDns4Oid]);
+        }
         let e = by_name(nm);
         ilog!(kTrap, "  name2oid %.*s", nl as c_int, nmp);
         if e.is_none() && nl < 96 {
@@ -569,6 +693,9 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
     if n == 1 && name(0) == kResolve4Oid {
         return resolve4(a);
+    }
+    if n == 1 && name(0) == kDns4Oid {
+        return dns4(a);
     }
     if n == 1 && name(0) >= kDynBase && name(0) < kDynBase + *ndyn() {
         let dv = &mut dyns()[(name(0) - kDynBase) as usize];
@@ -594,13 +721,19 @@ pub fn sysctl(_c: &mut Ctx, a: &[u64]) -> Sys {
             let full = unsafe { core::slice::from_raw_parts(namep, n as usize) };
             return net_mib(full, a[2], a[3]);
         }
+        if n == 3 && name(0) == 1 && name(1) == 49 {
+            return kern_procargs2(name(2), a[2], a[3], a[4]);
+        }
         if n == 4 && name(0) == 1 && name(1) == 14 && name(2) == 1 {
             // KERN_PROC, KERN_PROC_PID
             return kern_proc_pid(name(3), a[2], a[3]);
         }
+        if n >= 3 && name(0) == 1 && name(1) == 14 {
+            return kern_proc_list(name(2), if n > 3 { name(3) as u32 } else { 0 }, a[2], a[3]);
+        }
         if n >= 2 && name(0) == 1 && name(1) == 14 {
-            // KERN_PROC: no process list yet
-            ilog!(kMissing, "sysctl kern.proc %d", if n > 2 { name(2) } else { -1 });
+            // KERN_PROC with no selection
+            ilog!(kMissing, "sysctl kern.proc %d", -1);
             if a[3] != 0 {
                 // SAFETY: as the C++.
                 unsafe { put_raw::<u64>(a[3], 0) };
@@ -624,6 +757,9 @@ pub fn sysctlbyname(_c: &mut Ctx, a: &[u64]) -> Sys {
     }
     if nm == kResolve4Name {
         return resolve4(a);
+    }
+    if nm == kDns4Name {
+        return dns4(a);
     }
     let Some(e) = by_name(nm) else {
         let mut dv = dyn_find(nm);
@@ -801,5 +937,13 @@ mod tests {
         assert!(should_log_vmm_query(c"/usr/libexec/airplayd"));
         assert!(should_log_vmm_query(c"/usr/sbin/bluetoothd"));
         assert!(!should_log_vmm_query(c"/Applications/Weather.app/Weather"));
+
+        // Verify compile-time O(1) OID_TABLE matches linear search for every 2-element OID.
+        for e in kEntries {
+            if e.oid[0] != 0 {
+                let linear = kEntries.iter().position(|x| x.oid[0] == e.oid[0] && x.oid[1] == e.oid[1]);
+                assert_eq!(by_oid(&[e.oid[0], e.oid[1]]), linear, "oid mismatch for {}", e.name);
+            }
+        }
     }
 }

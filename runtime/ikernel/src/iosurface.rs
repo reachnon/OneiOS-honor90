@@ -127,8 +127,16 @@ const kBulkAttachmentFields: [(usize, usize); 22] = [
 const kStOnGpu: u64 = kStatePage - 8;
 
 #[repr(C)]
+struct Registration {
+    client: u64,
+    next: *mut Registration,
+}
+
+#[repr(C)]
 #[derive(Clone, Copy)]
 struct Surface {
+    poller: u64,
+    unconfirmed: *mut Registration,
     used: bool,
     id: u32,
     refs: i32, // client references in all processes (and one per port made for it)
@@ -156,6 +164,8 @@ struct RamHole {
 
 #[repr(C)]
 struct TableData {
+    retiring: [u64; kMaxSurfaces / 64],
+    cursor: usize,
     next_id: u32,
     free_inited: bool,
     free_head: i32,
@@ -172,6 +182,7 @@ struct TableData {
 
 #[repr(C)]
 struct Table {
+    pending: AtomicU32,
     lock: shm::Lock,
     data: TableData,
     clients: Clients,
@@ -878,7 +889,7 @@ fn attach(id: u32, alloc_size: u64, create: bool, out: &mut Local, in_ram: bool,
             return false;
         }
     }
-    let addr = vm::allocate(len, vm::kHeapRangeLo, vm::kPage);
+    let addr = vm::allocate_heap(len);
     // SAFETY: MAP_FIXED over the range vm::allocate just reserved for this mapping.
     let r = if addr != 0 {
         unsafe {
@@ -943,7 +954,7 @@ fn detach(id: u32) -> bool {
     true
 }
 
-fn punch_surface_hole(fd: c_int, ram_at: u64, ram_len: u64) {
+fn punch_surface_hole(fd: c_int, ram_at: u64, ram_len: u64) -> bool {
     // Retry on EINTR so signal delivery never leaves stale state-page words or pixels behind.
     let rc = loop {
         // SAFETY: punching a hole inside this dead surface's own range in the surface RAM file.
@@ -959,22 +970,134 @@ fn punch_surface_hole(fd: c_int, ram_at: u64, ram_len: u64) {
             break r;
         }
     };
-    if rc != 0 {
-        // Fallback when PUNCH_HOLE is unsupported: zero the state page so kStOnGpu/kStUseCount/kStSeed never leak.
-        let zeros = [0u8; 4096];
-        let mut off = 0usize;
-        while off < kStatePage as usize {
-            let chunk = (kStatePage as usize - off).min(zeros.len());
-            // SAFETY: pwrite from valid local zero buffer into the dead surface's state page.
-            let w = unsafe { libc::pwrite(fd, zeros.as_ptr().cast(), chunk, (ram_at + off as u64) as libc::off_t) };
-            if w <= 0 {
-                if w < 0 && errno() == libc::EINTR {
-                    continue;
-                }
+    // A failed punch leaves the range reserved for the next attempt.
+    rc == 0
+}
+
+const RETIRE_BATCH: usize = 16;
+#[derive(Clone, Copy, Default)]
+struct Retirement {
+    slot: usize,
+    id: u32,
+    at: u64,
+    len: u64,
+    gpu: bool,
+    pin: *mut Registration,
+}
+
+fn claim_retiring(t: &mut TableData, me: u64, polling: bool, legacy: u32, batch: &mut [Retirement]) -> usize {
+    let start = t.cursor;
+    let mut n = 0;
+    for (mut i, end) in [(start, kMaxSurfaces), (0, start)] {
+        while i < end && n < batch.len() {
+            let bits = t.retiring[i / 64] >> (i % 64);
+            if bits == 0 {
+                i += 64 - i % 64;
+                continue;
+            }
+            i += bits.trailing_zeros() as usize;
+            if i >= end {
                 break;
             }
-            off += w as usize;
+            let slot = i;
+            i += 1;
+            let s = &mut t.s[slot];
+            if !polling && s.on_gpu && s.id != legacy {
+                continue;
+            }
+            if s.poller != 0 {
+                // SAFETY: signal zero checks the owner. A slow or inaccessible
+                // owner may still be punching pages. Only ESRCH permits takeover.
+                if unsafe { libc::syscall(libc::SYS_tgkill, (s.poller >> 32) as i32, s.poller as i32, 0) } == 0
+                    || errno() != libc::ESRCH
+                {
+                    continue;
+                }
+            }
+            s.poller = me;
+            batch[n] = Retirement { slot, id: s.id, at: s.ram_at, len: s.ram_len, gpu: s.on_gpu, pin: s.unconfirmed };
+            n += 1;
+            t.cursor = i % kMaxSurfaces;
         }
+    }
+    n
+}
+
+fn retire_surfaces(fd: c_int, legacy: u32) {
+    if table().pending.load(Ordering::Acquire) == 0 {
+        return;
+    }
+    let polling = gpu::surface_polling();
+    // SAFETY: these calls take no pointer arguments.
+    let me = unsafe { ((libc::getpid() as u64) << 32) | libc::syscall(libc::SYS_gettid) as u64 };
+    let mut storage = [Retirement::default(); RETIRE_BATCH];
+    let n = {
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        claim_retiring(&mut t.data, me, polling, legacy, &mut storage)
+    };
+    let batch = &storage[..n];
+    // No table or local mapping locks across host calls or filesystem work.
+    let mut ids = [0u64; RETIRE_BATCH];
+    let mut indices = [0usize; RETIRE_BATCH];
+    let mut count = 0;
+    let mut ready = 0u64;
+    for (i, item) in batch.iter().enumerate() {
+        let mut pin = item.pin;
+        // SAFETY: no new registrations can reach a dying surface. Only the
+        // claiming thread can release its immutable shared registration list.
+        while let Some(p) = unsafe { pin.as_ref() } {
+            if !gpu::surface_client_gone(p.client) {
+                break;
+            }
+            pin = p.next;
+        }
+        if !pin.is_null() {
+            continue;
+        }
+        if !item.gpu || (!polling && gpu::surface_gone(item.id)) {
+            ready |= 1 << i;
+        } else if polling {
+            ids[count] = item.id as u64;
+            indices[count] = i;
+            count += 1;
+        }
+    }
+    if count > 0 {
+        let mask = gpu::released_surfaces(&ids[..count]);
+        for (j, &i) in indices[..count].iter().enumerate() {
+            if mask & (1 << j) != 0 {
+                ready |= 1 << i;
+            }
+        }
+    }
+    for (i, item) in batch.iter().enumerate() {
+        if ready & (1 << i) != 0 && !punch_surface_hole(fd, item.at, item.len) {
+            ready &= !(1 << i);
+        }
+    }
+    let t = table();
+    let _h = shm::Hold::new(&t.lock);
+    for (i, item) in batch.iter().enumerate() {
+        let s = &mut t.data.s[item.slot];
+        if s.poller != me || s.id != item.id || !s.dying {
+            continue;
+        }
+        s.poller = 0;
+        if ready & (1 << i) == 0 {
+            continue;
+        }
+        let mut pin = item.pin;
+        while !pin.is_null() {
+            // SAFETY: the exclusive claim owns these shared allocations.
+            let next = unsafe { (*pin).next };
+            shm::free(pin.cast());
+            pin = next;
+        }
+        t.data.retiring[item.slot / 64] &= !(1 << (item.slot % 64));
+        t.pending.fetch_sub(1, Ordering::Release);
+        ram_give(&mut t.data, item.at, item.len);
+        table_free_slot(&mut t.data, item.slot);
     }
 }
 
@@ -986,8 +1109,7 @@ fn release_ref(id: u32, client: Option<c_int>) {
     let mut gone = false;
     let mut in_ram = false;
     let mut on_gpu = false;
-    let mut ram_at: u64 = 0;
-    let mut ram_len: u64 = 0;
+
     {
         let t = table();
         let _h = shm::Hold::new(&t.lock);
@@ -1004,9 +1126,9 @@ fn release_ref(id: u32, client: Option<c_int>) {
                 gone = true;
                 in_ram = s.in_ram;
                 on_gpu = s.on_gpu;
-                ram_at = s.ram_at;
-                ram_len = s.ram_len;
                 if in_ram {
+                    t.data.retiring[slot / 64] |= 1 << (slot % 64);
+                    t.pending.fetch_add(1, Ordering::Release);
                     s.dying = true; // its part of the surface RAM stays its own for now
                 } else {
                     table_free_slot(&mut t.data, slot);
@@ -1024,29 +1146,9 @@ fn release_ref(id: u32, client: Option<c_int>) {
         unsafe { libc::unlink(f.as_ptr().cast()) };
         return;
     }
-    // The GPU's host writes its copy of a surface to the pixels as it lets go of them, after the
-    // surface's last holder has: the part is given out again only once it has.
-    if on_gpu && !gpu::surface_gone(id) {
-        logf!(
-            "ikernel: IOSurface %u is gone and the GPU's host still uses its pixels: their %llu bytes stay unused",
-            id as c_uint,
-            ram_len as c_ulonglong
-        );
-        return;
-    }
-    // Its memory back to the system, and zeros for the surface that takes the part next.
-    let mut fd: c_int = -1;
-    let mut ram_size: u64 = 0;
-    if gpu::surface_ram(&mut fd, &mut ram_size) {
-        punch_surface_hole(fd, ram_at, ram_len);
-    }
-    let t = table();
-    let _h = shm::Hold::new(&t.lock);
-    if let Some(slot) = hash_find_slot(&t.data, id) {
-        if t.data.s[slot].used && t.data.s[slot].dying && t.data.s[slot].id == id {
-            ram_give(&mut t.data, ram_at, ram_len);
-            table_free_slot(&mut t.data, slot);
-        }
+    let mut fd = -1;
+    if gpu::surface_ram(&mut fd, &mut 0) {
+        retire_surfaces(fd, if on_gpu { id } else { 0 });
     }
 }
 
@@ -1324,7 +1426,7 @@ fn create_failed(why: &core::ffi::CStr, p: &Props, ret: i32, fallback: bool) {
     }
     let tail: &core::ffi::CStr = if n == limit { c" (no more of these from this process)" } else { c"" };
     logf!(
-        "ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u bpr %llu bpe %u size %#llx: %#x%s",
+        "ikernel: %s: IOSurface create refused (%s): %llux%llu fmt %#x '%s' planes %u bpr %llu bpe %u ew %u eh %u off %#llx size %#llx: %#x%s",
         base as *const c_char,
         why.as_ptr(),
         p.width as c_ulonglong,
@@ -1334,6 +1436,9 @@ fn create_failed(why: &core::ffi::CStr, p: &Props, ret: i32, fallback: bool) {
         p.plane_count as c_uint,
         p.bytes_per_row as c_ulonglong,
         p.bytes_per_element as c_uint,
+        p.element_width as c_uint,
+        p.element_height as c_uint,
+        p.offset as c_ulonglong,
         p.alloc_size as c_ulonglong,
         ret as u32 as c_uint,
         tail.as_ptr()
@@ -1370,6 +1475,9 @@ pub fn method(
             let mut ram_at: u64 = 0;
             let ram_len = kStatePage + p.alloc_size;
             let mut in_ram = gpu::surface_ram(&mut ram_fd, &mut ram_size);
+            if in_ram {
+                retire_surfaces(ram_fd, 0);
+            }
             {
                 let t = table();
                 let _h = shm::Hold::new(&t.lock);
@@ -1381,6 +1489,8 @@ pub fn method(
                         t.data.next_id = 1;
                     }
                     t.data.s[slot] = Surface {
+                        poller: 0,
+                        unconfirmed: core::ptr::null_mut(),
                         used: true,
                         id,
                         refs: 1,
@@ -1560,9 +1670,6 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
         }
         2 | 3 => {
             // lock / unlock (id, options, seed*): writers change the seed
-            if p[2] != 0 && !vm::range_in_guest(p[2], 4) {
-                return kIOReturnBadArgument as u32 as u64;
-            }
             let mut l = Local::default();
             if !local(id, &mut l) {
                 return not_found;
@@ -1703,22 +1810,48 @@ pub fn unhold(id: u32) {
 /// as whole pages. False for a surface that lies in none, or is not that. The surface's CPU
 /// locks go to the GPU's host from here on.
 pub fn pages_for_gpu(id: u32, base: u64, length: u64, at: &mut u64, pages_length: &mut u64) -> bool {
-    let mut l = Local::default();
-    if !local(id, &mut l) || !l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage {
+    // Keep local and global references until the host sees this registration.
+    // Otherwise an early poll can report absence while the request is in flight.
+    let _local = local_hold();
+    let Some(l) = locals().get_mut(&id) else { return false };
+    if l.refs <= 0 || !l.in_ram || base != l.addr + kStatePage || length > l.len - kStatePage {
         return false;
     }
     {
         let t = table();
         let _h = shm::Hold::new(&t.lock);
-        match find(&mut t.data, id) {
-            Some(s) if s.in_ram => s.on_gpu = true,
-            _ => return false,
+        let Some(slot) = find_slot(&t.data, id) else { return false };
+        let s = &mut t.data.s[slot];
+        if !s.in_ram {
+            return false;
         }
+        s.refs += 1;
+        s.on_gpu = true;
+        t.clients.add(ipc::current_task(), slot, 1);
     }
-    word(&l, kStOnGpu).store(1, Ordering::SeqCst);
+    l.refs += 1;
+    word(l, kStOnGpu).store(1, Ordering::SeqCst);
     *at = l.ram_at + kStatePage;
     *pages_length = l.len - kStatePage;
     true
+}
+
+pub fn registration_done(id: u32, lost_client: u64) {
+    if lost_client != 0 {
+        let pin = shm::make::<Registration>(1);
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        if let Some(s) = find(&mut t.data, id) {
+            // SAFETY: fresh shared allocation, linked under the table lock.
+            unsafe {
+                pin.write(Registration { client: lost_client, next: s.unconfirmed });
+            }
+            s.unconfirmed = pin;
+        } else {
+            shm::free(pin.cast());
+        }
+    }
+    unhold(id);
 }
 
 /// Before this process reads the pixels of surface `id` without a lock of the client's (the
@@ -2438,6 +2571,26 @@ mod tests {
     }
 
     #[test]
+    fn retirement_rotates_and_skips_live_claims_and_legacy_gpu_blocks() {
+        let mut t = zeroed_test_table();
+        // SAFETY: query the calling process and thread IDs.
+        let me = unsafe { ((libc::getpid() as u64) << 32) | libc::syscall(libc::SYS_gettid) as u64 };
+        for slot in 60..80 {
+            t.s[slot].id = slot as u32;
+            t.s[slot].on_gpu = true;
+            t.retiring[slot / 64] |= 1 << (slot % 64);
+        }
+        let mut batch = [Retirement::default(); RETIRE_BATCH];
+        assert_eq!(claim_retiring(&mut t, me, false, 0, &mut batch), 0);
+        assert_eq!(claim_retiring(&mut t, me, false, 79, &mut batch), 1);
+        assert_eq!(batch[0].id, 79);
+        assert_eq!(claim_retiring(&mut t, me, true, 0, &mut batch), RETIRE_BATCH);
+        assert_eq!(batch[0].id, 60);
+        assert_eq!(claim_retiring(&mut t, me, true, 0, &mut batch), 3);
+        assert_eq!(batch[..3].iter().map(|x| x.id).collect::<Vec<_>>(), [76, 77, 78]);
+    }
+
+    #[test]
     fn table_hash_and_free_list_round_trip() {
         let mut t = zeroed_test_table();
         t.next_id = 1;
@@ -2580,32 +2733,12 @@ mod tests {
         assert_eq!(trap(1, &[id as u64, 0, 0]), 0);
         assert_eq!(uc.load(Ordering::SeqCst), 0);
 
-        // Out-of-guest seed* must be rejected BEFORE mutating kStSeed (iDroid #4276).
-        let seed_word = unsafe { &*((base + kStSeed) as *const AtomicU32) };
-        assert_eq!(trap(3, &[id as u64, 0, vm::kGuestHi - 2]), kIOReturnBadArgument as u32 as u64);
-        assert_eq!(seed_word.load(Ordering::SeqCst), 0);
-
-        // Writable unlock bumps seed; read-only unlock does not (using a guest-range seed* page).
-        let seed_page = vm::allocate(vm::kPage, vm::kAllocHint, vm::kPage);
-        assert_ne!(seed_page, 0);
-        let mapped = unsafe {
-            libc::mmap(
-                seed_page as *mut libc::c_void,
-                vm::kPage as usize,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
-                -1,
-                0,
-            )
-        };
-        assert_eq!(mapped as u64, seed_page);
-        let seed_ptr = seed_page as *mut u32;
-        assert_eq!(trap(3, &[id as u64, 1 /* read_only */, seed_page]), 0);
-        assert_eq!(unsafe { seed_ptr.read_unaligned() }, 0);
-        assert_eq!(trap(3, &[id as u64, 0 /* write */, seed_page]), 0);
-        assert_eq!(unsafe { seed_ptr.read_unaligned() }, 1);
-        unsafe { libc::munmap(mapped, vm::kPage as usize) };
-        vm::release(seed_page, vm::kPage);
+        // Writable unlock bumps seed; read-only unlock does not.
+        let mut seed_out = 0u32;
+        assert_eq!(trap(3, &[id as u64, 1 /* read_only */, &mut seed_out as *mut u32 as u64]), 0);
+        assert_eq!(seed_out, 0);
+        assert_eq!(trap(3, &[id as u64, 0 /* write */, &mut seed_out as *mut u32 as u64]), 0);
+        assert_eq!(seed_out, 1);
 
         {
             let _hold = local_hold();

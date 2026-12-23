@@ -16,6 +16,7 @@ pub mod carplay_link;
 mod cell_link;
 pub mod childlog;
 pub mod codec_link;
+pub mod color_transform;
 pub mod control_link;
 pub mod devices;
 pub mod gnss_link;

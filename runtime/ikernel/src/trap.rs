@@ -15,7 +15,7 @@
 use core::ffi::{c_int, CStr};
 
 use crate::log::{log_on, Log};
-use crate::signals::{current_thread, guest_sigreturn, probe_tick};
+use crate::signals::{guest_sigreturn, probe_tick};
 use crate::{commpage, darwin, gen, proc, vm};
 
 use crate::signals::ThreadHost;
@@ -77,27 +77,25 @@ impl Sys {
 /// memory, which is this process's memory).
 fn log_frames(tid: c_int, uc: *const ucontext_t) {
     let mut buf = [0u8; 1024];
-    let cap = buf.len();
+    let mut n = 0;
     // SAFETY: uc is the live frame; snprintf writes within the stated sizes; the frame records are checked to lie in
     // the guest range before they are read.
     unsafe {
         let m = &(*uc).uc_mcontext;
-        let mut n =
-            libc::snprintf(buf.as_mut_ptr().cast(), cap, c"[%d]   from %#llx lr %#llx".as_ptr(), tid, m.pc, m.regs[30]);
+        let header = crate::log::append(&mut buf, &mut n, |out, cap| {
+            libc::snprintf(out, cap, c"[%d]   from %#llx lr %#llx".as_ptr(), tid, m.pc, m.regs[30])
+        });
         let mut fp = m.regs[29];
         let mut i = 0;
-        while i < 24 && (fp & 7) == 0 && vm::range_in_guest(fp, 16) {
+        while header && i < 24 && (fp & 7) == 0 && vm::range_in_guest(fp, 16) {
             let f = core::ptr::read_unaligned(fp as *const [u64; 2]);
             if f[1] == 0 {
                 break;
             }
-            n += libc::snprintf(
-                buf.as_mut_ptr().add(n as usize).cast(),
-                cap - n as usize,
-                c" %#llx".as_ptr(),
-                f[1] & 0xffffffffff,
-            );
-            if n >= cap as c_int - 24 || f[0] <= fp {
+            let complete = crate::log::append(&mut buf, &mut n, |out, cap| {
+                libc::snprintf(out, cap, c" %#llx".as_ptr(), f[1] & 0xffffffffff)
+            });
+            if !complete || f[0] <= fp {
                 break;
             }
             fp = f[0];
@@ -125,17 +123,17 @@ pub fn mach_name(n: c_int) -> &'static CStr {
     c"?"
 }
 
-pub fn dispatch(uc: *mut ucontext_t) {
+pub fn dispatch(th: *mut ThreadHost, uc: *mut ucontext_t) {
     proc::stay_if_ending();
     commpage::quiescent_tick();
-    dispatch_call(uc);
+    dispatch_call(th, uc);
     proc::stay_if_ending();
 }
 
-fn dispatch_call(uc: *mut ucontext_t) {
+fn dispatch_call(th: *mut ThreadHost, uc: *mut ucontext_t) {
     // Probes go in once the program is past its start (dyld maps over the cache's pages).
     probe_tick();
-    let mut c = Ctx { uc, th: current_thread() };
+    let mut c = Ctx { uc, th };
     let x = c.x();
     // SAFETY: x points at the live frame's 31 registers; th is null or this thread's block.
     unsafe {
@@ -270,6 +268,8 @@ fn dispatch_call(uc: *mut ucontext_t) {
                     | gen::B_writev_nocancel
                     | gen::B_wait4
                     | gen::B_wait4_nocancel
+                    | gen::B_waitid
+                    | gen::B_waitid_nocancel
                     | gen::B_accept
                     | gen::B_accept_nocancel
                     | gen::B_recvfrom

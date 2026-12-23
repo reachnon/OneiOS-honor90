@@ -11,8 +11,9 @@
 //! Each sensor is one QMI client (its own QRTR socket), as in redfin's sensd and the Android HAL. [`Hub::open`] finds
 //! the SNS service (400) and each sensor's SUID (and the light sensors' attributes, to take the front one); nothing is
 //! streamed yet. [`Hub::start`] streams them on one thread that blocks in poll() on the sockets and an eventfd.
-//! A pending coalesced frame can also set a one-shot timeout. Streams stop while iOS's display is off ([`display`], from the bridge device's power
-//! message) and when the hub is closed; a killed process ends them too (its sockets close: the kernel tells the hub).
+//! A pending coalesced frame can also set a one-shot timeout. [`display_with_motion`] lets an always-on display
+//! retain only requested motion channels alongside the environmental sensors. [`display`] stops every stream
+//! while iOS's display is off. Closing the hub or process also ends all requests.
 //!
 //! Rate: the accelerometer and the gyroscope at `hz` (default 50), the magnetometer at min(hz, 25), the light on
 //! change. The legacy path offers one guest motion frame per accelerometer sample. The coalesced path bounds
@@ -25,6 +26,8 @@ pub mod pb;
 pub mod qrtr;
 mod raw_motion;
 pub mod sns;
+/// The sensor hub to crosvm virtio-input (the Gunyah session; Apache-2.0, from Cris's OneOS ios/hw).
+pub mod virtio_motion;
 pub use motion_handoff::{MotionChannels, MotionHandoff};
 pub use motion_source::MotionSource;
 pub use raw_motion::{MotionSampleTime, RawMotionAxes, RawMotionFn, RawMotionSample};
@@ -37,7 +40,7 @@ use qrtr::{Server, Socket};
 use sns::{Attrs, Sns, Suid};
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, Weak};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -85,6 +88,32 @@ impl Kind {
     }
     fn index(self) -> usize {
         self as usize
+    }
+}
+
+/// Physical motion inputs needed by the hosted display. The accelerometer clocks aggregate
+/// frames, so a gyro or magnetometer request also keeps the accelerometer running.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MotionDemand {
+    pub accel: bool,
+    pub gyro: bool,
+    pub mag: bool,
+}
+
+impl MotionDemand {
+    pub const ALL: Self = Self { accel: true, gyro: true, mag: true };
+
+    fn with_heartbeat(self) -> Self {
+        Self { accel: self.accel || self.gyro || self.mag, ..self }
+    }
+
+    fn wants(self, kind: Kind) -> bool {
+        match kind {
+            Kind::Accel => self.accel,
+            Kind::Gyro => self.gyro,
+            Kind::Mag | Kind::MagCal => self.mag,
+            Kind::Light | Kind::Pressure | Kind::Proximity => true,
+        }
     }
 }
 
@@ -140,6 +169,33 @@ pub struct Motion {
     pub mag_cal: Option<compass::MagCal>,
 }
 
+impl Motion {
+    /// Invalidate stopped channels in both direct and coalesced frames. Preserve the
+    /// accelerometer's clock while it runs continuously across a motion-only change.
+    fn retain_streams(&mut self, streams: Option<MotionDemand>, cadence: &mut Option<MotionCadence>) {
+        let motion = streams.unwrap_or_default();
+        if !motion.accel {
+            self.accel = [0.0; 3];
+        }
+        if !motion.gyro {
+            self.gyro = [0.0; 3];
+            self.have_gyro = false;
+        }
+        if !motion.mag {
+            self.mag = [0.0; 3];
+            self.have_mag = false;
+            self.mag_cal = None;
+        }
+        if let Some(c) = cadence {
+            c.pending = None;
+            if !motion.accel {
+                c.next = None;
+                c.last_timestamp = None;
+            }
+        }
+    }
+}
+
 /// Keep one pending frame instead of posting every SSC event when the hub oversamples. The
 /// transport timestamp is only used for ordering; it is not assumed to share the host clock.
 struct MotionCadence {
@@ -153,6 +209,10 @@ impl MotionCadence {
     fn new(hz: u32) -> Self {
         let period = Duration::from_nanos(1_000_000_000 / u64::from(hz.clamp(5, 200)));
         Self { period, next: None, pending: None, last_timestamp: None }
+    }
+
+    fn set_hz(&mut self, hz: u32) {
+        self.period = Duration::from_nanos(1_000_000_000 / u64::from(hz.clamp(5, 200)));
     }
 
     // True means an earlier pending frame was superseded, or this report was older than the latest one.
@@ -328,7 +388,7 @@ pub struct Listeners {
 /// One sensor: its client socket and SUID.
 struct Sensor {
     kind: Kind,
-    socket: Socket,
+    socket: Option<Socket>,
     suid: Suid,
     attrs: Option<Attrs>,
     on_change: bool,
@@ -348,6 +408,15 @@ struct Answer {
 }
 
 impl Sensor {
+    fn socket(&self) -> &Socket {
+        self.socket.as_ref().expect("discovery or active stream")
+    }
+
+    fn stream_change(&self, streams: Option<MotionDemand>) -> Option<bool> {
+        let wanted = streams.is_some_and(|motion| motion.wants(self.kind));
+        (!self.dead && wanted != self.active).then_some(wanted)
+    }
+
     fn request(&mut self, service: &Server, suid: &Suid, msg_id: u32, payload: &[u8]) -> io::Result<u16> {
         self.request_batched(service, suid, msg_id, payload, None)
     }
@@ -365,7 +434,7 @@ impl Sensor {
         self.txn = self.txn.wrapping_add(1).max(1);
         let q = sns::qmi_request(txn, &req, true)
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "request too long"))?;
-        self.socket.send(service.node, service.port, &q)?;
+        self.socket().send(service.node, service.port, &q)?;
         Ok(txn)
     }
 
@@ -405,7 +474,7 @@ impl Sensor {
             if left.is_zero() {
                 return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer"));
             }
-            let Some(p) = self.socket.recv(&mut buf, Some(left))? else { continue };
+            let Some(p) = self.socket().recv(&mut buf, Some(left))? else { continue };
             if p.port == qrtr::PORT_CTRL {
                 continue;
             }
@@ -460,6 +529,9 @@ impl Sensor {
             let _ = self.request(service, &suid, sns::MSG_DISABLE, &[]);
         }
         self.active = false;
+        // A disable reply and old batched samples may still be queued. Closing this client's
+        // port makes the next subscription independent, even when a wake follows immediately.
+        self.socket = None;
     }
 }
 
@@ -494,11 +566,14 @@ pub struct Hub {
     found: Found,
     sensors: Mutex<Vec<Sensor>>,
     hz: u32,
+    /// Dynamic guest-requested motion rate in Hz (`0` = use `self.hz`).
+    target_hz: AtomicU32,
     coalesce_motion: bool,
     batch_us: Option<u32>,
     timeout: Duration,
     wake: OwnedFd,
-    active: AtomicBool,
+    /// None means all streams are off. An empty motion request keeps environmental sensors on.
+    streams: Mutex<Option<MotionDemand>>,
     stop: AtomicBool,
     counts: Counts,
     thread: Mutex<Option<JoinHandle<()>>>,
@@ -526,7 +601,7 @@ pub fn list(
             let socket = Socket::open().map_err(|e| xh_core::sys::error_text(&e))?;
             let mut s = Sensor {
                 kind: Kind::Accel,
-                socket,
+                socket: Some(socket),
                 suid: Suid::default(),
                 attrs: None,
                 on_change: false,
@@ -570,10 +645,25 @@ static ACTIVE: Mutex<Option<ActiveHub>> = Mutex::new(None);
 
 /// iOS's display went on or off (the bridge device's power message): streams stop while it is off.
 pub fn display(on: bool) {
+    display_with_motion(on, MotionDemand::ALL);
+}
+
+/// Select motion inputs while the display is on, including its always-on state. A real
+/// display-off stops all streams. Native raw-motion owners control their own activation.
+pub fn display_with_motion(on: bool, demand: MotionDemand) {
     let hub =
         lock(&ACTIVE).as_ref().filter(|active| active.follows_hosted_display).and_then(|active| active.hub.upgrade());
     if let Some(h) = hub {
-        h.set_active(on);
+        h.set_display(on, demand);
+    }
+}
+
+/// Update the active hosted motion stream rate (Hz, `0` restores `Options::hz`).
+pub fn set_motion_hz(hz: u32) {
+    let hub =
+        lock(&ACTIVE).as_ref().filter(|active| active.follows_hosted_display).and_then(|active| active.hub.upgrade());
+    if let Some(h) = hub {
+        h.set_motion_hz(hz);
     }
 }
 
@@ -622,7 +712,7 @@ impl Hub {
             };
             let mut s = Sensor {
                 kind,
-                socket,
+                socket: Some(socket),
                 suid: Suid::default(),
                 attrs: None,
                 on_change: false,
@@ -685,7 +775,7 @@ impl Hub {
             // their client before opening the client used for sensor configs and samples.
             drop(s.socket);
             s.socket = match Socket::open() {
-                Ok(socket) => socket,
+                Ok(socket) => Some(socket),
                 Err(e) => {
                     br_error!("sensors: {}: stream socket: {}", kind.name(), xh_core::sys::error_text(&e));
                     continue;
@@ -710,11 +800,12 @@ impl Hub {
             found,
             sensors: Mutex::new(sensors),
             hz: o.hz.clamp(5, 200),
+            target_hz: AtomicU32::new(0),
             coalesce_motion: o.coalesce_motion,
             batch_us: (o.batch_ms != 0).then(|| o.batch_ms.min(1000) * 1000),
             timeout: o.timeout,
             wake,
-            active: AtomicBool::new(true),
+            streams: Mutex::new(Some(MotionDemand::ALL)),
             stop: AtomicBool::new(false),
             counts: Counts::default(),
             thread: Mutex::new(None),
@@ -780,8 +871,34 @@ impl Hub {
 
     /// Streams on (iOS's display on) or off.
     pub fn set_active(&self, on: bool) {
-        if self.active.swap(on, Relaxed) != on {
+        self.set_display(on, MotionDemand::ALL);
+    }
+
+    /// Select which physical motion channels stream while the display is on (may be called before
+    /// [`Self::start_with`] to avoid starting unused IMU streams at boot).
+    pub fn set_display(&self, on: bool, demand: MotionDemand) {
+        let requested = on.then(|| demand.with_heartbeat());
+        let mut streams = lock(&self.streams);
+        if *streams != requested {
+            *streams = requested;
             self.poke();
+        }
+    }
+
+    /// Adjust the motion stream rate in Hz (`0` resets to `Options::hz`, otherwise clamped to `5..=200`).
+    pub fn set_motion_hz(&self, hz: u32) {
+        let clamped = if hz == 0 { 0 } else { hz.clamp(5, 200) };
+        if self.target_hz.swap(clamped, Relaxed) != clamped {
+            self.poke();
+        }
+    }
+
+    fn effective_hz(&self) -> u32 {
+        let target = self.target_hz.load(Relaxed);
+        if target == 0 {
+            self.hz
+        } else {
+            target.clamp(5, 200)
         }
     }
 
@@ -803,18 +920,64 @@ impl Hub {
     }
 
     fn rate(&self, sensor: &Sensor) -> f32 {
+        let hz = self.effective_hz();
         let target = match sensor.kind {
-            Kind::Mag => self.hz.min(25) as f32,
+            Kind::Mag => hz.min(25) as f32,
             Kind::Pressure => 1.0,
-            _ => self.hz as f32,
+            _ => hz as f32,
         };
         sns::pick_rate(sensor.attrs.as_ref(), target)
     }
 
-    fn set_streams(&self, sensors: &mut [Sensor], on: bool) {
+    fn update_active_rates(&self, sensors: &mut [Sensor]) {
         let service = self.found.service;
-        for s in sensors.iter_mut().filter(|s| !s.dead) {
-            if on && !s.active {
+        for s in sensors {
+            if !s.active || s.dead || s.on_change || !matches!(s.kind, Kind::Accel | Kind::Gyro | Kind::Mag) {
+                continue;
+            }
+            let hz = self.rate(s);
+            let prev = f32::from_bits(self.counts.requested_rate[s.kind.index()].load(Relaxed) as u32);
+            if (hz - prev).abs() < 0.01 {
+                continue;
+            }
+            self.counts.requested_rate[s.kind.index()].store(u64::from(hz.to_bits()), Relaxed);
+            self.counts.physical_rate[s.kind.index()].store(0, Relaxed);
+            if let Err(e) = s.start(&service, hz, self.batch_us, self.timeout) {
+                br_error!(
+                    "sensors: {}: rate update to {:.1} Hz failed: {}",
+                    s.kind.name(),
+                    hz,
+                    xh_core::sys::error_text(&e)
+                );
+                s.dead = true;
+            }
+        }
+    }
+
+    fn set_streams(
+        &self,
+        sensors: &mut [Sensor],
+        streams: Option<MotionDemand>,
+        mut reopen: impl FnMut() -> io::Result<Socket>,
+    ) {
+        let service = self.found.service;
+        for s in sensors {
+            let Some(start) = s.stream_change(streams) else { continue };
+            if start {
+                if s.socket.is_none() {
+                    // Port allocation can fail transiently on wake. Leave the sensor eligible
+                    // for the next actual demand change, with no retry timer.
+                    match reopen() {
+                        Ok(socket) => {
+                            s.socket = Some(socket);
+                            s.txn = 1;
+                        }
+                        Err(e) => {
+                            br_error!("sensors: {}: reopen: {}", s.kind.name(), xh_core::sys::error_text(&e));
+                            continue;
+                        }
+                    }
+                }
                 let hz = self.rate(s);
                 self.counts.requested_rate[s.kind.index()]
                     .store(if s.on_change { 0 } else { u64::from(hz.to_bits()) }, Relaxed);
@@ -833,8 +996,10 @@ impl Hub {
                         s.dead = true;
                     }
                 }
-            } else if !on {
+            } else {
                 s.stop(&service);
+                self.counts.requested_rate[s.kind.index()].store(0, Relaxed);
+                self.counts.physical_rate[s.kind.index()].store(0, Relaxed);
             }
         }
     }
@@ -847,25 +1012,26 @@ impl Hub {
             Kind::Proximity => listeners.proximity.is_some(),
             _ => true,
         });
-        let mut on = self.active.load(Relaxed);
-        self.set_streams(&mut sensors, on);
+        let mut streams = *lock(&self.streams);
+        let mut cur_hz = self.effective_hz();
+        self.set_streams(&mut sensors, streams, Socket::open);
         let mut m = Motion::default();
-        let mut cadence = (self.coalesce_motion && listeners.motion.is_some()).then(|| MotionCadence::new(self.hz));
+        let mut cadence = (self.coalesce_motion && listeners.motion.is_some()).then(|| MotionCadence::new(cur_hz));
         let mut buf = vec![0u8; qrtr::MAX_PACKET];
         let period = Duration::from_secs(60);
         let mut next_stats = Instant::now() + period;
-        let (mut paused_since, mut paused_ms) = (if on { None } else { Some(Instant::now()) }, 0u128);
+        let (mut paused_since, mut paused_ms) = (streams.is_none().then(Instant::now), 0u128);
         let mut shown = [0u64; 10];
         let mut live = Vec::with_capacity(sensors.len());
         let mut fds = Vec::with_capacity(sensors.len() + 1);
         while !self.stop.load(Relaxed) {
             // Reuse the poll arrays: a fast SSC stream can wake this loop hundreds of times per second.
             live.clear();
-            live.extend((0..sensors.len()).filter(|&i| !sensors[i].dead));
+            live.extend((0..sensors.len()).filter(|&i| sensors[i].active && !sensors[i].dead));
             fds.clear();
             fds.push(libc::pollfd { fd: self.wake.as_raw_fd(), events: libc::POLLIN, revents: 0 });
             fds.extend(live.iter().map(|&i| libc::pollfd {
-                fd: sensors[i].socket.as_raw_fd(),
+                fd: sensors[i].socket().as_raw_fd(),
                 events: libc::POLLIN,
                 revents: 0,
             }));
@@ -885,17 +1051,29 @@ impl Hub {
                 let mut v = [0u8; 8];
                 // SAFETY: 8 bytes from our eventfd.
                 let _ = unsafe { libc::read(self.wake.as_raw_fd(), v.as_mut_ptr().cast(), 8) };
-                let want = self.active.load(Relaxed);
-                if want != on && !self.stop.load(Relaxed) {
-                    on = want;
-                    self.set_streams(&mut sensors, on);
-                    if let Some(c) = &mut cadence {
-                        *c = MotionCadence::new(self.hz);
-                        m = Motion::default();
+                if self.stop.load(Relaxed) {
+                    break;
+                }
+                let want = *lock(&self.streams);
+                let next_hz = self.effective_hz();
+                let hz_changed = next_hz != cur_hz;
+                if hz_changed {
+                    cur_hz = next_hz;
+                    if let Some(c) = cadence.as_mut() {
+                        c.set_hz(cur_hz);
                     }
-                    if on {
+                }
+                if want != streams {
+                    let was_off = streams.is_none();
+                    streams = want;
+                    self.set_streams(&mut sensors, streams, Socket::open);
+                    if hz_changed {
+                        self.update_active_rates(&mut sensors);
+                    }
+                    m.retain_streams(streams, &mut cadence);
+                    if was_off {
                         paused_ms += paused_since.take().map_or(0, |t| t.elapsed().as_millis());
-                        br_info!("sensors: resumed: iOS's display is on, every stream asked for again");
+                        br_info!("sensors: resumed: iOS's display is on, requested streams resumed");
                         // the last reading at once: auto-brightness's, barometer's and proximity's first sample after a wake
                         if let (Some(f), last) = (&listeners.light, self.counts.last_millilux.load(Relaxed)) {
                             if self.counts.samples[Kind::Light.index()].load(Relaxed) != 0 {
@@ -915,10 +1093,14 @@ impl Hub {
                                 );
                             }
                         }
-                    } else {
+                    } else if streams.is_none() {
                         paused_since = Some(Instant::now());
                         br_info!("sensors: paused: iOS's display is off, every stream stopped on the hub");
                     }
+                    // Some ready descriptors may just have been closed. Rebuild the poll set.
+                    continue;
+                } else if hz_changed {
+                    self.update_active_rates(&mut sensors);
                 }
             }
             for (&i, p) in live.iter().zip(&fds[1..]) {
@@ -928,10 +1110,10 @@ impl Hub {
                 // Bound each turn with coalescing or raw delivery: a hot motion socket must not starve
                 // the delivery deadline, ALS, proximity or the shutdown eventfd.
                 let mut remaining = if cadence.is_some() || raw_motion.is_some() { 32 } else { usize::MAX };
-                while remaining != 0 {
+                while remaining != 0 && !self.stop.load(Relaxed) {
                     remaining -= 1;
                     let s = &mut sensors[i];
-                    let p = match s.socket.recv_now(&mut buf) {
+                    let p = match s.socket().recv_now(&mut buf) {
                         Ok(p) => p,
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
                         Err(e) => {
@@ -957,10 +1139,14 @@ impl Hub {
                         &mut m,
                         &listeners,
                         &mut cadence,
-                        on,
+                        s.active,
                         raw_motion.as_ref(),
                     );
                 }
+            }
+            // Shutdown can race a ready socket or a one-shot delivery deadline.
+            if self.stop.load(Relaxed) {
+                break;
             }
             if let (Some(c), Some(f)) = (&mut cadence, &listeners.motion) {
                 if let Some(ok) = c.attempt(Instant::now(), |m| f(m)) {
@@ -1006,7 +1192,7 @@ impl Hub {
         m: &mut Motion,
         listeners: &Listeners,
         cadence: &mut Option<MotionCadence>,
-        on: bool,
+        active: bool,
         raw_motion: Option<&RawMotionFn>,
     ) {
         match sns::parse(d) {
@@ -1015,7 +1201,7 @@ impl Hub {
                     br_info!("sensors: {}: the hub refused a request (result {result}, error {error})", kind.name());
                 }
             }
-            Some(Sns::Report { payload, .. }) => {
+            Some(Sns::Report { payload, .. }) if active => {
                 let Some((from, events)) = sns::events(payload) else { return };
                 if from != suid {
                     for e in events.iter().filter(|e| e.msg_id == sns::MSG_ERROR_EVENT) {
@@ -1072,6 +1258,18 @@ impl Hub {
                     if e.msg_id == sns::MSG_PHYS_CONFIG_EVENT {
                         if let Some(hz) = sns::physical_sample_rate(e.payload) {
                             self.counts.physical_rate[kind.index()].store(u64::from(hz.to_bits()), Relaxed);
+                            if kind == Kind::Accel
+                                && raw_motion.is_none()
+                                && listeners.motion.is_some()
+                                && cadence.is_none()
+                            {
+                                let requested =
+                                    f32::from_bits(self.counts.requested_rate[kind.index()].load(Relaxed) as u32);
+                                let target = if requested > 0.0 { requested } else { self.effective_hz() as f32 };
+                                if hz > target * 1.1 {
+                                    *cadence = Some(MotionCadence::new(self.effective_hz()));
+                                }
+                            }
                         }
                         continue;
                     }
@@ -1084,7 +1282,7 @@ impl Hub {
                     }
                     self.counts.samples[kind.index()].fetch_add(1, Relaxed);
                     if let Some(raw) = raw_motion {
-                        if on && e.msg_id == sns::MSG_SENSOR_EVENT {
+                        if e.msg_id == sns::MSG_SENSOR_EVENT {
                             if let Some(sample) = RawMotionSample::from_ssc(kind, &v, e.timestamp) {
                                 raw(sample);
                             }
@@ -1098,7 +1296,7 @@ impl Hub {
                             m.accel = three(&v);
                             if let Some(f) = &listeners.motion {
                                 if let Some(c) = cadence {
-                                    if on && c.offer(*m, e.timestamp, Instant::now()) {
+                                    if c.offer(*m, e.timestamp, Instant::now()) {
                                         self.counts.coalesced.fetch_add(1, Relaxed);
                                     }
                                 } else {
@@ -1175,7 +1373,7 @@ impl Hub {
             let near = if c.last_prox_near.load(Relaxed) { "near" } else { "far" };
             extra.push_str(&format!("; proximity {} events ({near})", d[8]));
         }
-        if self.coalesce_motion {
+        if self.coalesce_motion || d[9] != 0 {
             extra.push_str(&format!("; {} coalesced motion frames", d[9]));
         }
         // Distinguish configured request, hub's advertised physical sampling, and observed events.

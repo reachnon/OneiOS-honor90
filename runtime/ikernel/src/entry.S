@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
-// Verbatim copy of kernel/entry.S (tiann/iDroid 2340844). build.rs assembles it with the NDK clang
+// Based on kernel/entry.S (tiann/iDroid 2340844) with RCpc2 helpers from 146cedc8. The NDK clang builds it
 // (aarch64-linux-android30-clang -c, as the C++ build's CMake ASM language does) into libidroid_entry.a.
 
 // Entering guest code and coming back on a signal or fast userspace svc trampoline.
@@ -212,8 +212,9 @@ idroid_signal_entry:
 // int idroid_guest_cas32(uint32_t* addr, uint32_t* expected, uint32_t desired)
 // Fault-contained 32-bit sequentially-consistent compare-exchange on guest memory.
 // Returns 1 on swap, 0 on mismatch (*expected updated), -1 on SIGSEGV/SIGBUS.
-// signals.cpp handles vm::write_held and memobj::on_write_fault before redirecting
-// any remaining fault in [fault_lo, fault_hi) to recover.
+// The CAS32 and RCpc2 helpers share one recovery range. signals.rs handles
+// held writes, lazy mappings and CoW before redirecting a remaining fault
+// in [fault_lo, fault_hi) to recover. None of these functions touches sp or lr.
     .globl idroid_guest_cas32
     .type idroid_guest_cas32, %function
     .globl idroid_guest_cas32_fault_lo
@@ -226,7 +227,6 @@ idroid_guest_cas32_fault_lo:
     cmp w4, w3
     b.ne 2f
     stlxr w5, w2, [x0]
-idroid_guest_cas32_fault_hi:
     cbnz w5, 1b
     mov w0, #1
     ret
@@ -234,10 +234,157 @@ idroid_guest_cas32_fault_hi:
     str w4, [x1]
     mov w0, #0
     ret
+    .size idroid_guest_cas32, .-idroid_guest_cas32
+
+// int idroid_guest_load_acq(const void* addr, uint64_t* out, unsigned size)
+// Fault-contained load-acquire (1, 2, 4, or 8 bytes) on guest memory for software
+// FEAT_LRCPC2 emulation. Naturally aligned accesses use ldar{b,h,w,x}; unaligned accesses
+// use ldr{h,w,x} + dmb ishld so hosts without FEAT_LSE2 do not take an alignment fault.
+// Returns 0 on success (*out zero-extended), -1 on SIGSEGV/SIGBUS.
+    .globl idroid_guest_load_acq
+    .type idroid_guest_load_acq, %function
+idroid_guest_load_acq:
+    cmp w2, #1
+    b.eq .Lla_1
+    cmp w2, #2
+    b.eq .Lla_2
+    cmp w2, #4
+    b.eq .Lla_4
+    cmp w2, #8
+    b.eq .Lla_8
+    mov w0, #-1
+    ret
+.Lla_1:
+    ldarb w3, [x0]
+    b .Lla_done
+.Lla_2:
+    tst x0, #1
+    b.ne .Lla_2u
+    ldarh w3, [x0]
+    b .Lla_done
+.Lla_2u:
+    ldrh w3, [x0]
+    dmb ishld
+    b .Lla_done
+.Lla_4:
+    tst x0, #3
+    b.ne .Lla_4u
+    ldar w3, [x0]
+    b .Lla_done
+.Lla_4u:
+    ldr w3, [x0]
+    dmb ishld
+    b .Lla_done
+.Lla_8:
+    tst x0, #7
+    b.ne .Lla_8u
+    ldar x3, [x0]
+    b .Lla_done
+.Lla_8u:
+    ldr x3, [x0]
+    dmb ishld
+.Lla_done:
+    str x3, [x1]
+    mov w0, #0
+    ret
+    .size idroid_guest_load_acq, .-idroid_guest_load_acq
+
+// int idroid_guest_store_rel(void* addr, uint64_t val, unsigned size)
+// Fault-contained store-release (1, 2, 4, or 8 bytes) on guest memory for software
+// FEAT_LRCPC2 emulation. Naturally aligned accesses use stlr{b,h,w,x}; unaligned accesses
+// issue dmb ish before str{h,w,x}. Returns 0 on success, -1 on SIGSEGV/SIGBUS.
+    .globl idroid_guest_store_rel
+    .type idroid_guest_store_rel, %function
+idroid_guest_store_rel:
+    cmp w2, #1
+    b.eq .Lsr_1
+    cmp w2, #2
+    b.eq .Lsr_2
+    cmp w2, #4
+    b.eq .Lsr_4
+    cmp w2, #8
+    b.eq .Lsr_8
+    mov w0, #-1
+    ret
+.Lsr_1:
+    stlrb w1, [x0]
+    mov w0, #0
+    ret
+.Lsr_2:
+    tst x0, #1
+    b.ne .Lsr_2u
+    stlrh w1, [x0]
+    mov w0, #0
+    ret
+.Lsr_2u:
+    dmb ish
+    strh w1, [x0]
+    mov w0, #0
+    ret
+.Lsr_4:
+    tst x0, #3
+    b.ne .Lsr_4u
+    stlr w1, [x0]
+    mov w0, #0
+    ret
+.Lsr_4u:
+    dmb ish
+    str w1, [x0]
+    mov w0, #0
+    ret
+.Lsr_8:
+    tst x0, #7
+    b.ne .Lsr_8u
+    stlr x1, [x0]
+    mov w0, #0
+    ret
+.Lsr_8u:
+    dmb ish
+    str x1, [x0]
+    mov w0, #0
+    ret
+    .size idroid_guest_store_rel, .-idroid_guest_store_rel
+
+idroid_guest_cas32_fault_hi:
 idroid_guest_cas32_recover:
     clrex
     mov w0, #-1
     ret
-    .size idroid_guest_cas32, .-idroid_guest_cas32
+
+// Mach receive: copy into a guest buffer without a syscall per descriptor.
+// The signal handler gives CoW its usual chance to finish before recovery.
+    .globl idroid_guest_write
+    .globl idroid_guest_write_fault_lo
+    .globl idroid_guest_write_fault_hi
+    .globl idroid_guest_write_recover
+    .type idroid_guest_write, %function
+idroid_guest_write:
+idroid_guest_write_fault_lo:
+    cmp x2, #16
+    b.lo 2f
+1:  ldp x3, x4, [x1], #16
+    stp x3, x4, [x0], #16
+    sub x2, x2, #16
+    cmp x2, #16
+    b.hs 1b
+2:  tbz x2, #3, 3f
+    ldr x3, [x1], #8
+    str x3, [x0], #8
+3:  tbz x2, #2, 4f
+    ldr w3, [x1], #4
+    str w3, [x0], #4
+4:  tbz x2, #1, 5f
+    ldrh w3, [x1], #2
+    strh w3, [x0], #2
+5:  tbz x2, #0, 6f
+    ldrb w3, [x1]
+    strb w3, [x0]
+idroid_guest_write_fault_hi:
+6:  mov w0, #0
+    ret
+idroid_guest_write_recover:
+    mov w0, #-1
+    ret
+    .size idroid_guest_write, .-idroid_guest_write
 
     .section .note.GNU-stack,"",%progbits

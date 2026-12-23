@@ -869,9 +869,24 @@ impl Connection {
         self.on_screen.as_ref().filter(|frame| !frame.fence_signaled)?.out_fence.as_ref()
     }
 
+    fn retire_forgotten_if_inactive(&mut self, id: u64, backend: &mut dyn ScanoutBackend) {
+        let still_active = self.on_screen.as_ref().is_some_and(|s| s.buffer == id)
+            || self.pending.as_ref().is_some_and(|p| p.buffer == id);
+        if !still_active {
+            if let Some(buf) = self.forgotten_active.remove(&id) {
+                if let Some(fence) = self.pending_out_fence().and_then(|f| f.try_clone().ok()) {
+                    self.retiring.push(RetiringBuffer { buf, fence: Some(fence) });
+                } else {
+                    backend.destroy_buffer(buf.fb);
+                }
+            }
+        }
+    }
+
     fn release_all_held(&mut self, backend: &mut dyn ScanoutBackend) {
         if let Some(p) = self.pending.take() {
             let _ = self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref());
+            self.retire_forgotten_if_inactive(p.buffer, backend);
         }
         let wait_fence = self.pending_out_fence().map(AsRawFd::as_raw_fd);
         if let Some(shown) = self.on_screen.take() {
@@ -901,6 +916,8 @@ impl Connection {
         let Some(p) = self.pending.take() else { return Ok(()) };
         if !showing {
             self.stats.dropped += 1;
+            self.retire_forgotten_if_inactive(p.buffer, backend);
+            self.reap_retiring(backend);
             self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref())?;
             return Ok(());
         }
@@ -926,6 +943,8 @@ impl Connection {
             }
             _ => {
                 self.stats.dropped += 1;
+                self.retire_forgotten_if_inactive(p.buffer, backend);
+                self.reap_retiring(backend);
                 self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref())?;
                 return Ok(());
             }
@@ -1000,6 +1019,8 @@ impl Connection {
                     self.flip_err_logged = true;
                 }
                 self.stats.dropped += 1;
+                self.retire_forgotten_if_inactive(p.buffer, backend);
+                self.reap_retiring(backend);
                 self.send_released(p.buffer, p.seq, 0, p.acquire_fence.as_ref())
             }
         }
@@ -1168,6 +1189,8 @@ impl Connection {
                     self.pending.replace(PendingFrame { transfer, buffer: pkt.buffer, seq: pkt.seq, acquire_fence: fd })
                 {
                     self.stats.skipped += 1;
+                    self.retire_forgotten_if_inactive(old.buffer, backend);
+                    self.reap_retiring(backend);
                     self.send_released(old.buffer, old.seq, 0, old.acquire_fence.as_ref())
                         .map_err(|e| format!("send mailbox RELEASED: {e}"))?;
                 }
@@ -3097,5 +3120,112 @@ mod tests {
         }
 
         rx.stop();
+    }
+
+    #[test]
+    fn forgotten_pending_buffer_is_destroyed_on_mailbox_skip_and_flip_error() {
+        let (mut backend, state) = FakeBackend::new(120_000);
+        let (ours, peer) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+        let mut conn = Connection::new(ours, Arc::new(AtomicBool::new(false)));
+        let mut ready = ReadySignal::new(Box::new(|| {}));
+
+        // 1. Handshake.
+        conn.handle_packet(
+            Packet { magic: MAGIC_HELLO, version: PROTOCOL_VERSION, ..Default::default() },
+            None,
+            &mut *backend,
+            true,
+            &mut ready,
+        )
+        .unwrap();
+        let (rdy, _) = recv_blocking(peer.as_raw_fd());
+        assert_eq!(rdy.magic, MAGIC_READY);
+
+        // 2. Import buffers 1 (fb 100), 2 (fb 101), 3 (fb 102).
+        for id in [1u64, 2, 3] {
+            conn.handle_packet(
+                Packet {
+                    magic: MAGIC_BUFFER,
+                    version: PROTOCOL_VERSION,
+                    buffer: id,
+                    width: 64,
+                    height: 64,
+                    stride: 256,
+                    fourcc: 0x3432_4241,
+                    ..Default::default()
+                },
+                Some(dummy_fd()),
+                &mut *backend,
+                true,
+                &mut ready,
+            )
+            .unwrap();
+        }
+
+        // 3. Flip buffer 1 on screen (signaled out_fence).
+        conn.handle_packet(
+            Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 1, seq: 1, ..Default::default() },
+            None,
+            &mut *backend,
+            true,
+            &mut ready,
+        )
+        .unwrap();
+
+        // 4. Queue buffer 2 as pending via EBUSY, then FORGET buffer 2 while it is only pending (not on_screen).
+        state.0.lock().unwrap().ebusy_flips_left = 1;
+        conn.handle_packet(
+            Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 2, seq: 2, ..Default::default() },
+            None,
+            &mut *backend,
+            true,
+            &mut ready,
+        )
+        .unwrap();
+        assert!(conn.waiting_busy && conn.pending.as_ref().is_some_and(|p| p.buffer == 2));
+
+        conn.handle_packet(
+            Packet { magic: MAGIC_FORGET, version: PROTOCOL_VERSION, buffer: 2, ..Default::default() },
+            None,
+            &mut *backend,
+            true,
+            &mut ready,
+        )
+        .unwrap();
+        assert!(conn.forgotten_active.contains_key(&2));
+        assert!(!state.0.lock().unwrap().destroyed.contains(&101));
+
+        // 5. Mailbox-replace pending buffer 2 with buffer 3: forgotten buffer 2 (fb 101) must be destroyed immediately.
+        conn.handle_packet(
+            Packet { magic: MAGIC_FRAME, version: PROTOCOL_VERSION, buffer: 3, seq: 3, ..Default::default() },
+            None,
+            &mut *backend,
+            true,
+            &mut ready,
+        )
+        .unwrap();
+        let (rel, _) = recv_blocking(peer.as_raw_fd());
+        assert_eq!((rel.magic, rel.buffer, rel.seq), (MAGIC_RELEASED, 2, 2));
+        assert!(!conn.forgotten_active.contains_key(&2), "forgotten skipped pending buffer must not leak");
+        assert!(state.0.lock().unwrap().destroyed.contains(&101), "fb 101 must be destroyed");
+
+        // 6. FORGET pending buffer 3, then fail its commit: fb 102 must also be destroyed cleanly.
+        conn.handle_packet(
+            Packet { magic: MAGIC_FORGET, version: PROTOCOL_VERSION, buffer: 3, ..Default::default() },
+            None,
+            &mut *backend,
+            true,
+            &mut ready,
+        )
+        .unwrap();
+        assert!(conn.forgotten_active.contains_key(&3));
+        state.0.lock().unwrap().fail_flips_left = 1;
+        conn.try_commit_pending(&mut *backend, true, &mut ready).unwrap();
+        let (rel3, _) = recv_blocking(peer.as_raw_fd());
+        assert_eq!((rel3.magic, rel3.buffer, rel3.seq), (MAGIC_RELEASED, 3, 3));
+        assert!(!conn.forgotten_active.contains_key(&3), "forgotten failed pending buffer must not leak");
+        assert!(state.0.lock().unwrap().destroyed.contains(&102), "fb 102 must be destroyed");
+
+        conn.teardown(&mut *backend, false);
     }
 }

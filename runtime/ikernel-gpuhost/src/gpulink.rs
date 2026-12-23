@@ -37,7 +37,11 @@ pub const EVENT_WAIT: u32 = 9;
 pub const EVENT_SIGNAL: u32 = 10;
 /// Shows the surface in[0] names on the display, from the GPU's own picture of it, with no copy. out[0] is 1 where
 /// the picture is in the display's own buffer as the call returns. in[1], where nonzero, is the compositor's SwapEnd
-/// (CLOCK_MONOTONIC ns) and in[2] the panel's refresh period in ns.
+/// (CLOCK_MONOTONIC ns) and in[2] the panel's refresh period in ns. in[3] is the surface's BT.2020 transfer (2 PQ,
+/// 4 HLG; 0 none). in[4..6], where given, as EVENT_WAIT: the event the surface's render signals. The device shows the
+/// present once the command buffers that write the surface and signal the event are submitted to the GPU, as its one
+/// queue runs the window's copy after them. Where the device declines the present, the call returns once the event is
+/// there, so the surface's pages hold the frame, or kIOReturnTimeout where it does not come.
 pub const PRESENT: u32 = 11;
 /// The surface RAM: out[0] its size in bytes, the file as SCM_RIGHTS. kIOReturnUnsupported where the device uses no
 /// surface in place. Of no client.
@@ -46,6 +50,16 @@ pub const SURFACE_RAM: u32 = 12;
 pub const SURFACE_LOCK: u32 = 13;
 /// The surface in[0] is gone from every process: returns once no block names its pages. Of no client.
 pub const SURFACE_GONE: u32 = 14;
+/// The calling process's thread in[0] (a host thread id) carries iOS's frames: the compositor's render/swap thread,
+/// or the main thread of an app. in[1] is 1 for the compositor, and 0 or absent for an app. The host puts it under
+/// the frame's performance hint with its own frame threads, the compositor's before the apps' where capped
+/// (`frame_hint.rs`). `K_IO_RETURN_BAD_ARGUMENT` where the thread is not the caller's. Of no client.
+pub const FRAME_THREAD: u32 = 17;
+/// SURFACE_RAM out[1] capability. Poll inputs are IDs, result bits mean absent.
+pub const SURFACE_POLLING: u64 = 1;
+pub const SURFACE_POLL: u32 = 18;
+/// Echo a disconnected client ID once its context is drained.
+pub const SURFACE_CLIENT_GONE: u32 = 19;
 
 /// `struct Request`: 48 bytes of header, then 16 scalars.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -204,6 +218,15 @@ mod tests {
         assert_eq!(&b[0..4], b"IGLK");
         assert_eq!(Request::decode(&b), Some(r));
         assert_eq!(Request::decode(&b[..100]), None);
+    }
+
+    #[test]
+    fn frame_thread_op_matches_upstream_wire() {
+        assert_eq!(FRAME_THREAD, 17);
+        let mut r = Request { magic: MAGIC, op: FRAME_THREAD, scalars_in: 2, ..Default::default() };
+        r.input[0] = 4321;
+        r.input[1] = 1;
+        assert_eq!(Request::decode(&r.encode()), Some(r));
     }
 
     #[test]

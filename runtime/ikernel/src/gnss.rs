@@ -443,6 +443,9 @@ static GNSS_FD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
 static LATEST_FIX_LOCK: Lock = Lock::new();
 static LATEST_FIX: Global<Option<GnssFix>> = Global::new(None);
+/// The last fix is the process's: tests whose host sends one run one at a time.
+#[cfg(test)]
+pub static TEST_FIX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 static LATEST_STATUS: AtomicI32 = AtomicI32::new(0);
 
 /// These locks are process-private. A fork must copy them while its own thread holds them,
@@ -947,6 +950,84 @@ mod tests {
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::AtomicUsize;
 
+    #[test]
+    fn guest_fork_completes_gnss_updates_and_drops_only_the_childs_cached_reading() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+        use std::sync::Barrier;
+
+        // The guard runs through the same fork path as guest fork and spawn. Isolate the
+        // process-wide driver state and bound both processes if a lock ever stays held.
+        if !crate::proc::tests::isolated_guest_root(std::thread::current().name().unwrap()) {
+            return;
+        }
+        unsafe extern "C" fn bound_child() {
+            // SAFETY: alarm is async-signal-safe. Cover driver cleanup before fork_guest returns.
+            unsafe { libc::alarm(2) };
+        }
+        // SAFETY: the callback and alarms are confined to this isolated test process and its child.
+        unsafe {
+            libc::alarm(10);
+            assert_eq!(libc::pthread_atfork(None, None, Some(bound_child)), 0);
+        }
+        let (guest, _peer) = UnixStream::pair().unwrap();
+        let fd = guest.as_raw_fd();
+        register_fd(fd, GnssMode::Binary);
+        let fix = GnssFix { timestamp_ms: 42, ..GnssFix::default() };
+        let finished = || {
+            let mut path = [0; path::kMax];
+            let mut attr = DarwinGnssTermios::default();
+            socket_path(&mut path)
+                && cbuf(&path) == c"/synthetic/gnss.sock"
+                && ioctl(fd, TIOCGETA, (&raw mut attr) as usize as u64).is_some_and(|r| r.err == 0)
+                && attr.ispeed == 38_400
+        };
+        let updating = Barrier::new(2);
+        let pid = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                // Hold all three locks at the rendezvous. Complete each synthetic update
+                // before the fork thread can take its own copy of the state.
+                let _socket = Hold::new(&G_SOCKET_LOCK);
+                let _fds = Hold::new(&GNSS_FDS_LOCK);
+                let _fix = Hold::new(&LATEST_FIX_LOCK);
+                updating.wait();
+                // SAFETY: this thread holds all three locks and the fixture has exactly one fd.
+                unsafe {
+                    copy_cstr(&mut *G_SOCKET_PATH.get(), b"/synthetic/gnss.sock");
+                    (&mut *GNSS_FDS.get())[0].termios.ispeed = 38_400;
+                    *LATEST_FIX.get() = Some(fix);
+                }
+                LATEST_STATUS.store(3, Ordering::Release);
+            });
+            updating.wait();
+            let pid = crate::proc::tests::fork_guest_for_test();
+            if pid == 0 {
+                // SAFETY: use local data and the inherited descriptor only, then exit
+                // without running the parent's destructors.
+                unsafe {
+                    let mut out = GnssFix::default();
+                    let empty = ioctl(fd, GNSS_IOC_GET_FIX, (&raw mut out) as usize as u64)
+                        .is_some_and(|r| r.err == d::EAGAIN_);
+                    let valid = finished() && empty && latest_status() == 0;
+                    close_fd(fd);
+                    libc::_exit(i32::from(!valid || is_gnss_fd(fd)));
+                }
+            }
+            pid
+        });
+        assert!(pid > 0);
+        let mut status = 0;
+        // SAFETY: wait for this one child with writable status storage.
+        assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
+        assert_eq!(status, 0);
+        assert!(finished());
+        assert_eq!(latest_fix(), Some(fix));
+        assert_eq!(latest_status(), 3);
+        close_fd(fd);
+        // SAFETY: all guarded checks have finished.
+        unsafe { libc::alarm(0) };
+    }
+
     fn temp_sock(tag: &str) -> CString {
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
@@ -1018,6 +1099,7 @@ mod tests {
 
     #[test]
     fn nmea_device_open_poll_ioctl_read_write_and_clean_close() {
+        let _fix = TEST_FIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sock = temp_sock("nmea");
         let listener = UnixListener::bind(sock.to_str().unwrap()).unwrap();
         let fix = sample_fix();
@@ -1106,6 +1188,7 @@ mod tests {
 
     #[test]
     fn binary_device_streams_88_byte_gnss_fix_structs() {
+        let _fix = TEST_FIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sock = temp_sock("bin");
         let listener = UnixListener::bind(sock.to_str().unwrap()).unwrap();
         let fix = sample_fix();
@@ -1145,6 +1228,7 @@ mod tests {
 
     #[test]
     fn status_and_set_interval_ioctls_roundtrip() {
+        let _fix = TEST_FIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sock = temp_sock("status-ioctl");
         let listener = UnixListener::bind(sock.to_str().unwrap()).unwrap();
         let fix = sample_fix();

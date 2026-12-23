@@ -56,7 +56,9 @@ impl Drop for MotionSource {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sensors::{display, eventfd, Counts, Found, Kind, MotionSampleTime, RawMotionAxes};
+    use crate::sensors::{
+        display, display_with_motion, eventfd, Counts, Found, Kind, MotionDemand, MotionSampleTime, RawMotionAxes,
+    };
     use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
     use std::sync::Mutex;
 
@@ -65,11 +67,12 @@ mod tests {
             found: Found { sensors: vec![(Kind::Accel, Default::default(), String::new())], ..Found::default() },
             sensors: Mutex::default(),
             hz: 20,
+            target_hz: std::sync::atomic::AtomicU32::new(0),
             coalesce_motion: false,
             batch_us: None,
             timeout: crate::sensors::Options::default().timeout,
             wake: eventfd().unwrap(),
-            active: AtomicBool::new(true),
+            streams: Mutex::new(Some(MotionDemand::ALL)),
             stop: AtomicBool::new(false),
             counts: Counts::default(),
             thread: Mutex::default(),
@@ -90,7 +93,8 @@ mod tests {
         assert!(hub.thread.lock().unwrap().is_some());
 
         display(false);
-        assert!(hub.active.load(Relaxed));
+        display_with_motion(true, MotionDemand::default());
+        assert_eq!(*hub.streams.lock().unwrap(), Some(MotionDemand::ALL));
         callback(sample);
         assert_eq!(source.take_latest().accelerometer, Some(sample));
         callback(sample);
@@ -110,10 +114,12 @@ mod tests {
 
         let hosted = Arc::new(fixture());
         assert!(hosted.start_with(Default::default()));
+        display_with_motion(true, MotionDemand::default());
+        assert_eq!(*hosted.streams.lock().unwrap(), Some(MotionDemand::default()));
         display(false);
-        assert!(!hosted.active.load(Relaxed));
+        assert_eq!(*hosted.streams.lock().unwrap(), None);
         display(true);
-        assert!(hosted.active.load(Relaxed));
+        assert_eq!(*hosted.streams.lock().unwrap(), Some(MotionDemand::ALL));
         hosted.close();
         assert!(MotionSource::start(fixture()).is_ok());
     }

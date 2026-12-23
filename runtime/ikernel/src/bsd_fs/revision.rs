@@ -149,14 +149,40 @@ impl Target<'_> {
 
 // Serialized by the shared lock. Reserve the next number before attaching
 // it, so an interrupted creation can leave a gap but cannot reuse a number.
+fn data_mount_point() -> &'static CStr {
+    if d::g_macos_ssv.load(Relaxed) {
+        c"/System/Volumes/Data"
+    } else {
+        DATA.on
+    }
+}
+
+fn is_data_volume(host: &CStr) -> bool {
+    volume_dev(host) == DATA.fsid || (d::g_macos_ssv.load(Relaxed) && super::identity_matches(DATA.fsid, host))
+}
+
+fn is_data_fd(fd: c_int) -> bool {
+    let dev = volume_dev_fd(fd);
+    if dev == DATA.fsid {
+        return true;
+    }
+    if d::g_macos_ssv.load(Relaxed) {
+        let mut host = [0u8; path::kMax];
+        if super::fd_host_path(fd, &mut host) {
+            return super::identity_matches(DATA.fsid, cbuf(&host));
+        }
+    }
+    false
+}
+
 fn counter(allocate: bool) -> Result<u32, c_int> {
     let mut host = [0; path::kMax];
-    let err = path::resolve(DATA.on, false, &mut host, None, None);
+    let err = path::resolve(data_mount_point(), false, &mut host, None, None);
     if err != 0 {
         return Err(err);
     }
     let root = Target { path: cbuf(&host), fd: -1 };
-    if volume_dev(root.path) != DATA.fsid {
+    if !is_data_volume(root.path) {
         return Err(d::EACCES_);
     }
     let old = root.get::<1>(COUNTER)?;
@@ -169,7 +195,7 @@ fn counter(allocate: bool) -> Result<u32, c_int> {
 }
 
 pub(super) fn capabilities(fsid: i32) -> u32 {
-    if fsid != DATA.fsid || d::g_macos_ssv.load(Relaxed) {
+    if fsid != DATA.fsid {
         return 0;
     }
     let Some(state) = shared() else { return 0 };
@@ -222,18 +248,59 @@ fn generation(state: &Shared, file: Target<'_>, st: &libc::stat) -> Result<u32, 
 }
 
 pub(super) fn attributes(host: &CStr, fd: c_int, st: &libc::stat, requested: u32) -> Result<(u32, u32), c_int> {
-    if d::g_macos_ssv.load(Relaxed)
-        || !matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR)
-        || volume_dev(host) != DATA.fsid
-        || st.st_nlink == 0
+    if !matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR) || !is_data_volume(host) || st.st_nlink == 0
     {
         return Ok((0, 0));
     }
-    let Some(state) = shared() else { return Err(d::EIO_) };
+    let macos = d::g_macos_ssv.load(Relaxed);
+    let Some(state) = shared() else {
+        if macos && (requested & DOCUMENT_ID != 0) {
+            let mut flags = 0u32;
+            let mut doc = 0u32;
+            let e = d::read_guest_flags(Some(host), fd, false, &mut flags, Some(&mut doc));
+            if e != 0 {
+                return Err(e);
+            }
+            if flags & TRACKED != 0 && doc == 0 {
+                let e = d::set_guest_flags(Some(host), fd, flags, false);
+                if e != 0 {
+                    return Err(e);
+                }
+                let e = d::read_guest_flags(Some(host), fd, false, &mut flags, Some(&mut doc));
+                if e != 0 {
+                    return Err(e);
+                }
+            }
+            return Ok((0, doc));
+        }
+        return Err(d::EIO_);
+    };
     let _held = shm::Hold::new(&state.lock);
     let file = Target { path: host, fd };
-    let doc = if requested & DOCUMENT_ID != 0 && d::get_guest_flags(Some(host), fd, false) & TRACKED != 0 {
-        file.document()?.0
+    let doc = if requested & DOCUMENT_ID != 0 {
+        if macos {
+            let mut flags = 0u32;
+            let mut doc = 0u32;
+            let e = d::read_guest_flags(Some(host), fd, false, &mut flags, Some(&mut doc));
+            if e != 0 {
+                return Err(e);
+            }
+            if flags & TRACKED != 0 && doc == 0 {
+                let e = d::set_guest_flags(Some(host), fd, flags, false);
+                if e != 0 {
+                    return Err(e);
+                }
+                let e = d::read_guest_flags(Some(host), fd, false, &mut flags, Some(&mut doc));
+                if e != 0 {
+                    return Err(e);
+                }
+            }
+            doc
+        } else if d::get_guest_flags(Some(host), fd, false) & TRACKED != 0 {
+            file.document()?.0
+        } else {
+            0
+        }
     } else {
         0
     };
@@ -251,7 +318,7 @@ pub(super) fn attributes(host: &CStr, fd: c_int, st: &libc::stat, requested: u32
 pub(crate) fn opened(fd: c_int, host: &CStr, flags: c_int) {
     let Some(slot) = WRITERS.get(fd as usize) else { return };
     let writing = flags & (libc::O_ACCMODE | libc::O_TRUNC) != libc::O_RDONLY;
-    let track = writing && !d::g_macos_ssv.load(Relaxed) && volume_dev(host) == DATA.fsid;
+    let track = writing && is_data_volume(host);
     slot.store(if track { UNBOUND } else { 0 }, Relaxed);
     if track && flags & libc::O_TRUNC != 0 {
         changed(fd);
@@ -306,7 +373,7 @@ pub(crate) fn changed(fd: c_int) {
 
 pub(super) fn truncated(host: &CStr) {
     let Some(state) = shared() else { return };
-    if !state.observing.load(Acquire) || volume_dev(host) != DATA.fsid {
+    if !state.observing.load(Acquire) || !is_data_volume(host) {
         return;
     }
     let mut st: libc::stat = unsafe { zeroed() };
@@ -316,8 +383,11 @@ pub(super) fn truncated(host: &CStr) {
 }
 
 pub(super) fn set_flags(host: Option<&CStr>, fd: c_int, flags: u32) -> c_int {
-    let data = !d::g_macos_ssv.load(Relaxed)
-        && if fd >= 0 { volume_dev_fd(fd) } else { host.map_or(-1, volume_dev) } == DATA.fsid;
+    if d::g_macos_ssv.load(Relaxed) {
+        let fd = if host.is_some() { -1 } else { fd };
+        return d::set_guest_flags(host, fd, flags, true);
+    }
+    let data = if fd >= 0 { is_data_fd(fd) } else { host.is_some_and(is_data_volume) };
     let fd = if host.is_some() { -1 } else { fd };
     let Some(state) = shared().filter(|_| data) else {
         return d::set_guest_flags(host, fd, flags, true);
@@ -360,11 +430,20 @@ pub(super) fn rename(src: &CStr, dst: &CStr) -> Result<(), c_int> {
         }
     };
     let Some(state) = shared() else { return perform() };
-    if d::g_macos_ssv.load(Relaxed) || volume_dev(dst) != DATA.fsid || volume_dev(src) != DATA.fsid {
+    if !is_data_volume(dst) || !is_data_volume(src) {
         return perform();
     }
     let _held = shm::Hold::new(&state.lock);
-    if d::get_guest_flags(Some(dst), -1, false) & TRACKED == 0 {
+    let macos = d::g_macos_ssv.load(Relaxed);
+    let mut dst_flags = 0u32;
+    let mut dst_doc = 0u32;
+    if macos {
+        if d::read_guest_flags(Some(dst), -1, false, &mut dst_flags, Some(&mut dst_doc)) != 0
+            || dst_flags & TRACKED == 0
+        {
+            return perform();
+        }
+    } else if d::get_guest_flags(Some(dst), -1, false) & TRACKED == 0 {
         return perform();
     }
     let flags = d::get_guest_flags(Some(src), -1, false);
@@ -383,6 +462,42 @@ pub(super) fn rename(src: &CStr, dst: &CStr) -> Result<(), c_int> {
         || new.st_mode & libc::S_IFMT != libc::S_IFREG
     {
         return perform();
+    }
+    if macos {
+        if dst_doc == 0 {
+            let e = d::set_guest_flags(Some(dst), -1, dst_flags, false);
+            if e != 0 {
+                return Err(e);
+            }
+            let e = d::read_guest_flags(Some(dst), -1, false, &mut dst_flags, Some(&mut dst_doc));
+            if e != 0 {
+                return Err(e);
+            }
+        }
+        // Copy the raw user.idroid.flags xattr (flags | UF_TRACKED + doc id) onto src before rename.
+        #[repr(C)]
+        struct RawFlags {
+            flags: u32,
+            id: u32,
+        }
+        let next = RawFlags { flags: flags | TRACKED, id: dst_doc };
+        let r = unsafe {
+            libc::lsetxattr(
+                src.as_ptr(),
+                c"user.idroid.flags".as_ptr(),
+                core::ptr::from_ref(&next).cast(),
+                core::mem::size_of::<RawFlags>(),
+                0,
+            )
+        };
+        if r != 0 {
+            return Err(d::err(errno()));
+        }
+        if let Err(err) = perform() {
+            let _ = d::set_guest_flags(Some(src), -1, flags, false);
+            return Err(err);
+        }
+        return Ok(());
     }
     let (id, _) = Target { path: dst, fd: -1 }.document()?;
     let incoming = Target { path: src, fd: -1 };

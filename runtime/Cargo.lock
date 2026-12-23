@@ -75,6 +75,7 @@ version = "0.1.0"
 dependencies = [
  "cc",
  "libc",
+ "onehal",
  "xh-core",
  "zeroize",
 ]
@@ -107,6 +108,14 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "onecamera",
+ "xh-core",
+]
+
+[[package]]
+name = "onehal"
+version = "0.1.0"
+dependencies = [
+ "libc",
  "xh-core",
 ]
 

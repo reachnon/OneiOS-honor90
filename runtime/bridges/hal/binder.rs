@@ -63,6 +63,7 @@ pub mod uapi {
     pub const BR_TRANSACTION_COMPLETE: u32 = ioc(0, b'r', 6, 0);
     pub const BR_INCREFS: u32 = ioc(R, b'r', 7, PTR_COOKIE);
     pub const BR_ACQUIRE: u32 = ioc(R, b'r', 8, PTR_COOKIE);
+    pub const BR_RELEASE: u32 = ioc(R, b'r', 9, PTR_COOKIE);
     pub const BR_NOOP: u32 = ioc(0, b'r', 12, 0);
     pub const BR_DEAD_BINDER: u32 = ioc(R, b'r', 15, 8);
     pub const BR_FAILED_REPLY: u32 = ioc(0, b'r', 17, 0);
@@ -91,7 +92,7 @@ const MAP_SIZE: usize = 1024 * 1024 - 2 * 4096;
 pub const CALL_TIMEOUT_MS: i32 = 5000;
 
 /// The calling thread's errno as the C code returned it: negative.
-pub(crate) fn last_errno() -> i32 {
+pub fn last_errno() -> i32 {
     -xh_core::sys::Errno::last().0
 }
 
@@ -224,6 +225,10 @@ pub trait Handler: Send + Sync {
     fn transaction(&self, tr: Incoming<'_>);
     /// The process of an object we watch died (BC_DEAD_BINDER_DONE is already sent).
     fn dead(&self, cookie: u64) {
+        let _ = cookie;
+    }
+    /// Nobody holds the object with this cookie any more: its last holder let go of it, or died.
+    fn released(&self, cookie: u64) {
         let _ = cookie;
     }
 }
@@ -464,7 +469,8 @@ impl Binder {
                     let _ = self.write_cmds(&Commands::new().word(BC_DEAD_BINDER_DONE).quad(cookie));
                     handler.dead(cookie);
                 }
-                _ => {} // BR_NOOP, BR_TRANSACTION_COMPLETE, BR_SPAWN_LOOPER, BR_RELEASE, BR_DECREFS, ...
+                BR_RELEASE => handler.released(ne::u64(body, 8)),
+                _ => {} // BR_NOOP, BR_TRANSACTION_COMPLETE, BR_SPAWN_LOOPER, BR_DECREFS, ...
             }
             at += size;
         }
@@ -718,7 +724,7 @@ mod tests {
             ("sizeof(struct flat_binder_object)", 24), ("sizeof(struct binder_buffer_object)", 40),
             ("sizeof(struct binderfs_device)", 264),
         ];
-        crate::hal::test_c::check("binder_uapi", &["linux/android/binder.h", "linux/android/binderfs.h"], pairs);
+        crate::test_c::check("binder_uapi", &["linux/android/binder.h", "linux/android/binderfs.h"], pairs);
     }
 
     #[test]

@@ -18,25 +18,33 @@ use crate::sys::{errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 // (large blocks are kept on their own free list by exact page count).
 const kArenaSize: u64 = 8u64 << 30; // virtual; pages are allocated on touch
 const kClasses: usize = 16; // 32 << 0 .. 32 << 15 (1 MiB)
-const kPunched: u64 = 1; // low bit of a queued large block whose tail was discarded
+const kReclaimClassMin: u64 = 65_536; // >= 64 KiB size-class blocks reclaim tail pages on free
+const kPunched: u64 = 1; // low bit of a queued block whose tail pages were discarded
 
 /// Header in front of every allocation.
 #[repr(C)]
 struct Block {
-    size: u64,        // class size or page-run size
+    size: u64,        // class size or page-run size (low bit kPunched when queued with discarded tail)
     next: *mut Block, // free list link
+}
+
+#[repr(C, align(64))]
+struct SizeClass {
+    lock: Lock,
+    head: *mut Block,
 }
 
 #[repr(C)]
 struct Header {
     lock: Lock,
     bump: u64, // offset of the first unused byte
-    free_class: [*mut Block; kClasses],
+    classes: [SizeClass; kClasses],
     free_large: *mut Block,
 }
 
 static g_hdr: Global<*mut Header> = Global::new(ptr::null_mut());
 static g_base: Global<*mut u8> = Global::new(ptr::null_mut());
+static g_page: AtomicU64 = AtomicU64::new(4096);
 
 fn class_of(n: usize) -> c_int {
     let mut c: usize = 32;
@@ -383,33 +391,257 @@ pub fn wait(w: &AtomicU32, expect: u32, timeout_ns: i64, interrupted: Option<&mu
     !(r < 0 && e == libc::ETIMEDOUT)
 }
 
+// Adaptive watch-before-sleep for Mach IPC and idle workqueue threads (tiann/iDroid #3547).
+// A thread about to sleep on a futex word first watches it for up to `g_spin_cap_us` (default
+// 200 us, 0 disables, also disabled with 1 online CPU). Per-port adaptive backoff stops watching
+// waits that keep missing (probing every 2nd, 4th ... 64th wait), keeping idle CPU unchanged
+// while cutting back-to-back Mach round-trips from ~136 us to ~2.6 us.
+pub static g_spin_cap_us: AtomicU32 = AtomicU32::new(200);
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u32)]
+pub enum SpinSite {
+    MachRcv = 1,
+    Worker = 2,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct SpinBudget {
+    found: u16,
+    skip: u8,
+    backoff: u8,
+}
+
+impl SpinBudget {
+    pub const kWatchMin: u16 = 8; // ~1 in 32 of 256
+    pub const kMaxBackoff: u8 = 6; // probe at least every 64 waits
+
+    pub const fn new() -> Self {
+        Self { found: Self::kWatchMin, skip: 0, backoff: 0 }
+    }
+
+    pub fn watch(&mut self) -> bool {
+        if self.found >= Self::kWatchMin {
+            return true;
+        }
+        self.skip = self.skip.wrapping_add(1);
+        if (self.skip as u32) < (1u32 << self.backoff) {
+            return false;
+        }
+        self.skip = 0;
+        true
+    }
+
+    pub fn watched(&mut self, hit: bool) {
+        let target: i32 = if hit { 256 } else { 0 };
+        let delta = (target - self.found as i32) >> 4;
+        self.found = (self.found as i32 + delta).clamp(0, 256) as u16;
+        if hit {
+            self.backoff = 0;
+        } else if self.backoff < Self::kMaxBackoff {
+            self.backoff += 1;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct SpinSlot {
+    tag: u64,
+    budget: SpinBudget,
+}
+
+impl SpinSlot {
+    const fn empty() -> Self {
+        Self { tag: 0, budget: SpinBudget::new() }
+    }
+}
+
+thread_local! {
+    static T_SIGNALS: AtomicU32 = const { AtomicU32::new(0) };
+    static T_SPIN: Cell<[SpinSlot; 8]> = const { Cell::new([SpinSlot::empty(); 8]) };
+}
+
+/// Bumped by the signal handler when a guest signal or termination arrives in-kernel:
+/// ends an active `spin_for_change` watch immediately, just as `FUTEX_WAIT` returns `EINTR`.
+pub fn note_signal() {
+    let _ = T_SIGNALS.try_with(|s| s.fetch_add(1, Ordering::Relaxed));
+}
+
+pub const fn ns_to_ticks(ns: u64, freq: u64) -> u64 {
+    let t = (ns as u128 * freq as u128 + 999_999_999) / 1_000_000_000;
+    if t > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        t as u64
+    }
+}
+
+pub const fn ticks_to_ns(ticks_spent: u64, freq: u64) -> u64 {
+    if freq == 0 {
+        return 0;
+    }
+    let ns = (ticks_spent as u128 * 1_000_000_000) / freq as u128;
+    if ns > u64::MAX as u128 {
+        u64::MAX
+    } else {
+        ns as u64
+    }
+}
+
+fn spin_rate() -> u64 {
+    static RATE: AtomicU64 = AtomicU64::new(0);
+    let r = RATE.load(Ordering::Relaxed);
+    if r != 0 {
+        return r;
+    }
+    let measured = tick_rate().max(1);
+    RATE.store(measured, Ordering::Relaxed);
+    measured
+}
+
+/// Before sleeping on `*word == expect`, watches it for up to `g_spin_cap_us` (never past
+/// `*timeout_ns`, which it shortens by the time spent) when this thread's adaptive budget says
+/// watching pays. Returns `true` if `*word` changed or a signal arrived.
+pub fn spin_for_change(site: SpinSite, key: u32, w: &AtomicU32, expect: u32, timeout_ns: Option<&mut i64>) -> bool {
+    spin_for_change_raw(site, key, || w.load(Ordering::Acquire) != expect, timeout_ns)
+}
+
+/// Same as [`spin_for_change`] for `AtomicI32` futex words (e.g., idle workqueue wake flags).
+pub fn spin_for_change_i32(
+    site: SpinSite,
+    key: u32,
+    w: &core::sync::atomic::AtomicI32,
+    expect: i32,
+    timeout_ns: Option<&mut i64>,
+) -> bool {
+    spin_for_change_raw(site, key, || w.load(Ordering::Acquire) != expect, timeout_ns)
+}
+
+fn spin_for_change_raw(
+    site: SpinSite,
+    key: u32,
+    changed: impl Fn() -> bool,
+    timeout_ns: Option<&mut i64>,
+) -> bool {
+    let cap = g_spin_cap_us.load(Ordering::Relaxed);
+    // Never watch under an shm::Lock (an exiting sibling may wait on QuiesceGuard).
+    if cap == 0 || DEPTH.get() != 0 || timeout_ns.as_deref().is_some_and(|&t| t == 0) {
+        return false;
+    }
+    let tag = ((site as u64) << 32) | (key as u64);
+    let idx = (key.wrapping_mul(0x9e37_79b1).wrapping_add(site as u32) >> 29) as usize;
+    let mut slot = T_SPIN.with(|arr| {
+        let mut slots = arr.get();
+        if slots[idx].tag != tag {
+            slots[idx] = SpinSlot { tag, budget: SpinBudget::new() };
+        }
+        let s = slots[idx];
+        arr.set(slots);
+        s
+    });
+    if !slot.budget.watch() {
+        T_SPIN.with(|arr| {
+            let mut slots = arr.get();
+            if slots[idx].tag == tag {
+                slots[idx] = slot;
+                arr.set(slots);
+            }
+        });
+        return false;
+    }
+    let rate = spin_rate();
+    let mut limit_ns = (cap as u64) * 1000;
+    if let Some(ref t) = timeout_ns {
+        if **t > 0 && (**t as u64) < limit_ns {
+            limit_ns = **t as u64;
+        }
+    }
+    let limit = ns_to_ticks(limit_ns, rate);
+    let signals0 = T_SIGNALS.with(|s| s.load(Ordering::Relaxed));
+    let t0 = ticks();
+    let mut spent;
+    loop {
+        if changed() {
+            slot.budget.watched(true);
+            T_SPIN.with(|arr| {
+                let mut slots = arr.get();
+                if slots[idx].tag == tag {
+                    slots[idx] = slot;
+                    arr.set(slots);
+                }
+            });
+            return true;
+        }
+        if T_SIGNALS.with(|s| s.load(Ordering::Relaxed)) != signals0 {
+            return true;
+        }
+        cpu_yield();
+        spent = ticks().wrapping_sub(t0);
+        if spent >= limit {
+            break;
+        }
+    }
+    slot.budget.watched(false);
+    T_SPIN.with(|arr| {
+        let mut slots = arr.get();
+        if slots[idx].tag == tag {
+            slots[idx] = slot;
+            arr.set(slots);
+        }
+    });
+    if let Some(t) = timeout_ns {
+        if *t > 0 {
+            let ns = ticks_to_ns(spent, rate);
+            *t = if (*t as u64) > ns { *t - ns as i64 } else { 0 };
+        }
+    }
+    false
+}
+
 /// Maps the arena (call once, in the first process).
 pub fn init() {
-    // SAFETY: memfd/ftruncate/mmap/close system calls; the header is written into fresh zeroed memfd pages.
-    unsafe {
+    // SAFETY: memfd/ftruncate/mmap/madvise/close system calls; the header is written into fresh zeroed memfd pages.
+    let (fd, p, page) = unsafe {
         let fd = libc::syscall(libc::SYS_memfd_create, c"ikernel-shared".as_ptr(), 1 /*MFD_CLOEXEC*/) as c_int;
-        if fd < 0 || libc::ftruncate(fd, kArenaSize as libc::off_t) != 0 {
-            fatal!("shared arena: memfd");
+        let trunc_ok = fd >= 0 && libc::ftruncate(fd, kArenaSize as libc::off_t) == 0;
+        let p = if trunc_ok {
+            libc::mmap(
+                ptr::null_mut(),
+                kArenaSize as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_NORESERVE,
+                fd,
+                0,
+            )
+        } else {
+            libc::MAP_FAILED
+        };
+        if fd >= 0 {
+            libc::close(fd);
         }
-        let p = libc::mmap(
-            ptr::null_mut(),
-            kArenaSize as usize,
-            libc::PROT_READ | libc::PROT_WRITE,
-            libc::MAP_SHARED | libc::MAP_NORESERVE,
-            fd,
-            0,
-        );
-        if p == libc::MAP_FAILED {
-            fatal!("shared arena: mmap");
-        }
-        libc::close(fd);
+        let page = libc::sysconf(libc::_SC_PAGESIZE);
+        (if trunc_ok { fd } else { -1 }, p, page)
+    };
+    if fd < 0 {
+        fatal!("shared arena: memfd");
+    }
+    if p == libc::MAP_FAILED {
+        fatal!("shared arena: mmap");
+    }
+    let page = if page > 0 { page as u64 } else { 4096 };
+    g_page.store(page, Ordering::Relaxed);
+    // Exclude the 8 GiB sparse memfd arena from Linux core dumps so an unlimited RLIMIT_CORE
+    // never faults sparse zero holes into unreclaimable shmem.
+    // SAFETY: p is the valid kArenaSize mapping just returned by mmap.
+    unsafe {
+        libc::madvise(p, kArenaSize as usize, libc::MADV_DONTDUMP);
         *g_base.get() = p.cast();
         let hdr = p.cast::<Header>();
         *g_hdr.get() = hdr;
         hdr.write(Header {
             lock: Lock::new(),
             bump: 0,
-            free_class: [ptr::null_mut(); kClasses],
+            classes: [const { SizeClass { lock: Lock::new(), head: ptr::null_mut() } }; kClasses],
             free_large: ptr::null_mut(),
         });
         (*hdr).bump = (core::mem::size_of::<Header>() as u64 + 63) & !63u64;
@@ -431,65 +663,119 @@ fn alloc_impl(n: usize, zero_fill: bool) -> *mut c_void {
         fatal!("shared arena allocation overflow");
     }
     let c = class_of(n + core::mem::size_of::<Block>());
-    let b: *mut Block;
+    let page = g_page.load(Ordering::Relaxed);
+    let mut b: *mut Block = ptr::null_mut();
     let mut fresh = false; // fresh arena memory is already zero (memfd pages)
     let mut punched = false;
 
-    // SAFETY: g_hdr/g_base are set by init before any allocation; the header's fields are
-    // touched under its lock; the block is the caller's once it is off the free list.
+    // SAFETY: g_hdr/g_base are set by init before any allocation; each size-class freelist is
+    // guarded by its own lock, the bump pointer and large freelist by hdr.lock (lock order:
+    // hdr.lock -> classes[c].lock). Once popped/allocated, the block belongs to the caller alone.
     unsafe {
         let hdr = *g_hdr.get();
         let base = *g_base.get();
-        {
-            let _h = Hold::new(&(*hdr).lock);
-            if c >= 0 {
-                let size = 32u64 << c;
-                let head = (*hdr).free_class[c as usize];
+        if c >= 0 {
+            let ci = c as usize;
+            let size = 32u64 << c;
+            {
+                let _h = Hold::new(&(*hdr).classes[ci].lock);
+                let head = (*hdr).classes[ci].head;
                 if !head.is_null() {
                     b = head;
-                    (*hdr).free_class[c as usize] = (*b).next;
-                } else {
-                    fresh = true;
-                    if (*hdr).bump + size > kArenaSize {
-                        fatal!("shared arena exhausted");
-                    }
-                    b = base.add((*hdr).bump as usize).cast();
-                    (*hdr).bump += size;
+                    (*hdr).classes[ci].head = (*b).next;
+                    punched = (*b).size & kPunched != 0;
                 }
+            }
+            if b.is_null() {
+                let batch: u64 = if size <= 1024 { 4 } else { 1 };
+                let _h = Hold::new(&(*hdr).lock);
+                if size >= kReclaimClassMin && size > page {
+                    let mask = page - 1;
+                    (*hdr).bump = ((*hdr).bump + mask) & !mask;
+                }
+                let mut total = size * batch;
+                if (*hdr).bump + total > kArenaSize {
+                    total = size;
+                }
+                if (*hdr).bump + total <= kArenaSize {
+                    let off = (*hdr).bump;
+                    (*hdr).bump += total;
+                    b = base.add(off as usize).cast();
+                    (*b).size = size;
+                    fresh = true;
+                    let mut extra_head: *mut Block = ptr::null_mut();
+                    let mut extra_tail: *mut Block = ptr::null_mut();
+                    let mut cur = off + size;
+                    while cur < off + total {
+                        let e = base.add(cur as usize).cast::<Block>();
+                        (*e).size = size;
+                        (*e).next = extra_head;
+                        if extra_tail.is_null() {
+                            extra_tail = e;
+                        }
+                        extra_head = e;
+                        cur += size;
+                    }
+                    if !extra_head.is_null() {
+                        // Publish spares before dropping hdr.lock so a concurrent refiller seeing
+                        // bump exhausted is guaranteed to find any spares already on the class list.
+                        let _ch = Hold::new(&(*hdr).classes[ci].lock);
+                        (*extra_tail).next = (*hdr).classes[ci].head;
+                        (*hdr).classes[ci].head = extra_head;
+                    }
+                } else {
+                    let _ch = Hold::new(&(*hdr).classes[ci].lock);
+                    let head = (*hdr).classes[ci].head;
+                    if !head.is_null() {
+                        b = head;
+                        (*hdr).classes[ci].head = (*b).next;
+                        punched = (*b).size & kPunched != 0;
+                    }
+                }
+            }
+            if !b.is_null() {
                 (*b).size = size;
-            } else {
-                let size = (n as u64 + core::mem::size_of::<Block>() as u64 + 4095) & !4095u64;
-                let mut prev: *mut *mut Block = &mut (*hdr).free_large;
-                let mut it = (*hdr).free_large;
-                while !it.is_null() {
-                    if (*it).size & !kPunched == size {
-                        punched = (*it).size & kPunched != 0;
-                        *prev = (*it).next;
-                        break;
-                    }
-                    prev = &mut (*it).next;
-                    it = (*it).next;
+            }
+        } else {
+            let mask = page - 1;
+            let size = (n as u64 + core::mem::size_of::<Block>() as u64 + mask) & !mask;
+            let _h = Hold::new(&(*hdr).lock);
+            let mut prev: *mut *mut Block = &mut (*hdr).free_large;
+            let mut it = (*hdr).free_large;
+            while !it.is_null() {
+                if (*it).size & !kPunched == size {
+                    punched = (*it).size & kPunched != 0;
+                    *prev = (*it).next;
+                    break;
                 }
-                if !it.is_null() {
-                    b = it;
-                } else {
-                    fresh = true;
-                    (*hdr).bump = ((*hdr).bump + 4095) & !4095u64;
-                    if (*hdr).bump + size > kArenaSize {
-                        fatal!("shared arena exhausted");
-                    }
+                prev = &mut (*it).next;
+                it = (*it).next;
+            }
+            if !it.is_null() {
+                b = it;
+            } else {
+                fresh = true;
+                (*hdr).bump = ((*hdr).bump + mask) & !mask;
+                if (*hdr).bump + size <= kArenaSize {
                     b = base.add((*hdr).bump as usize).cast();
                     (*hdr).bump += size;
                 }
+            }
+            if !b.is_null() {
                 (*b).size = size;
             }
         }
-        // The block is the caller's alone by now: cleared without the arena's lock, which every
-        // message of every process takes.
+    }
+    if b.is_null() {
+        fatal!("shared arena exhausted");
+    }
+    // The block is the caller's alone by now: cleared without holding any arena lock.
+    // SAFETY: b is a valid Block allocated above and exclusively owned by this caller.
+    unsafe {
         (*b).next = ptr::null_mut();
         let r = b.add(1).cast::<c_void>();
         if zero_fill && !fresh {
-            let bytes = if punched { n.min(4096 - size_of::<Block>()) } else { n };
+            let bytes = if punched { n.min(page as usize - size_of::<Block>()) } else { n };
             ptr::write_bytes(r.cast::<u8>(), 0, bytes);
         }
         r
@@ -498,10 +784,12 @@ fn alloc_impl(n: usize, zero_fill: bool) -> *mut c_void {
 
 /// Zeroes [p, p+len) of arena memory, giving whole pages back to the system.
 pub fn zero(p: *mut c_void, len: usize) {
+    let page = g_page.load(Ordering::Relaxed) as usize;
+    let mask = page - 1;
     let a = p as usize;
     let e = a + len;
-    let pa = (a + 4095) & !4095usize;
-    let pe = e & !4095usize;
+    let pa = (a + mask) & !mask;
+    let pe = e & !mask;
     // SAFETY: [p, p+len) is arena memory the caller owns.
     unsafe {
         if pe <= pa {
@@ -527,22 +815,34 @@ fn free_with(p: *mut c_void, discard: impl FnOnce(*mut c_void, usize) -> bool) {
     if p.is_null() {
         return;
     }
+    let page = g_page.load(Ordering::Relaxed);
     // SAFETY: p came from alloc: a Block sits in front of it.
     unsafe {
         let b = p.cast::<Block>().sub(1);
-        let c = class_of((*b).size as usize);
-        let small = c >= 0 && (32u64 << c) == (*b).size;
-        // Give a large block's pages back to the memfd (before the lock: it is still the
-        // caller's alone); the block stays reusable.
-        if !small && discard(b.cast::<u8>().add(4096).cast(), (*b).size as usize - 4096) {
-            (*b).size |= kPunched;
-        }
+        let raw_size = (*b).size & !kPunched;
+        let c = class_of(raw_size as usize);
+        let small = c >= 0 && (32u64 << c) == raw_size;
+        // Give tail pages back to the memfd (before the lock: the block is still the caller's
+        // alone) for large blocks and page-aligned >= 64 KiB size-class blocks.
+        let reclaim_small =
+            small && raw_size >= kReclaimClassMin && raw_size > page && ((b as usize) & (page as usize - 1)) == 0;
+        let punched = (!small || reclaim_small)
+            && raw_size > page
+            && discard(b.cast::<u8>().add(page as usize).cast(), (raw_size - page) as usize);
         let hdr = *g_hdr.get();
-        let _h = Hold::new(&(*hdr).lock);
         if small {
-            (*b).next = (*hdr).free_class[c as usize];
-            (*hdr).free_class[c as usize] = b;
+            let ci = c as usize;
+            let _h = Hold::new(&(*hdr).classes[ci].lock);
+            if punched {
+                (*b).size = raw_size | kPunched;
+            }
+            (*b).next = (*hdr).classes[ci].head;
+            (*hdr).classes[ci].head = b;
         } else {
+            let _h = Hold::new(&(*hdr).lock);
+            if punched {
+                (*b).size = raw_size | kPunched;
+            }
             (*b).next = (*hdr).free_large;
             (*hdr).free_large = b;
         }
@@ -635,6 +935,68 @@ mod tests {
     }
 
     #[test]
+    fn arena_reuse_reclaims_medium_class_tail_pages() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        const N: usize = 200 * 1024; // 256 KiB size class (>= 64 KiB)
+        let page = g_page.load(Ordering::Relaxed) as usize;
+        let m1 = alloc(N);
+        assert_eq!((m1 as usize - size_of::<Block>()) & (page - 1), 0);
+        // SAFETY: m1 owns N bytes of arena memory.
+        unsafe {
+            ptr::write_bytes(m1.cast::<u8>(), 0xa5, N);
+            free(m1);
+            let tail = m1.cast::<Block>().sub(1).cast::<u8>().add(page);
+            let tail_len = (256 * 1024) - page;
+            let resident = || {
+                let mut pages = vec![0u8; tail_len / page];
+                assert_eq!(libc::mincore(tail.cast(), tail_len, pages.as_mut_ptr()), 0);
+                pages.iter().filter(|p| **p & 1 != 0).count()
+            };
+            let discarded = resident() == 0;
+            let m2 = alloc(N);
+            assert_eq!(m2, m1);
+            if discarded {
+                assert_eq!(resident(), 0);
+            }
+            assert!(std::slice::from_raw_parts(m2.cast::<u8>(), N).iter().all(|&v| v == 0));
+            free(m2);
+        }
+    }
+
+    #[test]
+    fn sharded_classes_multithreaded_alloc_free() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        init();
+        let threads: Vec<_> = (0..6)
+            .map(|tid| {
+                std::thread::spawn(move || {
+                    let sizes = [16usize, 48, 200, 900, 4000, 65_536];
+                    for iter in 0..400 {
+                        let sz = sizes[(tid + iter) % sizes.len()];
+                        let p = alloc(sz).cast::<u8>();
+                        assert!(!p.is_null());
+                        // SAFETY: caller exclusively owns [p, p+sz).
+                        unsafe {
+                            assert_eq!(*p, 0);
+                            assert_eq!(*p.add(sz - 1), 0);
+                            let tag = ((tid * 31 + iter) & 0xff) as u8 | 1;
+                            *p = tag;
+                            *p.add(sz - 1) = tag;
+                            assert_eq!(*p, tag);
+                            assert_eq!(*p.add(sz - 1), tag);
+                        }
+                        free(p.cast());
+                    }
+                })
+            })
+            .collect();
+        for t in threads {
+            t.join().unwrap();
+        }
+    }
+
+    #[test]
     fn shared_lock_and_wait() {
         let l = Lock::new();
         {
@@ -645,5 +1007,50 @@ mod tests {
         let w = AtomicU32::new(1);
         assert!(!wait(&w, 1, 1_000_000, None));
         assert!(wait(&w, 2, 1_000_000, None));
+    }
+
+    #[test]
+    fn spin_budget_backoff_and_recovery() {
+        let mut b = SpinBudget::new();
+        assert!(b.watch());
+        b.watched(false);
+        let mut gaps = Vec::new();
+        let mut since = 0usize;
+        for _ in 0..400 {
+            since += 1;
+            if b.watch() {
+                gaps.push(since);
+                since = 0;
+                b.watched(false);
+                if gaps.len() == 8 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(gaps, vec![2, 4, 8, 16, 32, 64, 64, 64]);
+        b.watched(true);
+        assert!(b.watch());
+        assert_eq!(ns_to_ticks(200_000, 19_200_000), 3840);
+        assert_eq!(ticks_to_ns(3840, 19_200_000), 200_000);
+        assert_eq!(ns_to_ticks(200_000, 32_768), 7);
+        assert_eq!(ticks_to_ns(7, 32_768), 213_623);
+        assert_eq!(ns_to_ticks(200_000, 1_000_000_000), 200_000);
+    }
+
+    #[test]
+    fn spin_for_change_detects_write_and_signal_and_respects_lock() {
+        let w = AtomicU32::new(10);
+        // Immediate change returns true.
+        assert!(spin_for_change(SpinSite::MachRcv, 77, &w, 9, None));
+        // Under an shm::Lock, never spins.
+        let l = Lock::new();
+        {
+            let _h = Hold::new(&l);
+            assert!(!spin_for_change(SpinSite::MachRcv, 78, &w, 10, None));
+        }
+        // Shortens finite timeout on miss.
+        let mut left = 50_000i64; // 50 us
+        assert!(!spin_for_change(SpinSite::MachRcv, 79, &w, 10, Some(&mut left)));
+        assert!(left <= 50_000);
     }
 }

@@ -49,6 +49,79 @@ fn kb_field(buf: &[u8], key: &[u8]) -> Option<u64> {
     })
 }
 
+// Each capacity selects a complete XNU revision. Event counters without a
+// Darwin equivalent stay zero. In particular, Cached overlaps Active and
+// Inactive, and must never be added into the wired count.
+fn pack_host_vm(info: &[u8], wide: bool, out: &mut [i32]) -> Option<u32> {
+    let revisions = if wide { [40, 38, 24] } else { [15, 14, 12] };
+    let count = revisions.into_iter().find(|&n| n <= out.len())?;
+    let mut snapshot = [0u32; 40];
+    let mut have = 0u8;
+    for line in info.split(|&c| c == b'\n') {
+        let mut fields = core::str::from_utf8(line).ok()?.split_ascii_whitespace();
+        let Some(key) = fields.next() else { continue };
+        let index = match key {
+            "MemFree:" => 0,
+            "Active:" => 1,
+            "Inactive:" => 2,
+            "Unevictable:" | "SUnreclaim:" | "KernelStack:" | "PageTables:" => 3,
+            "Active(file):" | "Inactive(file):" => 34,
+            "Active(anon):" | "Inactive(anon):" => 35,
+            _ => continue,
+        };
+        let kb = fields.next()?.parse::<u64>().ok()?;
+        if fields.next() != Some("kB") {
+            return None;
+        }
+        let pages = u32::try_from(kb / (vm::kPage / 1024)).ok()?;
+        snapshot[index] = snapshot[index].checked_add(pages)?;
+        if index < 3 {
+            have |= 1 << index;
+        }
+    }
+    if have != 7 {
+        return None;
+    }
+    for (dst, word) in out[..count].iter_mut().zip(snapshot) {
+        *dst = word as i32;
+    }
+    Some(count as u32)
+}
+
+pub(super) fn host_vm(wide: bool, out: &mut [i32]) -> Option<u32> {
+    if out.len() < if wide { 24 } else { 12 } {
+        return None;
+    }
+    let mut info = [0u8; 4096];
+    pack_host_vm(read_proc(c"/proc/meminfo", &mut info), wide, out)
+}
+
+/// Count one resident guest page whenever any of its host pages is in RAM.
+/// Never fault a page in to measure it. Recurse callers bound their scan.
+pub(super) fn resident_pages(lo: u64, hi: u64, limit: u64) -> u32 {
+    // SAFETY: sysconf has no pointer arguments.
+    let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+    if !(4096..=vm::kPage).contains(&page) || vm::kPage % page != 0 || hi <= lo {
+        return 0;
+    }
+    let per = (vm::kPage / page) as usize;
+    let mut cur = vm::round_down(lo);
+    let end = vm::round_up(hi).min(cur.saturating_add(limit));
+    let mut resident = 0;
+    let mut bits = [0u8; 1024];
+    while cur < end {
+        let len = (end - cur).min(bits.len() as u64 * page);
+        let n = len.div_ceil(page) as usize;
+        // SAFETY: mincore checks the mapping and writes one byte per host page.
+        if unsafe { libc::mincore(cur as *mut _, len as usize, bits.as_mut_ptr().cast()) } != 0 {
+            break;
+        }
+        resident += bits[..n].chunks(per).filter(|chunk| chunk.iter().any(|&b| b & 1 != 0)).count() as u32;
+        cur += len;
+    }
+    resident
+}
+
 fn available_bytes() -> u64 {
     let mut buf = [0; 512];
     let info = read_proc(c"/proc/meminfo", &mut buf);
@@ -222,6 +295,21 @@ mod tests {
 
     fn value(w: &[i32], i: usize) -> u64 {
         w[i] as u32 as u64 | ((w[i + 1] as u64) << 32)
+    }
+
+    #[test]
+    fn occupancy_uses_guest_pages_and_no_double_counting() {
+        let input=b"MemFree: 33 kB\nActive: 64 kB\nInactive: 48 kB\nCached: 1024 kB\nUnevictable: 16 kB\nSUnreclaim: 32 kB\nKernelStack: 16 kB\nPageTables: 48 kB\nActive(file): 16 kB\nInactive(file): 32 kB\nActive(anon): 48 kB\nInactive(anon): 16 kB\n";
+        let mut out = [-1; 41];
+        assert_eq!(pack_host_vm(input, false, &mut out), Some(15));
+        assert_eq!(&out[..4], &[2, 4, 3, 7]);
+        assert_eq!(&out[4..15], &[0; 11]);
+        assert_eq!(out[15], -1);
+        assert_eq!(pack_host_vm(input, true, &mut out), Some(40));
+        assert_eq!(&out[34..36], &[3, 4]);
+        assert_eq!(out[40], -1);
+        assert_eq!(pack_host_vm(b"MemFree: 32 kB\nActive: 16 kB", true, &mut out), None);
+        assert_eq!(pack_host_vm(b"MemFree: 32 kB\nActive: 16 kB\nInactive: 30", false, &mut out), None);
     }
 
     #[test]

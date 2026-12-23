@@ -6,12 +6,16 @@
 //! /System/Library/Caches/idroid/registry.bin, built by tools/fwprep/registry.go), matching,
 //! properties in binary and XML form, iterators and user-client connections.
 
-use core::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
+use crate::brightness;
 use crate::global::{cbuf, Global};
 use crate::shm;
 
+mod acm;
 mod awdl;
+mod car_touch;
+mod pointer;
 mod time_sync;
 
 // Optional CLI override for the built-in panel geometry (--panel WxH[@PPI]); 0 falls back to identity::get().
@@ -23,23 +27,8 @@ pub static g_panel_ppi: AtomicU32 = AtomicU32::new(0);
 /// Degrees (0, 90, 180, 270) applied to touch-as-trackpad deltas.
 pub static g_touch_rotate: AtomicI32 = AtomicI32::new(0);
 
-static g_panel_on: Global<*const AtomicBool> = Global::new(core::ptr::null());
-
-/// Allocate the built-in display state once, before the first guest fork.
-pub fn init_panel_power() {
-    // As iBoot leaves the display. All IOMobileFramebuffer clients see the same panel.
-    let p = shm::alloc(core::mem::size_of::<AtomicBool>()) as *mut AtomicBool;
-    // SAFETY: a fresh arena block of the right size; start-up, one thread.
-    unsafe {
-        p.write(AtomicBool::new(true));
-        *g_panel_on.get() = p;
-    }
-}
-
 fn panel_is_on() -> bool {
-    // SAFETY: g_panel_on is initialized once in shared memory before the first guest fork.
-    let p = unsafe { *g_panel_on.get() };
-    p.is_null() || unsafe { &*p }.load(Ordering::Acquire)
+    brightness::display_power_mode() != brightness::DISPLAY_POWER_OFF
 }
 
 // Whether this process has met `key` before: for a diagnostic that says the same thing each
@@ -212,6 +201,7 @@ struct ButtonReports {
     head: u32,
     count: u32,
     pending: [ButtonReport; 32],
+    car: car_touch::Shared,
 }
 static g_buttons: Global<*mut ButtonReports> = Global::new(core::ptr::null_mut());
 static g_pen_enabled: AtomicBool = AtomicBool::new(false);
@@ -219,13 +209,15 @@ static g_pen_enabled: AtomicBool = AtomicBool::new(false);
 /// Allocates the shared input queue before guest processes fork.
 pub fn init_input() {
     // SAFETY: start-up, one thread.
-    unsafe { *g_buttons.get() = shm::make::<ButtonReports>(1) };
+    unsafe {
+        *g_buttons.get() = shm::make::<ButtonReports>(1);
+        // Always allocate the small shared environmental buffer so ambient light (sensor 6)
+        // works across processes both on v8+ registries (fwprep `als`) and on older roots
+        // with `IDROID_ENVIRONMENT_SENSORS`.
+        *g_environment.get() = shm::make::<EnvironmentReadings>(1);
+    }
     let mask = std::env::var("IDROID_ENVIRONMENT_SENSORS").ok().and_then(|s| s.parse::<u8>().ok()).unwrap_or(0);
     g_environment_mask.store(u32::from(mask & 7), Ordering::Relaxed);
-    if mask & 7 != 0 {
-        // SAFETY: start-up, one thread, before the first guest fork. All fields accept their initial zero values.
-        unsafe { *g_environment.get() = shm::make::<EnvironmentReadings>(1) };
-    }
     let pen_on = std::env::var("IDROID_PEN").is_ok_and(|v| v == "1");
     g_pen_enabled.store(pen_on, Ordering::Relaxed);
 }
@@ -235,11 +227,184 @@ pub fn init_input() {
 pub fn init() {
     // SAFETY: start-up, one thread.
     unsafe {
+        *GPU_BUSY.get() = shm::make::<GpuBusy>(1);
         *g_latest_motion.get() = shm::make::<LatestMotion>(1);
         *g_latest_compass.get() = shm::make::<LatestCompassMotion>(1);
     }
+    g_io_stats.store(shm::make::<IoStats>(1), Ordering::Release);
     crate::bsd_fs::storage::init();
     prepare_registry();
+}
+
+#[repr(C)]
+struct IoStats {
+    reads: AtomicU64,
+    writes: AtomicU64,
+    read_bytes: AtomicU64,
+    written_bytes: AtomicU64,
+}
+
+static g_own_io_stats: IoStats = IoStats {
+    reads: AtomicU64::new(0),
+    writes: AtomicU64::new(0),
+    read_bytes: AtomicU64::new(0),
+    written_bytes: AtomicU64::new(0),
+};
+static g_io_stats: AtomicPtr<IoStats> = AtomicPtr::new(core::ptr::null_mut());
+
+fn io_stats() -> &'static IoStats {
+    // SAFETY: null, or init()'s shared arena allocation which lives for the session.
+    unsafe { g_io_stats.load(Ordering::Acquire).as_ref() }.unwrap_or(&g_own_io_stats)
+}
+
+/// Records a completed read or write transfer for macOS `IOBlockStorageDriver` `Statistics`
+/// (Activity Monitor disk counters).
+pub fn record_io(is_write: bool, bytes: u64) {
+    let stats = io_stats();
+    if is_write {
+        stats.writes.fetch_add(1, Ordering::Relaxed);
+        stats.written_bytes.fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        stats.reads.fetch_add(1, Ordering::Relaxed);
+        stats.read_bytes.fetch_add(bytes, Ordering::Relaxed);
+    }
+}
+
+#[derive(Clone, Default)]
+struct PlatformIdentity {
+    serial: Vec<u8>,
+    uuid: Vec<u8>,
+    mlb: Vec<u8>,
+    ecid: u64,
+}
+
+static g_platform_identity: Global<Option<PlatformIdentity>> = Global::new(None);
+
+fn apply_platform_identity(nodes: &mut [Node], dt_root: c_int, id: &PlatformIdentity) {
+    let platform = nodes
+        .iter()
+        .position(|n| n.cls == b"AppleARMPE" || conforms(n, b"IOPlatformExpert"))
+        .map(|i| i as c_int)
+        .unwrap_or(-1);
+    if platform < 0 && dt_root < 0 {
+        return;
+    }
+
+    let serial_str = (!id.serial.is_empty()).then(|| vstr(&id.serial));
+    let serial_data = (!id.serial.is_empty()).then(|| {
+        let mut z = id.serial.clone();
+        z.push(0);
+        vbytes(&z)
+    });
+    let uuid_str = (!id.uuid.is_empty()).then(|| vstr(&id.uuid));
+    let mlb_data = (!id.mlb.is_empty()).then(|| {
+        let mut z = id.mlb.clone();
+        z.push(0);
+        vbytes(&z)
+    });
+    let ecid_data = (id.ecid != 0).then(|| vbytes(&id.ecid.to_le_bytes()));
+
+    if platform >= 0 {
+        let p = &mut nodes[platform as usize];
+        if p.cls == b"AppleARMPE" {
+            let mut ch = vec![
+                b"AppleARMPE".as_slice(),
+                b"IODTPlatformExpert",
+                b"IOPlatformExpert",
+                b"IOService",
+                b"IORegistryEntry",
+                b"OSObject",
+            ];
+            if dt_root < 0 {
+                ch.insert(3, b"IOPlatformExpertDevice");
+            }
+            p.chain = chain(&ch);
+        } else if dt_root < 0 && !conforms(p, b"IOPlatformExpertDevice") {
+            p.chain.push(b"IOPlatformExpertDevice".to_vec());
+        }
+        if let Some(ref s) = serial_str {
+            set_prop(&mut p.props, b"IOPlatformSerialNumber", s.clone());
+        }
+        if let Some(ref s) = serial_data {
+            set_prop(&mut p.props, b"serial-number", s.clone());
+        }
+        if let Some(ref u) = uuid_str {
+            set_prop(&mut p.props, b"IOPlatformUUID", u.clone());
+        }
+    }
+
+    if dt_root >= 0 && (dt_root as usize) < nodes.len() {
+        let fallback_props: Vec<(&[u8], Value)> = if platform >= 0 {
+            [b"IOPlatformUUID".as_slice(), b"model", b"compatible"]
+                .into_iter()
+                .filter_map(|k| nodes[platform as usize].props.get(k).cloned().map(|v| (k, v)))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let dt = &mut nodes[dt_root as usize];
+        dt.cls = b"IOPlatformExpertDevice".to_vec();
+        dt.chain = chain(&[b"IOPlatformExpertDevice", b"IOService", b"IORegistryEntry", b"OSObject"]);
+        dt.planes |= 1; // present in both IOService and IODeviceTree planes, as in XNU
+        if let Some(ref s) = serial_str {
+            set_prop(&mut dt.props, b"IOPlatformSerialNumber", s.clone());
+        }
+        if let Some(ref s) = serial_data {
+            set_prop(&mut dt.props, b"serial-number", s.clone());
+        }
+        if let Some(ref u) = uuid_str {
+            set_prop(&mut dt.props, b"IOPlatformUUID", u.clone());
+        }
+        if let Some(ref m) = mlb_data {
+            set_prop(&mut dt.props, b"mlb-serial-number", m.clone());
+        }
+        for (k, v) in fallback_props {
+            if dt.props.get(k).is_none() {
+                set_prop(&mut dt.props, k, v);
+            }
+        }
+    }
+
+    for n in nodes.iter_mut() {
+        if (n.planes & 2) == 0 {
+            continue;
+        }
+        if let Some(ref s) = serial_data {
+            if n.props.get(b"serial-number").is_some() {
+                set_prop(&mut n.props, b"serial-number", s.clone());
+            }
+        }
+        if let Some(ref m) = mlb_data {
+            if n.props.get(b"mlb-serial-number").is_some() {
+                set_prop(&mut n.props, b"mlb-serial-number", m.clone());
+            }
+        }
+        if let Some(ref e) = ecid_data {
+            if n.props.get(b"unique-chip-id").is_some() || n.name == b"chosen" {
+                set_prop(&mut n.props, b"unique-chip-id", e.clone());
+            }
+        }
+    }
+}
+
+/// Injects persistent platform identity fields (`IOPlatformSerialNumber`, `IOPlatformUUID`,
+/// `mlb-serial-number`, `unique-chip-id`) into the IOKit platform / DeviceTree nodes.
+/// May be called during startup before `build_registry()` or after the registry is loaded.
+pub fn inject_platform_identity(serial: &str, uuid: &str, mlb: &str, ecid: u64) {
+    let id = PlatformIdentity {
+        serial: serial.as_bytes().to_vec(),
+        uuid: uuid.as_bytes().to_vec(),
+        mlb: mlb.as_bytes().to_vec(),
+        ecid,
+    };
+    // SAFETY: serialized under REGISTRY_LOCK when the registry is already live, or during
+    // single-threaded startup before fork.
+    let _hold = crate::lock::Hold::new(unsafe { &*REGISTRY_LOCK.get() });
+    unsafe { *g_platform_identity.get() = Some(id.clone()) };
+    if REGISTRY_READY.load(Ordering::Acquire) {
+        let dt_root = reg().g_dt_root;
+        apply_platform_identity(building_nodes(), dt_root, &id);
+    }
 }
 
 static NATIVE_BOOT_HASH: std::sync::OnceLock<[u8; 48]> = std::sync::OnceLock::new();
@@ -250,6 +415,7 @@ pub(crate) fn has_native_modem_manifest() -> bool {
 
 /// Read the staged registry once before launchd and share the native boot digest across forks.
 fn prepare_registry() {
+    sync_display_scale_gestalt_cache(identity::display_scale());
     let mut reg_hp = [0u8; path::kMax];
     if path::resolve(c"/System/Library/Caches/idroid/registry.bin", true, &mut reg_hp, None, None) != 0 {
         return;
@@ -1042,7 +1208,7 @@ fn strtoull0(t: &[u8]) -> u64 {
 
 // ---- registry ---------------------------------------------------------------------------------
 
-use core::cell::Cell;
+use core::cell::{Cell, RefCell};
 use core::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr};
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex, OnceLock, Weak};
@@ -1060,19 +1226,22 @@ struct Node {
     props: Value,
     parent: c_int,
     children: Vec<c_int>,
+    car_touch: bool,
 }
 
 /// The C++'s per-process registry globals (made at the first load, read after it).
 struct Registry {
     g_nodes: Vec<Node>,
+    boot_uuid: Option<std::ffi::CString>,
     g_dt_root: c_int,
     g_battery: c_int, // the power source (kernel/battery.h)
     g_backlight: c_int,
+    g_car_touch: c_int,
 }
 
 impl Registry {
     const fn empty() -> Self {
-        Self { g_nodes: Vec::new(), g_dt_root: -1, g_battery: -1, g_backlight: -1 }
+        Self { g_nodes: Vec::new(), boot_uuid: None, g_dt_root: -1, g_battery: -1, g_backlight: -1, g_car_touch: -1 }
     }
 }
 
@@ -1155,6 +1324,10 @@ fn add_node(v: &Value, parent: c_int) -> c_int {
 }
 
 fn add_virtual_services() {
+    add_virtual_services_for(identity::mac());
+}
+
+fn add_virtual_services_for(is_mac: bool) {
     let mut platform: c_int = -1;
     let mut top: u64 = 0;
     for (i, n) in g_nodes().iter().enumerate() {
@@ -1168,27 +1341,52 @@ fn add_virtual_services() {
     if platform < 0 {
         return;
     }
-    let mut publish = |mut n: Node| {
+    let mut publish = |mut n: Node, parent: c_int| -> c_int {
         top += 1;
         n.id = top;
         n.planes = 1;
         n.props.t = T::kDict;
-        n.parent = platform;
+        n.parent = parent;
         let at = g_nodes().len() as c_int;
-        building_nodes()[platform as usize].children.push(at);
+        building_nodes()[parent as usize].children.push(at);
         building_nodes().push(n);
+        at
     };
 
     let mut hid = Node::default();
     hid.name = b"IOHIDResource".to_vec();
     hid.cls = hid.name.clone();
     hid.chain = chain(&[b"IOHIDResource", b"IOService", b"IORegistryEntry", b"OSObject"]);
-    publish(hid);
+    publish(hid, platform);
+
+    if is_mac && !g_nodes().iter().any(|n| n.cls == b"IOBlockStorageDriver") {
+        let mut disk = Node::default();
+        disk.name = b"IOBlockStorageDriver".to_vec();
+        disk.cls = disk.name.clone();
+        disk.chain = chain(&[b"IOBlockStorageDriver", b"IOService", b"IORegistryEntry", b"OSObject"]);
+        publish(disk, platform);
+    }
 
     // Metal looks up the guest driver bundle on an IOAcceleratorES service.
     if !gpu::present() {
         return;
     }
+    let gpu_parent = if let Some((vendor_id, device_id)) = gpu::pci_ids() {
+        // Dawn (macOS Metal backend) walks up from the accelerator to its parent for vendor-id /
+        // device-id (4-byte little-endian CFData) before falling back to device name matching.
+        let mut dev = Node::default();
+        dev.name = b"gpu".to_vec();
+        dev.cls = b"AppleARMIODevice".to_vec();
+        dev.chain = chain(&[b"AppleARMIODevice", b"IOPlatformDevice", b"IOService", b"IORegistryEntry", b"OSObject"]);
+        dev.props.dict = kvs(vec![
+            (b"IOClass", vstr(b"AppleARMIODevice")),
+            (b"vendor-id", vbytes(&vendor_id.to_le_bytes())),
+            (b"device-id", vbytes(&device_id.to_le_bytes())),
+        ]);
+        publish(dev, platform)
+    } else {
+        platform
+    };
     let svc = gpu::kServiceClass.to_bytes();
     let mut n = Node::default();
     n.name = b"RgfxAccelerator".to_vec();
@@ -1212,8 +1410,9 @@ fn add_virtual_services() {
         (b"IOGLESBundleName", vstr(b"AppleMetalGLRenderer")),
         (b"IOGLESMetalBundleName", vstr(b"AppleMetalGLRenderer")),
         (b"IOGLESDefaultUseMetal", vflag(true)),
+        (b"model", vstr(b"GPU")),
     ]);
-    publish(n);
+    publish(n, gpu_parent);
 }
 
 // The network stack's service, as XNU publishes it at boot. configd's InterfaceNamer waits
@@ -1503,6 +1702,15 @@ fn refresh_period_ns(hz: i32) -> u64 {
     1_000_000_000u64.checked_div(hz.max(0) as u64).unwrap_or(0)
 }
 
+// Sparse clock updates must not renew the GPU host's interactive Power HAL sessions.
+fn frame_hint_period_ns(mode: u8, hz: i32) -> u64 {
+    if mode == brightness::DISPLAY_POWER_ON {
+        refresh_period_ns(hz)
+    } else {
+        0
+    }
+}
+
 /// Favors an interactive display/input host thread under normal CFS (`SCHED_OTHER`, `nice -8`, `uclamp.min = 768`,
 /// never realtime) so `show_swaps` and `touch_from_host` wake immediately on Big/Prime cores instead of stalling
 /// on 1.3 GHz LITTLE cores. Best-effort: silently ignored if unsupported or outside rlimits.
@@ -1566,19 +1774,42 @@ fn make_ios_refresh_dict(hz: u32) -> Value {
     dict
 }
 
+fn make_max_src_pixels_dict() -> Value {
+    // WindowServer's display source limits (update_display_limits, reading IOMFBMaxSrcPixels):
+    // without this dictionary it caps scaled source surfaces at 1920x1200, so display overrides
+    // could not add modes larger than that. Matches iokit.cpp:1203-1213.
+    let mut src = Value { t: T::kDict, ..Default::default() };
+    set_prop(&mut src, b"MaxSrcBufferWidth", make_num(16384, 32));
+    set_prop(&mut src, b"MaxSrcBufferHeight", make_num(16384, 32));
+    set_prop(&mut src, b"MaxSrcRectWidth", make_num(5120, 32));
+    set_prop(&mut src, b"MaxSrcRectTotal", make_num(5120 * 4096, 32));
+    set_prop(&mut src, b"IOMFBMaxCompressedSizeInBytes", make_num(0, 32));
+    src
+}
+
 fn sync_display_timing() {
+    sync_display_timing_on(building_nodes(), identity::mac());
+}
+
+fn sync_display_timing_on(nodes: &mut [Node], is_mac: bool) {
     let refresh_hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
     let (pw, ph) = (g_panel_width.load(Ordering::Relaxed), g_panel_height.load(Ordering::Relaxed));
-    if pw == 0 && ph == 0 && refresh_hz <= 0 {
+    if pw == 0 && ph == 0 && refresh_hz <= 0 && !is_mac {
         return;
     }
     let w = kPanelWidth();
     let h = kPanelHeight();
     let ppi = if kPanelPpi() != 0 { kPanelPpi() } else { 227 };
     let hz: u32 = if refresh_hz > 0 { refresh_hz as u32 } else { 0 };
-    for n in building_nodes().iter_mut() {
+    for n in nodes.iter_mut() {
         if n.cls != b"IOMobileFramebufferShim" {
             continue;
+        }
+        if is_mac {
+            // Respect the registry's IOMFBNumLayers (e.g. MaxNumLayers=1 with CAUseSWCursor=true
+            // for single-plane zero-copy S24 Ultra DMA-BUF scanout) and publish IOMFBMaxSrcPixels
+            // so WindowServer does not clamp scaled displays to 1920x1200.
+            set_prop(&mut n.props, b"IOMFBMaxSrcPixels", make_max_src_pixels_dict());
         }
         let has_timings =
             find_mut(&mut n.props, b"TimingElements").is_some_and(|t| t.t == T::kArray && !t.arr.is_empty());
@@ -1703,6 +1934,7 @@ fn publish_boot_storage_device(nodes: &mut Vec<Node>) {
             parent,
             children: vec![disk as c_int],
             props: Value::default(),
+            car_touch: false,
         });
         nodes[parent as usize].children[slot] = index;
         nodes[disk].parent = index;
@@ -1932,6 +2164,17 @@ fn load_registry_once(build: impl FnOnce()) {
     let _hold = crate::lock::Hold::new(unsafe { &*REGISTRY_LOCK.get() });
     if !REGISTRY_READY.load(Ordering::Relaxed) {
         build();
+        let uuid = g_nodes().iter().find_map(|n| {
+            if n.cls != b"AppleAPFSVolume" || n.name != b"Macintosh HD" {
+                return None;
+            }
+            let id = n.props.get(b"UUID")?;
+            if id.t != T::kString || id.s.is_empty() {
+                return None;
+            }
+            std::ffi::CString::new(id.s.as_slice()).ok()
+        });
+        building_registry().boot_uuid = uuid;
         REGISTRY_READY.store(true, Ordering::Release);
     }
 }
@@ -1968,35 +2211,35 @@ fn build_registry() {
         fatal!("IOKit registry: bad file");
     }
     add_node(&root, -1);
-    // MobileGestalt reads the backing scale from IODeviceTree:/chosen (display-scale) and
-    // IODeviceTree:/product (artwork-scale-factor).
-    let scale = identity::display_scale();
-    if scale != 3 {
+    // MobileGestalt reads the backing scale from IODeviceTree:/chosen (fwprep/registry.go).
+    if identity::display_scale() != 3 {
         for n in building_nodes().iter_mut() {
-            if n.name == b"chosen" {
-                for (key, v) in n.props.dict.iter_mut() {
-                    if key == b"display-scale" && v.t == T::kData && v.s.len() == 4 {
-                        v.s[0] = scale as u8;
-                    }
-                }
-            } else if n.name == b"product" {
-                for (key, v) in n.props.dict.iter_mut() {
-                    if key == b"artwork-scale-factor" && v.t == T::kData && v.s.len() == 4 {
-                        v.s[0] = scale as u8;
-                    }
+            if n.name != b"chosen" {
+                continue;
+            }
+            for (key, v) in n.props.dict.iter_mut() {
+                if key == b"display-scale" && v.t == T::kData && v.s.len() == 4 {
+                    v.s[0] = identity::display_scale() as u8;
                 }
             }
         }
     }
-    sync_display_scale_gestalt_cache(scale);
     sanitize_display_services(identity::get().machine().to_bytes());
     sanitize_camera_orientation();
     sync_display_timing();
     prune_unbacked_display_subsystems();
     size_disk();
     add_virtual_services();
-    if !crate::loader::is_macos() {
+    // SAFETY: build_registry runs under REGISTRY_LOCK.
+    if let Some(id) = unsafe { (*g_platform_identity.get()).as_ref() }.cloned() {
+        let dt_root = reg().g_dt_root;
+        apply_platform_identity(building_nodes(), dt_root, &id);
+    }
+    if !identity::mac() {
         time_sync::publish(building_nodes());
+        if identity::phone() && GUEST_LOCK_STATE == GUEST_NO_PASSCODE | GUEST_UNLOCKED_SINCE_BOOT {
+            acm::publish(building_nodes());
+        }
     }
     let mut i = 0;
     while i < g_nodes().len() && reg().g_battery < 0 {
@@ -2010,14 +2253,19 @@ fn build_registry() {
     add_haptics();
     add_bluetooth();
     add_environmental_sensors();
-    add_compass_motion();
     add_stylus();
+    if crate::features::on(crate::features::Feature::CompassMotion) {
+        add_compass_motion();
+    }
     add_backlight();
     add_gnss();
     add_baseband();
     add_codec();
     if crate::usb_mux::available() {
         add_usb_mux();
+    }
+    if identity::phone() {
+        car_touch::add_slot();
     }
     ilog!(kLoad, "IOKit registry: %zu nodes", g_nodes().len());
 }
@@ -2352,7 +2600,51 @@ fn note_pci_match(m: &Value, count: usize, notification: bool) {
     }
 }
 
+fn als_curve_info() -> Value {
+    let num = |n| make_num(n, 32);
+    Value {
+        t: T::kDict,
+        dict: kvs(vec![
+            (b"E0a", num(0)),
+            (b"E0b", num(10)),
+            (b"E1", num(150)),
+            (b"E2", num(1500)),
+            (b"L0a", num(3)),
+            (b"L0b", num(30)),
+            (b"L1", num(150)),
+            (b"L2", num(500)),
+            (b"Prefs", Value { t: T::kDict, dict: kvs(vec![(b"thirdSlope", num(0))]), ..Value::default() }),
+        ]),
+        ..Value::default()
+    }
+}
+
+/// Ensures an ambient light HID service `(0xff00, 0x04)` carries the properties CoreBrightness
+/// expects for both True Tone (`ALSSensorType = 9`, colour XYZ) and Auto-Brightness
+/// (`ALSCurveInfo`, `Placement = 0`), without clobbering values already present in `registry.bin`.
+fn ensure_als_properties(props: &mut Value) {
+    if props.get(b"ALSSensorType").is_none() {
+        set_prop(props, b"ALSSensorType", make_num(9, 32));
+    }
+    if props.get(b"ALSCurveInfo").is_none() {
+        set_prop(props, b"ALSCurveInfo", als_curve_info());
+    }
+    if props.get(b"Placement").is_none() {
+        set_prop(props, b"Placement", make_num(0, 32));
+    }
+}
+
 fn add_environmental_sensors() {
+    // Even when `registry.bin` already provides the fwprep `als` node (v8+ / pad-2+), ensure it
+    // carries `ALSSensorType`, `ALSCurveInfo`, and `Placement` so True Tone and Auto-Brightness
+    // both recognize it without requiring a registry rebuild or losing OneiOS curve defaults.
+    for n in building_nodes().iter_mut() {
+        let is_als = n.props.get(b"PrimaryUsagePage").is_some_and(|v| v.num == u64::from(kUsagePageAppleVendor))
+            && n.props.get(b"PrimaryUsage").is_some_and(|v| v.num == u64::from(kUsageAmbientLight));
+        if is_als {
+            ensure_als_properties(&mut n.props);
+        }
+    }
     let mask = g_environment_mask.load(Ordering::Relaxed) as u8;
     if mask == 0 {
         return;
@@ -2403,23 +2695,7 @@ fn add_environmental_sensors() {
             (b"DeviceUsagePairs", Value { t: T::kArray, arr: vec![usage], ..Value::default() }),
         ]);
         if sensor.id == 6 {
-            let curve = Value {
-                t: T::kDict,
-                dict: kvs(vec![
-                    (b"E0a", num(0)),
-                    (b"E0b", num(10)),
-                    (b"E1", num(150)),
-                    (b"E2", num(1500)),
-                    (b"L0a", num(3)),
-                    (b"L0b", num(30)),
-                    (b"L1", num(150)),
-                    (b"L2", num(500)),
-                    (b"Prefs", Value { t: T::kDict, dict: kvs(vec![(b"thirdSlope", num(0))]), ..Value::default() }),
-                ]),
-                ..Value::default()
-            };
-            set_prop(&mut n.props, b"ALSCurveInfo", curve);
-            set_prop(&mut n.props, b"Placement", num(0));
+            ensure_als_properties(&mut n.props);
         } else if sensor.id == 7 {
             set_prop(&mut n.props, b"Placement", num(1));
         }
@@ -2636,7 +2912,96 @@ fn read_battery(props: &mut Value) {
 }
 
 fn node_properties<'a>(node: c_int, snapshot: &'a mut Value) -> &'a Value {
+    properties_for(node, snapshot, true)
+}
+
+/// Fast path for reading a single property from a registry node without deep-cloning
+/// the entire `Node.props` tree when `key` is a static property (or synthesizing only
+/// the requested dynamic sub-value).
+fn single_property<'a>(node: c_int, key: &[u8], snapshot: &'a mut Value, sample: bool) -> Option<&'a Value> {
+    let n = &g_nodes()[node as usize];
+    let props = &n.props;
+    if node == reg().g_car_touch || node == reg().g_backlight || node == reg().g_battery {
+        return properties_for(node, snapshot, sample).get(key);
+    }
+    if n.cls == b"RgfxAccelerator" {
+        if key == b"PerformanceStatistics" {
+            *snapshot = Value::default();
+            set_prop(snapshot, b"Device Utilization %", make_num(gpu_utilization(sample), 64));
+            return Some(snapshot);
+        }
+        return props.get(key);
+    }
+    if n.cls == b"IOBlockStorageDriver" {
+        if key == b"Statistics" {
+            let io = io_stats();
+            *snapshot = Value::default();
+            set_prop(snapshot, b"Operations (Read)", make_num(io.reads.load(Ordering::Relaxed), 64));
+            set_prop(snapshot, b"Operations (Write)", make_num(io.writes.load(Ordering::Relaxed), 64));
+            set_prop(snapshot, b"Bytes (Read)", make_num(io.read_bytes.load(Ordering::Relaxed), 64));
+            set_prop(snapshot, b"Bytes (Write)", make_num(io.written_bytes.load(Ordering::Relaxed), 64));
+            return Some(snapshot);
+        }
+        return props.get(key);
+    }
+    if n.cls == b"AppleUSBDeviceMux" {
+        if key == b"IsActive" {
+            *snapshot = vflag(crate::usb_mux::active());
+            return Some(snapshot);
+        }
+        return props.get(key);
+    }
+    if n.cls == b"AppleBasebandPCIControl" {
+        if key == b"bootstage" {
+            *snapshot = make_num(u64::from(crate::baseband::bootstage()), 32);
+            return Some(snapshot);
+        }
+        return props.get(key);
+    }
+    if n.cls == b"IOHIDEventDriver" {
+        if let Some(m) = motion_sensor_of_node(node) {
+            if key == b"ReportInterval" {
+                if let Some(us) = motion_interval_of(m) {
+                    *snapshot = make_num(u64::from(us), 64);
+                    return Some(snapshot);
+                }
+                return props.get(key);
+            }
+            if key == b"QueueSize" && m.fast_path() {
+                *snapshot = make_num(u64::from(kHidQueueSize), 32);
+                return Some(snapshot);
+            }
+        }
+        return props.get(key);
+    }
+    props.get(key)
+}
+
+fn properties_for<'a>(node: c_int, snapshot: &'a mut Value, sample: bool) -> &'a Value {
     let props = &g_nodes()[node as usize].props;
+    if node == reg().g_car_touch {
+        *snapshot = props.clone();
+        car_touch::published().properties(snapshot);
+        return snapshot;
+    }
+    if g_nodes()[node as usize].cls == b"RgfxAccelerator" {
+        *snapshot = props.clone();
+        let mut stats = Value::default();
+        set_prop(&mut stats, b"Device Utilization %", make_num(gpu_utilization(sample), 64));
+        set_prop(snapshot, b"PerformanceStatistics", stats);
+        return snapshot;
+    }
+    if g_nodes()[node as usize].cls == b"IOBlockStorageDriver" {
+        let io = io_stats();
+        *snapshot = props.clone();
+        let mut stats = Value::default();
+        set_prop(&mut stats, b"Operations (Read)", make_num(io.reads.load(Ordering::Relaxed), 64));
+        set_prop(&mut stats, b"Operations (Write)", make_num(io.writes.load(Ordering::Relaxed), 64));
+        set_prop(&mut stats, b"Bytes (Read)", make_num(io.read_bytes.load(Ordering::Relaxed), 64));
+        set_prop(&mut stats, b"Bytes (Write)", make_num(io.written_bytes.load(Ordering::Relaxed), 64));
+        set_prop(snapshot, b"Statistics", stats);
+        return snapshot;
+    }
     if g_nodes()[node as usize].cls == b"AppleUSBDeviceMux" {
         *snapshot = props.clone();
         set_prop(snapshot, b"IsActive", vflag(crate::usb_mux::active()));
@@ -2689,7 +3054,15 @@ fn plane_bit(plane: &[u8]) -> c_int {
 }
 
 fn children_in(i: c_int, bit: c_int) -> Vec<c_int> {
-    g_nodes()[i as usize].children.iter().copied().filter(|&c| g_nodes()[c as usize].planes & bit != 0).collect()
+    g_nodes()[i as usize]
+        .children
+        .iter()
+        .copied()
+        .filter(|&c| {
+            let n = &g_nodes()[c as usize];
+            n.planes & bit != 0 && car_touch::present(n)
+        })
+        .collect()
 }
 
 // IORegistryEntryCreateIterator supports independent recursive (1) and
@@ -2721,7 +3094,7 @@ fn registry_walk(nodes: &[Node], start: c_int, bit: c_int, options: u32) -> Vec<
     while let Some(current) = queue.pop_front() {
         let Some(node) = nodes.get(current as usize) else { continue };
         for &index in &node.children {
-            if nodes.get(index as usize).is_some_and(|entry| entry.planes & bit != 0) {
+            if nodes.get(index as usize).is_some_and(|entry| entry.planes & bit != 0 && car_touch::present(entry)) {
                 entries.push(index);
                 if recursive {
                     queue.push_back(index);
@@ -2781,7 +3154,7 @@ fn from_path(path: &[u8]) -> c_int {
             None => &rest[..],
         };
         for (k, n) in g_nodes().iter().enumerate() {
-            if n.planes & 1 != 0 && (n.name == last || n.cls == last) {
+            if n.planes & 1 != 0 && (n.name == last || n.cls == last) && car_touch::present(n) {
                 return k as c_int;
             }
         }
@@ -2851,6 +3224,9 @@ fn prop_match(props: &Value, want: &Value) -> bool {
 
 fn matches(i: c_int, m: &Value) -> bool {
     let n = &g_nodes()[i as usize];
+    if !car_touch::present(n) {
+        return false;
+    }
     // A program kept from the GPU finds no accelerator, and Metal gives it no device.
     if n.cls == b"RgfxAccelerator" && gpu::kept_from_here() {
         return false;
@@ -2878,7 +3254,7 @@ fn matches(i: c_int, m: &Value) -> bool {
         }
     }
     let mut snapshot = Value::default();
-    let props = node_properties(i, &mut snapshot);
+    let props = properties_for(i, &mut snapshot, false);
     if let Some(v) = m.get(b"IOPropertyMatch") {
         if v.t == T::kDict && !prop_match(props, v) {
             return false;
@@ -2894,7 +3270,7 @@ fn matches(i: c_int, m: &Value) -> bool {
         }
     }
     if let Some(v) = m.get(b"IOPropertyExistsMatch") {
-        if v.t == T::kString && n.props.get(&v.s).is_none() {
+        if v.t == T::kString && props.get(&v.s).is_none() {
             return false;
         }
     }
@@ -2904,7 +3280,7 @@ fn matches(i: c_int, m: &Value) -> bool {
         }
     }
     if let Some(v) = m.get(b"IORegistryEntryID") {
-        if v.num != n.id {
+        if v.num != car_touch::registry_id(car_touch::object_data(i)) {
             return false;
         }
     }
@@ -3027,11 +3403,24 @@ impl<T> ObjectList<T> {
 struct Iterator_ {
     items: Vec<c_int>,
     pos: AtomicUsize,
+    car_data: Option<u64>,
+    live: bool,
 }
 
 impl Iterator_ {
+    fn new(items: Vec<c_int>, live: bool) -> Self {
+        let car = reg().g_car_touch;
+        let car_data = (car >= 0 && items.contains(&car)).then(|| car_touch::object_data(car));
+        Self { items, pos: AtomicUsize::new(0), car_data, live }
+    }
+
     fn next(&self) -> Option<c_int> {
         self.items.get(self.pos.fetch_add(1, Ordering::Relaxed)).copied()
+    }
+
+    fn next_data(&self) -> Option<u64> {
+        let i = self.next()?;
+        Some(self.car_data.filter(|&data| data as c_int == i).unwrap_or(i as u64))
     }
 }
 
@@ -3046,6 +3435,7 @@ struct Connection {
 #[derive(Default)]
 struct ConnectionState {
     home_button: bool,
+    car: car_touch::Producer,
     report_queue: u64,
     fast_path: u64, // a FastPath client's mapping: u32 size, then the latest event
     frame_info: Option<Arc<FrameInfoClient>>,
@@ -3077,6 +3467,7 @@ impl Connection {
         // A parent worker may have held this private mutex and the client's
         // Arc at fork. Detach the child descriptors and forget that copy.
         let mut state = std::mem::take(self.state.get_mut().unwrap_or_else(|e| e.into_inner()));
+        state.car = car_touch::Producer::default();
         state.time_sync = None;
         if let Some(client) = state.awdl.take() {
             client.detach_after_fork();
@@ -3112,11 +3503,11 @@ fn object_port(node: c_int) -> u32 {
     if node < 0 {
         return 0;
     }
-    ipc::kobject_port(Kobj::kIoObject, node as u64)
+    ipc::kobject_port(Kobj::kIoObject, car_touch::object_data(node))
 }
 
 fn iterator_port(items: Vec<c_int>) -> u32 {
-    let index = iters().add(Iterator_ { items, pos: AtomicUsize::new(0) });
+    let index = iters().add(Iterator_::new(items, false));
     ipc::kobject_port(Kobj::kIoIterator, index as u64)
 }
 
@@ -3199,6 +3590,13 @@ impl Reader {
         // SAFETY: inside the bounds checked above.
         *type_ = unsafe { core::slice::from_raw_parts(self.p_, size as usize - 1) }.to_vec();
         self.p_ = self.p_.wrapping_add(padded as usize);
+        self.references(refs, wide)
+    }
+
+    fn references(&mut self, refs: &mut [u64; 8], wide: bool) -> bool {
+        if self.left() < 4 {
+            return false;
+        }
         let count = self.u32();
         let width: usize = if wide { 8 } else { 4 };
         if count as usize > refs.len() || self.left() < count as usize * width {
@@ -3253,16 +3651,33 @@ fn prop_bytes(v: &Value, out: &mut Vec<u8>) -> bool {
     }
 }
 
-// OOL replies keep their bytes alive until the reply is copied (synchronously).
-static g_ool: Global<Vec<u8>> = Global::new(Vec::new());
+thread_local! {
+    // The MIG descriptor outlives ReplySpec. kernel_send copies the bytes on this
+    // thread before the next request, while other threads can serve their own.
+    static PROPERTY_REPLY: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
+}
 
-fn ool_reply(out: &mut ReplySpec, bytes: &[u8]) {
-    // SAFETY: as the C++ global: the reply is copied before the next request of this thread's.
-    let o = unsafe { &mut *g_ool.get() };
-    *o = bytes.to_vec();
-    out.has_ool = true;
-    out.ool = o.as_ptr() as *const c_void;
-    out.ool_len = o.len() as u32;
+const kMaxRetainedPropertyReply: usize = 256 * 1024;
+
+/// Releases oversized thread-local IOKit property reply buffers (> 256 KiB) after
+/// `kernel_send` has finished copying out the OOL bytes.
+pub(crate) fn reclaim_oversized_property_reply() {
+    PROPERTY_REPLY.with_borrow_mut(|storage| {
+        if storage.capacity() > kMaxRetainedPropertyReply {
+            *storage = Vec::new();
+        } else {
+            storage.clear();
+        }
+    });
+}
+
+fn ool_reply(out: &mut ReplySpec, bytes: Vec<u8>) {
+    PROPERTY_REPLY.with_borrow_mut(|storage| {
+        *storage = bytes;
+        out.has_ool = true;
+        out.ool = storage.as_ptr().cast();
+        out.ool_len = storage.len() as u32;
+    });
 }
 
 // The display. A swap makes a surface the front buffer: the framebuffer holds it (it
@@ -3389,6 +3804,7 @@ struct SwapResult {
     on_host: bool,
     copied: bool,
     has_cpu_front: bool,
+    not_rendered: bool, // the frame's event did not come: nothing of it was shown
 }
 
 fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
@@ -3399,11 +3815,17 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
     let mut result = SwapResult { gpu_attempted: by_host, ..Default::default() };
     if by_host {
         let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
-        let period_ns = refresh_period_ns(hz);
+        let period_ns = frame_hint_period_ns(brightness::display_power_mode(), hz);
         let start = frames_now_ns();
-        result.on_host =
-            gpu::present_rgb(surface.id, Some(&mut result.copied), swap.queued_ns, period_ns, surface.transfer);
+        let copied = Some(&mut result.copied);
+        let render = swap.render.take().map(|e| (e.name, e.value, kSwapWaitMs));
+        let shown = gpu::present_frame(surface.id, copied, swap.queued_ns, period_ns, surface.transfer, render);
+        result.on_host = shown == gpu::Present::Shown;
+        result.not_rendered = shown == gpu::Present::NotRendered;
         result.present_ns = frames_now_ns().saturating_sub(start);
+        if result.not_rendered {
+            return result;
+        }
     }
     if result.on_host && !result.copied {
         // Reims showed this surface without a copy notice. Keep the swap's hold instead
@@ -3456,6 +3878,7 @@ struct Swap {
     id: u32,
     surface: Option<SwapSurface>,
     waits: Vec<SwapEvent>,
+    render: Option<SwapEvent>, // the wait the host does with the present
     signals: Vec<SwapEvent>,
     unresolved_waits: u32,
     unresolved_signals: u32,
@@ -3502,6 +3925,14 @@ impl Swap {
         }
         swap.not_ports = not_ports;
         (swap, layers)
+    }
+
+    /// How many of the waits are to be done before the present. The last one goes with it where the host shows the
+    /// surface and `queued` says so.
+    fn waits_here(&mut self, queued: bool) -> usize {
+        let shown = self.surface.as_ref().is_some_and(|s| s.layout.offset == 0);
+        self.render = if queued && shown { self.waits.last().copied() } else { None };
+        self.waits.len() - usize::from(self.render.is_some())
     }
 
     fn ready_to_wait(&self) -> bool {
@@ -3692,14 +4123,14 @@ impl Swaps {
 
 // Wait before starting the next frame, never while submitting an event the worker may
 // need. Dequeue frees the slot before present starts. Bound the wait even on a stuck GPU.
-fn pace_swap_begin(mut hold: std::sync::MutexGuard<'_, Swaps>, taken: &Condvar, hz: i32) {
-    if !hold.waiting_for_worker() || !panel_is_on() || hz <= 0 {
+fn pace_swap_begin(mut hold: std::sync::MutexGuard<'_, Swaps>, taken: &Condvar, hz: i32, powered: impl Fn() -> bool) {
+    if !hold.waiting_for_worker() || !powered() || hz <= 0 {
         return;
     }
     let budget = hold.producer_wait(hz);
     hold.producers += 1;
     let (mut hold, result) = taken
-        .wait_timeout_while(hold, budget, |s| s.waiting_for_worker() && panel_is_on())
+        .wait_timeout_while(hold, budget, |s| s.waiting_for_worker() && powered())
         .unwrap_or_else(|e| e.into_inner());
     hold.producers -= 1;
     hold.note.paced += 1;
@@ -3903,8 +4334,11 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
         for old in &mut superseded {
             old.surface = None;
         }
-        let ready = swap.waits.iter().all(|e| gpu::event_wait(e.name, e.value, kSwapWaitMs));
-        let result = show_swap(&mut swap, gpu::present(), ready);
+        let by_host = gpu::present();
+        let here = swap.waits_here(by_host && crate::features::on(crate::features::Feature::QueuedPresent));
+        let ready = swap.waits[..here].iter().all(|e| gpu::event_wait(e.name, e.value, kSwapWaitMs));
+        let result = show_swap(&mut swap, by_host, ready);
+        let ready = ready && !result.not_rendered;
         // Superseded swaps were submitted before `swap`; once `swap` has completed (or timed out),
         // release their retire events so the compositor can reuse their surfaces immediately.
         for old in superseded.drain(..) {
@@ -4331,12 +4765,12 @@ fn vsync_next_beat(due: u64, woke: u64, period: u64) -> (u64, bool) {
     (next, late)
 }
 
-fn vsync_hz() -> u32 {
-    let hz = hostlink::g_refresh_hz.load(Ordering::Relaxed);
-    if (1..=240).contains(&hz) {
-        hz as u32
-    } else {
-        60
+fn vsync_hz(mode: u8, active_hz: i32) -> u32 {
+    match mode {
+        brightness::DISPLAY_POWER_OFF => 0,
+        brightness::DISPLAY_POWER_AOD => 1,
+        _ if (1..=240).contains(&active_hz) => active_hz as u32,
+        _ => 60,
     }
 }
 
@@ -4376,39 +4810,48 @@ fn sleep_until_ns(deadline: u64) {
 extern "C" fn vsync_ticks(_: *mut c_void) -> *mut c_void {
     boost_interactive_thread(); // SCHED_OTHER, nice -8, uclamp.min 768: never realtime
     let mut next = 0u64; // the next beat, CLOCK_MONOTONIC ns; 0: start again from now
+    let mut last_mode = brightness::DISPLAY_POWER_OFF;
     let mut count = 0u64;
     let (mut since, mut ticks, mut late, mut dropped) = (0u64, 0u64, 0u64, 0u64);
     loop {
-        let clients = {
+        let (mode, mut clients) = {
             let mut hold = vsync_lock();
-            loop {
-                let ready = hold.clients.iter().any(|c| c.port != 0);
-                if ready && panel_is_on() {
-                    break;
-                }
+            while !hold.clients.iter().any(|c| c.port != 0) {
                 next = 0;
-                since = 0;
-                (ticks, late, dropped) = (0, 0, 0);
-                if ready {
-                    // The panel is off. A RequestPowerChange in this process wakes the thread at
-                    // once; one from another process cannot reach this condition, so look again
-                    // within a second.
-                    hold = vsync_changed()
-                        .wait_timeout(hold, std::time::Duration::from_secs(1))
-                        .unwrap_or_else(|e| e.into_inner())
-                        .0;
-                } else {
-                    hold = vsync_changed().wait(hold).unwrap_or_else(|e| e.into_inner());
-                }
+                hold = vsync_changed().wait(hold).unwrap_or_else(|e| e.into_inner());
             }
-            hold.clients.clone()
+            let mode = brightness::display_power_mode();
+            // Re-read subscriptions after a long AOD wait. Active frames still take this lock just once.
+            let clients = if mode == brightness::DISPLAY_POWER_ON { hold.clients.clone() } else { Vec::new() };
+            (mode, clients)
         };
-        let hz = vsync_hz();
+        if mode != last_mode || next == 0 {
+            last_mode = mode;
+            next = 0;
+            since = 0;
+            (ticks, late, dropped) = (0, 0, 0);
+        }
+        let hz = vsync_hz(mode, hostlink::g_refresh_hz.load(Ordering::Relaxed));
+        if hz == 0 {
+            brightness::wait_for_power_change(mode, -1);
+            continue;
+        }
         let period = refresh_period_ns(hz as i32);
         if next == 0 {
             next = frames_now_ns() + period;
         }
-        sleep_until_ns(next);
+        if mode == brightness::DISPLAY_POWER_AOD {
+            let remaining = next.saturating_sub(frames_now_ns());
+            if remaining != 0 && brightness::wait_for_power_change(mode, remaining as i64) {
+                continue; // recheck the mode, retaining the absolute grid across interruptions
+            }
+            clients = vsync_lock().clients.clone();
+        } else {
+            sleep_until_ns(next);
+        }
+        if brightness::display_power_mode() != mode {
+            continue;
+        }
         let woke = frames_now_ns();
         count += 1;
         let args = vsync_args(count, commpage::absolute_time(), commpage::kFrequency / u64::from(hz));
@@ -4475,7 +4918,7 @@ fn vsync_register(conn: usize, port: u32, callback: u64, refcon: u64) {
             conn as c_uint,
             port as c_uint,
             if port == 0 { c", none yet".as_ptr() } else { c"".as_ptr() },
-            vsync_hz() as c_uint,
+            vsync_hz(brightness::display_power_mode(), hostlink::g_refresh_hz.load(Ordering::Relaxed)) as c_uint,
             hold.clients.len() as c_uint
         );
     }
@@ -4533,10 +4976,6 @@ fn iomfb_notification_request(scalars: &[u64], async_: bool, async_ref: &[u64; 8
     Some(if enable { (async_ref[1], async_ref[2]) } else { (0, 0) })
 }
 
-fn vsync_panel_changed() {
-    vsync_changed().notify_all();
-}
-
 /// RequestPowerChange takes exactly one scalar. Keep the legacy nonzero wake
 /// convention, with 2 reserved for the native always-on mode.
 fn iomfb_power_request(scalars: &[u64]) -> Option<u8> {
@@ -4589,7 +5028,12 @@ fn iomfb_vsync_port(notify: &[u32; kIOMFBNotifyTypes]) -> u32 {
 }
 
 /// In a fork's child: the display's swaps are shown by a thread of the parent's.
+pub fn on_process_exit() {
+    car_touch::on_exit();
+}
+
 pub fn reset_after_fork() {
+    car_touch::reset_after_fork();
     g_swap_parsed.store(0, Ordering::Relaxed);
     g_touch_thread_boosted.store(false, Ordering::Relaxed);
     // Held, perhaps, by a thread that is not here; the swaps in it are the parent's to show.
@@ -4614,6 +5058,10 @@ pub fn reset_after_fork() {
             connection.reset_after_fork();
         }
     }
+    // SAFETY: as above. Held, perhaps, by the parent's panel link, and its services' queues are the parent's.
+    unsafe { core::ptr::write(g_hid_lock.get(), Mutex::new(HidState::new())) };
+    // SAFETY: the same single-threaded fork child owns the panel reader's new state.
+    unsafe { hostlink::pointer::reset_after_fork() };
     crate::baseband::reset_after_fork();
     crate::codec::reset_after_fork();
 }
@@ -4658,6 +5106,8 @@ const kUsageDeviceMotion: u32 = 0x05;
 // The compass, and the one a phone with MagSafe uses.
 const kCompassUsages: [u32; 2] = [0x04, 0x08];
 const kUsageDeviceOrientation: u32 = 0x8A;
+// The AOP's ambient light sensor (fwprep light_service / ambient-light), on the vendor page.
+const kUsageAmbientLight: u32 = 0x04;
 // The ring/silent switch: a key of the telephony page (Ringer) on a telephony device, down
 // when the switch is at ring. backboardd reads its position at start with copyEvent and
 // takes a phone that gives none for one at silent.
@@ -4722,8 +5172,10 @@ struct HidState {
     hid: Vec<HidService>, // the services with a client
     ringer_on: bool,      // the switch's position: at ring until the host says otherwise
     fingers: [FingerState; 5],
+    car: car_touch::ReaderState,
     stylus: StylusState,
     trackpad: TrackpadState,
+    buttons: pointer::Buttons,
     touches: TouchesNote,
     motion_sequence: u32,
     device_motion_floor: u64,
@@ -4737,35 +5189,52 @@ struct HidState {
 // SAFETY: HidService::queue points into guest memory owned by this process; guarded by g_hid_lock.
 unsafe impl Send for HidState {}
 
-static g_hid_lock: Mutex<HidState> = Mutex::new(HidState {
-    hid: Vec::new(),
-    ringer_on: true,
-    fingers: [FingerState { down: false, from_edge: false, source: 0, x: 0.0, y: 0.0 }; 5],
-    stylus: StylusState { in_range: false, touch: false, source: 0, x: 0.0, y: 0.0, z: 0.0, logged_first: false },
-    trackpad: TrackpadState {
-        down: [false; 2],
-        moved: false,
-        two_finger: false,
-        dragging: false,
-        source: 0,
-        start_x: 0.0,
-        start_y: 0.0,
-        last_x: [0.0; 2],
-        last_y: [0.0; 2],
-        last_tap_ns: 0,
-    },
-    touches: TouchesNote { since: 0, moves: 0, last: [0; 2], close: [0; 2], longest: [0; 2] },
-    motion_sequence: 0,
-    device_motion_floor: 0,
-    device_motion_node: None,
-    compass_floor: 0,
-    compass_nodes: None,
-    button_reader: 0,
-    environment_reader: 0,
-});
+impl HidState {
+    const fn new() -> Self {
+        Self {
+            hid: Vec::new(),
+            ringer_on: true,
+            fingers: [FingerState { down: false, from_edge: false, source: 0, x: 0.0, y: 0.0 }; 5],
+            car: car_touch::ReaderState::new(),
+            buttons: pointer::Buttons::new(),
+            stylus: StylusState {
+                in_range: false,
+                touch: false,
+                source: 0,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                logged_first: false,
+            },
+            trackpad: TrackpadState {
+                down: [false; 2],
+                moved: false,
+                two_finger: false,
+                dragging: false,
+                source: 0,
+                start_x: 0.0,
+                start_y: 0.0,
+                last_x: [0.0; 2],
+                last_y: [0.0; 2],
+                last_tap_ns: 0,
+            },
+            touches: TouchesNote { since: 0, moves: 0, last: [0; 2], close: [0; 2], longest: [0; 2] },
+            motion_sequence: 0,
+            device_motion_floor: 0,
+            device_motion_node: None,
+            compass_floor: 0,
+            compass_nodes: None,
+            button_reader: 0,
+            environment_reader: 0,
+        }
+    }
+}
+
+static g_hid_lock: Global<Mutex<HidState>> = Global::new(Mutex::new(HidState::new()));
 
 fn hid_lock() -> std::sync::MutexGuard<'static, HidState> {
-    g_hid_lock.lock().unwrap_or_else(|e| e.into_inner())
+    // SAFETY: replaced only by a child that has one thread yet.
+    unsafe { &*g_hid_lock.get() }.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // The service of a node (made on first use), or of a usage page. Lock held.
@@ -4793,7 +5262,7 @@ fn hid_service_idx(st: &mut HidState, node: c_int) -> usize {
 }
 
 fn hid_service_for_idx(st: &HidState, page: u32, usage: u32) -> Option<usize> {
-    st.hid.iter().position(|h| h.usage_page == page && h.usage == usage)
+    st.hid.iter().position(|h| h.usage_page == page && h.usage == usage && h.node != reg().g_car_touch)
 }
 
 fn now_ns() -> u64 {
@@ -4881,6 +5350,9 @@ fn hid_enqueue(d: &HidService, data: &[u8]) {
     };
     let head = head_slot.load(Ordering::Acquire);
     let tail = tail_slot.load(Ordering::Acquire);
+    if head > kHidQueueSize || tail > kHidQueueSize {
+        return;
+    }
     let new_tail;
     if tail >= head {
         if tail + entry <= kHidQueueSize {
@@ -5015,15 +5487,22 @@ static g_touch_thread_boosted: AtomicBool = AtomicBool::new(false);
 // A touch becomes what a digitizer driver reports: a hand event (the collection) with one
 // finger event per contact.
 fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x: f32, y: f32, time_ns: u64) {
-    if !g_touch_thread_boosted.swap(true, Ordering::Relaxed) {
+    let car = st.hid[hid_idx].node == reg().g_car_touch;
+    if !car && !g_touch_thread_boosted.swap(true, Ordering::Relaxed) {
         boost_interactive_thread();
     }
-    if finger >= 5 || phase > 3 {
+    let fingers: &mut [FingerState] = if car { &mut st.car.fingers } else { &mut st.fingers };
+    if finger as usize >= fingers.len() || phase > 3 {
         return;
     }
-    let f = &mut st.fingers[finger as usize];
+    let f = &mut fingers[finger as usize];
     if (phase == 0) == f.down {
         return; // a second down, or a move or up with no contact
+    }
+    match (finger, phase) {
+        (0, 0) if !car => crate::home_cores::begin(),
+        (0, 2..) if !car => crate::home_cores::end(),
+        _ => {}
     }
     f.x = x.clamp(0.0, 1.0);
     f.y = y.clamp(0.0, 1.0);
@@ -5049,7 +5528,7 @@ fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x
     // recognizers read the flag from each sample, and one that needs some travel before it
     // begins (the Home gesture from the bottom edge) fails on moves without it.
     if phase == 0 {
-        f.from_edge = f.x < rim_x || f.x > 1.0 - rim_x || f.y < rim_y || f.y > 1.0 - rim_y;
+        f.from_edge = !car && (f.x < rim_x || f.x > 1.0 - rim_x || f.y < rim_y || f.y > 1.0 - rim_y);
     }
     if phase == 3 {
         change |= kCancel;
@@ -5059,7 +5538,7 @@ fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x
     }
     let fx = f.x;
     let fy = f.y;
-    let any = st.fingers.iter().any(|g| g.down);
+    let any = fingers.iter().any(|g| g.down);
 
     #[repr(C, packed)]
     #[derive(Clone, Copy, Default)]
@@ -5071,8 +5550,12 @@ fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x
     let arrived = commpage::absolute_time();
     let d = &mut st.hid[hid_idx];
     let ts = mach_time_of(&mut d.input_time, time_ns);
-    let sender = g_nodes()[d.node as usize].id;
-    if phase == 1 && log_on(Log::kFrames) {
+    let sender = if car {
+        car_touch::registry_id((u64::from(st.car.source) << 32) | d.node as u64)
+    } else {
+        g_nodes()[d.node as usize].id
+    };
+    if !car && phase == 1 && log_on(Log::kFrames) {
         touches_note(&mut st.touches, arrived, ts);
     }
     let head = HidEventHeader {
@@ -5093,8 +5576,8 @@ fn touch_from_host(st: &mut HidState, hid_idx: usize, finger: u32, phase: u32, x
         ..Default::default()
     };
     let mut n: usize = 1;
-    for k in 0..5u32 {
-        let g = st.fingers[k as usize];
+    for (k, g) in fingers.iter().enumerate() {
+        let k = k as u32;
         let changed = k == finger;
         if !g.down && !changed {
             continue;
@@ -5333,8 +5816,8 @@ struct HidScrollEventData {
 }
 const _: () = assert!(core::mem::size_of::<HidScrollEventData>() == 28);
 
-fn wheel_from_host(d: &mut HidService, turn: f32) {
-    if !(turn > -4096.0 && turn < 4096.0) {
+fn wheel_from_host(d: &mut HidService, dx: f32, dy: f32, time_ns: u64) {
+    if !(dx > -4096.0 && dx < 4096.0 && dy > -4096.0 && dy < 4096.0) {
         return;
     }
     #[repr(C, packed)]
@@ -5344,7 +5827,7 @@ fn wheel_from_host(d: &mut HidService, turn: f32) {
     }
     let q = ScrollEntry {
         h: HidEventHeader {
-            timestamp: mach_time_of(&mut d.input_time, 0),
+            timestamp: mach_time_of(&mut d.input_time, time_ns),
             sender: g_nodes()[d.node as usize].id,
             options: 0,
             attribute_length: 0,
@@ -5353,7 +5836,8 @@ fn wheel_from_host(d: &mut HidService, turn: f32) {
         e: HidScrollEventData {
             size: core::mem::size_of::<HidScrollEventData>() as u32,
             type_: 6, // scroll
-            y: (turn * 65536.0) as i32,
+            x: (dx * 65536.0) as i32,
+            y: (dy * 65536.0) as i32,
             ..Default::default()
         },
     };
@@ -5638,7 +6122,123 @@ fn device_motion_from_host(st: &mut HidState, node: c_int, m: &[f32; 18], time_n
     }
 }
 
-// The host's motion sensors: their services' usages and the events they report.
+// IOHIDAmbientLightSensorEventData, 80 bytes (iOS 27.2.1 24B156 IOKit).
+// Verified against 24B156 IOKit.framework (`brightness.rs` / `hid.rs`): `color_temperature`
+// (`kIOHIDEventFieldAmbientLightColorTemperature`, 0xC000A) is at offset 64 and `illuminance`
+// (`kIOHIDEventFieldAmbientLightIlluminance`, 0xC000B) is at offset 72.
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct HidAmbientLightEventData {
+    size: u32,
+    type_: u32,
+    options: u32,
+    depth: u8,
+    reserved: [u8; 3],
+    level: u32, // lux
+    channel: [u32; 4],
+    brightness_changed: u8,
+    color_space: u8, // 1 = CIE XYZ
+    pad: [u8; 2],
+    color: [f64; 3], // CIE X, Y, Z (Y in lux)
+    color_temperature: f64,
+    illuminance: f64,
+}
+const _: () = assert!(core::mem::size_of::<HidAmbientLightEventData>() == 80);
+const _: () = assert!(core::mem::offset_of!(HidAmbientLightEventData, level) == 16);
+const _: () = assert!(core::mem::offset_of!(HidAmbientLightEventData, channel) == 20);
+const _: () = assert!(core::mem::offset_of!(HidAmbientLightEventData, color_space) == 37);
+const _: () = assert!(core::mem::offset_of!(HidAmbientLightEventData, color) == 40);
+const _: () = assert!(core::mem::offset_of!(HidAmbientLightEventData, color_temperature) == 64);
+const _: () = assert!(core::mem::offset_of!(HidAmbientLightEventData, illuminance) == 72);
+
+#[repr(C, packed)]
+#[derive(Clone, Copy, Default)]
+struct HidAmbientLightEvent {
+    h: HidEventHeader,
+    e: HidAmbientLightEventData,
+}
+const _: () = assert!(core::mem::size_of::<HidAmbientLightEvent>() == 108);
+
+// McCamy's approximation from CIE XYZ chromaticity; returns 0 on degenerate input.
+fn mccamy_cct(x: f64, y: f64, z: f64) -> f64 {
+    let sum = x + y + z;
+    if !(sum > 0.0) || !sum.is_finite() {
+        return 0.0;
+    }
+    let denom = 0.1858 - y / sum;
+    if denom.abs() < 1e-6 {
+        return 0.0;
+    }
+    let n = (x / sum - 0.3320) / denom;
+    let cct = ((449.0 * n + 3525.0) * n + 6823.3) * n + 5520.33;
+    if cct.is_finite() && cct > 0.0 {
+        cct
+    } else {
+        0.0
+    }
+}
+
+fn build_ambient_light_event(timestamp: u64, sender: u64, x: f64, y: f64, z: f64) -> HidAmbientLightEvent {
+    // #467: a dark front sensor sends (0,0,0). Normalizing that as CIE XYZ loses
+    // the white point and yields a 0 K HID event. Supply D65 at the smallest
+    // positive bridge step for the colour fields alone. Keep actual lux below.
+    let color = if [x, y, z] == [0.0; 3] {
+        const STEP: f64 = 0.001;
+        [STEP * 0.3127 / 0.3290, STEP, STEP * 0.3583 / 0.3290]
+    } else {
+        [x, y, z]
+    };
+    let level = if !y.is_finite() || y < 0.0 {
+        0
+    } else if y > 1_000_000.0 {
+        1_000_000
+    } else {
+        y as u32
+    };
+    HidAmbientLightEvent {
+        h: HidEventHeader { timestamp, sender, options: kHidOptAbsolute, attribute_length: 0, event_count: 1 },
+        e: HidAmbientLightEventData {
+            size: core::mem::size_of::<HidAmbientLightEventData>() as u32,
+            type_: 12, // kIOHIDEventTypeAmbientLightSensor
+            options: kHidOptAbsolute,
+            depth: 0,
+            reserved: [0; 3],
+            level,
+            channel: [level, 0, 0, 0],
+            brightness_changed: 0,
+            color_space: 1, // CIE XYZ
+            pad: [0; 2],
+            color,
+            color_temperature: mccamy_cct(color[0], color[1], color[2]),
+            illuminance: y,
+        },
+    }
+}
+
+// A sample of the ambient light: its CIE XYZ, Y in lux. CoreBrightness takes the components as
+// the light's XYZ when the event's colour space is 1 (and divides them by pi for luminance),
+// works out the chromaticity from them, and True Tone follows it.
+fn ambient_light_from_host(d: &mut HidService, x: f64, y: f64, z: f64, time_ns: u64) {
+    let ev =
+        build_ambient_light_event(mach_time_of(&mut d.input_time, time_ns), g_nodes()[d.node as usize].id, x, y, z);
+    hid_enqueue(d, as_bytes(&ev));
+}
+
+// Decodes IOMobileFramebufferSetMatrix(9, m) (selector 55): nine S31.32 row-major
+// linear-RGB coefficients (72 bytes) into f32.
+fn decode_iomfb_color_matrix(scalars: &[u64], inband: &[u8]) -> Option<[f32; 9]> {
+    if scalars.len() != 1 || scalars[0] != 9 || inband.len() != 72 {
+        return None;
+    }
+    let mut m = [0.0f32; 9];
+    for (i, slot) in m.iter_mut().enumerate() {
+        let v = i64::from_le_bytes(inband[8 * i..8 * (i + 1)].try_into().unwrap());
+        *slot = (v as f64 / 4_294_967_296.0) as f32;
+    }
+    Some(m)
+}
+
+// The host's motion and ambient-light sensors: their services' usages and the events they report.
 #[derive(Clone, Copy)]
 struct MotionSensor {
     sensor: hostlink::Sensor,
@@ -5652,7 +6252,7 @@ impl MotionSensor {
         matches!(self.sensor, hostlink::kDeviceMotion | hostlink::kCompassMotion)
     }
 }
-const kMotionSensors: [MotionSensor; 7] = [
+const kMotionSensors: [MotionSensor; 8] = [
     MotionSensor { sensor: hostlink::kAccelerometer, page: kUsagePageAppleVendor, usage: kUsageAccel, event_type: 13 },
     MotionSensor { sensor: hostlink::kGyro, page: kUsagePageAppleVendor, usage: kUsageGyro, event_type: 20 },
     MotionSensor { sensor: hostlink::kMagnetometer, page: kUsagePageAppleVendor, usage: kUsageCompass, event_type: 21 },
@@ -5667,6 +6267,12 @@ const kMotionSensors: [MotionSensor; 7] = [
         page: kUsagePageSensor,
         usage: kUsageDeviceOrientation,
         event_type: 10,
+    },
+    MotionSensor {
+        sensor: hostlink::kAmbientLight,
+        page: kUsagePageAppleVendor,
+        usage: kUsageAmbientLight,
+        event_type: 12,
     },
     MotionSensor {
         sensor: hostlink::kCompassMotion,
@@ -5693,6 +6299,7 @@ fn hid_node_of(page: u32, usage: u32) -> c_int {
         let u = nd.props.get(b"PrimaryUsage");
         if matches!((p, u), (Some(p), Some(u)) if p.num == page as u64 && u.num == usage as u64)
             && conforms(nd, b"IOHIDEventService")
+            && !nd.car_touch
         {
             return n as c_int;
         }
@@ -5784,36 +6391,12 @@ fn motion_properties(node: c_int, rq: &Request) {
     ilog!(kMissing, "motion sensor %d (usage %#x): every %u us (runs at %u us)", m.sensor as c_int, m.usage, us, runs);
 }
 
-fn pointer_from_host(d: &mut HidService, dx: f64, dy: f64, button_mask: u32, time_ns: u64) {
-    #[repr(C, packed)]
-    struct PointerEntry {
-        h: HidEventHeader,
-        e: HidPointerEventData,
-    }
-    let q = PointerEntry {
-        h: HidEventHeader {
-            timestamp: mach_time_of(&mut d.input_time, time_ns),
-            sender: g_nodes()[d.node as usize].id,
-            options: 0, // relative
-            attribute_length: 0,
-            event_count: 1,
-        },
-        e: HidPointerEventData {
-            size: core::mem::size_of::<HidPointerEventData>() as u32,
-            type_: 17, // kIOHIDEventTypePointer
-            options: 0,
-            x: dx,
-            y: dy,
-            z: 0.0,
-            button_mask,
-            ..Default::default()
-        },
-    };
-    hid_enqueue(d, as_bytes(&q));
-}
-
 fn input_from_host(in_: &hostlink::Input) {
-    if in_.kind == hostlink::input::kSensor && in_.a >= 6 {
+    if in_.kind == hostlink::input::kSensor && in_.a == hostlink::kAmbientLight as u32 {
+        update_ambient_light(in_.x, in_.y, in_.z, in_.time_ns);
+        return;
+    }
+    if in_.kind == hostlink::input::kSensor && in_.a >= 7 {
         if let Some(sample) = environment_hid::Sample::decode(in_.a, in_.x, in_.y, in_.z) {
             update_environment(sample, [in_.x, in_.y, in_.z], in_.time_ns);
         }
@@ -5830,8 +6413,16 @@ fn input_from_host(in_: &hostlink::Input) {
             }
         }
     }
-    if in_.kind == hostlink::input::kTouch || in_.kind == hostlink::input::kDisconnected {
-        if let Some(d_idx) = hid_service_for_idx(&st, kUsagePageDigitizer, kUsageTouchScreen) {
+    if in_.kind == hostlink::input::kPointer {
+        if let Some(idx) = hid_service_for_idx(&st, kUsagePageGenericDesktop, kUsagePointer) {
+            st.buttons.set(in_.source, in_.a);
+            pointer::send(&mut st, idx, (in_.x.into(), in_.y.into()), in_.b == 1, 0, in_.time_ns);
+        }
+        return;
+    }
+    if matches!(in_.kind, hostlink::input::kTouch | hostlink::input::kTrackpad | hostlink::input::kDisconnected) {
+        let screen = hid_service_for_idx(&st, kUsagePageDigitizer, kUsageTouchScreen);
+        if let Some(d_idx) = screen.filter(|_| in_.kind != hostlink::input::kTrackpad) {
             if in_.kind == hostlink::input::kDisconnected {
                 for i in 0..5u32 {
                     let f = st.fingers[i as usize];
@@ -5859,12 +6450,12 @@ fn input_from_host(in_: &hostlink::Input) {
             // Desktop pointer mode (no touchscreen digitizer): relative trackpad with tap-to-click,
             // tap-and-drag, two-finger right-click, and two-finger scroll.
             if in_.kind == hostlink::input::kDisconnected {
-                if (st.trackpad.down[0] || st.trackpad.down[1]) && st.trackpad.source == in_.source {
-                    if st.trackpad.dragging {
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 0, in_.time_ns);
-                    }
-                    st.trackpad.down = [false; 2];
-                    st.trackpad.dragging = false;
+                let release = st.trackpad.source == in_.source && st.trackpad.dragging;
+                if st.trackpad.source == in_.source {
+                    st.trackpad = TrackpadState::default();
+                }
+                if st.buttons.set(in_.source, 0) || release {
+                    pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                 }
                 return;
             }
@@ -5885,10 +6476,13 @@ fn input_from_host(in_: &hostlink::Input) {
             if in_.b == 0 {
                 // finger down
                 if !st.trackpad.down[0] && !st.trackpad.down[1] {
-                    let now =
-                        if in_.time_ns != 0 { in_.time_ns } else { mach_time_of(&mut st.hid[p_idx].input_time, 0) };
+                    let now = if in_.time_ns != 0 { in_.time_ns } else { now_ns() };
                     let last_tap = st.trackpad.last_tap_ns;
-                    let drag = fi == 0 && last_tap != 0 && now > last_tap && now - last_tap < 300_000_000;
+                    let drag = fi == 0
+                        && st.trackpad.source == in_.source
+                        && last_tap != 0
+                        && now > last_tap
+                        && now - last_tap < 300_000_000;
                     st.trackpad.source = in_.source;
                     st.trackpad.moved = false;
                     st.trackpad.two_finger = false;
@@ -5896,14 +6490,14 @@ fn input_from_host(in_: &hostlink::Input) {
                     st.trackpad.start_x = cx;
                     st.trackpad.start_y = cy;
                     if drag {
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 1, in_.time_ns);
+                        pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                     }
                 } else if st.trackpad.source != in_.source {
                     return;
                 } else {
                     if st.trackpad.dragging {
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 0, in_.time_ns);
                         st.trackpad.dragging = false;
+                        pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                     }
                     st.trackpad.two_finger = true;
                 }
@@ -5929,13 +6523,12 @@ fn input_from_host(in_: &hostlink::Input) {
                     }
                 }
                 if st.trackpad.two_finger {
-                    if fi == 0 && dy.abs() > 0.5 {
+                    if fi == 0 && (dx.abs() > 0.5 || dy.abs() > 0.5) {
                         st.trackpad.moved = true;
-                        wheel_from_host(&mut st.hid[p_idx], (dy * 0.12) as f32);
+                        wheel_from_host(&mut st.hid[p_idx], (dx * 0.12) as f32, (dy * 0.12) as f32, in_.time_ns);
                     }
                 } else if fi == 0 && (dx != 0.0 || dy != 0.0) {
-                    let btn = u32::from(st.trackpad.dragging);
-                    pointer_from_host(&mut st.hid[p_idx], dx * 0.85, dy * 0.85, btn, in_.time_ns);
+                    pointer::send(&mut st, p_idx, (dx * 0.85, dy * 0.85), false, 0, in_.time_ns);
                 }
             } else {
                 // finger up / cancel
@@ -5943,19 +6536,19 @@ fn input_from_host(in_: &hostlink::Input) {
                 if !st.trackpad.down[0] && !st.trackpad.down[1] {
                     let tap = in_.b == 2 && !st.trackpad.moved;
                     if st.trackpad.dragging {
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 0, in_.time_ns);
                         st.trackpad.dragging = false;
+                        pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                         st.trackpad.last_tap_ns = 0;
                     } else if tap {
                         let btn = if st.trackpad.two_finger { 2 } else { 1 };
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, btn, in_.time_ns);
-                        pointer_from_host(&mut st.hid[p_idx], 0.0, 0.0, 0, in_.time_ns);
+                        pointer::send(&mut st, p_idx, (0., 0.), false, btn, in_.time_ns);
+                        pointer::send(&mut st, p_idx, (0., 0.), false, 0, in_.time_ns);
                         st.trackpad.last_tap_ns = if st.trackpad.two_finger {
                             0
                         } else if in_.time_ns != 0 {
                             in_.time_ns
                         } else {
-                            mach_time_of(&mut st.hid[p_idx].input_time, 0)
+                            now_ns()
                         };
                     } else {
                         st.trackpad.last_tap_ns = 0;
@@ -5989,12 +6582,12 @@ fn input_from_host(in_: &hostlink::Input) {
             enqueue_key(&mut st.hid[idx], page, usage, in_.b != 0, 0);
         }
     } else if in_.kind == hostlink::input::kWheel {
-        let mut d_idx = hid_service_for_idx(&st, kUsagePageConsumer, kUsageConsumerControl);
+        let mut d_idx = hid_service_for_idx(&st, kUsagePageGenericDesktop, kUsagePointer);
         if d_idx.is_none() {
-            d_idx = hid_service_for_idx(&st, kUsagePageGenericDesktop, kUsagePointer);
+            d_idx = hid_service_for_idx(&st, kUsagePageConsumer, kUsageConsumerControl);
         }
         if let Some(idx) = d_idx {
-            wheel_from_host(&mut st.hid[idx], in_.y);
+            wheel_from_host(&mut st.hid[idx], in_.x, in_.y, in_.time_ns);
         }
     } else if in_.kind == hostlink::input::kSensor {
         for m in &kMotionSensors {
@@ -6053,13 +6646,54 @@ fn input_from_host(in_: &hostlink::Input) {
     }
 }
 
+fn update_ambient_light(x: f32, y: f32, z: f32, timestamp: u64) {
+    if !x.is_finite() || !y.is_finite() || !z.is_finite() || x < 0.0 || y < 0.0 || z < 0.0 {
+        return;
+    }
+    // Sensor 6 carries CIE XYZ with Y in lux. Feed Auto-Brightness with Y while delivering
+    // the full colour XYZ sample to CoreBrightness / True Tone.
+    let millilux = (y.clamp(0.0, 100_000.0) * 1_000.0).round() as u32;
+    crate::brightness::on_als_sample(millilux, 0, 0);
+
+    let mut seq = 0u32;
+    // SAFETY: init_input allocates g_environment in shared memory before fork (null only in isolated unit tests).
+    let shared = unsafe { *g_environment.get() };
+    if !shared.is_null() {
+        // SAFETY: shared points to our shm-allocated EnvironmentReadings.
+        unsafe {
+            let _hold = shm::Hold::new(&(*shared).lock);
+            let slot = &mut (*shared).latest[0];
+            seq = slot.sequence.wrapping_add(1).max(1);
+            *slot = EnvironmentReading { xyz: [x, y, z], timestamp, sequence: seq };
+            if seq == 1 {
+                logf!("ikernel: HID ambient light sensor (XYZ): first sample");
+            }
+            shm::wake_all(&(*shared).changed);
+        }
+    }
+
+    // Also deliver directly to any in-process client (typically backboardd) for zero wake latency;
+    // advancing environment_sequence under hid_lock prevents deliver_environment from duplicating it.
+    let mut st = hid_lock();
+    if let Some(idx) = hid_service_for_idx(&st, kUsagePageAppleVendor, kUsageAmbientLight) {
+        let d = &mut st.hid[idx];
+        if !d.queue.is_null() && d.notify_port != 0 {
+            let newer = seq == 0 || d.environment_sequence == 0 || seq.wrapping_sub(d.environment_sequence) as i32 > 0;
+            if newer {
+                if seq != 0 {
+                    d.environment_sequence = seq;
+                }
+                ambient_light_from_host(d, f64::from(x), f64::from(y), f64::from(z), timestamp);
+            }
+        }
+    }
+}
+
 fn update_environment(sample: environment_hid::Sample, xyz: [f32; 3], timestamp: u64) {
     let sensor = sample.sensor();
     if sensor.id == crate::brightness::kSensorAls {
-        let millilux = (xyz[0].max(0.0) * 1_000.0).round() as u32;
-        let clear = xyz[1].max(0.0).round() as u32;
-        let ir = xyz[2].max(0.0).round() as u32;
-        crate::brightness::on_als_sample(millilux, clear, ir);
+        let millilux = (xyz[1].clamp(0.0, 100_000.0) * 1_000.0).round() as u32;
+        crate::brightness::on_als_sample(millilux, 0, 0);
     }
     if g_environment_mask.load(Ordering::Relaxed) & u32::from(sensor.mask) == 0 {
         return;
@@ -6084,6 +6718,14 @@ fn deliver_environment_reading(d: &mut HidService, sensor: &environment_hid::Sen
         return;
     }
     let [x, y, z] = r.xyz;
+    if sensor.id == hostlink::kAmbientLight as u32 {
+        if !x.is_finite() || !y.is_finite() || !z.is_finite() || x < 0.0 || y < 0.0 || z < 0.0 {
+            return;
+        }
+        d.environment_sequence = r.sequence;
+        ambient_light_from_host(d, f64::from(x), f64::from(y), f64::from(z), r.timestamp);
+        return;
+    }
     let Some(sample) = environment_hid::Sample::decode(sensor.id, x, y, z) else { return };
     d.environment_sequence = r.sequence;
     let header = HidEventHeader {
@@ -6156,7 +6798,10 @@ fn submit_button(report: ButtonReport) -> i32 {
 }
 
 extern "C" fn deliver_buttons(_: *mut c_void) -> *mut c_void {
+    let display_owner = car_touch::reader();
+    let mut source = 0;
     loop {
+        let mut action = None;
         let mut report = ButtonReport::default();
         let seen;
         let have;
@@ -6171,15 +6816,19 @@ extern "C" fn deliver_buttons(_: *mut c_void) -> *mut c_void {
                     report = (*b).pending[(*b).head as usize];
                     (*b).head = ((*b).head + 1) % (*b).pending.len() as u32;
                     (*b).count -= 1;
+                } else if display_owner {
+                    action = (*b).car.next(&mut source);
                 }
             }
-            if !have {
+            if !have && action.is_none() {
                 shm::wait(&(*b).changed, seen, -1, None);
                 continue;
             }
         }
         let mut st = hid_lock();
-        if let Some(idx) = hid_service_for_idx(&st, kUsagePageConsumer, kUsageConsumerControl) {
+        if let Some(action) = action {
+            car_touch::dispatch(&mut st, action);
+        } else if let Some(idx) = hid_service_for_idx(&st, kUsagePageConsumer, kUsageConsumerControl) {
             enqueue_key(&mut st.hid[idx], kUsagePageConsumer, 0x40, report.down, report.timestamp);
         }
     }
@@ -6198,18 +6847,30 @@ fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input
                 return kIOReturnBadArgument;
             }
             let Some(d) = props.get(b"ReportDescriptor") else { return kIOReturnUnsupported };
-            if d.t != T::kData || d.s.as_slice() != DESCRIPTOR {
+            if d.t != T::kData {
                 return kIOReturnUnsupported;
+            }
+            if cn.car.source != 0 {
+                return car_touch::EXCLUSIVE;
+            }
+            if d.s.as_slice() != DESCRIPTOR {
+                if cn.home_button || scalars.len() != 1 {
+                    return kIOReturnUnsupported;
+                }
+                return car_touch::create(cn, &props, &d.s);
             }
             cn.home_button = true;
             0
         }
         1 => {
-            cn.home_button = false;
+            car_touch::close(cn);
             0 // Terminate
         }
         2 => {
             // HandleReport
+            if cn.car.source != 0 {
+                return car_touch::report(&cn.car, scalars, input);
+            }
             if !cn.home_button {
                 return kIOReturnNoDevice;
             }
@@ -6219,7 +6880,7 @@ fn button_method(cn: &mut ConnectionState, selector: u32, scalars: &[u64], input
             submit_button(ButtonReport { timestamp: scalars[0], down: (input[0] & 1) != 0 })
         }
         4 => {
-            if cn.home_button {
+            if cn.home_button || car_touch::registered(&cn.car) {
                 0
             } else {
                 kIOReturnNoDevice // RegisterService
@@ -6373,6 +7034,12 @@ fn hash_bytes(s: &[u8]) -> u64 {
     h
 }
 
+/// The sealed Mac System volume, independent of the session identifier.
+pub(crate) fn boot_volume_uuid() -> Option<&'static CStr> {
+    load();
+    reg().boot_uuid.as_deref()
+}
+
 /// devfs: is `name` ("disk0s1", or "rdisk0s1" for the raw device) the node of a disk in
 /// the registry (an IOMedia with that BSD name)? Gives its device number.
 pub fn disk_node(name: &CStr, raw: &mut bool, rdev: &mut u32) -> bool {
@@ -6412,6 +7079,9 @@ pub fn user_client_trap(a: &[u64]) -> u64 {
         return kIOReturnBadArgument as u32 as u64;
     };
     let cls = &g_nodes()[c.node as usize].cls;
+    if cls == b"RgfxAccelerator" && gpu::permits_background(c.type_, a[1]) {
+        return 0;
+    }
     if cls == b"IOSurfaceRoot" {
         return iosurface::trap(a[1] as u32, &a[2..]);
     }
@@ -6434,6 +7104,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
     }
     let cidx = rq.kobj_data as usize;
     let conn = if kind == Kobj::kIoConnect { conns().get(cidx) } else { None };
+    if node >= 0 && node == reg().g_car_touch && rq.id != 2871 && !car_touch::current(rq.kobj_data) {
+        out.ret = kIOReturnNoDevice;
+        return true;
+    }
     let iter = if kind == Kobj::kIoIterator { iters().get(cidx) } else { None };
     let need_node = |out: &mut ReplySpec| -> bool {
         if node < 0 {
@@ -6507,7 +7181,12 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
         }
         2802 => {
             // io_iterator_next
-            out.ports.push(iter.and_then(Iterator_::next).map_or(0, object_port));
+            let port = match iter {
+                Some(it) if it.live => car_touch::next(cidx, it),
+                Some(it) => it.next_data().map_or(0, |data| ipc::kobject_port(Kobj::kIoObject, data)),
+                None => 0,
+            };
+            out.ports.push(port);
             true
         }
         2803 => {
@@ -6546,6 +7225,9 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             let found = match_all(&m);
             note_pci_match(&m, found.len(), false);
+            if found.is_empty() {
+                crate::appleid::note_iokit_miss(|| describe(&m));
+            }
             if log_on(Log::kMissing) {
                 let desc = nul_terminated(&describe(&m));
                 logf!("IOKit match %s -> %zu", desc.as_ptr() as *const c_char, found.len());
@@ -6558,12 +7240,16 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             true
         }
         2883 | 2884 | 2849 | 2868 => {
-            // io_service_add_notification(_bin, _64): current matches
+            // io_service_add_notification(_bin, _64): hotplug and current matches
             let type_ = rd.cstr();
             let ms = if rq.id == 2849 || rq.id == 2868 { rd.cstr() } else { rd.inband() };
             let mut m = Value::default();
             let mut found = Vec::new();
-            if parse_matching(&ms, &mut m)
+            let parsed = parse_matching(&ms, &mut m);
+            if parsed && car_touch::matching(&type_, &m, rq, &mut rd, out) {
+                return true;
+            }
+            if parsed
                 && matches!(
                     type_.as_slice(),
                     b"IOServiceFirstPublish" | b"IOServicePublish" | b"IOServiceFirstMatch" | b"IOServiceMatched"
@@ -6597,6 +7283,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             if node >= 0 && type_ == b"IOGeneralInterest" {
+                if node == reg().g_car_touch {
+                    car_touch::interest(rq, refs, out);
+                    return true;
+                }
                 if let Some(svc) = baseband_service_of_node(node) {
                     let notifier = crate::baseband::add_interest(svc, node as u64, rq.ports[0], &refs);
                     if notifier == 0 {
@@ -6691,7 +7381,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
         }
         2871 => {
             // io_registry_entry_get_registry_entry_id
-            out.u64(if node >= 0 { g_nodes()[node as usize].id } else { 0 });
+            out.u64(if node >= 0 { car_touch::registry_id(rq.kobj_data) } else { 0 });
             true
         }
         2813 | 2814 | 2833 | 2806 => {
@@ -6729,7 +7419,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let nm = rd.cstr();
             let cap = rd.u32();
             let mut snapshot = Value::default();
-            let Some(v) = node_properties(node, &mut snapshot).get(&nm) else {
+            let Some(v) = single_property(node, &nm, &mut snapshot, nm == b"PerformanceStatistics") else {
                 out.ret = kIOReturnNoResources;
                 return true;
             };
@@ -6764,8 +7454,8 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             }
             let lookup_on = |c: c_int| -> Option<Value> {
                 let mut snapshot = Value::default();
-                let props = node_properties(c, &mut snapshot);
                 if nm == b"IORegistryEntryPropertyKeys" {
+                    let props = properties_for(c, &mut snapshot, false);
                     let keys = props
                         .dict
                         .iter()
@@ -6773,7 +7463,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         .collect();
                     return Some(Value { t: T::kArray, arr: keys, ..Default::default() });
                 }
-                props.get(&nm).cloned()
+                single_property(c, &nm, &mut snapshot, nm == b"PerformanceStatistics").cloned()
             };
             let mut v: Option<Value> = None;
             if (options & 2) != 0 {
@@ -6839,18 +7529,18 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 if buf != 0 && bufsize >= bytes.len() as u64 {
                     // SAFETY: caller-supplied guest output buffer of bufsize bytes.
                     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()) };
-                    ool_reply(out, &[]);
+                    ool_reply(out, Vec::new());
                     out.u64(bytes.len() as u64);
                     out.u32(0);
                     return true;
                 }
-                ool_reply(out, &bytes);
+                ool_reply(out, bytes);
                 out.u64(0);
-                out.u32(bytes.len() as u32);
+                out.u32(out.ool_len);
                 return true;
             }
-            ool_reply(out, &bytes);
-            out.u32(bytes.len() as u32);
+            ool_reply(out, bytes);
+            out.u32(out.ool_len);
             true
         }
         2811 | 2878 | 2888 => {
@@ -6858,7 +7548,13 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             if !need_node(out) {
                 return true;
             }
-            let mut all = g_nodes()[node as usize].props.clone();
+            let mut all = if g_nodes()[node as usize].cls == b"RgfxAccelerator" {
+                let mut snapshot = Value::default();
+                node_properties(node, &mut snapshot);
+                snapshot
+            } else {
+                g_nodes()[node as usize].props.clone()
+            };
             if node == reg().g_battery {
                 read_battery(&mut all);
             } else if node == reg().g_backlight {
@@ -6885,18 +7581,18 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 if buf != 0 && bufsize >= bytes.len() as u64 {
                     // SAFETY: caller-supplied guest output buffer of bufsize bytes.
                     unsafe { core::ptr::copy_nonoverlapping(bytes.as_ptr(), buf as *mut u8, bytes.len()) };
-                    ool_reply(out, &[]);
+                    ool_reply(out, Vec::new());
                     out.u64(bytes.len() as u64);
                     out.u32(0);
                     return true;
                 }
-                ool_reply(out, &bytes);
+                ool_reply(out, bytes);
                 out.u64(0);
-                out.u32(bytes.len() as u32);
+                out.u32(out.ool_len);
                 return true;
             }
-            ool_reply(out, &bytes);
-            out.u32(bytes.len() as u32);
+            ool_reply(out, bytes);
+            out.u32(out.ool_len);
             true
         }
         2863 => {
@@ -7004,7 +7700,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             let mut state = c.state();
-            if state.home_button {
+            if state.home_button || state.car.source != 0 {
                 // An input-only user device never receives get/set-report requests.
                 if state.report_queue == 0 {
                     let mut addr: u64 = 0;
@@ -7020,13 +7716,16 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.u64(kHidQueueBytes as u64);
                 return true;
             }
-            drop(state);
             if !conforms(&g_nodes()[c_node as usize], b"IOHIDEventService") {
                 out.ret = kIOReturnUnsupported;
                 return true;
             }
             // The event queue.
             let mut st = hid_lock();
+            if c_node == reg().g_car_touch && st.car.owner != Some(cidx) {
+                out.ret = kIOReturnNoDevice;
+                return true;
+            }
             let h_idx = hid_service_idx(&mut st, c_node);
             if st.hid[h_idx].queue.is_null() {
                 let mut addr: u64 = 0;
@@ -7046,6 +7745,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 unsafe { *q = kHidQueueSize };
                 st.hid[h_idx].queue = q;
                 replay_environment_reading(&mut st.hid[h_idx]);
+                if c_node == reg().g_car_touch {
+                    state.report_queue = addr;
+                    car_touch::open_reader(&mut st, h_idx);
+                }
             }
             out.u64(st.hid[h_idx].queue as u64);
             out.u64(kHidQueueBytes as u64);
@@ -7121,6 +7824,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     }
                 } else if conforms(&g_nodes()[c_node as usize], b"IOHIDEventService") {
                     let mut st = hid_lock();
+                    if c_node == reg().g_car_touch && st.car.owner != Some(cidx) {
+                        out.ret = kIOReturnNoDevice;
+                        return true;
+                    }
                     let h_idx = hid_service_idx(&mut st, c_node);
                     let d = &mut st.hid[h_idx];
                     let port = if rq.nports != 0 { rq.ports[0] } else { 0 };
@@ -7128,6 +7835,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         d.notify_port = port;
                         d.environment_sequence = 0;
                         replay_environment_reading(d);
+                        car_touch::open_reader(&mut st, h_idx);
                     }
                 }
             }
@@ -7143,13 +7851,16 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     state.frame_info = None;
                     vsync_close(cidx);
                 }
-                if g_nodes()[c_node as usize].cls == b"IOHIDResource" {
+                if g_nodes()[c_node as usize].cls == b"IOHIDResource" || c_node == reg().g_car_touch {
+                    if c_node == reg().g_car_touch {
+                        car_touch::close_reader(&mut hid_lock(), cidx);
+                    }
                     let cn = &mut *state;
                     if cn.report_queue != 0 {
                         vm::deallocate(cn.report_queue, kHidQueueBytes as u64);
                     }
                     cn.report_queue = 0;
-                    cn.home_button = false;
+                    car_touch::close(cn);
                 }
                 release_fast_path(&mut state);
                 state.time_sync = None;
@@ -7222,6 +7933,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 return true;
             }
             let type_ = rd.u32();
+            if acm::handles(&g_nodes()[node as usize]) && type_ != 0 {
+                out.ret = kIOReturnUnsupported;
+                return true;
+            }
             if time_sync::local(&g_nodes()[node as usize]) && !time_sync::supports(&g_nodes()[node as usize], type_) {
                 out.ret = kIOReturnUnsupported;
                 return true;
@@ -7306,6 +8021,31 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     }
                 }
             }
+            if node == reg().g_car_touch {
+                if !car_touch::reader() || type_ != kHidEventServiceClientType {
+                    out.ret = kIOReturnUnsupported;
+                    return true;
+                }
+                let mut st = hid_lock();
+                if st.car.source != (rq.kobj_data >> 32) as u32 {
+                    out.ret = kIOReturnNoDevice;
+                    return true;
+                }
+                if st.car.owner.is_some() {
+                    out.ret = car_touch::EXCLUSIVE;
+                    return true;
+                }
+                let index = conns().add(Connection::new(node, type_));
+                let port = ipc::kobject_port(Kobj::kIoConnect, index as u64);
+                if port == 0 {
+                    out.ret = kIOReturnNoResources;
+                    return true;
+                }
+                st.car.owner = Some(index);
+                out.ports.push(port);
+                out.u32(0);
+                return true;
+            }
             if conforms(&g_nodes()[node as usize], b"IOHIDEventService") && type_ == kHidFastPathClientType {
                 let m = motion_sensor_of_node(node);
                 if !m.is_some_and(MotionSensor::fast_path) {
@@ -7323,9 +8063,11 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 let is_environmental = environment_hid::SENSORS.iter().any(|s| {
                     s.page == st.hid[h_idx].usage_page
                         && s.usage == st.hid[h_idx].usage
-                        && g_environment_mask.load(Ordering::Relaxed) & u32::from(s.mask) != 0
+                        && (s.id == hostlink::kAmbientLight as u32
+                            || g_environment_mask.load(Ordering::Relaxed) & u32::from(s.mask) != 0)
                 });
-                if is_environmental && st.environment_reader != pid {
+                // SAFETY: g_environment is allocated once in init_input() before guest fork.
+                if is_environmental && !unsafe { (*g_environment.get()).is_null() } && st.environment_reader != pid {
                     let mut reader: libc::pthread_t = 0;
                     if signals::create_host_thread(
                         &mut reader,
@@ -7353,6 +8095,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                         st.button_reader = pid;
                     }
                 }
+                crate::proc::backboard_input_started();
                 hostlink::set_input_sink(input_from_host);
                 hostlink::start();
             }
@@ -7396,6 +8139,14 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
             let async_ = rq.id == 2866;
             if let Some(cn) = conn {
                 let node = &g_nodes()[cn.node as usize];
+                if acm::handles(node) {
+                    if async_ || cn.type_ != 0 {
+                        out.ret = kIOReturnUnsupported;
+                    } else if let Err(err) = acm::call(&rd, out) {
+                        out.ret = err;
+                    }
+                    return true;
+                }
                 if time_sync::local(node) {
                     let port = async_.then(|| if rq.nports == 0 { 0 } else { rq.ports[0] });
                     if let Err(err) = time_sync::call(node, cn.type_, &mut rd, out, &mut cn.state(), port) {
@@ -7460,12 +8211,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     out.ret = r;
                     return true;
                 }
-                out.inband(&[]);
-                out.u32(scalar_out);
-                for &v in oscal.iter().take(scalar_out as usize) {
-                    out.u64(v);
-                }
-                out.u64(0); // ool_output_size
+                out.method_output(&[], &oscal[..scalar_out as usize], 0); // ool_output_size
                 return true;
             }
             let Some(cn) = conn else {
@@ -7550,12 +8296,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     obytes[..n].copy_from_slice(&resp.struct_out[..n]);
                     inband_out = n as u32;
                 }
-                out.inband(&obytes[..inband_out as usize]);
-                out.u32(scalar_out);
-                for &v in oscal.iter().take(scalar_out as usize) {
-                    out.u64(v);
-                }
-                out.u64(ool_written);
+                out.method_output(&obytes[..inband_out as usize], &oscal[..scalar_out as usize], ool_written);
                 return true;
             }
             let codec_handle = cn.codec_handle.load(Ordering::Acquire);
@@ -7581,12 +8322,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 let nsc = resp.scalars.len().min(oscal.len());
                 oscal[..nsc].copy_from_slice(&resp.scalars[..nsc]);
                 scalar_out = nsc as u32;
-                out.inband(&[]);
-                out.u32(scalar_out);
-                for &v in oscal.iter().take(scalar_out as usize) {
-                    out.u64(v);
-                }
-                out.u64(0);
+                out.method_output(&[], &oscal[..scalar_out as usize], 0);
                 return true;
             }
             if cls == b"IOHIDResource" {
@@ -7609,7 +8345,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 obytes[0..2].copy_from_slice(&kRoles[idx as usize].to_le_bytes());
             } else if cn.type_ == kHidFastPathClientType {
                 // 0 opens, 1 closes, 2 copies the latest event into the mapping (u32 size, the
-                // event), none when the host's device motion is not on (a quarter of a second old).
+                // event), none when the host's sensor is not on (the last one too old).
                 if selector > 2 {
                     out.ret = kIOReturnUnsupported;
                     return true;
@@ -7732,34 +8468,44 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     // GetDotPitch
                     oscal[0] = kPanelPpi() as u64;
                 } else if selector == 29 && inband_out >= 8 {
-                    // GetDisplayArea: mm, two floats
-                    let mm0 = kPanelWidth() as f32 * 25.4f32 / kPanelPpi() as f32;
-                    let mm1 = kPanelHeight() as f32 * 25.4f32 / kPanelPpi() as f32;
-                    obytes[0..4].copy_from_slice(&mm0.to_le_bytes());
-                    obytes[4..8].copy_from_slice(&mm1.to_le_bytes());
+                    // GetDisplayArea: inches, {height, width} (matching iokit.cpp:6102-6107)
+                    let ppi = if kPanelPpi() != 0 { kPanelPpi() } else { 227 } as f32;
+                    let h_in = kPanelHeight() as f32 / ppi;
+                    let w_in = kPanelWidth() as f32 / ppi;
+                    obytes[0..4].copy_from_slice(&h_in.to_le_bytes());
+                    obytes[4..8].copy_from_slice(&w_in.to_le_bytes());
                 } else if selector == 12 {
                     let Some(mode) = iomfb_power_request(&scalars) else {
                         out.ret = kIOReturnBadArgument;
                         return true;
                     };
-                    let on = mode != crate::brightness::DISPLAY_POWER_OFF;
-                    // SAFETY: g_panel_on is allocated in shared memory by init_panel_power().
-                    unsafe { &**g_panel_on.get() }.store(on, Ordering::Release);
-                    crate::brightness::on_display_power_mode(mode);
-                    if !on {
+                    // An Off request during active AOT can resolve to a lit AOD hold.
+                    // Never queue a blank or discard its future clock frames in that case.
+                    brightness::on_display_power_mode(mode);
+                    if !panel_is_on() {
                         swaps_blank();
                     }
-                    vsync_panel_changed(); // the tick parks while the panel is off
+                } else if selector == 55 {
+                    // IOMobileFramebufferSetMatrix(9, m): the matrix CoreBrightness ramps for Night Shift
+                    // and True Tone, nine S31.32 values, row-major, on linear RGB. The host applies it.
+                    if let Some(m) = decode_iomfb_color_matrix(&scalars, &inband) {
+                        hostlink::color_matrix(&m);
+                    }
                 } else if selector == 18 && scalar_out >= 1 {
                     // IsMainDisplay: the virtual framebuffer drives the sole built-in panel.
                     oscal[0] = 1;
                 } else if selector == 25 && scalar_out >= 1 {
                     // GetPowerState
-                    // SAFETY: g_panel_on is allocated in shared memory by init_panel_power().
-                    oscal[0] = u64::from(unsafe { &**g_panel_on.get() }.load(Ordering::Acquire));
+                    oscal[0] = u64::from(panel_is_on());
                 } else if selector == 4 && scalar_out >= 1 {
                     // SwapBegin -> swap id
-                    pace_swap_begin(swaps_lock(), swap_taken(), hostlink::g_refresh_hz.load(Ordering::Relaxed));
+                    crate::home_cores::end();
+                    pace_swap_begin(
+                        swaps_lock(),
+                        swap_taken(),
+                        hostlink::g_refresh_hz.load(Ordering::Relaxed),
+                        panel_is_on,
+                    );
                     oscal[0] = g_swap_id.fetch_add(1, Ordering::Relaxed).wrapping_add(1) as u64;
                 } else if selector == 5 && inband.len() >= 0xac {
                     // SwapEnd(swap state)
@@ -8066,12 +8812,7 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 out.ret = kIOReturnUnsupported;
                 return true;
             }
-            out.inband(&obytes[..inband_out as usize]);
-            out.u32(scalar_out);
-            for &v in oscal.iter().take(scalar_out as usize) {
-                out.u64(v);
-            }
-            out.u64(ool_written); // ool_output_size
+            out.method_output(&obytes[..inband_out as usize], &oscal[..scalar_out as usize], ool_written); // ool_output_size
             true
         }
         _ => {
@@ -8088,7 +8829,7 @@ pub(crate) use tests::check_surface_output;
 mod tests {
     use super::*;
 
-    static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
+    pub(super) static REGISTRY_TEST_LOCK: Mutex<()> = Mutex::new(());
 
     // Called by the isolated IOSurface fork fixture while its state page is live.
     pub(crate) fn check_surface_output(id: u32, expected: &[u8]) {
@@ -8143,6 +8884,103 @@ mod tests {
     }
 
     #[test]
+    fn the_compass_reports_its_motion_on_both_services() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        // SAFETY: the registry fixture serializes the users of both.
+        let old = unsafe {
+            (
+                g_latest_motion.get().replace(shm::make::<LatestMotion>(1)),
+                g_latest_compass.get().replace(shm::make::<LatestCompassMotion>(1)),
+            )
+        };
+        let loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let mut motion = Node {
+            name: b"devicemotion".to_vec(),
+            cls: b"IOHIDEventDriver".to_vec(),
+            chain: chain(&[b"IOHIDEventDriver", b"IOHIDEventService", b"IOService"]),
+            planes: 1,
+            parent: 0,
+            id: 70,
+            ..Default::default()
+        };
+        set_prop(&mut motion.props, b"PrimaryUsagePage", make_num(u64::from(kUsagePageAppleVendorMotion), 64));
+        set_prop(&mut motion.props, b"PrimaryUsage", make_num(u64::from(kUsageDeviceMotion), 64));
+        set_prop(&mut motion.props, b"ReportInterval", make_num(8333, 64));
+        set_prop(&mut motion.props, b"IOCFPlugInTypes", vstr(b"plugin"));
+        let mut tree = Registry::empty();
+        tree.g_nodes.push(Node { cls: b"AppleARMPE".to_vec(), children: vec![1], ..Default::default() });
+        tree.g_nodes.push(motion);
+        (tree.g_battery, tree.g_backlight) = (-1, -1);
+        let saved = std::mem::replace(building_registry(), tree);
+
+        add_compass_motion();
+        add_compass_motion(); // a registry that has them keeps its own
+        assert_eq!(g_nodes().len(), 4);
+        assert_eq!(g_nodes()[0].children, [1, 2, 3]);
+        let nodes = kCompassUsages.map(|usage| hid_node_of(kUsagePageAppleVendorMotion, usage));
+        assert_eq!(nodes, [2, 3]);
+        assert_eq!((g_nodes()[2].id, g_nodes()[3].id), (71, 72));
+        assert!(g_nodes()[3].props.get(b"IOCFPlugInTypes").is_some(), "its clients are the device motion's");
+
+        // Each service keeps its own interval; the sensor runs at the faster one, and stops with the last.
+        let prop = |node: c_int, key: &[u8]| {
+            let mut snapshot = Value::default();
+            node_properties(node, &mut snapshot).get(key).map(|v| v.num)
+        };
+        assert_eq!(prop(2, b"ReportInterval"), Some(8333), "nobody has set it");
+        assert_eq!(prop(2, b"QueueSize"), Some(u64::from(kHidQueueSize)));
+        let [first, second] = nodes.map(|n| motion_sensor_of_node(n).unwrap());
+        assert_eq!(set_motion_interval(first, 50_000), 50_000);
+        assert_eq!(set_motion_interval(second, 10_000), 10_000);
+        assert_eq!((prop(2, b"ReportInterval"), prop(3, b"ReportInterval")), (Some(50_000), Some(10_000)));
+        assert_eq!(set_motion_interval(second, 0), 50_000);
+        assert_eq!(hostlink::sensor_interval_of(hostlink::kCompassMotion), Some(50_000));
+        assert_eq!(set_motion_interval(first, 0), 0);
+        assert_eq!(prop(3, b"ReportInterval"), Some(0));
+
+        let mut page = vec![0xffff_ffffu32; 64];
+        copy_latest_motion(2, page.as_mut_ptr());
+        assert_eq!(page[0], 0, "no sample yet");
+        let sample: [f32; 18] = core::array::from_fn(|i| i as f32);
+        let mut st = HidState::new();
+        compass_motion_from_host(&mut st, &sample, 0x109, now_ns());
+        for (node, usage) in nodes.into_iter().zip(kCompassUsages) {
+            copy_latest_motion(node, page.as_mut_ptr());
+            assert_eq!(page[0], 164);
+            // SAFETY: 164 bytes of the page, just written.
+            let e = unsafe { core::ptr::read_unaligned(page.as_ptr().add(1).cast::<HidCompassMotionEvent>()) };
+            let r = e.report;
+            assert_eq!(({ e.h.sender }, { e.usage }), (g_nodes()[node as usize].id, usage as u16));
+            assert_eq!((r.version, r.calibration_level, { r.status }), (2, 5, 0x271C));
+            assert_eq!(({ r.attitude }, { r.rotation_rate }), ([0.0, 1.0, 2.0, 3.0], [4.0, 5.0, 6.0]));
+            assert_eq!(({ r.mag_raw }, { r.mag_bias }), ([10.0, 11.0, 12.0], [13.0, 14.0, 15.0]));
+            assert_eq!(({ r.heading_deg }, { r.heading_accuracy_deg }, { r.cal_score }), (16.0, 17.0, 1.0));
+        }
+        // Uncalibrated, without a gyroscope: no north.
+        let e = compass_event(&sample, 0, 1);
+        assert_eq!(({ e.report.status }, { e.report.cal_score }), (kCompassRunning, -1.0));
+        // An old sample is none.
+        compass_motion_from_host(&mut st, &sample, 5, now_ns() - 400_000_000);
+        copy_latest_motion(2, page.as_mut_ptr());
+        assert_eq!(page[0], 0);
+        set_motion_interval(first, 200_000);
+        copy_latest_motion(2, page.as_mut_ptr());
+        assert_eq!(page[0], 164, "at five a second it is the latest there is");
+        assert_eq!(motion_window_ns(Some(10_000_000)), 2_000_000_000);
+
+        set_motion_interval(first, 0);
+        *building_registry() = saved;
+        REGISTRY_READY.store(loaded, Ordering::Release);
+        // SAFETY: as above.
+        unsafe {
+            g_latest_motion.get().write(old.0);
+            g_latest_compass.get().write(old.1);
+        }
+    }
+
+    #[test]
     fn phone_data_capacity_matches_the_host_without_altering_other_volumes() {
         const PLACEHOLDER: u64 = 4 << 30;
         const HOST_SIZE: u64 = 465 << 30;
@@ -8181,6 +9019,53 @@ mod tests {
         assert_eq!(sizes(&update), [PLACEHOLDER]);
         apply_disk_size(&mut update, Some(HOST_SIZE), true, true);
         assert_eq!(sizes(&update), [HOST_SIZE]);
+    }
+
+    #[test]
+    fn bootuuid_matches_the_mac_system_volume_or_reports_absence() {
+        use crate::trap::{Ctx, Sys};
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved = std::mem::replace(building_registry(), Registry::empty());
+        let loaded = REGISTRY_READY.swap(false, Ordering::AcqRel);
+        let name = b"kern.bootuuid";
+        let read = |value: &mut [u8; 64], size: &mut usize| {
+            let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+            crate::bsd_sysctl::sysctlbyname(
+                &mut ctx,
+                &[
+                    name.as_ptr() as u64,
+                    name.len() as u64,
+                    value.as_mut_ptr() as u64,
+                    core::ptr::from_mut(size) as u64,
+                    0,
+                    0,
+                ],
+            )
+        };
+        let media = |class: &[u8], name: &[u8], id: Value| {
+            let mut n = Node { cls: class.to_vec(), name: name.to_vec(), ..Node::default() };
+            set_prop(&mut n.props, b"UUID", id);
+            n
+        };
+        let mut value = [0x55; 64];
+        let mut size = value.len();
+        load_registry_once(|| {
+            building_nodes().extend([
+                media(b"AppleAPFSVolume", b"Data", vstr(b"data")),
+                media(b"AppleAPFSSnapshot", b"Macintosh HD", vstr(b"snapshot")),
+                media(b"AppleAPFSVolume", b"Macintosh HD", vbytes(b"wrong-type")),
+            ]);
+        });
+        assert_eq!(read(&mut value, &mut size), Sys::fail(crate::darwin::ENOENT_));
+        REGISTRY_READY.store(false, Ordering::Release);
+        let uuid = c"DAC03225-0000-4000-8000-00000000DA74";
+        load_registry_once(|| building_nodes().push(media(b"AppleAPFSVolume", b"Macintosh HD", vstr(uuid.to_bytes()))));
+        assert_eq!(read(&mut value, &mut size), Sys::ok(0));
+        assert_eq!(size, 37);
+        assert_eq!(&value[..size], uuid.to_bytes_with_nul());
+        assert_eq!(value[size], 0x55);
+        *building_registry() = saved;
+        REGISTRY_READY.store(loaded, Ordering::Release);
     }
 
     #[test]
@@ -8329,6 +9214,53 @@ mod tests {
     }
 
     #[test]
+    fn concurrent_registry_replies_keep_their_own_bytes_until_ipc_copies_them() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let mut tree = Registry::empty();
+        const READERS: usize = 4;
+        for i in 0..READERS {
+            let mut node = Node { cls: b"IOService".to_vec(), ..Node::default() };
+            set_prop(&mut node.props, b"serial", vbytes(&vec![i as u8; 71 + i * 257]));
+            tree.g_nodes.push(node);
+        }
+        let saved = std::mem::replace(building_registry(), tree);
+        let loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let ready = std::sync::Barrier::new(READERS);
+        let intact = std::thread::scope(|scope| {
+            let mut workers = Vec::new();
+            for index in 0..READERS {
+                let ready = &ready;
+                workers.push(scope.spawn(move || {
+                    let props = &g_nodes()[index].props;
+                    let binary = serialize(props);
+                    let mut text = Vec::new();
+                    xml(&mut text, props);
+                    text.push(0);
+                    let mut ok = true;
+                    for round in 0..64 {
+                        let (id, expected) = if (round + index) % 2 == 0 { (2811, &text) } else { (2878, &binary) };
+                        let req = Request { id, kobj_data: index as u64, ..Request::default() };
+                        let mut reply = ReplySpec::default();
+                        ok &= serve(Kobj::kIoObject, &req, &mut reply);
+                        // Hold every descriptor through the other three property reads.
+                        ready.wait();
+                        ok &= reply.ret == 0 && reply.has_ool && reply.ool_len as usize == expected.len();
+                        ok &= reply.payload == reply.ool_len.to_ne_bytes();
+                        ok &=
+                            PROPERTY_REPLY.with_borrow(|bytes| reply.ool == bytes.as_ptr().cast() && bytes == expected);
+                        ready.wait();
+                    }
+                    ok
+                }));
+            }
+            workers.into_iter().all(|worker| worker.join().unwrap())
+        });
+        *building_registry() = saved;
+        REGISTRY_READY.store(loaded, Ordering::Release);
+        assert!(intact);
+    }
+
+    #[test]
     fn concurrent_opens_keep_stable_connection_and_iterator_numbers() {
         let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
         let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -8362,8 +9294,7 @@ mod tests {
         };
         const THREADS: usize = 8;
         const COUNT: usize = 128;
-        let one_cursor =
-            iters().add(Iterator_ { items: (0..(THREADS * COUNT) as c_int).collect(), pos: AtomicUsize::new(0) });
+        let one_cursor = iters().add(Iterator_::new((0..(THREADS * COUNT) as c_int).collect(), false));
         let start = std::sync::Barrier::new(THREADS);
         let mut seen = std::thread::scope(|scope| {
             let workers: Vec<_> = (0..THREADS)
@@ -8464,8 +9395,10 @@ mod tests {
                     ..Default::default()
                 }],
                 g_dt_root: -1,
+                boot_uuid: None,
                 g_battery: -1,
                 g_backlight: -1,
+                g_car_touch: -1,
             },
         );
         // SAFETY: this test has the exclusive registry fixture.
@@ -9116,9 +10049,11 @@ mod tests {
     fn swap_begin_timeout_leaves_pending_frame_for_worker() {
         let state = Mutex::new(Swaps { pace: true, g_swaps: VecDeque::from([unfenced_frame()]), ..Default::default() });
         let taken = Condvar::new();
-        pace_swap_begin(state.lock().unwrap(), &taken, 0);
+        // The brightness socket tests can turn the shared panel off in parallel.
+        pace_swap_begin(state.lock().unwrap(), &taken, 0, || true);
+        pace_swap_begin(state.lock().unwrap(), &taken, 120, || false);
         assert_eq!(state.lock().unwrap().note.paced, 0);
-        pace_swap_begin(state.lock().unwrap(), &taken, 120);
+        pace_swap_begin(state.lock().unwrap(), &taken, 120, || true);
         let s = state.lock().unwrap();
         assert_eq!((s.note.paced, s.note.timeouts, s.producers), (1, 1, 0));
         assert_eq!(s.g_swaps.len(), 1);
@@ -9136,10 +10071,51 @@ mod tests {
                 s.g_swaps.pop_front();
                 taken.notify_all();
             });
-            pace_swap_begin(hold, &taken, 1);
+            pace_swap_begin(hold, &taken, 1, || true);
         });
         let s = state.lock().unwrap();
         assert_eq!((s.note.paced, s.note.timeouts, s.producers), (1, 0, 0));
+    }
+
+    #[test]
+    fn swap_begin_rechecks_panel_power_after_waking() {
+        let state = Mutex::new(Swaps { pace: true, g_swaps: VecDeque::from([unfenced_frame()]), ..Default::default() });
+        let taken = Condvar::new();
+        let powered = AtomicBool::new(true);
+        std::thread::scope(|scope| {
+            let hold = state.lock().unwrap();
+            scope.spawn(|| {
+                let s = state.lock().unwrap();
+                assert_eq!(s.producers, 1);
+                powered.store(false, Ordering::Release);
+                taken.notify_all();
+            });
+            pace_swap_begin(hold, &taken, 1, || powered.load(Ordering::Acquire));
+        });
+        let s = state.lock().unwrap();
+        assert_eq!((s.note.paced, s.note.timeouts, s.producers), (1, 0, 0));
+        assert_eq!(s.g_swaps.len(), 1);
+    }
+
+    /// iDroid #3422: the host gives the last event to the GPU with the present; any before it are waited for here.
+    #[test]
+    fn a_swaps_last_wait_goes_with_its_present() {
+        let mut swap = Swap {
+            waits: vec![SwapEvent { name: 10, value: 1 }, SwapEvent { name: 11, value: 2 }],
+            surface: Some(SwapSurface { id: 0, layout: iosurface::Props::default(), transfer: 0, base: 0 }),
+            ..Default::default()
+        };
+        assert_eq!(swap.waits_here(false), 2);
+        assert!(swap.render.is_none());
+        assert_eq!(swap.waits_here(true), 1);
+        assert_eq!(swap.render.map(|e| (e.name, e.value)), Some((11, 2)));
+        // A surface the host is not shown, and a swap with none, wait here for all.
+        swap.surface.as_mut().unwrap().layout.offset = 16;
+        assert_eq!(swap.waits_here(true), 2);
+        swap.surface = None;
+        assert_eq!(swap.waits_here(true), 2);
+        swap.waits.clear();
+        assert_eq!(swap.waits_here(true), 0);
     }
 
     #[test]
@@ -9194,9 +10170,9 @@ mod tests {
         assert_eq!((blank.signals[1].name, blank.signals[1].value), (22, 6));
     }
 
-    fn selector_72_body(scalars: &[u64]) -> Vec<u8> {
+    fn iomfb_method_body(selector: u32, scalars: &[u64], scalar_out: u32) -> Vec<u8> {
         let mut b = Vec::new();
-        b.extend_from_slice(&72u32.to_le_bytes());
+        b.extend_from_slice(&selector.to_le_bytes());
         b.extend_from_slice(&(scalars.len() as u32).to_le_bytes());
         for s in scalars {
             b.extend_from_slice(&s.to_le_bytes());
@@ -9205,7 +10181,7 @@ mod tests {
         b.extend_from_slice(&0u64.to_le_bytes()); // ool_in
         b.extend_from_slice(&0u64.to_le_bytes()); // ool_in_size
         b.extend_from_slice(&0u32.to_le_bytes()); // inband_out
-        b.extend_from_slice(&0u32.to_le_bytes()); // scalar_out
+        b.extend_from_slice(&scalar_out.to_le_bytes());
         b.extend_from_slice(&0u64.to_le_bytes()); // ool_addr
         b.extend_from_slice(&0u64.to_le_bytes()); // ool_out
         b
@@ -9213,6 +10189,93 @@ mod tests {
 
     fn vsync_client_of(conn: usize) -> Option<VsyncClient> {
         vsync_lock().clients.iter().find(|c| c.conn == conn).copied()
+    }
+
+    #[test]
+    fn iomfb_aod_keeps_the_clock_surface_and_only_blanks_on_real_off() {
+        use brightness::{DISPLAY_POWER_AOD, DISPLAY_POWER_OFF, DISPLAY_POWER_ON};
+        // The display connection, panel power and pending swap queue are process-wide.
+        const CHILD: &str = "IKERNEL_TEST_AOD_SWAPS";
+        if std::env::var_os(CHILD).is_none() {
+            let out = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap(), "--nocapture"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            assert!(out.status.success() && stderr.contains("checked AOD swaps"), "{stderr}");
+            return;
+        }
+        // Also exercise the initial, process-local fallback before shared memory is installed.
+        assert!(panel_is_on());
+        shm::init();
+        brightness::init();
+        brightness::set_socket(c"/nonexistent/oneios-aod-test.sock");
+        hostlink::init();
+        let mut expect_power = hostlink::test_power_receiver(120);
+        expect_power(true, 120);
+        REGISTRY_READY.store(true, Ordering::Release);
+        let idx = g_nodes().len() as c_int;
+        let mut disp = Node::default();
+        disp.name = b"disp0".to_vec();
+        disp.cls = b"IOMobileFramebufferShim".to_vec();
+        disp.chain = chain(&[b"IOMobileFramebufferShim", b"IOService"]);
+        building_nodes().push(disp);
+        let conn = conns().add(Connection::new(idx, 0));
+        let method = |selector, args: &[u64], scalar_out| {
+            let body = iomfb_method_body(selector, args, scalar_out);
+            let rq = Request {
+                id: 2865,
+                kobj_data: conn as u64,
+                data: body.as_ptr(),
+                data_size: body.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(Kobj::kIoConnect, &rq, &mut out));
+            assert_eq!(out.ret, 0);
+            out.payload
+        };
+        let power = |mode| {
+            method(12, &[mode], 0);
+        };
+        let aot = |enabled| {
+            assert!(brightness::on_set_properties_dict(&[(b"AOTEnable".to_vec(), brightness::PropVal::Bool(enabled))]));
+        };
+        let check = |mode, lit: u64, hz, hint_ns| {
+            assert_eq!(brightness::display_power_mode(), mode);
+            assert_eq!(&method(25, &[], 1)[8..16], &lit.to_ne_bytes());
+            assert_eq!(vsync_hz(mode, 120), hz);
+            assert_eq!(frame_hint_period_ns(mode, 120), hint_ns);
+            let swaps = swaps_lock();
+            assert_eq!(swaps.g_swaps.len(), 1);
+            assert_eq!(swaps.g_swaps[0].blank, lit == 0);
+        };
+        {
+            let mut swaps = swaps_lock();
+            swaps.g_swaps_pid = getpid();
+            swaps.g_swaps.push_back(unfenced_frame());
+        }
+        check(DISPLAY_POWER_ON, 1, 120, 8_333_333);
+        aot(true);
+        expect_power(true, 1);
+        power(0);
+        power(0);
+        check(DISPLAY_POWER_AOD, 1, 1, 0);
+        power(1); // still in AOT until the service clears it
+        check(DISPLAY_POWER_AOD, 1, 1, 0);
+        aot(false);
+        check(DISPLAY_POWER_ON, 1, 120, 8_333_333);
+        expect_power(true, 120);
+        aot(true);
+        expect_power(true, 1);
+        power(0);
+        aot(false); // suspend alone must not flash a full-brightness frame
+        check(DISPLAY_POWER_AOD, 1, 1, 0);
+        power(0); // explicit Off after disarming AOT
+        check(DISPLAY_POWER_OFF, 0, 0, 0);
+        expect_power(false, 120);
+        eprintln!("checked AOD swaps");
     }
 
     #[test]
@@ -9228,7 +10291,7 @@ mod tests {
         let conn = conns().add(Connection::new(idx, 0));
         let display = conns().get(conn).unwrap();
         let call = |scalars: &[u64]| {
-            let b = selector_72_body(scalars);
+            let b = iomfb_method_body(72, scalars, 0);
             let rq = Request {
                 id: 2865,
                 kobj_data: conn as u64,
@@ -9690,4 +10753,898 @@ mod tests {
         building_registry().g_nodes = saved_nodes;
         REGISTRY_READY.store(saved_loaded, Ordering::Release);
     }
+
+    #[test]
+    fn iomfb_set_matrix_decodes_s31_32_and_dispatches_to_hostlink() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        hostlink::init();
+        hostlink::reset_color_matrix_for_test();
+
+        let to_s31_32 = |v: f64| (v * 4_294_967_296.0).round() as i64;
+        let expected: [f64; 9] = [1.0, 0.0, 0.0, 0.0, 0.85, -0.05, 0.0, 0.02, 0.625];
+        let mut inband = Vec::with_capacity(72);
+        for &c in &expected {
+            inband.extend_from_slice(&to_s31_32(c).to_le_bytes());
+        }
+        let decoded = decode_iomfb_color_matrix(&[9], &inband).expect("valid 3x3 matrix");
+        for (got, want) in decoded.iter().zip(expected.iter()) {
+            assert!((f64::from(*got) - *want).abs() < 1e-6, "got {got}, want {want}");
+        }
+        assert!(decode_iomfb_color_matrix(&[8], &inband).is_none());
+        assert!(decode_iomfb_color_matrix(&[9, 0], &inband).is_none());
+        assert!(decode_iomfb_color_matrix(&[9], &inband[..71]).is_none());
+
+        // Dispatch selector 55 through IOMobileFramebufferShim external method (id 2865).
+        let saved_nodes = reg().g_nodes.clone();
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let node = g_nodes().len() as c_int;
+        building_nodes().push(Node { cls: b"IOMobileFramebufferShim".to_vec(), ..Default::default() });
+        let conn = conns().add(Connection::new(node, 0)) as u64;
+
+        let mut body = Vec::new();
+        body.extend_from_slice(&55u32.to_le_bytes()); // selector
+        body.extend_from_slice(&1u32.to_le_bytes()); // scalar_cnt = 1
+        body.extend_from_slice(&9u64.to_le_bytes()); // scalar[0] = 9
+        body.extend_from_slice(&72u32.to_le_bytes()); // inband_cnt = 72
+        body.extend_from_slice(&inband);
+        body.extend_from_slice(&0u64.to_le_bytes()); // ool_in_addr
+        body.extend_from_slice(&0u64.to_le_bytes()); // ool_in_size
+        body.extend_from_slice(&0u32.to_le_bytes()); // scalar_out
+        body.extend_from_slice(&0u32.to_le_bytes()); // inband_out
+        body.extend_from_slice(&0u64.to_le_bytes()); // ool_out_addr
+        body.extend_from_slice(&0u64.to_le_bytes()); // ool_out_size
+        let rq = Request {
+            id: 2865,
+            kobj_data: conn,
+            data: body.as_ptr(),
+            data_size: body.len() as u32,
+            ..Default::default()
+        };
+        let mut out = ReplySpec::default();
+        assert!(serve(Kobj::kIoConnect, &rq, &mut out));
+        assert_eq!(out.ret, 0);
+
+        let (seq, mat) = hostlink::last_color_matrix_for_test();
+        assert_eq!(seq, 1);
+        for (got, want) in mat.iter().zip(expected.iter()) {
+            assert!((f64::from(*got) - *want).abs() < 1e-6, "hostlink got {got}, want {want}");
+        }
+
+        hostlink::reset_color_matrix_for_test();
+        building_registry().g_nodes = saved_nodes;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn ambient_light_event_layout_mccamy_and_24b156_offsets() {
+        // D65 at 320 lux: x = 0.3127, y = 0.3290 -> X = 320 * x/y, Y = 320, Z = 320 * (1-x-y)/y.
+        let (x_d65, y_d65) = (0.3127_f64, 0.3290_f64);
+        let lux = 320.5_f64;
+        let x = lux * x_d65 / y_d65;
+        let y = lux;
+        let z = lux * (1.0 - x_d65 - y_d65) / y_d65;
+        let ev = build_ambient_light_event(123_456, 0x99, x, y, z);
+        let bytes = as_bytes(&ev);
+        assert_eq!(bytes.len(), 108);
+        assert_eq!({ ev.h.timestamp }, 123_456);
+        assert_eq!({ ev.h.sender }, 0x99);
+        assert_eq!({ ev.h.options }, kHidOptAbsolute);
+        assert_eq!({ ev.h.event_count }, 1);
+        assert_eq!({ ev.e.size }, 80);
+        assert_eq!({ ev.e.type_ }, 12);
+        assert_eq!({ ev.e.options }, kHidOptAbsolute);
+        assert_eq!({ ev.e.level }, 320);
+        assert_eq!({ ev.e.channel }, [320, 0, 0, 0]);
+        assert_eq!({ ev.e.color_space }, 1);
+
+        // Verify exact byte offsets matching 24B156 IOKit (color_space@37, color@40, cct@64, lux@72).
+        let data = &bytes[28..];
+        assert_eq!(data[37], 1);
+        assert_eq!(f64::from_le_bytes(data[40..48].try_into().unwrap()), x);
+        assert_eq!(f64::from_le_bytes(data[48..56].try_into().unwrap()), y);
+        assert_eq!(f64::from_le_bytes(data[56..64].try_into().unwrap()), z);
+        let cct = f64::from_le_bytes(data[64..72].try_into().unwrap());
+        let illum = f64::from_le_bytes(data[72..80].try_into().unwrap());
+        assert!((cct - 6504.0).abs() < 25.0, "expected D65 McCamy CCT ~6504 K, got {cct}");
+        assert_eq!(illum, lux);
+
+        // Warm 2700 K (CIE x ~ 0.4599, y ~ 0.4106)
+        let warm_cct = mccamy_cct(100.0 * 0.4599 / 0.4106, 100.0, 100.0 * (1.0 - 0.4599 - 0.4106) / 0.4106);
+        assert!((warm_cct - 2700.0).abs() < 50.0, "expected ~2700 K, got {warm_cct}");
+
+        // Degenerate / pitch dark / extreme lux clamping.
+        assert_eq!(mccamy_cct(0.0, 0.0, 0.0), 0.0);
+        assert_eq!(mccamy_cct(0.3, 0.1858, 0.5142), 0.0);
+        let extreme = build_ambient_light_event(1, 2, 1.0, 2_500_000.0, 1.0);
+        assert_eq!({ extreme.e.level }, 1_000_000);
+        let dark = build_ambient_light_event(1, 2, 0.0, -5.0, 0.0);
+        assert_eq!({ dark.e.level }, 0);
+    }
+
+    #[test]
+    fn ambient_light_in_darkness_retains_daylight_chromaticity_and_zero_lux() {
+        let ev = build_ambient_light_event(10, 20, 0.0, 0.0, 0.0);
+        assert_eq!({ ev.e.level }, 0);
+        assert_eq!({ ev.e.channel }, [0; 4]);
+        assert_eq!({ ev.e.illuminance }, 0.0);
+        assert_eq!({ ev.e.color_space }, 1);
+        let [x, y, z] = ev.e.color;
+        let total = x + y + z;
+        assert!(y > 0.0 && y <= 0.001);
+        assert!((x / total - 0.3127).abs() < 0.0001);
+        assert!((y / total - 0.3290).abs() < 0.0001);
+        assert!((ev.e.color_temperature - 6504.0).abs() < 25.0);
+
+        // Real sub-lux colour still wins even when the integer level is zero.
+        let warm = [0.00056, 0.0005, 0.000158];
+        let ev = build_ambient_light_event(11, 20, warm[0], warm[1], warm[2]);
+        assert_eq!({ ev.e.level }, 0);
+        assert_eq!({ ev.e.illuminance }, warm[1]);
+        assert_eq!({ ev.e.color }, warm);
+        assert!((ev.e.color_temperature - 2700.0).abs() < 50.0);
+    }
+
+    #[test]
+    fn ambient_light_service_properties_report_interval_and_xyz_delivery() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        hostlink::init();
+        // SAFETY: serialized under REGISTRY_TEST_LOCK and shm::TEST_LOCK.
+        let old_env = unsafe { g_environment.get().replace(shm::make::<EnvironmentReadings>(1)) };
+        let saved_mask = g_environment_mask.swap(0, Ordering::AcqRel);
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+
+        // 1. Existing fwprep v8 `als` node with ALSSensorType = 9 (mask == 0):
+        //    must retain ALSSensorType=9 and gain ALSCurveInfo + Placement=0.
+        let mut als = Node {
+            name: b"als".to_vec(),
+            cls: b"IOHIDEventDriver".to_vec(),
+            chain: chain(&[b"IOHIDEventDriver", b"IOHIDEventService", b"IOService"]),
+            planes: 1,
+            parent: 0,
+            id: 90,
+            ..Default::default()
+        };
+        set_prop(&mut als.props, b"PrimaryUsagePage", make_num(u64::from(kUsagePageAppleVendor), 64));
+        set_prop(&mut als.props, b"PrimaryUsage", make_num(u64::from(kUsageAmbientLight), 64));
+        set_prop(&mut als.props, b"ALSSensorType", make_num(9, 64));
+        let mut tree = Registry::empty();
+        tree.g_nodes.push(Node { cls: b"IOResources".to_vec(), children: vec![1], id: 1, ..Default::default() });
+        tree.g_nodes.push(als);
+        let saved_reg = std::mem::replace(building_registry(), tree);
+
+        add_environmental_sensors();
+        assert_eq!(g_nodes().len(), 2);
+        assert_eq!(g_nodes()[1].props.get(b"ALSSensorType").map(|v| v.num), Some(9));
+        assert!(g_nodes()[1].props.get(b"ALSCurveInfo").is_some());
+        assert_eq!(g_nodes()[1].props.get(b"Placement").map(|v| v.num), Some(0));
+
+        // 2. ReportInterval maps to hostlink::kAmbientLight (6) and reads back via node_properties.
+        let m = motion_sensor_of_node(1).expect("als maps to motion/ambient sensor table");
+        assert_eq!(m.sensor, hostlink::kAmbientLight);
+        assert!(!m.fast_path());
+        assert_eq!(set_motion_interval(m, 100_000), 100_000);
+        assert_eq!(hostlink::sensor_interval_of(hostlink::kAmbientLight), Some(100_000));
+        let mut snap = Value::default();
+        let live = node_properties(1, &mut snap);
+        assert_eq!(live.get(b"ReportInterval").map(|v| v.num), Some(100_000));
+        assert!(live.get(b"QueueSize").is_none(), "ALS does not use FastPath QueueSize");
+        assert_eq!(set_motion_interval(m, 0), 0);
+
+        // 3. Pre-v8 registry without `als` + IDROID_ENVIRONMENT_SENSORS bit 0 synthesizes ALS with ALSSensorType=9.
+        building_registry().g_nodes = vec![Node { cls: b"IOResources".to_vec(), id: 1, ..Default::default() }];
+        g_environment_mask.store(1, Ordering::Release);
+        add_environmental_sensors();
+        let als_node = hid_node_of(kUsagePageAppleVendor, kUsageAmbientLight);
+        assert_eq!(als_node, 1);
+        assert_eq!(g_nodes()[1].props.get(b"ALSSensorType").map(|v| v.num), Some(9));
+        assert!(g_nodes()[1].props.get(b"ALSCurveInfo").is_some());
+        assert_eq!(g_nodes()[1].props.get(b"Placement").map(|v| v.num), Some(0));
+
+        // 4. Sensor 6 CIE XYZ sample updates shared memory and feeds a HID queue without duplicate on replay.
+        let mut qbuf = vec![0u32; 256];
+        qbuf[0] = ((qbuf.len() - 3) * 4) as u32; // IODataQueueMemory.queueSize
+        let saved_hid_len = {
+            let mut st = hid_lock();
+            let n = st.hid.len();
+            st.hid.push(HidService {
+                node: als_node,
+                usage_page: kUsagePageAppleVendor,
+                usage: kUsageAmbientLight,
+                queue: qbuf.as_mut_ptr(),
+                notify_port: 0, // disable mach notify send in unit test; test direct deliver_environment_reading
+                input_time: 0,
+                environment_sequence: 0,
+            });
+            n
+        };
+        let input = hostlink::Input {
+            kind: hostlink::input::kSensor,
+            a: hostlink::kAmbientLight as u32,
+            x: 190.1,
+            y: 200.0,
+            z: 217.8,
+            time_ns: 987_654_321,
+            ..Default::default()
+        };
+        input_from_host(&input);
+        // Invalid/negative sample must be ignored (sequence stays 1).
+        input_from_host(&hostlink::Input {
+            kind: hostlink::input::kSensor,
+            a: hostlink::kAmbientLight as u32,
+            x: -1.0,
+            y: 100.0,
+            z: 100.0,
+            ..Default::default()
+        });
+        // SAFETY: g_environment points to our test shm slot.
+        let reading = unsafe { (**g_environment.get()).latest[0] };
+        assert_eq!(reading.sequence, 1);
+        assert_eq!(reading.xyz, [190.1, 200.0, 217.8]);
+        assert_eq!(reading.timestamp, 987_654_321);
+
+        // Keep the raw reading for auto-brightness and subscribers that attach in darkness.
+        input_from_host(&hostlink::Input {
+            kind: hostlink::input::kSensor,
+            a: hostlink::kAmbientLight as u32,
+            time_ns: 987_654_322,
+            ..Default::default()
+        });
+        // SAFETY: the same isolated shared slot as above.
+        let dark = unsafe { (**g_environment.get()).latest[0] };
+        assert_eq!(dark.sequence, 2);
+        assert_eq!(dark.xyz, [0.0; 3]);
+
+        {
+            let mut st = hid_lock();
+            st.hid.truncate(saved_hid_len);
+        }
+        *building_registry() = saved_reg;
+        g_environment_mask.store(saved_mask, Ordering::Release);
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+        // SAFETY: restore saved g_environment pointer.
+        unsafe { g_environment.get().write(old_env) };
+    }
+
+    #[test]
+    fn gpu_parent_exposes_pci_ids_without_leaking_to_siblings() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        // SAFETY: serialized under REGISTRY_TEST_LOCK and shm::TEST_LOCK.
+        let old_iters = unsafe { g_iters.get().replace(ObjectList::new()) };
+        let (saved_present, saved_ids) = gpu::set_present_and_pci_ids_for_test(true, Some((0x5143, 0x44050a31)));
+        assert!(gpu::permits_background(1, 13));
+        assert!(!gpu::permits_background(5, 13));
+        assert!(!gpu::permits_background(1, 12));
+
+        let mut root = Node {
+            name: b"Root".to_vec(),
+            cls: b"IORegistryEntry".to_vec(),
+            id: 1,
+            planes: 1,
+            parent: -1,
+            children: vec![1],
+            ..Default::default()
+        };
+        root.chain = chain(&[b"IORegistryEntry", b"OSObject"]);
+        let platform = Node {
+            name: b"AppleARMPE".to_vec(),
+            cls: b"AppleARMPE".to_vec(),
+            chain: chain(&[b"AppleARMPE", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            id: 2,
+            planes: 1,
+            parent: 0,
+            ..Default::default()
+        };
+        building_registry().g_nodes = vec![root.clone(), platform.clone()];
+        add_virtual_services();
+
+        let call = |kind, index, id, data: &[u8]| {
+            let req = Request {
+                id,
+                kobj_data: index,
+                data: data.as_ptr(),
+                data_size: data.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(kind, &req, &mut out));
+            out
+        };
+        let index = |reply: ReplySpec, kind| {
+            assert_eq!(reply.ret, 0);
+            let mut data = 0;
+            assert_eq!(ipc::kobject_of(reply.ports[0], Some(&mut data)), kind);
+            assert_eq!(ipc::port_deallocate(reply.ports[0]), 0);
+            data
+        };
+        let cstr = |s: &[u8]| {
+            let mut body = ReplySpec::default();
+            reply_cstr(&mut body, s);
+            body.payload
+        };
+
+        // Match IOAcceleratorES and walk up to its parent in IOService.
+        let iter = index(
+            call(
+                Kobj::kIoMain,
+                0,
+                2804,
+                &cstr(b"<dict><key>IOProviderClass</key><string>IOAcceleratorES</string></dict>"),
+            ),
+            Kobj::kIoIterator,
+        );
+        let accel = index(call(Kobj::kIoIterator, iter, 2802, &[]), Kobj::kIoObject);
+        let piter = index(call(Kobj::kIoObject, accel, 2814, &cstr(b"IOService")), Kobj::kIoIterator);
+        let parent = index(call(Kobj::kIoIterator, piter, 2802, &[]), Kobj::kIoObject);
+
+        let cls_reply = call(Kobj::kIoObject, parent, 2800, &[]);
+        assert_eq!(cls_reply.ret, 0);
+        assert_eq!(cls_reply.payload, cstr(b"AppleARMIODevice"));
+
+        let ask_prop_bytes = |key: &[u8]| {
+            let mut body = ReplySpec::default();
+            reply_cstr(&mut body, key);
+            body.u32(16);
+            body.payload
+        };
+        let vendor_reply = call(Kobj::kIoObject, parent, 2812, &ask_prop_bytes(b"vendor-id"));
+        assert_eq!(vendor_reply.ret, 0);
+        assert!(vendor_reply.payload.len() >= 8);
+        assert_eq!(u32::from_le_bytes(vendor_reply.payload[0..4].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(vendor_reply.payload[4..8].try_into().unwrap()), 0x5143);
+
+        let device_reply = call(Kobj::kIoObject, parent, 2812, &ask_prop_bytes(b"device-id"));
+        assert_eq!(device_reply.ret, 0);
+        assert!(device_reply.payload.len() >= 8);
+        assert_eq!(u32::from_le_bytes(device_reply.payload[0..4].try_into().unwrap()), 4);
+        assert_eq!(u32::from_le_bytes(device_reply.payload[4..8].try_into().unwrap()), 0x44050a31);
+
+        // Upward recursive property lookup from RgfxAccelerator finds vendor-id and device-id on its parent.
+        for (key, expected) in [(b"vendor-id".as_slice(), 0x5143u32), (b"device-id".as_slice(), 0x44050a31u32)] {
+            let mut req = ReplySpec::default();
+            reply_cstr(&mut req, b"IOService");
+            reply_cstr(&mut req, key);
+            req.u32(3); // kIORegistryIterateRecursively | kIORegistryIterateParents
+            let mut buf = [0u8; 64];
+            req.u64(buf.as_mut_ptr() as u64);
+            req.u64(buf.len() as u64);
+            let reply = call(Kobj::kIoObject, accel, 2889, &req.payload);
+            assert_eq!(reply.ret, 0);
+            let mut val = Value::default();
+            assert!(BinParser::new(&buf).parse(&mut val));
+            assert_eq!(val.t, T::kData);
+            assert_eq!(val.s, expected.to_le_bytes());
+        }
+
+        // Sibling IOHIDResource does not expose vendor-id directly or via upward parent search.
+        let hiter = index(
+            call(
+                Kobj::kIoMain,
+                0,
+                2804,
+                &cstr(b"<dict><key>IOProviderClass</key><string>IOHIDResource</string></dict>"),
+            ),
+            Kobj::kIoIterator,
+        );
+        let hid = index(call(Kobj::kIoIterator, hiter, 2802, &[]), Kobj::kIoObject);
+        assert_eq!(call(Kobj::kIoObject, hid, 2812, &ask_prop_bytes(b"vendor-id")).ret, kIOReturnNoResources);
+        let mut search_vendor = ReplySpec::default();
+        reply_cstr(&mut search_vendor, b"IOService");
+        reply_cstr(&mut search_vendor, b"vendor-id");
+        search_vendor.u32(3); // kIORegistryIterateRecursively | kIORegistryIterateParents
+        assert_eq!(call(Kobj::kIoObject, hid, 2879, &search_vendor.payload).ret, kIOReturnNotFound);
+
+        // Without PCI IDs, RgfxAccelerator attaches directly under AppleARMPE with no synthetic gpu parent.
+        gpu::set_present_and_pci_ids_for_test(true, None);
+        building_registry().g_nodes = vec![root, platform];
+        add_virtual_services();
+        let iter2 = index(
+            call(
+                Kobj::kIoMain,
+                0,
+                2804,
+                &cstr(b"<dict><key>IOProviderClass</key><string>IOAcceleratorES</string></dict>"),
+            ),
+            Kobj::kIoIterator,
+        );
+        let accel2 = index(call(Kobj::kIoIterator, iter2, 2802, &[]), Kobj::kIoObject);
+        let piter2 = index(call(Kobj::kIoObject, accel2, 2814, &cstr(b"IOService")), Kobj::kIoIterator);
+        let parent2 = index(call(Kobj::kIoIterator, piter2, 2802, &[]), Kobj::kIoObject);
+        assert_eq!(call(Kobj::kIoObject, parent2, 2800, &[]).payload, cstr(b"AppleARMPE"));
+        assert_eq!(call(Kobj::kIoObject, accel2, 2879, &search_vendor.payload).ret, kIOReturnNotFound);
+
+        gpu::set_present_and_pci_ids_for_test(saved_present, saved_ids);
+        // SAFETY: no borrowed fixture objects remain.
+        unsafe { *g_iters.get() = old_iters };
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn macos_display_timing_publishes_max_src_pixels_and_preserves_single_layer() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved_pw = g_panel_width.swap(3120, Ordering::AcqRel);
+        let saved_ph = g_panel_height.swap(1440, Ordering::AcqRel);
+        let saved_ppi = g_panel_ppi.swap(227, Ordering::AcqRel);
+        let saved_hz = hostlink::g_refresh_hz.swap(120, Ordering::AcqRel);
+
+        let mut layers = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut layers, b"MaxNumLayers", make_num(1, 32));
+        set_prop(&mut layers, b"FullFrameRequired", vflag(true));
+        let mut timing = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut timing, b"HorizontalAttributes", Value { t: T::kDict, ..Default::default() });
+        set_prop(&mut timing, b"VerticalAttributes", Value { t: T::kDict, ..Default::default() });
+        let timings = Value { t: T::kArray, arr: vec![timing], ..Default::default() };
+        let mut shim = Node { cls: b"IOMobileFramebufferShim".to_vec(), id: 5, ..Default::default() };
+        set_prop(&mut shim.props, b"TimingElements", timings);
+        set_prop(&mut shim.props, b"IOMFBNumLayers", layers);
+        set_prop(&mut shim.props, b"CAUseSWCursor", vflag(true));
+
+        let mut nodes = vec![shim];
+        sync_display_timing_on(&mut nodes, true);
+
+        let src = nodes[0].props.get(b"IOMFBMaxSrcPixels").expect("IOMFBMaxSrcPixels published on macOS");
+        assert_eq!(src.get(b"MaxSrcBufferWidth").map(|v| v.num), Some(16384));
+        assert_eq!(src.get(b"MaxSrcBufferHeight").map(|v| v.num), Some(16384));
+        assert_eq!(src.get(b"MaxSrcRectWidth").map(|v| v.num), Some(5120));
+        assert_eq!(src.get(b"MaxSrcRectTotal").map(|v| v.num), Some(5120 * 4096));
+        assert_eq!(src.get(b"IOMFBMaxCompressedSizeInBytes").map(|v| v.num), Some(0));
+
+        // Registry's MaxNumLayers=1 + CAUseSWCursor=true must remain intact.
+        let got_layers = nodes[0].props.get(b"IOMFBNumLayers").unwrap();
+        assert_eq!(got_layers.get(b"MaxNumLayers").map(|v| v.num), Some(1));
+        assert_eq!(nodes[0].props.get(b"CAUseSWCursor").map(|v| v.b), Some(true));
+
+        // iOS path does not synthesize IOMFBMaxSrcPixels.
+        let mut ios_nodes = vec![Node { cls: b"IOMobileFramebufferShim".to_vec(), id: 6, ..Default::default() }];
+        sync_display_timing_on(&mut ios_nodes, false);
+        assert!(ios_nodes[0].props.get(b"IOMFBMaxSrcPixels").is_none());
+
+        g_panel_width.store(saved_pw, Ordering::Release);
+        g_panel_height.store(saved_ph, Ordering::Release);
+        g_panel_ppi.store(saved_ppi, Ordering::Release);
+        hostlink::g_refresh_hz.store(saved_hz, Ordering::Release);
+    }
+
+    #[test]
+    fn get_display_area_returns_height_and_width_in_inches() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        // SAFETY: serialized under REGISTRY_TEST_LOCK and shm::TEST_LOCK.
+        let saved_conns = unsafe { g_conns.get().replace(ObjectList::new()) };
+        let saved_pw = g_panel_width.swap(2560, Ordering::AcqRel);
+        let saved_ph = g_panel_height.swap(1600, Ordering::AcqRel);
+        let saved_ppi = g_panel_ppi.swap(227, Ordering::AcqRel);
+
+        building_registry().g_nodes = vec![Node {
+            name: b"IOMobileFramebufferShim".to_vec(),
+            cls: b"IOMobileFramebufferShim".to_vec(),
+            chain: chain(&[b"IOMobileFramebufferShim", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            id: 1,
+            planes: 1,
+            parent: -1,
+            ..Default::default()
+        }];
+
+        let open_req = Request { id: 2862, kobj_data: 0, data: [0u8; 4].as_ptr(), data_size: 4, ..Default::default() };
+        let mut open_out = ReplySpec::default();
+        assert!(serve(Kobj::kIoObject, &open_req, &mut open_out));
+        assert_eq!(open_out.ret, 0);
+        let mut slot = 0;
+        assert_eq!(ipc::kobject_of(open_out.ports[0], Some(&mut slot)), Kobj::kIoConnect);
+
+        let mut call_body = ReplySpec::default();
+        call_body.u32(29); // GetDisplayArea
+        call_body.u32(0); // scalar_in
+        call_body.inband(&[]);
+        call_body.u64(0);
+        call_body.u64(0);
+        call_body.u32(8); // inband_out
+        call_body.u32(0); // scalar_out
+        call_body.u64(0);
+        call_body.u64(0);
+        let call_req = Request {
+            id: 2865,
+            kobj_data: slot,
+            data: call_body.payload.as_ptr(),
+            data_size: call_body.payload.len() as u32,
+            ..Default::default()
+        };
+        let mut out = ReplySpec::default();
+        assert!(serve(Kobj::kIoConnect, &call_req, &mut out));
+        assert_eq!(out.ret, 0);
+        assert_eq!(u32::from_le_bytes(out.payload[0..4].try_into().unwrap()), 8);
+        let h_in = f32::from_le_bytes(out.payload[4..8].try_into().unwrap());
+        let w_in = f32::from_le_bytes(out.payload[8..12].try_into().unwrap());
+        assert!((h_in - (1600.0 / 227.0)).abs() < 1e-4, "expected height_in ~7.048, got {h_in}");
+        assert!((w_in - (2560.0 / 227.0)).abs() < 1e-4, "expected width_in ~11.277, got {w_in}");
+        assert_eq!(ipc::port_deallocate(open_out.ports[0]), 0);
+
+        g_panel_width.store(saved_pw, Ordering::Release);
+        g_panel_height.store(saved_ph, Ordering::Release);
+        g_panel_ppi.store(saved_ppi, Ordering::Release);
+        // SAFETY: fixture holds both locks.
+        unsafe { *g_conns.get() = saved_conns };
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn macos_block_storage_driver_exposes_recorded_io_statistics() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        let saved_stats = g_io_stats.swap(shm::make::<IoStats>(1), Ordering::AcqRel);
+
+        let platform = Node {
+            name: b"AppleARMPE".to_vec(),
+            cls: b"AppleARMPE".to_vec(),
+            chain: chain(&[b"AppleARMPE", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            id: 1,
+            planes: 1,
+            parent: -1,
+            ..Default::default()
+        };
+
+        // iOS does not publish IOBlockStorageDriver.
+        building_registry().g_nodes = vec![platform.clone()];
+        add_virtual_services_for(false);
+        assert!(!g_nodes().iter().any(|n| n.cls == b"IOBlockStorageDriver"));
+
+        // macOS publishes IOBlockStorageDriver and reports live counters via node_properties.
+        building_registry().g_nodes = vec![platform];
+        add_virtual_services_for(true);
+        let driver = g_nodes().iter().position(|n| n.cls == b"IOBlockStorageDriver").expect("IOBlockStorageDriver");
+        record_io(false, 4096);
+        record_io(false, 8192);
+        record_io(true, 16384);
+        let mut snap = Value::default();
+        let props = node_properties(driver as c_int, &mut snap);
+        let stats = props.get(b"Statistics").expect("Statistics dict");
+        assert_eq!(stats.get(b"Operations (Read)").map(|v| v.num), Some(2));
+        assert_eq!(stats.get(b"Operations (Write)").map(|v| v.num), Some(1));
+        assert_eq!(stats.get(b"Bytes (Read)").map(|v| v.num), Some(12288));
+        assert_eq!(stats.get(b"Bytes (Write)").map(|v| v.num), Some(16384));
+
+        g_io_stats.store(saved_stats, Ordering::Release);
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn inject_platform_identity_populates_platform_and_devicetree_properties() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        // SAFETY: serialized under REGISTRY_TEST_LOCK.
+        let saved_id = unsafe { (*g_platform_identity.get()).clone() };
+
+        let mut dt_root = Node { name: b"device-tree".to_vec(), id: 1, planes: 2, parent: -1, ..Default::default() };
+        set_prop(&mut dt_root.props, b"serial-number", vbytes(b"OLD\0"));
+        let mut chosen = Node { name: b"chosen".to_vec(), id: 2, planes: 2, parent: 0, ..Default::default() };
+        set_prop(&mut chosen.props, b"mlb-serial-number", vbytes(b"OLDMLB\0"));
+        let platform = Node {
+            name: b"AppleARMPE".to_vec(),
+            cls: b"AppleARMPE".to_vec(),
+            chain: chain(&[b"AppleARMPE", b"IOService", b"IORegistryEntry", b"OSObject"]),
+            id: 3,
+            planes: 1,
+            parent: -1,
+            ..Default::default()
+        };
+        building_registry().g_nodes = vec![dt_root, chosen, platform];
+        building_registry().g_dt_root = 0;
+
+        inject_platform_identity(
+            "C02MACSERIAL",
+            "11111111-2222-3333-4444-555555555555",
+            "C02MLB12345678901",
+            0x0123_4567_89ab_cdef,
+        );
+
+        let dt = &g_nodes()[0];
+        assert_eq!(dt.cls, b"IOPlatformExpertDevice");
+        assert_eq!(dt.planes & 3, 3);
+        assert_eq!(dt.props.get(b"IOPlatformSerialNumber").map(|v| v.s.as_slice()), Some(b"C02MACSERIAL".as_slice()));
+        assert_eq!(dt.props.get(b"serial-number").map(|v| v.s.as_slice()), Some(b"C02MACSERIAL\0".as_slice()));
+        assert_eq!(
+            dt.props.get(b"IOPlatformUUID").map(|v| v.s.as_slice()),
+            Some(b"11111111-2222-3333-4444-555555555555".as_slice())
+        );
+        assert_eq!(dt.props.get(b"mlb-serial-number").map(|v| v.s.as_slice()), Some(b"C02MLB12345678901\0".as_slice()));
+        let chosen = &g_nodes()[1];
+        assert_eq!(
+            chosen.props.get(b"mlb-serial-number").map(|v| v.s.as_slice()),
+            Some(b"C02MLB12345678901\0".as_slice())
+        );
+        assert_eq!(
+            chosen.props.get(b"unique-chip-id").map(|v| v.s.as_slice()),
+            Some(0x0123_4567_89ab_cdefu64.to_le_bytes().as_slice())
+        );
+        let pe = &g_nodes()[2];
+        assert_eq!(pe.props.get(b"IOPlatformSerialNumber").map(|v| v.s.as_slice()), Some(b"C02MACSERIAL".as_slice()));
+        assert_eq!(
+            pe.props.get(b"IOPlatformUUID").map(|v| v.s.as_slice()),
+            Some(b"11111111-2222-3333-4444-555555555555".as_slice())
+        );
+
+        // SAFETY: serialized under REGISTRY_TEST_LOCK.
+        unsafe { *g_platform_identity.get() = saved_id };
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+
+    #[test]
+    fn macos_scroll_wheel_trackpad_pointer_and_keyboard_routing() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        let saved_rotate = g_touch_rotate.swap(0, Ordering::AcqRel);
+        let saved_pw = g_panel_width.swap(1000, Ordering::AcqRel);
+        let saved_ph = g_panel_height.swap(1000, Ordering::AcqRel);
+
+        building_registry().g_nodes = vec![
+            Node { name: b"Apple Internal Trackpad".to_vec(), id: 100, ..Default::default() },
+            Node { name: b"Apple Internal Keyboard".to_vec(), id: 101, ..Default::default() },
+            Node { name: b"ConsumerControl".to_vec(), id: 102, ..Default::default() },
+        ];
+
+        let mut tp_q = vec![0u32; (kHidQueueBytes / 4) as usize];
+        tp_q[0] = kHidQueueSize;
+        let mut kb_q = vec![0u32; (kHidQueueBytes / 4) as usize];
+        kb_q[0] = kHidQueueSize;
+        let mut cc_q = vec![0u32; (kHidQueueBytes / 4) as usize];
+        cc_q[0] = kHidQueueSize;
+        let notify = ipc::port_allocate(1);
+        assert_ne!(notify, 0);
+
+        let saved_hid_len = {
+            let mut st = hid_lock();
+            let n = st.hid.len();
+            st.trackpad = TrackpadState::default();
+            st.buttons = pointer::Buttons::new();
+            st.hid.push(HidService {
+                node: 0,
+                usage_page: kUsagePageGenericDesktop,
+                usage: kUsagePointer,
+                queue: tp_q.as_mut_ptr(),
+                notify_port: notify,
+                input_time: 0,
+                environment_sequence: 0,
+            });
+            st.hid.push(HidService {
+                node: 1,
+                usage_page: kUsagePageGenericDesktop,
+                usage: kUsageKeyboard,
+                queue: kb_q.as_mut_ptr(),
+                notify_port: notify,
+                input_time: 0,
+                environment_sequence: 0,
+            });
+            st.hid.push(HidService {
+                node: 2,
+                usage_page: kUsagePageConsumer,
+                usage: kUsageConsumerControl,
+                queue: cc_q.as_mut_ptr(),
+                notify_port: notify,
+                input_time: 0,
+                environment_sequence: 0,
+            });
+            n
+        };
+
+        let read_entry = |q: &[u32], offset: usize| -> (usize, &[u8]) {
+            let base = 12 + offset;
+            let raw: &[u8] = unsafe { core::slice::from_raw_parts(q.as_ptr().cast::<u8>(), q.len() * 4) };
+            let sz = u32::from_le_bytes(raw[base..base + 4].try_into().unwrap()) as usize;
+            (offset + 4 + sz, &raw[base + 4..base + 4 + sz])
+        };
+
+        // 1. IDCR with vertical + horizontal deltas routes to Apple Internal Trackpad (not ConsumerControl).
+        input_from_host(&hostlink::Input {
+            kind: hostlink::input::kWheel,
+            x: -2.5,
+            y: 1.5,
+            time_ns: 5000,
+            ..Default::default()
+        });
+        assert_eq!(cc_q[2], 0, "macOS wheel must go to trackpad when present");
+        assert!(tp_q[2] > 0);
+        let (next_off, ev) = read_entry(&tp_q, 0);
+        assert_eq!(ev.len(), size_of::<HidEventHeader>() + size_of::<HidScrollEventData>());
+        let scroll =
+            unsafe { ev.as_ptr().add(size_of::<HidEventHeader>()).cast::<HidScrollEventData>().read_unaligned() };
+        assert_eq!((scroll.type_, scroll.x, scroll.y), (6, (-2.5f32 * 65536.0) as i32, (1.5f32 * 65536.0) as i32));
+
+        // 2. IDKY page=0x07 routes to Apple Internal Keyboard.
+        input_from_host(&hostlink::Input {
+            kind: hostlink::input::kKey,
+            a: (kUsagePageKeyboard << 16) | 0x04, // HID 'a'
+            b: 1,
+            ..Default::default()
+        });
+        assert!(kb_q[2] > 0);
+        let (_, kev) = read_entry(&kb_q, 0);
+        assert_eq!(kev.len(), size_of::<HidKeyboardEvent>());
+        let ke = unsafe { kev.as_ptr().cast::<HidKeyboardEvent>().read_unaligned() };
+        assert_eq!(({ ke.e.usage_page }, { ke.e.usage }, { ke.e.down }), (0x07, 0x04, 1));
+
+        // 3. IDTP two-finger horizontal+vertical scroll respects --touch-rotate 0|90|180|270.
+        let mut cursor_off = next_off;
+        for (deg, exp_dx, exp_dy) in
+            [(0, 0.0f32, 12.0f32), (90, -12.0f32, 0.0f32), (180, 0.0f32, -12.0f32), (270, 12.0f32, 0.0f32)]
+        {
+            g_touch_rotate.store(deg, Ordering::Release);
+            for (a, b, x, y) in
+                [(0, 0, 0.5, 0.5), (1, 0, 0.6, 0.5), (0, 1, 0.5, 0.6), (0, 2, 0.5, 0.6), (1, 2, 0.6, 0.5)]
+            {
+                input_from_host(&hostlink::Input {
+                    kind: hostlink::input::kTrackpad,
+                    source: 7,
+                    a,
+                    b,
+                    x,
+                    y,
+                    time_ns: 6000 + deg as u64,
+                    ..Default::default()
+                });
+            }
+            let (after, tev) = read_entry(&tp_q, cursor_off);
+            cursor_off = after;
+            let tscroll =
+                unsafe { tev.as_ptr().add(size_of::<HidEventHeader>()).cast::<HidScrollEventData>().read_unaligned() };
+            assert_eq!(tscroll.type_, 6);
+            assert!((tscroll.x - (exp_dx * 65536.0) as i32).abs() <= 4, "deg={deg} scroll.x={}", tscroll.x);
+            assert!((tscroll.y - (exp_dy * 65536.0) as i32).abs() <= 4, "deg={deg} scroll.y={}", tscroll.y);
+        }
+
+        // 4. IDPT absolute pointer routes cleanly to Apple Internal Trackpad.
+        input_from_host(&hostlink::Input {
+            kind: hostlink::input::kPointer,
+            source: 8,
+            a: 1,
+            b: 1,
+            x: 0.25,
+            y: 0.75,
+            time_ns: 7000,
+            ..Default::default()
+        });
+        let (_, pev) = read_entry(&tp_q, cursor_off);
+        let ptr_data =
+            unsafe { pev.as_ptr().add(size_of::<HidEventHeader>()).cast::<HidPointerEventData>().read_unaligned() };
+        assert_eq!(({ ptr_data.type_ }, { ptr_data.x }, { ptr_data.y }, { ptr_data.button_mask }), (17, 0.25, 0.75, 1));
+
+        {
+            let mut st = hid_lock();
+            st.hid.truncate(saved_hid_len);
+            st.trackpad = TrackpadState::default();
+            st.buttons = pointer::Buttons::new();
+        }
+        let _ = ipc::port_deallocate(notify);
+        g_touch_rotate.store(saved_rotate, Ordering::Release);
+        g_panel_width.store(saved_pw, Ordering::Release);
+        g_panel_height.store(saved_ph, Ordering::Release);
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+    }
+}
+
+// gpubusy is a read-and-reset sample. Share it across the guest processes and expire
+// stale nonzero samples to 0 after 1 s at idle (iDroid #4326).
+const kGpuMinSampleIntervalNs: u64 = 200_000_000; // 200 ms
+const kGpuStaleExpiryNs: u64 = 1_000_000_000; // 1 s
+
+#[repr(C)]
+#[derive(Default)]
+struct GpuBusyState {
+    last_ns: u64,
+    last_valid_ns: u64,
+    last_util: u64,
+    has_sample: bool,
+    has_valid: bool,
+}
+
+#[repr(C)]
+struct GpuBusy {
+    lock: shm::Lock,
+    state: GpuBusyState,
+}
+static GPU_BUSY: Global<*mut GpuBusy> = Global::new(core::ptr::null_mut());
+
+fn busy_percent(s: &str) -> Option<u64> {
+    let mut values = s.split_ascii_whitespace();
+    let busy = values.next()?.parse::<u64>().ok()? as u128;
+    let total = values.next()?.parse::<u64>().ok()? as u128;
+    (total > 0).then(|| ((100 * busy + total / 2) / total).min(100) as u64)
+}
+
+fn cached_gpu_utilization(state: &GpuBusyState, now_ns: u64) -> u64 {
+    if !state.has_valid {
+        return 0;
+    }
+    if now_ns >= state.last_valid_ns && now_ns - state.last_valid_ns >= kGpuStaleExpiryNs {
+        return 0;
+    }
+    state.last_util
+}
+
+fn sample_gpu_utilization(
+    state: &mut GpuBusyState,
+    now_ns: u64,
+    allow_sample: bool,
+    read_sample: impl FnOnce() -> Option<String>,
+) -> u64 {
+    if !allow_sample {
+        return cached_gpu_utilization(state, now_ns);
+    }
+    if state.has_sample && now_ns >= state.last_ns && now_ns - state.last_ns < kGpuMinSampleIntervalNs {
+        return cached_gpu_utilization(state, now_ns);
+    }
+    if let Some(pct) = read_sample().and_then(|s| busy_percent(&s)) {
+        state.last_util = pct;
+        state.last_valid_ns = now_ns;
+        state.has_valid = true;
+    }
+    state.last_ns = now_ns;
+    state.has_sample = true;
+    cached_gpu_utilization(state, now_ns)
+}
+
+fn gpu_utilization(sample: bool) -> u64 {
+    // SAFETY: created once in the shared arena before forking; lock serializes all access to state.
+    let cache = unsafe { *GPU_BUSY.get() };
+    if cache.is_null() {
+        return 0;
+    }
+    // SAFETY: cache points to a live GpuBusy in shared memory.
+    let _hold = unsafe { shm::Hold::new(&(*cache).lock) };
+    let now = now_ns();
+    // SAFETY: protected by cache.lock.
+    unsafe {
+        sample_gpu_utilization(&mut (*cache).state, now, sample, || {
+            std::fs::read_to_string("/sys/class/kgsl/kgsl-3d0/gpubusy").ok()
+        })
+    }
+}
+
+#[test]
+fn kgsl_samples_round_and_expire_at_idle() {
+    assert_eq!(busy_percent("2 3\n"), Some(67));
+    assert_eq!(busy_percent("4 3"), Some(100));
+    assert_eq!(busy_percent("1 0"), None);
+
+    let mut st = GpuBusyState::default();
+    assert_eq!(sample_gpu_utilization(&mut st, 100_000_000, false, || panic!("no read")), 0);
+    // Initial valid sample: 14%.
+    assert_eq!(sample_gpu_utilization(&mut st, 1_000_000_000, true, || Some("14 100\n".into())), 14);
+    // Throttled within 200 ms: no read, returns cached 14%.
+    assert_eq!(sample_gpu_utilization(&mut st, 1_100_000_000, true, || panic!("throttled")), 14);
+    // Transient "0 0" within 1 s grace period keeps cached 14% without refreshing last_valid_ns.
+    assert_eq!(sample_gpu_utilization(&mut st, 1_500_000_000, true, || Some("0 0\n".into())), 14);
+    assert_eq!(sample_gpu_utilization(&mut st, 1_800_000_000, true, || None), 14);
+    // At >= 1 s after last valid sample (2_000_000_000 ns), expires to 0 on all paths.
+    assert_eq!(sample_gpu_utilization(&mut st, 2_000_000_000, false, || panic!("no read")), 0);
+    assert_eq!(sample_gpu_utilization(&mut st, 2_050_000_000, true, || Some("0 0\n".into())), 0);
+    // Nonzero recovery restores utilization immediately.
+    assert_eq!(sample_gpu_utilization(&mut st, 2_300_000_000, true, || Some("50 100\n".into())), 50);
+    // Valid 0/total drops immediately to 0.
+    assert_eq!(sample_gpu_utilization(&mut st, 2_600_000_000, true, || Some("0 100\n".into())), 0);
 }

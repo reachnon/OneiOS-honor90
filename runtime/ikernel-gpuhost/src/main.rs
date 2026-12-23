@@ -7,7 +7,7 @@ use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::fmt::Write as _;
 use std::os::fd::{FromRawFd, IntoRawFd, OwnedFd};
 use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, Weak};
 
 use gpuhost::display_out::DisplayOut;
 use gpuhost::host::{say, Host, HostConfig};
@@ -25,6 +25,18 @@ fn gpu_peer_job(peer: OwnedFd, serve: impl FnOnce(OwnedFd) + Send) -> impl FnOnc
 /// Before the host has started (its device made, `STARTED`), a SIGTERM ends it at once, as the signal's default action
 /// did; after it has started, SIGTERM quiesces `libreims_vgpu` so its pipeline cache is flushed before exiting.
 static STARTED: AtomicBool = AtomicBool::new(false);
+/// The live host, so the signal thread can close its Power HAL frame hint sessions on SIGHUP (return to One UI) and
+/// SIGTERM (clean shutdown).
+static LIVE_HOST: OnceLock<Weak<Host>> = OnceLock::new();
+/// Set if SIGHUP or SIGTERM arrived before `LIVE_HOST` was published, so `main` closes hints immediately.
+static HINTS_CLOSED: AtomicBool = AtomicBool::new(false);
+
+fn close_live_frame_hints() {
+    HINTS_CLOSED.store(true, Ordering::Release);
+    if let Some(host) = LIVE_HOST.get().and_then(Weak::upgrade) {
+        host.close_frame_hint();
+    }
+}
 
 // ---- SIGUSR2: every thread's frames (module + offset) -----------------------------------------------------------
 
@@ -210,6 +222,7 @@ fn exit_on_sigterm() {
         let mut blocked: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut blocked);
         libc::sigaddset(&mut blocked, libc::SIGTERM);
+        libc::sigaddset(&mut blocked, libc::SIGHUP);
         libc::sigaddset(&mut blocked, libc::SIGUSR1);
         libc::sigaddset(&mut blocked, libc::SIGUSR2);
         libc::pthread_sigmask(libc::SIG_BLOCK, &blocked, std::ptr::null_mut());
@@ -217,17 +230,27 @@ fn exit_on_sigterm() {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&mut set);
         libc::sigaddset(&mut set, libc::SIGTERM);
-        let _ = std::thread::Builder::new().name("sigterm-wait".into()).spawn(move || {
+        libc::sigaddset(&mut set, libc::SIGHUP);
+        let _ = std::thread::Builder::new().name("sigterm-wait".into()).spawn(move || loop {
             let mut sig: c_int = 0;
-            while libc::sigwait(&set, &mut sig) != 0 || sig != libc::SIGTERM {}
-            if !STARTED.load(Ordering::Acquire) {
-                eprintln!("gpu-host: SIGTERM before the host started: exiting");
+            if libc::sigwait(&set, &mut sig) != 0 {
+                continue;
+            }
+            if sig == libc::SIGHUP {
+                close_live_frame_hints();
+                continue;
+            }
+            if sig == libc::SIGTERM {
+                close_live_frame_hints();
+                if !STARTED.load(Ordering::Acquire) {
+                    eprintln!("gpu-host: SIGTERM before the host started: exiting");
+                    libc::_exit(0);
+                }
+                eprintln!("gpu-host: SIGTERM: quiescing, then exiting");
+                let clean = rvg::loaded().and_then(|r| r.quiesce_for_exit).is_some_and(|f| f(2500));
+                eprintln!("gpu-host: quiesced ({})", if clean { "clean" } else { "not clean" });
                 libc::_exit(0);
             }
-            eprintln!("gpu-host: SIGTERM: quiescing, then exiting");
-            let clean = rvg::loaded().and_then(|r| r.quiesce_for_exit).is_some_and(|f| f(2500));
-            eprintln!("gpu-host: quiesced ({})", if clean { "clean" } else { "not clean" });
-            libc::_exit(0);
         });
     }
 }
@@ -327,6 +350,8 @@ struct CliArgs {
     display: DisplayMode,
     mode_width: u32,
     mode_height: u32,
+    /// Degrees clockwise the guest's picture is turned on the panel (0, 90, 270).
+    scanout_turn: u32,
     scanout_images: usize,
     scanout_modifier: Option<u64>,
     surface_ram_mib: u64,
@@ -374,6 +399,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
     let mut scanout_modifier: Option<u64> = None;
     let mut mode_width = 1170u32;
     let mut mode_height = 2532u32;
+    let mut scanout_turn = 0u32;
     let mut surface_ram_mib = 1024u64;
     let mut driver: Option<String> = None;
     let mut envs = Vec::new();
@@ -411,6 +437,15 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
                     return Err(ParseError::Message(format!("invalid --scanout-modifier hex: {}", args[i])));
                 };
                 scanout_modifier = Some(m);
+            }
+            "--scanout-turn" if i + 1 < args.len() => {
+                i += 1;
+                scanout_turn = match args[i].as_str() {
+                    "0" => 0,
+                    "90" => 90,
+                    "270" => 270,
+                    _ => return Err(ParseError::Message("--scanout-turn takes 0, 90 or 270".into())),
+                };
             }
             "--mode" if i + 1 < args.len() => {
                 let Some((w, h)) = parse_mode(&args[i + 1]) else {
@@ -475,6 +510,7 @@ fn parse_args(args: &[String]) -> Result<CliArgs, ParseError> {
         display,
         mode_width,
         mode_height,
+        scanout_turn,
         scanout_images,
         scanout_modifier,
         surface_ram_mib,
@@ -499,7 +535,7 @@ fn print_usage() {
          \x20 --env NAME=VALUE       the environment variable, set before the library is loaded\n\
          \x20 --no-batch             the bundle's creates and destroys one a call, not held and sent together\n\
          \x20 --no-frame-hint        no performance hint session of this process's threads, which each frame's\n\
-         \x20                        time from its swap to the window's picture is reported to (frame_hint.hpp)\n\
+         \x20                        time from its swap to the window's picture is reported to (frame_hint.rs)\n\
          \x20 --driver DIR           Vulkan through the driver in DIR (libvulkan_freedreno.so) in place of the\n\
          \x20                        device's own, by libidroid_vulkan.so beside this program\n\
          \x20 --scanout SOCKET       the panel's pictures go to xnuhost as dma-bufs (PROTOCOL.md); SOCKET is a\n\
@@ -542,6 +578,18 @@ fn bind_listener(path: &str) -> Result<c_int, i32> {
     Ok(listener)
 }
 
+/// Ask the same Reims library that created the Metal device. A node or a
+/// different loader's enumeration cannot establish which GPU it actually used.
+fn require_hardware_metal(opened: Option<rvg::HardwareGpuOpenedFn>) -> Result<(), &'static str> {
+    let check = opened.ok_or("Metal requires an updated libreims_vgpu.so with hardware selection")?;
+    // SAFETY: a no-argument getter in the process-lifetime Reims DSO, after Host::start.
+    if unsafe { check() } {
+        Ok(())
+    } else {
+        Err("Metal requires a working hardware Vulkan device, none was opened")
+    }
+}
+
 fn main() {
     exit_on_sigterm();
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
@@ -557,7 +605,11 @@ fn main() {
         }
     };
 
+    let strict = std::env::var_os("ONEIOS_REQUIRE_METAL").as_deref() == Some(std::ffi::OsStr::new("1"));
     for (k, v) in &cli.envs {
+        if strict && k == "ONEIOS_REQUIRE_METAL" {
+            continue;
+        }
         if let (Ok(ck), Ok(cv)) = (CString::new(k.as_str()), CString::new(v.as_str())) {
             unsafe { libc::setenv(ck.as_ptr(), cv.as_ptr(), 1) };
         }
@@ -592,14 +644,18 @@ fn main() {
     }
     threads::install();
 
+    // The scanout's buffers are the panel's mode. Its sides are the guest's exchanged where the picture is turned.
+    let (panel_width, panel_height) =
+        if cli.scanout_turn == 0 { (cli.mode_width, cli.mode_height) } else { (cli.mode_height, cli.mode_width) };
+    let scanout = matches!(cli.display, DisplayMode::Scanout(_));
     let display: Option<Arc<DisplayOut>> = match cli.display {
         DisplayMode::None => None,
         DisplayMode::Relay(relay) => DisplayOut::start_relay(cli.mode_width, cli.mode_height, relay, say),
         DisplayMode::Scanout(address) => DisplayOut::start_scanout(
             scanout::Config {
                 address,
-                width: cli.mode_width,
-                height: cli.mode_height,
+                width: panel_width,
+                height: panel_height,
                 refresh_mhz: 0,
                 images: cli.scanout_images,
                 modifier: cli.scanout_modifier,
@@ -608,10 +664,28 @@ fn main() {
         ),
     };
 
-    let diagnostic_display = display.as_ref().map(Arc::downgrade);
-    let host = Host::new(cli.host, say);
-    if !host.start(display, cli.surface_ram_mib << 20) {
+    if strict && (!scanout || display.as_ref().is_none_or(|d| d.window().is_null())) {
+        say("Metal requires a working scanout window");
         std::process::exit(1);
+    }
+    let diagnostic_display = display.as_ref().map(Arc::downgrade);
+    let host = Host::new(HostConfig { scanout_turn: cli.scanout_turn, ..cli.host }, say);
+    let _ = LIVE_HOST.set(Arc::downgrade(&host));
+    if HINTS_CLOSED.load(Ordering::Acquire) {
+        host.close_frame_hint();
+    }
+    if !host.start(display, cli.surface_ram_mib << 20) {
+        if strict {
+            say("Metal startup failed, hardware Vulkan and the matching Reims runtime are required");
+        }
+        std::process::exit(1);
+    }
+    if strict {
+        let opened = rvg::loaded().and_then(|r| r.android_hardware_gpu_opened);
+        if let Err(why) = require_hardware_metal(opened) {
+            say(why);
+            std::process::exit(1);
+        }
     }
     STARTED.store(true, Ordering::Release);
     #[cfg(target_os = "android")]
@@ -634,6 +708,9 @@ fn main() {
         }
     });
 
+    if strict {
+        say(&format!("hardware Metal ready on {}", cli.socket));
+    }
     say(&format!("listening on {}", cli.socket));
     let mut spawn_failed = false;
     loop {
@@ -665,6 +742,19 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn metal_requires_positive_confirmation_from_the_rendering_library() {
+        unsafe extern "C" fn hardware() -> bool {
+            true
+        }
+        unsafe extern "C" fn unopened() -> bool {
+            false
+        }
+        assert!(require_hardware_metal(None).is_err());
+        assert!(require_hardware_metal(Some(unopened)).is_err());
+        assert!(require_hardware_metal(Some(hardware)).is_ok());
+    }
 
     #[test]
     fn rejected_peer_job_closes_socket_without_running() {

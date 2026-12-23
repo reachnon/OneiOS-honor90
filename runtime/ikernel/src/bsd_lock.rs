@@ -8,6 +8,7 @@
 
 use core::ffi::c_int;
 use core::mem::size_of;
+use core::sync::atomic::{AtomicBool, Ordering};
 
 use crate::darwin as d;
 use crate::proc;
@@ -47,6 +48,16 @@ fn gp<T>(addr: u64) -> *mut T {
     addr as usize as *mut T
 }
 
+/// This process has asked for a record lock: from then on its own look at a file could drop one (exec_target.rs).
+static g_record_lock: AtomicBool = AtomicBool::new(false);
+
+pub fn took_record_lock() -> bool {
+    g_record_lock.load(Ordering::SeqCst)
+}
+pub fn note_record_lock() {
+    g_record_lock.store(true, Ordering::SeqCst);
+}
+
 /// The fcntl commands that lock: F_GETLK, F_SETLK, F_SETLKW, F_SETLKWTIMEOUT and their
 /// F_OFD_* variants. arg is the guest address of Darwin's struct flock (struct
 /// flocktimeout for the timed ones).
@@ -59,17 +70,29 @@ pub fn do_fcntl_lock(fd: c_int, cmd: c_int, arg: u64) -> Sys {
     let mut df: DFlock = unsafe { gp::<DFlock>(arg).read_unaligned() };
     // SAFETY: flock64 is plain data.
     let mut lf: libc::flock64 = unsafe { core::mem::zeroed() };
-    lf.l_type = (if df.type_ == 1 {
-        libc::F_RDLCK
-    } else if df.type_ == 3 {
-        libc::F_WRLCK
-    } else {
-        libc::F_UNLCK
-    }) as _;
+    // An unknown type must never become an unlock. XNU also accepts F_UNLCK in a query, where only a
+    // conflicting writer is reported (iDroid #2731).
+    lf.l_type = match df.type_ {
+        1 => libc::F_RDLCK,
+        2 if cmd == 7 || cmd == 92 => libc::F_RDLCK,
+        2 => libc::F_UNLCK,
+        3 => libc::F_WRLCK,
+        _ => {
+            // A bad descriptor answers EBADF ahead of the type check.
+            // SAFETY: F_GETFD takes no argument.
+            if unsafe { libc::fcntl(fd, libc::F_GETFD) } < 0 {
+                return Sys::fail(d::err(errno()));
+            }
+            return Sys::fail(d::EINVAL_);
+        }
+    } as _;
     lf.l_whence = df.whence as _;
     lf.l_start = df.start;
     lf.l_len = df.len;
     lf.l_pid = 0;
+    if matches!(cmd, 8..=10) {
+        note_record_lock(); // (the F_OFD_* ones belong to the descriptor: no other close drops them)
+    }
     let mut lcmd = match cmd {
         7 => F_GETLK64,
         8 => F_SETLK64,
@@ -79,14 +102,16 @@ pub fn do_fcntl_lock(fd: c_int, cmd: c_int, arg: u64) -> Sys {
         _ => F_OFD_GETLK,
     };
     if cmd == 10 || cmd == 93 {
-        // struct flocktimeout: the flock, then a timespec. Linux has no timed lock wait:
-        // try, and try again every 5 ms until the time is up.
+        // struct flocktimeout: the flock, then a timespec. Linux has no timed lock wait: cap each sleep at
+        // 5 ms and count the real time since the first conflict (iDroid #2561).
         if !vm::range_in_guest(arg + dsz, size_of::<DTimespec>() as u64) {
             return Sys::fail(d::EFAULT_);
         }
         // SAFETY: checked above.
         let to: DTimespec = unsafe { gp::<DTimespec>(arg + dsz).read_unaligned() };
-        let mut left_ms = to.sec * 1000 + to.nsec / 1000000;
+        // Widen before scaling the guest's 64-bit seconds, and keep sub-millisecond timeouts.
+        let timeout_ns = i128::from(to.sec) * 1_000_000_000 + i128::from(to.nsec);
+        let mut start_ns: i128 = -1;
         lcmd = if cmd == 10 { F_SETLK64 } else { F_OFD_SETLK };
         loop {
             // SAFETY: fcntl with a live flock64.
@@ -97,12 +122,24 @@ pub fn do_fcntl_lock(fd: c_int, cmd: c_int, arg: u64) -> Sys {
             if e != libc::EAGAIN && e != libc::EACCES {
                 return Sys::fail(d::err(e));
             }
-            if left_ms <= 0 {
+            // SAFETY: timespec is plain data.
+            let mut now: libc::timespec = unsafe { core::mem::zeroed() };
+            // SAFETY: clock_gettime writes the live timespec.
+            unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) };
+            let ns = i128::from(now.tv_sec) * 1_000_000_000 + i128::from(now.tv_nsec);
+            if start_ns < 0 {
+                start_ns = ns;
+            }
+            let left = timeout_ns - (ns - start_ns);
+            if left <= 0 {
                 return Sys::fail(d::ETIMEDOUT_);
             }
-            // SAFETY: usleep has no precondition.
-            unsafe { libc::usleep(5000) };
-            left_ms -= 5;
+            const POLL_NS: i128 = 5_000_000;
+            let delay = libc::timespec { tv_sec: 0, tv_nsec: left.min(POLL_NS) as _ };
+            // SAFETY: nanosleep reads the live timespec and takes no remainder.
+            if unsafe { libc::nanosleep(&delay, core::ptr::null_mut()) } < 0 && errno() != libc::EINTR {
+                return Sys::fail(d::err(errno()));
+            }
         }
     }
     // SAFETY: fcntl with a live flock64.
