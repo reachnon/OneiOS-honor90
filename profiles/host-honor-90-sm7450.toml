@@ -48,10 +48,11 @@ ram-session-reserve = "768M"
 # [F] Exact KGSL/FDT chip ID is 0x06060201 (gpu_id 662, cache iocoherent). Mesa Turnip FD644 matches 0x06060201.
 # [F] Honor's 5.10 msm_kgsl.ko panics (AP_S_PANIC in get_mem_data+0x44) if /sys/class/kgsl/kgsl/proc/<pid>/gpumem_debug
 #     is read; ramfix.rs uses an explicit allowlist of safe KGSL proc counters.
-# [F] Native iKernel GPU: v0.1.113 ikernel-gpuhost + reims-vgpu + metal2vulkan + Turnip FD644 (TU_DEBUG=nocb,
-#     UBWC scanout modifier 0x0500000000000001, 0013-turnip-a6xx-gmem-swap.patch): locked 60.0 FPS (0 dropped,
-#     0 unshown, consistent App Switcher colors, working IOSurface video texture playback). Hardware OpenGL ES 3.0
-#     (AppleMetalGLRenderer -> Turnip Adreno (TM) 644, OpenGL ES 3.0 Metal - 105) verified live.
+# [F] Native iKernel GPU: v0.1.114 ikernel-gpuhost + reims-vgpu + metal2vulkan + Turnip FD644 (TU_DEBUG=nocb,
+#     ONEIOS_A6XX_FEEDBACK_PRIM_MODE=overlap, UBWC scanout modifier 0x0500000000000001, 0013-turnip-a6xx-gmem-swap.patch):
+#     60 Hz (60 frames/1.00s, 0 dropped), 90 Hz (91 frames/1.00s, 0 >12.5ms, max 11.28-12.05 ms, p99 1 ms — sweet spot),
+#     120 Hz (117 frames/1.01s, p99 1 ms). Hardware OpenGL ES 3.0 (AppleMetalGLRenderer -> Turnip Adreno (TM) 644,
+#     OpenGL ES 3.0 Metal - 105) verified live. 92.9% idle CPU, 35-40 C idle SoC, KGSL releases to 230 MHz at idle.
 chip_name = "Adreno644v1"
 chip_id = "0x06060201"
 kgsl_device = "/dev/kgsl-3d0"
@@ -90,12 +91,12 @@ wifi_bt = "[F] Qualcomm WCN6750: HIDL ISupplicant@1.4 (+ Honor @4.0 chain, StaNe
 audio = "[F] AAudio fastMixer 48 kHz stereo PCM (ONEIOS_AUDIO_MMAP=off, ONEIOS_AUDIO_PERF=none, ONEIOS_AUDIO_LINGER_S=600, FastMixer pre-takeover prime, automatic MagicOS speaker volume handoff/restore) + v0.1.113 iDroidAudio.driver + mic_link.rs; speaker playback & duplex mic (Voice Memos Stereo + Lossless) verified live"
 video_codec = "[F] Codec2 HEVC & H.264 via oneencoder (encoder-10bit=nv12, Android 15 fallback_coded_size <128->128x128 for 96x96 HEIC tiles, MediaCodec csd-0/csd-1 header fallback); live H.264 encode/decode and smooth in-Gallery video playback verified on v0.1.113"
 camera = "[F] Pure-Rust HIDL ICameraProvider@2.4 + configureStreams_3_5 + 2-lens V54 plist + v0.1.113 ISP.mediacapture: fast launch, rear wide & front photo, panorama + recovery, rear & front live video preview, hardware H.264 recording, and smooth in-Gallery playback verified live"
-apple_services = "[F] native-sapd (sapd-kit-0.1.114 + owner-fetched Apple SAP assets + ONEIOS_NATIVE_SAPD_LOCAL=1 private mount namespace): App Store, Stocks, and Apple Music browse verified live (Weather loads live data then closes after ~4s on NSException)"
+apple_services = "[F] native-sapd (sapd-ios rebuilt with b64d7168 64 MiB Unicorn JIT cache + owner-fetched Apple SAP assets + ONEIOS_NATIVE_SAPD_LOCAL=1 private mount namespace + weatherd LaunchEvents 322d5d38): App Store, Stocks, Apple Music, and Weather verified live (Weather precipitation map hits Adreno Metal refusal)"
 modem = "[F] Opt-in HONOR90_BASEBAND=1 (Qualcomm SM7450 MSM.1D30.MPSS.DE.3.0.5.101, AF_QIPCRTR, BasebandServer): CommCenter opens qmux1/qmux2 (link 1, stage 3, NAS registration=2, 256+ TX / 287+ RX live QMI frames) and releases cleanly on return; SIM registration/data/calls/SMS untested (no SIM)"
-sensors = "[F] QRTR SSC (lsm6dso accel/gyro 50ms FIFO batched, ak0991x mag + mag_cal, proximity): auto-rotate, 6-DOF DeviceMotion (~1,180 frames/60s, 0 dropped), 9-DOF Compass (IDCM), and network Location all verified live; under-OLED tsl2510 ALS disabled"
+sensors = "[F] QRTR SSC (lsm6dso accel/gyro 50ms FIFO batched, ak0991x mag + mag_cal, proximity) + pure-Rust HIDL android.hardware.gnss@2.1::IGnss/default hardware GPS (auto-fallback from AIDL v1 stub, cb=@2.1, time_injected=true, capabilities=0x363, clean MagicOS release): auto-rotate, 6-DOF DeviceMotion, 9-DOF Compass (IDCM), network Location, and hardware GNSS HAL verified live"
 charger = "[F] USB / bk_battery / ucsi-source-psy (/sys/class/power_supply/*)"
 vibrator = "[F] QTI AIDL IVibrator/default v2 (4/4 live effects played, 0 HAL failures)"
-thermal = "[F] 17 sysfs thermal zones; Honor FAS ceilings lifted/restored cleanly while kernel thermal safeguards stay 100% active (~36.9 C CPU / 32.0 C battery at locked 60 Hz)"
+thermal = "[F] 17 sysfs thermal zones; Phase A PR #508 boot-pace & SoC-aware bg uclamp backoff + KGSL relaxation to 230 MHz at idle + Honor FAS ceilings lifted/restored cleanly (~35-40 C idle SoC, ~32-34 C battery/case, 92.9% idle CPU)"
 
 [treble]
 hw_backend = "treble"

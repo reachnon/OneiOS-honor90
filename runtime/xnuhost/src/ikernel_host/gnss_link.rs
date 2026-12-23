@@ -28,15 +28,18 @@
 //!   One UI's `LocationManagerService` regains full GPS access immediately.
 
 use std::collections::VecDeque;
-use std::ffi::CString;
+use std::ffi::{CStr, CString};
 use std::fmt::Write as _;
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 
 use onebridges::hal::aidl::{self, Connection, Parcel, Reader};
+use onebridges::hal::binder::{self, Binder, Handler, Incoming, Looper};
+use onebridges::hal::hidl::{self, HidlParcel, HidlReader};
 use onebridges::hal::{self, SERVICE_MANAGER, SM_GET_SERVICE};
 use xh_core::{loge, logi};
 
@@ -920,6 +923,574 @@ impl Drop for AidlGnssBackend {
     }
 }
 
+// ---- Android HIDL `android.hardware.gnss@1.0..2.1::IGnss/default` Backend (`/dev/hwbinder`) ----
+
+const HIDL_MANAGER: &CStr = c"android.hidl.manager@1.0::IServiceManager";
+const HIDL_BASE: &CStr = c"android.hidl.base@1.0::IBase";
+const HIDL_DEFAULT_INSTANCE: &CStr = c"default";
+
+const HIDL_GNSS_1_0: &CStr = c"android.hardware.gnss@1.0::IGnss";
+const HIDL_GNSS_1_1: &CStr = c"android.hardware.gnss@1.1::IGnss";
+const HIDL_GNSS_2_0: &CStr = c"android.hardware.gnss@2.0::IGnss";
+const HIDL_GNSS_2_1: &CStr = c"android.hardware.gnss@2.1::IGnss";
+
+const HIDL_GNSS_CB_1_0: &CStr = c"android.hardware.gnss@1.0::IGnssCallback";
+const HIDL_GNSS_CB_1_1: &CStr = c"android.hardware.gnss@1.1::IGnssCallback";
+const HIDL_GNSS_CB_2_0: &CStr = c"android.hardware.gnss@2.0::IGnssCallback";
+const HIDL_GNSS_CB_2_1: &CStr = c"android.hardware.gnss@2.1::IGnssCallback";
+
+const HWM_GET: u32 = 1; // android.hidl.manager@1.0::IServiceManager::get(fqName, name)
+
+// Frozen AOSP HIDL IGnss@1.0..2.1 transaction codes (1-based, sequential across inheritance).
+const H_IGNSS_SET_CALLBACK_1_0: u32 = 1;
+const H_IGNSS_START: u32 = 2;
+const H_IGNSS_STOP: u32 = 3;
+const H_IGNSS_CLEANUP: u32 = 4;
+const H_IGNSS_INJECT_TIME: u32 = 5;
+const H_IGNSS_SET_POSITION_MODE_1_0: u32 = 8;
+const H_IGNSS_SET_CALLBACK_1_1: u32 = 19;
+const H_IGNSS_SET_POSITION_MODE_1_1: u32 = 20;
+const H_IGNSS_SET_CALLBACK_2_0: u32 = 24;
+const H_IGNSS_SET_CALLBACK_2_1: u32 = 34;
+
+// Frozen AOSP HIDL IGnssCallback@1.0..2.1 transaction codes (1-based).
+const H_CB_LOCATION_1_0: u32 = 1;
+const H_CB_STATUS: u32 = 2;
+const H_CB_SV_STATUS_1_0: u32 = 3;
+const H_CB_NMEA: u32 = 4;
+const H_CB_CAPABILITIES_1_0: u32 = 5;
+const H_CB_ACQUIRE_WAKELOCK: u32 = 6;
+const H_CB_RELEASE_WAKELOCK: u32 = 7;
+const H_CB_REQUEST_TIME: u32 = 8;
+const H_CB_SET_SYSTEM_INFO: u32 = 9;
+const H_CB_NAME: u32 = 10;
+const H_CB_REQUEST_LOCATION_1_1: u32 = 11;
+const H_CB_CAPABILITIES_2_0: u32 = 12;
+const H_CB_LOCATION_2_0: u32 = 13;
+const H_CB_REQUEST_LOCATION_2_0: u32 = 14;
+const H_CB_SV_STATUS_2_0: u32 = 15;
+const H_CB_CAPABILITIES_2_1: u32 = 16;
+const H_CB_SV_STATUS_2_1: u32 = 17;
+
+const HIDL_LOCATION_1_0_LEN: usize = 64;
+const HIDL_LOCATION_2_0_LEN: usize = 88;
+const HIDL_SV_INFO_1_0_LEN: usize = 24;
+const HIDL_SV_STATUS_1_0_LEN: usize = 4 + 64 * HIDL_SV_INFO_1_0_LEN;
+const HIDL_SV_INFO_2_0_LEN: usize = 28;
+const HIDL_SV_INFO_2_1_LEN: usize = 40;
+
+const HIDL_GNSS_CALLBACK_OBJ: u64 = 0x474e_5343; // "GNSC"
+const HIDL_GNSS_DEATH_COOKIE: u64 = 0x474e_5344; // "GNSD"
+
+fn hwbinder_device_path(device: Option<&str>) -> String {
+    match device {
+        Some(p) => p.to_owned(),
+        None => Binder::path_from_env("ONEIOS_HWBINDER", "/dev/hwbinder"),
+    }
+}
+
+/// Decodes a HIDL `@1.0::GnssLocation` (64 bytes) or `@2.0::GnssLocation` (88 bytes, whose `v1_0`
+/// sits at offset `0..64`) into [`GnssFix`].
+pub fn decode_hidl_gnss_location(buf: &[u8]) -> Option<GnssFix> {
+    if buf.len() < HIDL_LOCATION_1_0_LEN {
+        return None;
+    }
+    let u16_at = |o: usize| u16::from_ne_bytes([buf[o], buf[o + 1]]);
+    let f32_at = |o: usize| f32::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3]]);
+    let f64_at = |o: usize| {
+        f64::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3], buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7]])
+    };
+    let i64_at = |o: usize| {
+        i64::from_ne_bytes([buf[o], buf[o + 1], buf[o + 2], buf[o + 3], buf[o + 4], buf[o + 5], buf[o + 6], buf[o + 7]])
+    };
+    Some(GnssFix {
+        flags: u32::from(u16_at(0)),
+        satellites_used: 0,
+        satellites_in_view: 0,
+        latitude_deg: f64_at(8),
+        longitude_deg: f64_at(16),
+        altitude_m: f64_at(24),
+        speed_mps: f64::from(f32_at(32)),
+        bearing_deg: f64::from(f32_at(36)),
+        h_accuracy_m: f64::from(f32_at(40)),
+        v_accuracy_m: f64::from(f32_at(44)),
+        speed_accuracy_mps: f64::from(f32_at(48)),
+        bearing_accuracy_deg: f64::from(f32_at(52)),
+        timestamp_ms: i64_at(56),
+    })
+}
+
+/// Decodes a HIDL `@1.0::IGnssCallback.GnssSvStatus` (1540 bytes) into [`SvSummary`].
+pub fn decode_hidl_sv_status_1_0(buf: &[u8]) -> Option<SvSummary> {
+    if buf.len() < HIDL_SV_STATUS_1_0_LEN {
+        return None;
+    }
+    let num_svs = (u32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize).min(64);
+    let mut summary = SvSummary { in_view: num_svs as u16, used: 0, used_svids: Vec::new() };
+    for i in 0..num_svs {
+        let off = 4 + i * HIDL_SV_INFO_1_0_LEN;
+        let svid = i32::from(i16::from_ne_bytes([buf[off], buf[off + 1]]));
+        let sv_flag = i32::from(buf[off + 20]);
+        if (sv_flag & SV_FLAG_USED_IN_FIX) != 0 {
+            summary.used = summary.used.saturating_add(1);
+            if summary.used_svids.len() < 12 {
+                summary.used_svids.push(svid);
+            }
+        }
+    }
+    Some(summary)
+}
+
+/// Decodes a packed HIDL `vec<@2.0::GnssSvInfo>` (elem_size = 28) or `vec<@2.1::GnssSvInfo>`
+/// (elem_size = 40), both of which embed `@1.0::GnssSvInfo` at offset `0..24`.
+pub fn decode_hidl_sv_list(raw: &[u8], count: usize, elem_size: usize) -> SvSummary {
+    let mut summary = SvSummary { in_view: count.min(u16::MAX as usize) as u16, used: 0, used_svids: Vec::new() };
+    for i in 0..count {
+        let off = i * elem_size;
+        if off + HIDL_SV_INFO_1_0_LEN > raw.len() {
+            break;
+        }
+        let svid = i32::from(i16::from_ne_bytes([raw[off], raw[off + 1]]));
+        let sv_flag = i32::from(raw[off + 20]);
+        if (sv_flag & SV_FLAG_USED_IN_FIX) != 0 {
+            summary.used = summary.used.saturating_add(1);
+            if summary.used_svids.len() < 12 {
+                summary.used_svids.push(svid);
+            }
+        }
+    }
+    summary
+}
+
+/// Dispatches an incoming HIDL `IGnssCallback@1.0..2.1` transaction to `on_event`.
+pub fn dispatch_hidl_gnss_callback(code: u32, r: &mut HidlReader<'_>, on_event: &GnssEventCallback) {
+    match code {
+        H_CB_LOCATION_1_0 => {
+            if let Some(buf) = r.buffer(HIDL_LOCATION_1_0_LEN) {
+                if let Some(fix) = decode_hidl_gnss_location(buf) {
+                    on_event(GnssEvent::Location(fix));
+                }
+            }
+        }
+        H_CB_LOCATION_2_0 => {
+            if let Some(buf) = r.buffer(HIDL_LOCATION_2_0_LEN) {
+                if let Some(fix) = decode_hidl_gnss_location(buf) {
+                    on_event(GnssEvent::Location(fix));
+                }
+            }
+        }
+        H_CB_STATUS => {
+            let status = r.i32() & 0xff;
+            if !r.is_bad() {
+                on_event(GnssEvent::Status(status));
+            }
+        }
+        H_CB_SV_STATUS_1_0 => {
+            if let Some(buf) = r.buffer(HIDL_SV_STATUS_1_0_LEN) {
+                if let Some(sv) = decode_hidl_sv_status_1_0(buf) {
+                    on_event(GnssEvent::SvStatus(sv));
+                }
+            }
+        }
+        H_CB_SV_STATUS_2_0 => {
+            if let Some((raw, count, _)) = r.raw_vec(HIDL_SV_INFO_2_0_LEN, 256) {
+                on_event(GnssEvent::SvStatus(decode_hidl_sv_list(raw, count, HIDL_SV_INFO_2_0_LEN)));
+            }
+        }
+        H_CB_SV_STATUS_2_1 => {
+            if let Some((raw, count, _)) = r.raw_vec(HIDL_SV_INFO_2_1_LEN, 256) {
+                on_event(GnssEvent::SvStatus(decode_hidl_sv_list(raw, count, HIDL_SV_INFO_2_1_LEN)));
+            }
+        }
+        H_CB_NMEA => {
+            let _ts = r.u64();
+            if let Some(nmea) = r.string(WIRE_MAX_PAYLOAD) {
+                if let Some(clean) = sanitize_raw_nmea(&nmea) {
+                    on_event(GnssEvent::RawNmea(clean));
+                }
+            }
+        }
+        H_CB_CAPABILITIES_1_0 | H_CB_CAPABILITIES_2_0 | H_CB_CAPABILITIES_2_1 => {
+            let caps = r.i32();
+            if !r.is_bad() {
+                on_event(GnssEvent::Capabilities(caps));
+            }
+        }
+        H_CB_REQUEST_TIME => {
+            on_event(GnssEvent::RequestTime);
+        }
+        H_CB_ACQUIRE_WAKELOCK
+        | H_CB_RELEASE_WAKELOCK
+        | H_CB_SET_SYSTEM_INFO
+        | H_CB_NAME
+        | H_CB_REQUEST_LOCATION_1_1
+        | H_CB_REQUEST_LOCATION_2_0 => {}
+        _ => {}
+    }
+}
+
+struct HidlGnssHandler {
+    on_event: GnssEventCallback,
+}
+
+impl Handler for HidlGnssHandler {
+    fn transaction(&self, tr: Incoming<'_>) {
+        const CHAIN: [&CStr; 5] = [HIDL_GNSS_CB_2_1, HIDL_GNSS_CB_2_0, HIDL_GNSS_CB_1_1, HIDL_GNSS_CB_1_0, HIDL_BASE];
+        let code = tr.code();
+        let (data, offsets) = tr.parts();
+        // SAFETY: driver-owned transaction buffers remain mapped until `tr.finish`.
+        let mut r = unsafe { HidlReader::new(data, offsets) };
+        let mut reply = HidlParcel::new();
+        let answer: Result<(), i32> = (|| {
+            let token = r.token().ok_or(hidl::UNKNOWN_TRANSACTION)?;
+            reply.put_i32(0); // Status::ok()
+            match code {
+                hidl::INTERFACE_CHAIN => {
+                    reply.put_string_vec(&CHAIN);
+                    Ok(())
+                }
+                hidl::INTERFACE_DESCRIPTOR => {
+                    reply.put_string(HIDL_GNSS_CB_2_1);
+                    Ok(())
+                }
+                hidl::GET_HASH_CHAIN => {
+                    reply.put_empty_vec();
+                    Ok(())
+                }
+                hidl::GET_DEBUG_INFO => {
+                    reply.put_struct(&[u64::from(u32::MAX), 0, 1]);
+                    Ok(())
+                }
+                hidl::PING | hidl::SET_HAL_INSTRUMENTATION | hidl::NOTIFY_SYSPROPS_CHANGED | hidl::DEBUG => Ok(()),
+                _ if code <= 0x00ff_ff00 => {
+                    if token == HIDL_GNSS_CB_1_0
+                        || token == HIDL_GNSS_CB_1_1
+                        || token == HIDL_GNSS_CB_2_0
+                        || token == HIDL_GNSS_CB_2_1
+                    {
+                        dispatch_hidl_gnss_callback(code, &mut r, &self.on_event);
+                    }
+                    Ok(())
+                }
+                _ => Err(hidl::UNKNOWN_TRANSACTION),
+            }
+        })();
+        tr.finish(answer.map(|()| &reply as &dyn binder::Outgoing));
+    }
+
+    fn dead(&self, cookie: u64) {
+        if cookie == HIDL_GNSS_DEATH_COOKIE {
+            (self.on_event)(GnssEvent::HalDied);
+        }
+    }
+}
+
+struct ActiveHidlSession {
+    binder: Arc<Binder>,
+    handler: Arc<HidlGnssHandler>,
+    _looper: Looper,
+    handle: u32,
+    version: (u8, u8),
+}
+
+impl ActiveHidlSession {
+    fn call_bool(&self, code: u32, p: &HidlParcel<'_>) -> Result<bool, String> {
+        let reply = self
+            .binder
+            .transact(self.handle, code, p, self.handler.as_ref())
+            .map_err(|e| format!("hwbinder tx {code}: {}", binder::strerror(-e)))?;
+        if let Some(sc) = reply.status_code() {
+            return Err(format!("hwbinder tx {code}: status {sc}"));
+        }
+        let (data, offsets) = reply.parts();
+        // SAFETY: driver-owned reply buffer remains mapped until `reply` drops.
+        let mut r = unsafe { HidlReader::new(data, offsets) };
+        let transport = r.i32();
+        if r.is_bad() || transport != 0 {
+            return Err(format!("hwbinder tx {code}: transport error {transport}"));
+        }
+        let ok = (r.i32() & 0xff) != 0;
+        if r.is_bad() {
+            return Err(format!("hwbinder tx {code}: short reply"));
+        }
+        Ok(ok)
+    }
+
+    fn call_void(&self, code: u32, p: &HidlParcel<'_>) -> Result<(), String> {
+        let reply = self
+            .binder
+            .transact(self.handle, code, p, self.handler.as_ref())
+            .map_err(|e| format!("hwbinder tx {code}: {}", binder::strerror(-e)))?;
+        if let Some(sc) = reply.status_code() {
+            return Err(format!("hwbinder tx {code}: status {sc}"));
+        }
+        let (data, offsets) = reply.parts();
+        // SAFETY: driver-owned reply buffer remains mapped until `reply` drops.
+        let mut r = unsafe { HidlReader::new(data, offsets) };
+        let transport = r.i32();
+        if r.is_bad() || transport != 0 {
+            return Err(format!("hwbinder tx {code}: transport error {transport}"));
+        }
+        Ok(())
+    }
+
+    fn teardown(&mut self) {
+        let mut stop_p = HidlParcel::new();
+        stop_p.put_token(HIDL_GNSS_1_0);
+        let _ = self.call_bool(H_IGNSS_STOP, &stop_p);
+
+        let mut clean_p = HidlParcel::new();
+        clean_p.put_token(HIDL_GNSS_1_0);
+        let _ = self.call_void(H_IGNSS_CLEANUP, &clean_p);
+
+        self.binder.release(self.handle);
+    }
+}
+
+fn hidl_get_gnss_service(binder: &Binder, handler: &dyn Handler) -> Result<(u32, (u8, u8)), String> {
+    const VERSIONS: [((u8, u8), &CStr); 4] =
+        [((2, 1), HIDL_GNSS_2_1), ((2, 0), HIDL_GNSS_2_0), ((1, 1), HIDL_GNSS_1_1), ((1, 0), HIDL_GNSS_1_0)];
+    for &(ver, fqname) in &VERSIONS {
+        let mut p = HidlParcel::new();
+        p.put_token(HIDL_MANAGER);
+        p.put_string(fqname);
+        p.put_string(HIDL_DEFAULT_INSTANCE);
+        let Ok(reply) = binder.transact(0, HWM_GET, &p, handler) else {
+            continue;
+        };
+        if reply.status_code().is_some() {
+            continue;
+        }
+        let (data, offsets) = reply.parts();
+        // SAFETY: driver-owned reply buffer remains mapped until `reply` drops.
+        let mut r = unsafe { HidlReader::new(data, offsets) };
+        let transport = r.i32();
+        if r.is_bad() || transport != 0 {
+            continue;
+        }
+        if let Some(handle) = r.handle() {
+            if handle != 0 {
+                let _ = binder.acquire(handle);
+                return Ok((handle, ver));
+            }
+        }
+    }
+    Err("no android.hardware.gnss@1.0..2.1::IGnss/default on /dev/hwbinder".into())
+}
+
+fn encode_hidl_set_position_mode(version: (u8, u8), min_interval_ms: i32) -> (u32, HidlParcel<'static>) {
+    let mut p = HidlParcel::new();
+    let interval = min_interval_ms.clamp(MIN_INTERVAL_CLAMP_MS, MAX_INTERVAL_CLAMP_MS) as u32;
+    if version >= (1, 1) {
+        p.put_token(HIDL_GNSS_1_1);
+        p.put_i32(POSITION_MODE_STANDALONE); // GnssPositionMode (uint8_t, 4-byte padded)
+        p.put_u32(POSITION_RECURRENCE_PERIODIC as u32);
+        p.put_u32(interval);
+        p.put_u32(0); // preferredAccuracyMeters
+        p.put_u32(0); // preferredTimeMs
+        p.put_i32(0); // lowPowerMode = false
+        (H_IGNSS_SET_POSITION_MODE_1_1, p)
+    } else {
+        p.put_token(HIDL_GNSS_1_0);
+        p.put_i32(POSITION_MODE_STANDALONE);
+        p.put_u32(POSITION_RECURRENCE_PERIODIC as u32);
+        p.put_u32(interval);
+        p.put_u32(0);
+        p.put_u32(0);
+        (H_IGNSS_SET_POSITION_MODE_1_0, p)
+    }
+}
+
+fn encode_hidl_inject_time(time_ms: i64, time_reference_ms: i64, uncertainty_ms: i32) -> HidlParcel<'static> {
+    let mut p = HidlParcel::new();
+    p.put_token(HIDL_GNSS_1_0);
+    p.put_u64(time_ms as u64);
+    p.put_u64(time_reference_ms as u64);
+    p.put_i32(uncertainty_ms);
+    p
+}
+
+/// Pure-Rust HIDL `android.hardware.gnss@1.0..2.1::IGnss/default` backend over `/dev/hwbinder`.
+/// Used on devices whose vendor GNSS HAL registers HIDL (or only exposes an AIDL v1 stub without
+/// `IGnss::start`).
+pub struct HidlGnssBackend {
+    device: Option<String>,
+    session: Mutex<Option<ActiveHidlSession>>,
+}
+
+impl HidlGnssBackend {
+    pub fn new(device: Option<String>) -> Self {
+        Self { device, session: Mutex::new(None) }
+    }
+
+    /// Read-only HAL probe over `/dev/hwbinder`. Never calls `setCallback`, `start`, or `cleanup`.
+    pub fn probe(device: Option<&str>) -> Result<(u8, u8), String> {
+        struct NoopHandler;
+        impl Handler for NoopHandler {
+            fn transaction(&self, tr: Incoming<'_>) {
+                tr.finish(Err(hidl::UNKNOWN_TRANSACTION));
+            }
+        }
+        let path = hwbinder_device_path(device);
+        let binder = Binder::open(Path::new(&path))
+            .map_err(|e| format!("gnss hwbinder open {path}: {}", binder::strerror(e.errno())))?;
+        let (handle, ver) = hidl_get_gnss_service(&binder, &NoopHandler)?;
+        binder.release(handle);
+        Ok(ver)
+    }
+}
+
+impl GnssBackend for HidlGnssBackend {
+    fn label(&self) -> &'static str {
+        "HIDL IGnss/default"
+    }
+
+    fn start(&self, min_interval_ms: i32, on_event: GnssEventCallback) -> Result<(), String> {
+        self.stop();
+
+        let path = hwbinder_device_path(self.device.as_deref());
+        let binder = Arc::new(
+            Binder::open(Path::new(&path))
+                .map_err(|e| format!("gnss hwbinder open {path}: {}", binder::strerror(e.errno())))?,
+        );
+        let handler = Arc::new(HidlGnssHandler { on_event });
+        let looper =
+            Looper::start(binder.clone(), handler.clone()).map_err(|e| format!("gnss hwbinder looper: {e}"))?;
+
+        let (handle, version) = hidl_get_gnss_service(&binder, handler.as_ref())?;
+        let _ = binder.watch(handle, HIDL_GNSS_DEATH_COOKIE);
+
+        let mut sess = ActiveHidlSession { binder, handler, _looper: looper, handle, version };
+
+        // 1. Register IGnssCallback at the highest supported version, falling back downward.
+        let mut cb_candidates: Vec<((u8, u8), &CStr, u32)> = Vec::new();
+        if version >= (2, 1) {
+            cb_candidates.push(((2, 1), HIDL_GNSS_2_1, H_IGNSS_SET_CALLBACK_2_1));
+        }
+        if version >= (2, 0) {
+            cb_candidates.push(((2, 0), HIDL_GNSS_2_0, H_IGNSS_SET_CALLBACK_2_0));
+        }
+        if version >= (1, 1) {
+            cb_candidates.push(((1, 1), HIDL_GNSS_1_1, H_IGNSS_SET_CALLBACK_1_1));
+        }
+        cb_candidates.push(((1, 0), HIDL_GNSS_1_0, H_IGNSS_SET_CALLBACK_1_0));
+
+        let mut cb_ver = None;
+        let mut last_err = String::new();
+        for (ver, token, code) in cb_candidates {
+            let mut p = HidlParcel::new();
+            p.put_token(token);
+            p.put_binder(HIDL_GNSS_CALLBACK_OBJ, HIDL_GNSS_CALLBACK_OBJ);
+            match sess.call_bool(code, &p) {
+                Ok(true) => {
+                    cb_ver = Some(ver);
+                    break;
+                }
+                Ok(false) => last_err = format!("setCallback @{}.{} returned false", ver.0, ver.1),
+                Err(e) => last_err = format!("setCallback @{}.{}: {e}", ver.0, ver.1),
+            }
+        }
+        let Some(active_cb) = cb_ver else {
+            sess.binder.release(sess.handle);
+            return Err(format!("HIDL IGnss.setCallback failed: {last_err}"));
+        };
+
+        // 2. Inject host UTC time before start() for fast TTFF.
+        let (utc_ms, boot_ms) = host_gnss_time_ms();
+        let time_injected = if utc_ms > 0 {
+            let tp = encode_hidl_inject_time(utc_ms, boot_ms, DEFAULT_TIME_UNCERTAINTY_MS);
+            sess.call_bool(H_IGNSS_INJECT_TIME, &tp).unwrap_or(false)
+        } else {
+            false
+        };
+
+        // 3. Configure periodic standalone positioning mode.
+        let (pm_code, pm_p) = encode_hidl_set_position_mode(version, min_interval_ms);
+        match sess.call_bool(pm_code, &pm_p) {
+            Ok(true) => {}
+            Ok(false) => {
+                logi!("ikernel: gnss: HIDL setPositionMode({min_interval_ms}ms) returned false (continuing)")
+            }
+            Err(e) => {
+                logi!("ikernel: gnss: HIDL setPositionMode({min_interval_ms}ms) err={e} (continuing)")
+            }
+        }
+
+        // 4. Start location fixes.
+        let mut start_p = HidlParcel::new();
+        start_p.put_token(HIDL_GNSS_1_0);
+        match sess.call_bool(H_IGNSS_START, &start_p) {
+            Ok(true) => {}
+            Ok(false) => {
+                sess.teardown();
+                return Err("HIDL IGnss.start returned false".into());
+            }
+            Err(e) => {
+                sess.teardown();
+                return Err(format!("HIDL IGnss.start failed: {e}"));
+            }
+        }
+
+        logi!(
+            "ikernel: gnss: HIDL android.hardware.gnss@{}.{}::IGnss/default active (cb=@{}.{}, interval={}ms, time_injected={})",
+            version.0,
+            version.1,
+            active_cb.0,
+            active_cb.1,
+            min_interval_ms,
+            time_injected
+        );
+
+        let mut guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        *guard = Some(sess);
+        Ok(())
+    }
+
+    fn stop(&self) {
+        let session = self.session.lock().unwrap_or_else(PoisonError::into_inner).take();
+        if let Some(mut s) = session {
+            let ver = s.version;
+            s.teardown();
+            drop(s);
+            logi!(
+                "ikernel: gnss: HIDL android.hardware.gnss@{}.{}::IGnss/default stopped and cleaned up (released for host)",
+                ver.0,
+                ver.1
+            );
+        }
+    }
+
+    fn set_interval_ms(&self, min_interval_ms: i32) -> Result<(), String> {
+        let guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(s) = guard.as_ref() else {
+            return Ok(());
+        };
+        let (code, p) = encode_hidl_set_position_mode(s.version, min_interval_ms);
+        match s.call_bool(code, &p)? {
+            true => Ok(()),
+            false => Err("HIDL IGnss.setPositionMode returned false".into()),
+        }
+    }
+
+    fn inject_time(&self, time_ms: i64, time_reference_ms: i64, uncertainty_ms: i32) -> Result<(), String> {
+        let guard = self.session.lock().unwrap_or_else(PoisonError::into_inner);
+        let Some(s) = guard.as_ref() else {
+            return Ok(());
+        };
+        let tp = encode_hidl_inject_time(time_ms, time_reference_ms, uncertainty_ms);
+        match s.call_bool(H_IGNSS_INJECT_TIME, &tp)? {
+            true => Ok(()),
+            false => Err("HIDL IGnss.injectTime returned false".into()),
+        }
+    }
+}
+
+impl Drop for HidlGnssBackend {
+    fn drop(&mut self) {
+        self.stop();
+    }
+}
+
 // ---- Unix Socket & Eventfd Helpers ----
 
 fn bind_stream(path: &str) -> io::Result<OwnedFd> {
@@ -1072,18 +1643,43 @@ pub struct GnssServer {
 }
 
 impl GnssServer {
-    /// Probes Android's `android.hardware.gnss.IGnss/default` HAL and starts listening on `socket_path`.
-    /// Returns `None` if no GNSS HAL is registered on `/dev/binder`.
+    /// Probes Android's GNSS HAL (`android.hardware.gnss.IGnss/default` v2+ on `/dev/binder`,
+    /// falling back to HIDL `android.hardware.gnss@1.0..2.1::IGnss/default` on `/dev/hwbinder`
+    /// when AIDL is absent or only exposes a v1 stub without `IGnss::start`) and starts listening
+    /// on `socket_path`.
     pub fn start(socket_path: String) -> Option<Self> {
-        let ver = match AidlGnssBackend::probe(None) {
-            Ok(v) => v,
-            Err(why) => {
-                logi!("ikernel: gnss: off ({})", why);
-                return None;
+        match AidlGnssBackend::probe(None) {
+            Ok(v) if v >= 2 => {
+                logi!("ikernel: gnss: probed {} v{}", GNSS_INSTANCE, v);
+                Self::start_with(GnssConfig::new(socket_path), Arc::new(AidlGnssBackend::new(None)))
             }
-        };
-        logi!("ikernel: gnss: probed {} v{}", GNSS_INSTANCE, ver);
-        Self::start_with(GnssConfig::new(socket_path), Arc::new(AidlGnssBackend::new(None)))
+            aidl_res => {
+                if let Ok(ver) = HidlGnssBackend::probe(None) {
+                    if let Ok(v) = aidl_res {
+                        logi!(
+                            "ikernel: gnss: {} v{} lacks v2 start(); using HIDL android.hardware.gnss@{}.{}::IGnss/default",
+                            GNSS_INSTANCE,
+                            v,
+                            ver.0,
+                            ver.1
+                        );
+                    } else {
+                        logi!("ikernel: gnss: probed HIDL android.hardware.gnss@{}.{}::IGnss/default", ver.0, ver.1);
+                    }
+                    return Self::start_with(GnssConfig::new(socket_path), Arc::new(HidlGnssBackend::new(None)));
+                }
+                match aidl_res {
+                    Ok(v) => {
+                        logi!("ikernel: gnss: probed {} v{} (no HIDL fallback)", GNSS_INSTANCE, v);
+                        Self::start_with(GnssConfig::new(socket_path), Arc::new(AidlGnssBackend::new(None)))
+                    }
+                    Err(why) => {
+                        logi!("ikernel: gnss: off ({})", why);
+                        None
+                    }
+                }
+            }
+        }
     }
 
     /// Starts listening with an explicit [`GnssBackend`] (used by [`Self::start`] and host unit tests).
@@ -1855,5 +2451,85 @@ mod tests {
         drop(c2);
         assert!(backend.wait_active(false, Duration::from_secs(2)));
         server.stop();
+    }
+
+    #[test]
+    fn hidl_gnss_location_sv_and_nmea_callbacks_decode() {
+        // Build a synthetic HIDL @2.0::GnssLocation (88 bytes; @1.0 at offset 0..64).
+        let mut loc20 = [0u8; HIDL_LOCATION_2_0_LEN];
+        let flags: u16 = (HAS_LAT_LONG | HAS_ALTITUDE | HAS_SPEED | HAS_BEARING | HAS_HORIZONTAL_ACCURACY) as u16;
+        loc20[0..2].copy_from_slice(&flags.to_ne_bytes());
+        loc20[8..16].copy_from_slice(&45.8150f64.to_ne_bytes());
+        loc20[16..24].copy_from_slice(&15.9819f64.to_ne_bytes());
+        loc20[24..32].copy_from_slice(&122.5f64.to_ne_bytes());
+        loc20[32..36].copy_from_slice(&1.5f32.to_ne_bytes());
+        loc20[36..40].copy_from_slice(&180.0f32.to_ne_bytes());
+        loc20[40..44].copy_from_slice(&4.2f32.to_ne_bytes());
+        loc20[56..64].copy_from_slice(&1_797_172_245_000i64.to_ne_bytes());
+
+        let events: Arc<Mutex<Vec<GnssEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let ev_in = Arc::clone(&events);
+        let cb: GnssEventCallback = Arc::new(move |ev| ev_in.lock().unwrap().push(ev));
+
+        // 1. gnssLocationCb_2_0 (code 13)
+        let mut p_loc = HidlParcel::new();
+        p_loc.put_token(HIDL_GNSS_CB_2_0);
+        p_loc.put_buffer(&loc20);
+        let mut r = p_loc.reader();
+        assert_eq!(r.token(), Some(HIDL_GNSS_CB_2_0));
+        dispatch_hidl_gnss_callback(H_CB_LOCATION_2_0, &mut r, &cb);
+
+        // 2. gnssSvStatusCb_2_1 (code 17): 2 satellites, 1 used in fix (svid 12)
+        let mut svs = [0u8; 2 * HIDL_SV_INFO_2_1_LEN];
+        svs[0..2].copy_from_slice(&12i16.to_ne_bytes());
+        svs[20] = SV_FLAG_USED_IN_FIX as u8;
+        svs[HIDL_SV_INFO_2_1_LEN..HIDL_SV_INFO_2_1_LEN + 2].copy_from_slice(&24i16.to_ne_bytes());
+        svs[HIDL_SV_INFO_2_1_LEN + 20] = 0;
+        let sv_summary = decode_hidl_sv_list(&svs, 2, HIDL_SV_INFO_2_1_LEN);
+        assert_eq!(sv_summary.in_view, 2);
+        assert_eq!(sv_summary.used, 1);
+        assert_eq!(sv_summary.used_svids, vec![12]);
+
+        // 3. gnssNmeaCb (code 4)
+        let valid_nmea = format_nmea("GPGGA,000000.00,,,,,0,00,1.0,0.0,M,0.0,M,,");
+        let nmea_cstr = CString::new(valid_nmea.as_str()).unwrap();
+        let mut p_nmea = HidlParcel::new();
+        p_nmea.put_token(HIDL_GNSS_CB_1_0);
+        p_nmea.put_u64(1_797_172_245_000);
+        p_nmea.put_string(&nmea_cstr);
+        let mut r_nmea = p_nmea.reader();
+        assert_eq!(r_nmea.token(), Some(HIDL_GNSS_CB_1_0));
+        dispatch_hidl_gnss_callback(H_CB_NMEA, &mut r_nmea, &cb);
+
+        // 4. gnssStatusCb (code 2) & gnssRequestTimeCb (code 8)
+        let mut p_st = HidlParcel::new();
+        p_st.put_token(HIDL_GNSS_CB_1_0);
+        p_st.put_i32(1);
+        let mut r_st = p_st.reader();
+        assert_eq!(r_st.token(), Some(HIDL_GNSS_CB_1_0));
+        dispatch_hidl_gnss_callback(H_CB_STATUS, &mut r_st, &cb);
+
+        let mut p_rt = HidlParcel::new();
+        p_rt.put_token(HIDL_GNSS_CB_1_0);
+        let mut r_rt = p_rt.reader();
+        assert_eq!(r_rt.token(), Some(HIDL_GNSS_CB_1_0));
+        dispatch_hidl_gnss_callback(H_CB_REQUEST_TIME, &mut r_rt, &cb);
+
+        let got = events.lock().unwrap();
+        assert_eq!(got.len(), 4);
+        match &got[0] {
+            GnssEvent::Location(f) => {
+                assert_eq!(f.flags, u32::from(flags));
+                assert!((f.latitude_deg - 45.8150).abs() < 1e-6);
+                assert!((f.longitude_deg - 15.9819).abs() < 1e-6);
+                assert!((f.altitude_m - 122.5).abs() < 1e-6);
+                assert!((f.h_accuracy_m - 4.2).abs() < 1e-4);
+                assert_eq!(f.timestamp_ms, 1_797_172_245_000);
+            }
+            other => panic!("expected Location, got {other:?}"),
+        }
+        assert_eq!(got[1], GnssEvent::RawNmea(valid_nmea));
+        assert_eq!(got[2], GnssEvent::Status(1));
+        assert_eq!(got[3], GnssEvent::RequestTime);
     }
 }

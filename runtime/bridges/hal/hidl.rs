@@ -781,6 +781,38 @@ impl<'a> HidlReader<'a> {
         Some((0..count).map(|i| ne::u32(bytes, i * 4)).collect())
     }
 
+    /// The next `hidl_string` (NUL-terminated embedded buffer, at most `max` bytes excluding NUL).
+    pub fn string(&mut self, max: usize) -> Option<String> {
+        let parent_index = self.next_object as u64;
+        let top = BufferObject::parse(self.next_object(BUFFER_OBJECT)?);
+        let child = BufferObject::parse(self.next_object(BUFFER_OBJECT)?);
+        if top.kind != TYPE_PTR
+            || child.kind != TYPE_PTR
+            || top.length != HIDL_REF as u64
+            || top.buffer == 0
+            || child.flags & BUFFER_HAS_PARENT == 0
+            || child.parent != parent_index
+            || child.parent_offset != 0
+        {
+            self.bad = true;
+            return None;
+        }
+        // SAFETY: top.buffer is a 16-byte hidl_ref carried by this parcel.
+        let r = unsafe { std::slice::from_raw_parts(top.buffer as *const u8, HIDL_REF) };
+        let size = ne::u32(r, 8) as usize;
+        if size > max || (size as u64) > child.length {
+            self.bad = true;
+            return None;
+        }
+        if size == 0 || child.buffer == 0 {
+            return Some(String::new());
+        }
+        // SAFETY: child.buffer holds at least `size` bytes carried by this parcel.
+        let raw = unsafe { std::slice::from_raw_parts(child.buffer as *const u8, size) };
+        let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+        Some(String::from_utf8_lossy(&raw[..end]).into_owned())
+    }
+
     /// The next strong binder: a handle, or None for a null or local object (bad when there is none).
     pub fn handle(&mut self) -> Option<u32> {
         let o = super::aidl::FlatObject::parse(self.next_object(FLAT_OBJECT)?);

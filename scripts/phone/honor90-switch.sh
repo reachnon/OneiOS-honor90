@@ -12,7 +12,7 @@
 #   honor90_switch.sh stop
 #   honor90_switch.sh status
 #   honor90_switch.sh monitor start|stop|status
-#   honor90_switch.sh config [hz=60|120] [scale=2|3] [ubwc=0|1]
+#   honor90_switch.sh config [hz=60|90|120] [scale=2|3] [ubwc=0|1] [fb_prim=overlap|no_flush|off]
 #   honor90_switch.sh log [lines]
 set -eu
 
@@ -193,10 +193,10 @@ do_config() {
     load_conf
     for arg in "$@"; do
         case "$arg" in
-            hz=60|hz=120) PANEL_HZ="${arg#hz=}" ;;
+            hz=60|hz=90|hz=120) PANEL_HZ="${arg#hz=}" ;;
             scale=2|scale=3) RENDER_SCALE="${arg#scale=}" ;;
             ubwc=0|ubwc=1) SCANOUT_UBWC="${arg#ubwc=}" ;;
-            fb_prim=overlap|fb_prim=off) FB_PRIM_MODE="${arg#fb_prim=}" ;;
+            fb_prim=overlap|fb_prim=no_flush|fb_prim=off) FB_PRIM_MODE="${arg#fb_prim=}" ;;
             *) echo "invalid config arg: $arg" >&2; exit 2 ;;
         esac
     done
