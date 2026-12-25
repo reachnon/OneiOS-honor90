@@ -1,3 +1,12 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: OneiOS Honor 90 <oneios@localhost>
+Date: Tue, 22 Dec 2026 21:49:00 +0100
+Subject: [PATCH] turnip/a6xx: restrict GMEM mutable transfer swap fixup to A7XX+
+
+On Adreno 6xx (FD644 / a6xx_gen4), applying the A7xx mutable BGRA8 GMEM
+transfer swap fixup inverted R/B channels in the iOS App Switcher. Guard
+the fixup with CHIP >= A7XX while keeping A7xx behavior unchanged.
+---
 diff --git a/src/freedreno/vulkan/tu_clear_blit.cc b/src/freedreno/vulkan/tu_clear_blit.cc
 index 8fe9e8f..dfd36d0 100644
 --- a/src/freedreno/vulkan/tu_clear_blit.cc

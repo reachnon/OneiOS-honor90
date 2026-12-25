@@ -2822,7 +2822,7 @@ fn camera_profile_item(adb: &Adb, camera_lenses: CameraLenses, source: &[u8], wo
         (result.out.trim() != "@@NO_INVENTORY").then_some(result.out)
     };
     let lenses = camera_lens_map(model.trim(), camera_lenses, raw.as_deref())?;
-    let patched = oneios_fwprep::camera::configure_camera_profile(source, &lenses)
+    let patched = oneios_fwprep::camera::configure_camera_profile(source, &lenses, model.trim())
         .map_err(|e| anyhow!("configure_camera_profile(V54): {e}"))?;
     let cam_out = work.join("AVCaptureSession.patched.plist");
     fs::write(&cam_out, &patched)?;

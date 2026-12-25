@@ -369,7 +369,7 @@ fn prepare_camera(stage: &Path, root: &Path, tmp: &Path) -> Result<()> {
     let source = root.join(if saved { CAM_ORIG } else { CAM });
     regular(&source)?;
     let original = fs::read(source)?;
-    let patched = camera::configure_camera_profile(&original, &lenses).map_err(|e| anyhow::anyhow!("{e}"))?;
+    let patched = camera::configure_camera_profile(&original, &lenses, model).map_err(|e| anyhow::anyhow!("{e}"))?;
     fs::create_dir_all(tmp.join(CAM).parent().unwrap())?;
     if !saved {
         fs::write(tmp.join(CAM_ORIG), original)?;

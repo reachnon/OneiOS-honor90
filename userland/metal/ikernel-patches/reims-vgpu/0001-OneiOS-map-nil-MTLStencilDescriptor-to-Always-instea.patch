@@ -25,7 +25,7 @@ Fix both sides:
  2 files changed, 46 insertions(+)
 
 diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/state.rs b/crates/reims-vgpu-vulkan/src/rt_platform/state.rs
-index ac279b8..f5ab50c 100644
+index ac279b8952ca9fdc150029e43ef26f1a6c6c1f34..f5ab50c3ef91e8f56aa9fe14f456d0de0ac63054 100644
 --- a/crates/reims-vgpu-vulkan/src/rt_platform/state.rs
 +++ b/crates/reims-vgpu-vulkan/src/rt_platform/state.rs
 @@ -128,7 +128,24 @@ pub fn rt_sampler_descriptor(d: &SamplerDesc) -> Result<rt::SamplerDescriptor, S
@@ -84,7 +84,7 @@ index ac279b8..f5ab50c 100644
  
      /// Sampler and depth-stencil states on the GPU the test holds: one the guest does not place
 diff --git a/guest/bundle/src/RgfxDepthStencilState.mm b/guest/bundle/src/RgfxDepthStencilState.mm
-index 561abe8..2389de4 100644
+index 561abe80e6cdf23d78c39258e105f9de06eb5a3e..2389de4ab9633c74eaae22968597888b1c3ccdbb 100644
 --- a/guest/bundle/src/RgfxDepthStencilState.mm
 +++ b/guest/bundle/src/RgfxDepthStencilState.mm
 @@ -12,6 +12,12 @@ RgfxStencilDescriptor RgfxStencilOf(MTLStencilDescriptor *s)
@@ -100,6 +100,3 @@ index 561abe8..2389de4 100644
  		return out;
  	}
  	out.stencil_compare = static_cast<uint32_t>(s.stencilCompareFunction);
--- 
-2.56.1
-

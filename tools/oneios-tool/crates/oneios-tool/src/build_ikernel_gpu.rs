@@ -13,6 +13,8 @@
 //!   (`libvulkan_freedreno.so`, or uses prebuilt `TURNIP` + `TURNIP_NOTICES`) + `LICENSES.txt`.
 //! - `bundle`: builds and ad-hoc signs the iOS `reims-graphics.bundle` with OneiOS's iOS toolchain
 //!   (`guest/System/Library/Extensions/reims-graphics.bundle`).
+//! - `bundle-mac`: builds the universal (`arm64e arm64`) macOS `reims-graphics.bundle` into
+//!   `guest-mac/System/Library/Extensions/reims-graphics.bundle/` (requires a macOS host with Xcode/macOS SDK).
 
 use crate::build_ikernel::{
     cargo_progress, copy_into_place, ios_allocator, logged, ndk_bin, ninja_progress, run_parallel, stage, Ctx, GpuPart,
@@ -63,7 +65,8 @@ const BUNDLE_CORE_CPP: [&str; 27] = [
     "RgfxVideoH265",
 ];
 const ADRENOTOOLS_HOOKS: [&str; 4] = ["main_hook", "hook_impl", "file_redirect_hook", "gsl_alloc_hook"];
-const DEFAULT_PARTS: [GpuPart; 5] = [GpuPart::Lib, GpuPart::Host, GpuPart::Record, GpuPart::Driver, GpuPart::Bundle];
+const DEFAULT_PARTS: [GpuPart; 6] =
+    [GpuPart::Lib, GpuPart::Host, GpuPart::Record, GpuPart::Driver, GpuPart::Bundle, GpuPart::NativeMetal];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct SourcePin {
@@ -470,13 +473,20 @@ fn android_gpu_cargo_env(cmd: &mut Command, tools: &Path) {
     let cc = tools.join(format!("aarch64-linux-android{GPU_API}-clang"));
     let cxx = tools.join(format!("aarch64-linux-android{GPU_API}-clang++"));
     let ar = tools.join("llvm-ar");
+    let ranlib = tools.join("llvm-ranlib");
     cmd.env_remove("CARGO")
         .env_remove("RUSTC")
         .env_remove("RUSTUP_TOOLCHAIN")
         .env("CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER", &cc)
         .env("CC_aarch64_linux_android", &cc)
         .env("CXX_aarch64_linux_android", &cxx)
+        .env("AR", &ar)
         .env("AR_aarch64_linux_android", &ar)
+        .env("RANLIB_aarch64_linux_android", &ranlib)
+        .env("RANLIB", &ranlib)
+        // jemalloc's Autoconf configure only uses the host ranlib. Seed its cache variable because
+        // NDK's llvm-ranlib is not named <target>-ranlib and Apple's ranlib rejects Android ELF.
+        .env("ac_cv_prog_RANLIB", &ranlib)
         .env("RVG_COMMITTED_METALLIBS", "1");
 }
 
@@ -488,7 +498,9 @@ fn build_lib(ctx: &Ctx, rvg: &Path, m2v: &Path) -> Result<Vec<PathBuf>> {
         ));
     }
     let (_, tools) = ndk_bin()?;
-    let target_dir = ctx.cache.join("gpu/cargo-reims");
+    // Keep host-ranlib archives from older Mac builds out of Cargo's cache: those archives have no
+    // Android ELF members even though Cargo marks the crate as fresh.
+    let target_dir = ctx.cache.join("gpu/cargo-reims-ndk-archive-v3");
     let dist = ctx.cache.join("gpu/dist");
     fs::create_dir_all(dist.join("lib")).map_err(|e| e.to_string())?;
     fs::create_dir_all(dist.join("bin")).map_err(|e| e.to_string())?;
@@ -1136,24 +1148,36 @@ fn probe_reims_sdk(clang: impl Fn() -> Command, obj_dir: &Path) -> Result<Vec<&'
     Ok(flags)
 }
 
-fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>> {
-    let bundle_src = rvg.join("guest/bundle");
-    let compat = idroid_src.join("gpu/bundle/compat");
-    let obj_dir = ctx.cache.join("gpu/bundle/obj");
-    let _ = fs::remove_dir_all(&obj_dir);
-    fs::create_dir_all(&obj_dir).map_err(|e| format!("{}: {e}", obj_dir.display()))?;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum BundleUnitKind {
+    Cpp,
+    ObjCpp,
+    ObjC,
+}
 
-    let clangxx = ctx.root.join("scripts/ios/ios-clang++");
-    let ios_min = std::env::var("IOS_MIN").unwrap_or_else(|_| "27.0".to_owned());
-    let target = format!("arm64e-apple-ios{ios_min}");
-    let clang = || {
-        let mut cmd = Command::new(&clangxx);
-        cmd.current_dir(&ctx.root).env("IOS_MIN", &ios_min).env("IOS_TARGET", &target).args(["-target", &target]);
-        cmd
-    };
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) struct BundleUnit {
+    pub source: PathBuf,
+    pub kind: BundleUnitKind,
+}
 
-    let mut units: Vec<(PathBuf, bool)> =
-        BUNDLE_CORE_CPP.iter().map(|name| (bundle_src.join("src").join(format!("{name}.cpp")), false)).collect();
+/// Collect the compilation units for `reims-graphics.bundle` in deterministic order:
+/// Reims C++ core sources, Reims Objective-C++ sources, iDroid's SpringBoard Home Screen
+/// clock-icon ticking hook (`gpu/bundle/clock_icon_ticks.m`, iDroid #2808), and OneiOS's
+/// `DisplayLinks.inc` when present.
+pub(crate) fn bundle_units(
+    repo_root: &Path,
+    idroid_src: &Path,
+    bundle_src: &Path,
+    obj_dir: &Path,
+) -> Result<Vec<BundleUnit>> {
+    let mut units: Vec<BundleUnit> = BUNDLE_CORE_CPP
+        .iter()
+        .map(|name| BundleUnit {
+            source: bundle_src.join("src").join(format!("{name}.cpp")),
+            kind: BundleUnitKind::Cpp,
+        })
+        .collect();
     let mut mm_files = Vec::new();
     for entry in fs::read_dir(bundle_src.join("src")).map_err(|e| format!("{}: {e}", bundle_src.display()))? {
         let path = entry.map_err(|e| format!("{}: {e}", bundle_src.display()))?.path();
@@ -1163,15 +1187,102 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     }
     mm_files.sort();
     for mm in mm_files {
-        units.push((mm, true));
+        units.push(BundleUnit { source: mm, kind: BundleUnitKind::ObjCpp });
     }
-    let dl_inc = ctx.root.join("userland/metal/DisplayLinks.inc");
+    let clock_ticks = idroid_src.join("gpu/bundle/clock_icon_ticks.m");
+    if !clock_ticks.is_file() {
+        return Err(format!("missing required iDroid GPU bundle source {}", clock_ticks.display()));
+    }
+    units.push(BundleUnit { source: clock_ticks, kind: BundleUnitKind::ObjC });
+
+    let dl_inc = repo_root.join("userland/metal/DisplayLinks.inc");
     if dl_inc.is_file() {
         let dl_mm = obj_dir.join("OneiOSDisplayLinks.mm");
         fs::write(&dl_mm, format!("#include \"{}\"\n", dl_inc.display()))
             .map_err(|e| format!("{}: {e}", dl_mm.display()))?;
-        units.push((dl_mm, true));
+        units.push(BundleUnit { source: dl_mm, kind: BundleUnitKind::ObjCpp });
     }
+    Ok(units)
+}
+
+/// Select the iOS compiler driver (`ios-clang` or `ios-clang++`) and arguments for one bundle unit.
+pub(crate) fn bundle_compile_spec(
+    unit: &BundleUnit,
+    compat: &Path,
+    src_inc: &Path,
+    wire_inc: &Path,
+    prefix_hdr: &Path,
+    sdk_compat_hdr: Option<&Path>,
+    sdk_flags: &[&str],
+    obj: &Path,
+) -> (&'static str, Vec<std::ffi::OsString>) {
+    use std::ffi::OsString;
+    let mut args: Vec<OsString> = Vec::new();
+    let driver = match unit.kind {
+        BundleUnitKind::ObjC => {
+            for flag in ["-Os", "-Wall", "-Wextra", "-Werror", "-fobjc-arc"] {
+                args.push(flag.into());
+            }
+            "ios-clang"
+        }
+        BundleUnitKind::Cpp | BundleUnitKind::ObjCpp => {
+            for flag in ["-std=c++17", "-Os", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-ferror-limit=0"]
+            {
+                args.push(flag.into());
+            }
+            for inc in [compat, src_inc, wire_inc] {
+                args.push("-I".into());
+                args.push(inc.as_os_str().to_owned());
+            }
+            if unit.kind == BundleUnitKind::ObjCpp {
+                for flag in [
+                    "-fobjc-arc",
+                    "-Wno-unguarded-availability-new",
+                    "-Wno-deprecated-declarations",
+                    "-Wno-objc-protocol-method-implementation",
+                    "-Wno-protocol",
+                    "-Wno-incomplete-implementation",
+                    "-Wno-objc-protocol-property-synthesis",
+                    "-include",
+                ] {
+                    args.push(flag.into());
+                }
+                args.push(prefix_hdr.as_os_str().to_owned());
+                if let Some(compat_hdr) = sdk_compat_hdr {
+                    for flag in sdk_flags {
+                        args.push((*flag).into());
+                    }
+                    args.push("-include".into());
+                    args.push(compat_hdr.as_os_str().to_owned());
+                }
+            }
+            "ios-clang++"
+        }
+    };
+    args.push("-c".into());
+    args.push(unit.source.as_os_str().to_owned());
+    args.push("-o".into());
+    args.push(obj.as_os_str().to_owned());
+    (driver, args)
+}
+
+fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>> {
+    let bundle_src = rvg.join("guest/bundle");
+    let compat = idroid_src.join("gpu/bundle/compat");
+    let obj_dir = ctx.cache.join("gpu/bundle/obj");
+    let _ = fs::remove_dir_all(&obj_dir);
+    fs::create_dir_all(&obj_dir).map_err(|e| format!("{}: {e}", obj_dir.display()))?;
+
+    let ios_min = std::env::var("IOS_MIN").unwrap_or_else(|_| "27.0".to_owned());
+    let target = format!("arm64e-apple-ios{ios_min}");
+    let ios_cmd = |driver: &str| {
+        let mut cmd = Command::new(ctx.root.join("scripts/ios").join(driver));
+        cmd.current_dir(&ctx.root).env("IOS_MIN", &ios_min).env("IOS_TARGET", &target).args(["-target", &target]);
+        cmd
+    };
+    let clangxx = || ios_cmd("ios-clang++");
+
+    let units = bundle_units(&ctx.root, idroid_src, &bundle_src, &obj_dir)?;
 
     job::step("compile reims-graphics.bundle (iOS arm64e)");
     let progress = job::Progress::new("compile reims-graphics.bundle", "objects", units.len() as u64);
@@ -1179,42 +1290,22 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     let src_inc = bundle_src.join("src");
     let prefix_hdr = compat.join("RgfxIOSPrefix.h");
     let sdk_compat_hdr = src_inc.join("RgfxSdkCompat.h");
-    let has_sdk_compat = sdk_compat_hdr.is_file();
-    let sdk_flags = if has_sdk_compat { probe_reims_sdk(&clang, &obj_dir)? } else { Vec::new() };
+    let sdk_compat = sdk_compat_hdr.is_file().then_some(sdk_compat_hdr.as_path());
+    let sdk_flags = if sdk_compat.is_some() { probe_reims_sdk(&clangxx, &obj_dir)? } else { Vec::new() };
 
-    let compile_result = run_parallel(&units, ctx.jobs, |(src_path, is_objc)| {
-        let stem = src_path
+    let compile_result = run_parallel(&units, ctx.jobs, |unit| {
+        let stem = unit
+            .source
             .file_stem()
             .and_then(|s| s.to_str())
-            .ok_or_else(|| format!("non-UTF-8 source name {}", src_path.display()))?;
+            .ok_or_else(|| format!("non-UTF-8 source name {}", unit.source.display()))?;
         let obj = obj_dir.join(format!("{stem}.o"));
         let log = obj_dir.join(format!("{stem}.log"));
-        let mut cmd = clang();
-        cmd.args(["-std=c++17", "-Os", "-Wall", "-Wextra", "-Werror", "-Wno-unused-parameter", "-ferror-limit=0"])
-            .arg("-I")
-            .arg(&compat)
-            .arg("-I")
-            .arg(&src_inc)
-            .arg("-I")
-            .arg(&wire_inc);
-        if *is_objc {
-            cmd.args([
-                "-fobjc-arc",
-                "-Wno-unguarded-availability-new",
-                "-Wno-deprecated-declarations",
-                "-Wno-objc-protocol-method-implementation",
-                "-Wno-protocol",
-                "-Wno-incomplete-implementation",
-                "-Wno-objc-protocol-property-synthesis",
-                "-include",
-            ])
-            .arg(&prefix_hdr);
-            if has_sdk_compat {
-                cmd.args(&sdk_flags).arg("-include").arg(&sdk_compat_hdr);
-            }
-        }
-        cmd.arg("-c").arg(src_path).arg("-o").arg(&obj);
-        logged(&mut cmd, &log, &format!("ios-clang++ ({stem})"), |_| {})?;
+        let (driver, args) =
+            bundle_compile_spec(unit, &compat, &src_inc, &wire_inc, &prefix_hdr, sdk_compat, &sdk_flags, &obj);
+        let mut cmd = ios_cmd(driver);
+        cmd.args(&args);
+        logged(&mut cmd, &log, &format!("{driver} ({stem})"), |_| {})?;
         progress.add(1);
         Ok(())
     });
@@ -1224,8 +1315,8 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     compile_result?;
 
     let mut objects = Vec::new();
-    for (src_path, _) in &units {
-        let stem = src_path.file_stem().and_then(|s| s.to_str()).expect("validated above");
+    for unit in &units {
+        let stem = unit.source.file_stem().and_then(|s| s.to_str()).expect("validated above");
         objects.push(obj_dir.join(format!("{stem}.o")));
     }
 
@@ -1235,7 +1326,7 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     fs::create_dir_all(&out_bundle).map_err(|e| format!("{}: {e}", out_bundle.display()))?;
     let binary = out_bundle.join("reims-graphics");
 
-    let mut link = clang();
+    let mut link = clangxx();
     link.args([
         "-fobjc-arc",
         "-bundle",
@@ -1280,12 +1371,121 @@ fn build_bundle(ctx: &Ctx, idroid_src: &Path, rvg: &Path) -> Result<Vec<PathBuf>
     Ok(vec![binary, plist_out, wire_marker])
 }
 
+/// Build the macOS universal (`arm64e arm64`) `reims-graphics.bundle` into
+/// `<out>/guest-mac/System/Library/Extensions/reims-graphics.bundle/` using reims-vgpu's
+/// macOS bundle Makefile (`Contents/MacOS/reims-graphics`, `Contents/Info.plist`, and the sealed
+/// `Contents/Resources/wire-version-<N>` marker).
+/// Requires a macOS host with the macOS SDK (`xcrun --sdk macosx`); fails cleanly on Linux.
+fn build_bundle_mac(ctx: &Ctx, rvg: &Path) -> Result<Vec<PathBuf>> {
+    if !cfg!(target_os = "macos") {
+        return Err("bundle-mac requires a macOS host with the macOS SDK (xcrun --sdk macosx)".into());
+    }
+    let sdk_check = Command::new("xcrun")
+        .args(["--sdk", "macosx", "--show-sdk-path"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| format!("bundle-mac requires xcrun --sdk macosx: {e}"))?;
+    if !sdk_check.status.success() {
+        return Err(format!(
+            "bundle-mac requires the macOS SDK (xcrun --sdk macosx failed: {})",
+            String::from_utf8_lossy(&sdk_check.stderr).trim()
+        ));
+    }
+
+    let bundle_src = rvg.join("guest/bundle");
+    let wire_hdr = fs::read_to_string(rvg.join("crates/reims-vgpu-graphics/include/reims_graphics_wire.h"))
+        .map_err(|e| format!("read reims_graphics_wire.h: {e}"))?;
+    let wire_ver = parse_rgfx_version(&wire_hdr)?;
+
+    let build_dir = ctx.cache.join("gpu/bundle-mac/build");
+    let _ = fs::remove_dir_all(&build_dir);
+    fs::create_dir_all(&build_dir).map_err(|e| format!("{}: {e}", build_dir.display()))?;
+
+    job::step("compile reims-graphics.bundle (macOS universal arm64e+arm64)");
+    logged(
+        Command::new("make")
+            .arg("-C")
+            .arg(&bundle_src)
+            .arg(format!("-j{}", ctx.jobs))
+            .arg(format!("BUILD={}", build_dir.display()))
+            .arg("PACKAGE_ARCHS=arm64e arm64")
+            .arg("package"),
+        &ctx.cache.join("logs/gpu-bundle-mac.log"),
+        "make package (reims-graphics.bundle macOS)",
+        |_| {},
+    )?;
+
+    let built_bundle = build_dir.join("package/reims-graphics.bundle");
+    let built_bin = built_bundle.join("Contents/MacOS/reims-graphics");
+    let built_plist = built_bundle.join("Contents/Info.plist");
+    if !built_bin.is_file() || !built_plist.is_file() {
+        return Err(format!(
+            "reims-vgpu macOS bundle build did not produce Contents/MacOS/reims-graphics and Contents/Info.plist under {}",
+            built_bundle.display()
+        ));
+    }
+
+    let out_bundle = ctx.out.join("guest-mac/System/Library/Extensions/reims-graphics.bundle");
+    let _ = fs::remove_dir_all(&out_bundle);
+    let out_bin = out_bundle.join("Contents/MacOS/reims-graphics");
+    let out_plist = out_bundle.join("Contents/Info.plist");
+    let wire_marker = out_bundle.join("Contents/Resources").join(format!("wire-version-{wire_ver}"));
+    fs::create_dir_all(wire_marker.parent().expect("wire marker parent"))
+        .map_err(|e| format!("{}: {e}", wire_marker.display()))?;
+    copy_into_place(&built_bin, &out_bin, 0o755)?;
+    copy_into_place(&built_plist, &out_plist, 0o644)?;
+    fs::write(&wire_marker, b"").map_err(|e| format!("{}: {e}", wire_marker.display()))?;
+
+    logged(
+        Command::new("codesign").args(["--force", "--sign", "-"]).arg(&out_bundle),
+        &ctx.cache.join("logs/gpu-bundle-mac-sign.log"),
+        "codesign (reims-graphics macOS)",
+        |_| {},
+    )?;
+    let _ = fs::remove_dir_all(&build_dir);
+
+    Ok(vec![out_bin, out_plist, wire_marker])
+}
+
+/// Build UniXNU/NativeMetal (`NativeAdrenoMetal.bundle` + `NativeAdrenoMetal.build.json`) for
+/// mandatory inclusion beside Reims (`reims-graphics.bundle`) in iKernel builds and packages.
+fn build_nativemetal(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    job::step("UniXNU/NativeMetal bundle (24B156)");
+    let nm_out = ctx.out.join("gpu/nativemetal");
+    fs::create_dir_all(&nm_out).map_err(|e| format!("{}: {e}", nm_out.display()))?;
+    let exe = std::env::current_exe().map_err(|e| format!("locate oneios-tool: {e}"))?;
+    let mut cmd = Command::new(&exe);
+    cmd.args(["build", "--progress", "off", "guest", "metal", "--build", "24B156", "--out"])
+        .arg(&nm_out)
+        .current_dir(&ctx.root)
+        .env("JOBS", ctx.jobs.to_string());
+    logged(&mut cmd, &ctx.cache.join("logs/gpu-nativemetal.log"), "build guest metal (UniXNU/NativeMetal)", |_| {})?;
+
+    let src_bundle = nm_out.join("NativeAdrenoMetal.bundle");
+    let src_record = nm_out.join("NativeAdrenoMetal.build.json");
+    let guest_bundle = ctx.out.join("guest/System/Library/Extensions/NativeAdrenoMetal.bundle");
+    for (rel, mode) in [("NativeAdrenoMetal", 0o755u32), ("Info.plist", 0o644), ("oneios-target", 0o644)] {
+        copy_into_place(&src_bundle.join(rel), &guest_bundle.join(rel), mode)?;
+    }
+    Ok(vec![
+        src_bundle.join("NativeAdrenoMetal"),
+        src_bundle.join("Info.plist"),
+        src_bundle.join("oneios-target"),
+        src_record,
+        guest_bundle.join("NativeAdrenoMetal"),
+    ])
+}
+
 /// Resolve the GPU sub-steps to run and which `gpu/sources.lock` entries they require.
 pub(crate) fn resolve_parts(requested: &[GpuPart]) -> (Vec<GpuPart>, Vec<&'static str>) {
     let parts: Vec<GpuPart> = if requested.is_empty() { DEFAULT_PARTS.to_vec() } else { requested.to_vec() };
-    let need_reims = parts
-        .iter()
-        .any(|p| matches!(p, GpuPart::Sources | GpuPart::Lib | GpuPart::Host | GpuPart::Record | GpuPart::Bundle));
+    let need_reims = parts.iter().any(|p| {
+        matches!(
+            p,
+            GpuPart::Sources | GpuPart::Lib | GpuPart::Host | GpuPart::Record | GpuPart::Bundle | GpuPart::BundleMac
+        )
+    });
     let need_m2v = parts.iter().any(|p| matches!(p, GpuPart::Sources | GpuPart::Lib | GpuPart::Host | GpuPart::Record));
     let need_driver = parts.iter().any(|p| matches!(p, GpuPart::Sources | GpuPart::Driver));
     let mut sources = Vec::new();
@@ -1321,9 +1521,16 @@ fn gpu_source_pins(idroid_src: &Path) -> Result<BTreeMap<String, (SourcePin, Vec
 }
 
 pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
+    let (parts, needed_sources) = resolve_parts(&ctx.gpu_parts);
+    let mut outputs = Vec::new();
+    if needed_sources.is_empty() {
+        if parts.contains(&GpuPart::NativeMetal) {
+            outputs.extend(build_nativemetal(ctx)?);
+        }
+        return Ok(outputs);
+    }
     let idroid_src = ctx.source()?;
     let mut pins = gpu_source_pins(&idroid_src)?;
-    let (parts, needed_sources) = resolve_parts(&ctx.gpu_parts);
     let src_root = gpu_src_dir(ctx);
     fs::create_dir_all(&src_root).map_err(|e| format!("{}: {e}", src_root.display()))?;
 
@@ -1335,7 +1542,6 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
         dirs.insert(pin.name.clone(), dir);
     }
 
-    let mut outputs = Vec::new();
     if parts.contains(&GpuPart::Sources) && parts.len() == 1 {
         outputs.extend(dirs.into_values());
         return Ok(outputs);
@@ -1360,6 +1566,12 @@ pub(crate) fn build(ctx: &Ctx) -> Result<Vec<PathBuf>> {
     if parts.contains(&GpuPart::Bundle) {
         outputs.extend(build_bundle(ctx, &idroid_src, &dirs["reims-vgpu"])?);
     }
+    if parts.contains(&GpuPart::BundleMac) {
+        outputs.extend(build_bundle_mac(ctx, &dirs["reims-vgpu"])?);
+    }
+    if parts.contains(&GpuPart::NativeMetal) {
+        outputs.extend(build_nativemetal(ctx)?);
+    }
     Ok(outputs)
 }
 
@@ -1372,6 +1584,19 @@ mod tests {
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
         let directory = repo.join("runtime/ikernel-gpuhost/patches/reims-vgpu");
         let patches = sorted_patch_files(&directory).unwrap();
+        let xr10 = &patches[1];
+        assert_eq!(xr10.file_name().unwrap(), "0002-ios-withhold-xr10-from-render-server.patch");
+        let xr10_body = fs::read_to_string(xr10).unwrap();
+        assert!(xr10_body.contains("\nSubject: [PATCH] "));
+        assert!(xr10_body.contains("return name == nullptr || strcmp(name, \"backboardd\") != 0;"));
+        assert!(!xr10_body.contains("strstr(name, \"Poster\")"));
+        let xr10_checked =
+            Command::new("git").current_dir(&repo).args(["apply", "--numstat", "--"]).arg(xr10).output().unwrap();
+        assert!(
+            xr10_checked.status.success() && !xr10_checked.stdout.is_empty(),
+            "0002-ios-withhold-xr10-from-render-server.patch: {}",
+            String::from_utf8_lossy(&xr10_checked.stderr)
+        );
         for (offset, name) in [
             "0003-android-use-kms-screen-refresh.patch",
             "0004-android-wake-control-ring-producers.patch",
@@ -1418,6 +1643,8 @@ mod tests {
                 "0009-turnip-grow-private-scratch-safely.patch",
                 "0010-turnip-release-partial-cache-probes.patch",
                 "0011-turnip-block-emulated-timeline-wait-any.patch",
+                "0012-turnip-a6xx-fast-feedback-prim-mode.patch",
+                "0013-turnip-a6xx-gmem-swap.patch",
             ]
         );
         for (patch, marker) in patches.iter().zip([
@@ -1432,6 +1659,8 @@ mod tests {
             "tu_bo_init_new(dev, NULL, &bo",
             "vk_pipeline_cache_object_unref(&builder->device->vk, &shader->base)",
             "vk_sync_type_is_vk_sync_timeline(waits[0].sync->type)",
+            "ONEIOS_A6XX_FEEDBACK_PRIM_MODE",
+            "CHIP >= A7XX",
         ]) {
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
@@ -1570,24 +1799,29 @@ int main() {}
         let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
         let m2v_dir = repo.join("userland/metal/ikernel-patches/metal2vulkan");
         let m2v = sorted_patch_files(&m2v_dir).unwrap();
-        let m2v_names: Vec<_> = m2v.iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
-        assert_eq!(
-            m2v_names,
-            [
-                "0001-OneiOS-set-rasterization-order-blend-flag-on-dynamic.patch",
-                "0002-OneiOS-add-RenderCommandEncoder-texture_barrier-rt-0.patch",
-                "0003-OneiOS-dynamic-feedback-loop-pre-move-layout-and-cro.patch",
-                "0004-OneiOS-protect-active-pass-attachments-from-mid-pass.patch",
-                "0005-OneiOS-allow-swizzled-unknown-usage-textures-and-1D-.patch",
-            ]
-        );
-        for (patch, marker) in m2v.iter().zip([
-            "color_blend_flags",
-            "pub fn texture_barrier",
-            "clear_owed",
-            "before_skipping",
-            "view_type_check",
-        ]) {
+        let expected = [
+            ("0001-OneiOS-set-rasterization-order-blend-flag-on-dynamic.patch", "color_blend_flags"),
+            ("0002-OneiOS-add-RenderCommandEncoder-texture_barrier-rt-0.patch", "pub fn texture_barrier"),
+            ("0003-OneiOS-dynamic-feedback-loop-pre-move-layout-and-cro.patch", "clear_owed"),
+            ("0004-OneiOS-protect-active-pass-attachments-from-mid-pass.patch", "before_skipping"),
+            ("0005-OneiOS-allow-swizzled-unknown-usage-textures-and-1D-.patch", "view_type_check"),
+            (
+                "0006-keep-general-layout-until-a-feedback-read.patch",
+                "let looped = feedback && !in_place && color.looped()",
+            ),
+            (
+                "0007-check-xr10-alpha-with-feedback-and-input-attachments.patch",
+                "fn every_device_fetches_a_surface_s_two_plane_alpha_through_inputs_or_feedback",
+            ),
+            ("0008-reset-recorded-submissions-on-device-reuse.patch", "fresh.submitted.remove(&handle)"),
+            (
+                "0009-exchange-bgra10-xr-in-place-reads-once.patch",
+                "fn an_in_place_xr_colour_exchanges_red_and_blue_once",
+            ),
+        ];
+        assert_eq!(m2v.len(), expected.len());
+        for (patch, (name, marker)) in m2v.iter().zip(expected) {
+            assert_eq!(patch.file_name().unwrap(), name);
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
             assert!(body.contains(marker), "{}: {marker}", patch.display());
@@ -1604,10 +1838,10 @@ int main() {}
             [
                 "0001-OneiOS-map-nil-MTLStencilDescriptor-to-Always-instea.patch",
                 "0002-OneiOS-route-MTLBarrierScopeRenderTargets-to-RenderC.patch",
-                "0003-queue-display-after-accepted-writers.patch",
+                "0003-gate-submission-time-presents.patch",
             ]
         );
-        for (patch, marker) in rvg.iter().zip(["MTLCompareFunctionAlways", "texture_barrier", "ordered_window_read"]) {
+        for (patch, marker) in rvg.iter().zip(["MTLCompareFunctionAlways", "texture_barrier", "submission_presents"]) {
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
             assert!(body.contains(marker), "{}: {marker}", patch.display());
@@ -1652,6 +1886,101 @@ int main() {}
 
         let (parts, sources) = resolve_parts(&[GpuPart::Bundle]);
         assert_eq!(parts, [GpuPart::Bundle]);
+        assert_eq!(sources, ["reims-vgpu"]);
+    }
+
+    #[test]
+    fn bundle_units_include_clock_icon_ticks_as_objc_and_compile_with_ios_clang() {
+        let root = std::env::temp_dir().join(format!("oneios-gpu-bundle-units-{}", std::process::id()));
+        let _cleanup = job::temp(root.clone());
+        let repo_root = root.join("repo");
+        let idroid_src = root.join("idroid");
+        let bundle_src = root.join("rvg/guest/bundle");
+        let obj_dir = root.join("obj");
+        fs::create_dir_all(bundle_src.join("src")).unwrap();
+        fs::create_dir_all(idroid_src.join("gpu/bundle")).unwrap();
+        fs::create_dir_all(repo_root.join("userland/metal")).unwrap();
+        fs::create_dir_all(&obj_dir).unwrap();
+
+        fs::write(bundle_src.join("src/RgfxMetalDevice.mm"), "").unwrap();
+        fs::write(bundle_src.join("src/RgfxTexture.mm"), "").unwrap();
+        fs::write(repo_root.join("userland/metal/DisplayLinks.inc"), "// links\n").unwrap();
+
+        // Missing clock_icon_ticks.m must fail loudly rather than silently dropping iDroid #2808.
+        let err = bundle_units(&repo_root, &idroid_src, &bundle_src, &obj_dir).unwrap_err();
+        assert!(err.contains("clock_icon_ticks.m"), "unexpected error: {err}");
+
+        let clock_src = idroid_src.join("gpu/bundle/clock_icon_ticks.m");
+        fs::write(&clock_src, "// clock ticks\n").unwrap();
+
+        let units = bundle_units(&repo_root, &idroid_src, &bundle_src, &obj_dir).unwrap();
+        assert_eq!(units.len(), BUNDLE_CORE_CPP.len() + 2 + 1 + 1);
+        assert!(units[..BUNDLE_CORE_CPP.len()].iter().all(|u| u.kind == BundleUnitKind::Cpp));
+
+        let clock_unit = units.iter().find(|u| u.source == clock_src).expect("clock_icon_ticks.m included");
+        assert_eq!(clock_unit.kind, BundleUnitKind::ObjC);
+        assert!(units
+            .iter()
+            .any(|u| u.source == obj_dir.join("OneiOSDisplayLinks.mm") && u.kind == BundleUnitKind::ObjCpp));
+
+        let compat = idroid_src.join("gpu/bundle/compat");
+        let src_inc = bundle_src.join("src");
+        let wire_inc = root.join("rvg/crates/reims-vgpu-graphics/include");
+        let prefix = compat.join("RgfxIOSPrefix.h");
+        let sdk_compat = src_inc.join("RgfxSdkCompat.h");
+
+        let (driver, args) = bundle_compile_spec(
+            clock_unit,
+            &compat,
+            &src_inc,
+            &wire_inc,
+            &prefix,
+            Some(&sdk_compat),
+            &["-DRGFX_IOS_SDK_PROBED"],
+            &obj_dir.join("clock_icon_ticks.o"),
+        );
+        assert_eq!(driver, "ios-clang");
+        let strings: Vec<String> = args.iter().map(|a| a.to_string_lossy().into_owned()).collect();
+        assert_eq!(
+            strings,
+            [
+                "-Os",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-fobjc-arc",
+                "-c",
+                &clock_src.to_string_lossy(),
+                "-o",
+                &obj_dir.join("clock_icon_ticks.o").to_string_lossy(),
+            ]
+        );
+        assert!(!strings.iter().any(|s| s == "-std=c++17"));
+
+        let mm_unit = units.iter().find(|u| u.source == bundle_src.join("src/RgfxMetalDevice.mm")).unwrap();
+        let (mm_driver, mm_args) = bundle_compile_spec(
+            mm_unit,
+            &compat,
+            &src_inc,
+            &wire_inc,
+            &prefix,
+            Some(&sdk_compat),
+            &["-DRGFX_IOS_SDK_PROBED"],
+            &obj_dir.join("RgfxMetalDevice.o"),
+        );
+        assert_eq!(mm_driver, "ios-clang++");
+        assert!(mm_args.iter().any(|a| a == "-std=c++17"));
+        assert!(mm_args.iter().any(|a| a == "-fobjc-arc"));
+        assert!(mm_args.iter().any(|a| a == prefix.as_os_str()));
+        assert!(mm_args.iter().any(|a| a == "-DRGFX_IOS_SDK_PROBED"));
+    }
+
+    #[test]
+    fn bundle_mac_is_opt_in_and_requests_reims_vgpu() {
+        let (default_parts, _) = resolve_parts(&[]);
+        assert!(!default_parts.contains(&GpuPart::BundleMac));
+        let (mac_parts, sources) = resolve_parts(&[GpuPart::BundleMac]);
+        assert_eq!(mac_parts, [GpuPart::BundleMac]);
         assert_eq!(sources, ["reims-vgpu"]);
     }
 }

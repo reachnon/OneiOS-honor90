@@ -23,6 +23,7 @@ mod build_progress;
 mod build_runtime;
 #[allow(dead_code)]
 mod jailbreak;
+mod warmup_select;
 
 #[derive(Subcommand)]
 enum BuildCommand {
@@ -165,6 +166,8 @@ enum Tool {
         #[command(subcommand)]
         command: oneios_corefp::Command,
     },
+    /// Select a bounded, ordered hot list for opt-in GPU pipeline warmup from an xnuhost trace
+    WarmupSelect(warmup_select::Args),
 }
 
 /// `oneios-tool [--jobs N] [--nice N] TOOL ...`: the two options every command that runs alone takes, before the
@@ -385,6 +388,7 @@ fn main() {
             Tool::Conf { command } => oneios_conf::main(command),
             Tool::A64 { command } => oneios_a64::main(command),
             Tool::Corefp { command } => oneios_corefp::main(command),
+            Tool::WarmupSelect(args) => warmup_select::main(args),
         },
         Err(e) if !e.use_stderr() => {
             let _ = e.print();

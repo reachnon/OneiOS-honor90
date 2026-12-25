@@ -23,7 +23,11 @@ with `oneios-tool build ikernel gpuhost gpu --gpu-parts sources,lib`.
 | [0010](https://github.com/akshaynexus/OneiOS/commit/217a6cfc) | Reims implements Main10 sampling and checks Metal's recorded bounds. The remaining local patch requires exactly two planes for format 505 and tests full-range BT.709 and malformed surfaces. |
 | [0020](https://github.com/akshaynexus/OneiOS/commit/e3f99e25) | Reims already uses 64-bit allocation IDs throughout the pool and fault records, including an atomic 64-bit test allocator. It also uses the surface constructor and staging-region counters. |
 
-Patches 0003 and 0013 retain KMS refresh and the per-draw transfer tag. Patches 0006 and
+Patches 0003 and 0013 retain KMS refresh and the per-draw transfer tag. Patch
+[0002](0002-ios-withhold-xr10-from-render-server.patch) withholds `supportsExtendedXR10Formats`
+only from `backboardd` (keeping the render server off two-plane XR10 blends on Turnip while
+allowing `Weather`, poster extensions, and other apps to use supported XR10 formats; host-tested
+only, not phone-booted). Patches 0006 and
 0007 preserve the guest queue count and the host's extra command-buffer slots for all priority
 classes. Upstream thread initialization runs before OneiOS assigns `rgfx-*` names and CFS
 priorities to Android control, queue and lane workers. The frame scheduler uses those names to
@@ -79,3 +83,38 @@ Reims entry 56 replaces local 0026, paired with Metal entry 90 in place of 0032.
 0010 retains the Main10 two-plane checks and 0013 scopes the KMS transfer to the actual draw.
 0027 checks the swapchain format suffix. 0028 verifies the host-memory fallback by checking
 the copy and both directions of a blit. Host-tested with isolated Vulkan tests on Radeon, not booted.
+
+[0034](0034-android-selective-pipeline-warmup.patch) bounds the optional
+pipeline journal's recording queue and replaces the GPU host's force/full-journal
+replay with one request-scoped, deadline-bounded pass over an explicit
+`hot.list`. It validates replay dependencies, reports skipped/deferred work
+separately from fully finished creates and optionally records keyed first-use
+waits. See [opt-in iKernel pipeline warmup](../../../../docs/booter.md#opt-in-ikernel-pipeline-warmup).
+
+### Experimental wallpaper poster admission (Android iKernel)
+
+[0037](0037-android-opt-in-poster-admission.patch) tests an alternative to letting a
+busy wallpaper producer start a burst of whole command buffers while SpringBoard or
+BackBoard is drawing. Existing 0006/0007 part budgets and queue priorities stay in
+place. **Off by default on all phones.** To opt in, set `REIMS_VGPU_POSTER_PACING=1`
+in the iKernel GPU host's launch environment (inherited from the supervisor).
+Unset it and restart the session to revert. No guest image or cache change is needed.
+The GPU-host log prints `experimental poster admission enabled` once per graphics
+device when the option is active; this is not proof a guest used a tagged queue.
+
+Only the native host's tagged poster queue is paced, per lane: the minimum interval
+between admissions is 33 ms, or 100 ms if a tagged compositor job started in the
+last 250 ms. Compositor activity is not an input or gesture signal. The first job
+does not wait. Workers recheck eligibility before dequeue and release the FIFO
+lock while waiting. Closed lanes and a device in reset or settle drain without
+new pacing waits. A worker already sleeping rechecks after at most one configured
+interval, rather than adding an interval per queued job.
+The service thread, including its no-worker fallback, never sleeps for poster pacing.
+Command-buffer admissions are not displayed frames. A live wallpaper can look less
+fluid, and a compositor depending on that wallpaper's output can still stall.
+
+This is a contention experiment prompted by S26 Ultra reports, not a measured
+wallpaper FPS fix. For a device comparison, keep the runtime, wallpaper and starting
+temperature matched; repeat the same marked gesture with the option off/on. Compare
+foreground frame deadlines separately from visible wallpaper motion, and verify a
+static-wallpaper control and normal session return.

@@ -544,6 +544,9 @@ do_start() {
     DISPLAY_SCALE_ENV=0
     if [ "$RENDER_SCALE" = "2" ]; then
         DISPLAY_SCALE_ENV=1
+        W_RES="${HONOR90_WIDTH:-800}"
+        H_RES="${HONOR90_HEIGHT:-1776}"
+        PPI_RES="${HONOR90_PPI:-291}"
         set -- \
             --mode ikernel \
             --image "$STAGE/image" \
@@ -553,11 +556,11 @@ do_start() {
             --display drm \
             --set session-mode=takeover \
             --set ikernel-root="$STAGE/ikernel-root" \
-            --set width=800 \
-            --set height=1776 \
+            --set width="$W_RES" \
+            --set height="$H_RES" \
             --set hz="$PANEL_HZ" \
             --set scale=2 \
-            --set ikernel-ppi=291 \
+            --set ikernel-ppi="$PPI_RES" \
             --set ikernel-display-scale=2 \
             --set ikernel-scanout-ubwc="$SCANOUT_UBWC" \
             --set gpu-level=hold \
@@ -595,8 +598,25 @@ do_start() {
             export ONEIOS_AUDIO_PERF="${HONOR90_AUDIO_PERF:-none}"
             export ONEIOS_AUDIO_LINGER_S="${HONOR90_AUDIO_LINGER_S:-600}"
             export TU_DEBUG="${HONOR90_TU_DEBUG:-nocb}"
+            export TU_DEBUG_FILE="$STAGE/session/tu_debug"
             export TU_AUTOTUNE_ALGO="${HONOR90_TU_AUTOTUNE_ALGO:-prefer_gmem}"
             export ONEIOS_A6XX_FEEDBACK_PRIM_MODE="$FB_PRIM_MODE"
+            if [ -n "${HONOR90_POSTER_PACING:-}" ]; then
+                export REIMS_VGPU_POSTER_PACING="$HONOR90_POSTER_PACING"
+            fi
+            if [ "${HONOR90_GPU_WARMUP:-auto}" != "0" ]; then
+                if [ -n "${HONOR90_GPU_WARMUP_DIR:-}" ]; then
+                    export REIMS_VGPU_PRECOMPILE="$HONOR90_GPU_WARMUP_DIR"
+                elif [ -s "$STAGE/data/.cache/gpu-warmup/hot.list" ]; then
+                    export REIMS_VGPU_PRECOMPILE="$STAGE/data/.cache/gpu-warmup"
+                fi
+            fi
+            if [ "${HONOR90_GPU_WARMUP_TRACE:-0}" = "1" ]; then
+                export REIMS_VGPU_PIPELINE_TRACE=1
+            fi
+            if [ -n "${HONOR90_GPU_WARMUP_MAX_MS:-}" ]; then
+                export REIMS_VGPU_PRECOMPILE_MAX_MS="$HONOR90_GPU_WARMUP_MAX_MS"
+            fi
             if [ "${HONOR90_BASEBAND:-0}" = "1" ]; then
                 export ONEIOS_IKERNEL_BASEBAND=1
             fi

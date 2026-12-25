@@ -88,7 +88,8 @@ index 0b58e9a..c2e4f87 100644
 +       (fs && fs->fs.dynamic_input_attachments_used)) ?
 +      feedback_prim : NO_FLUSH;
  
-    if (sysmem_prim_mode == FLUSH_PER_OVERLAP_AND_OVERWRITE)
+-   if (sysmem_prim_mode == FLUSH_PER_OVERLAP_AND_OVERWRITE)
++   if (sysmem_prim_mode != NO_FLUSH)
        *sysmem_single_prim_mode = true;
 @@ -4149,13 +4193,16 @@ tu_pipeline_builder_emit_state(struct tu_pipeline_builder *builder,
            VK_GRAPHICS_PIPELINE_LIBRARY_FRAGMENT_OUTPUT_INTERFACE_BIT_EXT);

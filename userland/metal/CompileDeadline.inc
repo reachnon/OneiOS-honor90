@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: MIT
 //
-// OneiOS: a longer compile deadline for the Metal clients that are not the render server. Appended to the Metal
-// plug-in's NativeAdrenoMetalPlugin.mm by userland/metal/build.sh (stage), as DisplayWide.inc is; the runtime reads it
-// through userland/metal/m2v-compile-deadline.patch (Budget::standard).
+// OneiOS: a per-process compile deadline for Metal clients. Appended to the Metal plug-in's
+// NativeAdrenoMetalPlugin.mm by build_metal stage, as DisplayWide.inc is; both metal2vulkan-rt
+// (userland/metal/rt/patches/0076-compile-deadline-from-env.patch) and legacy 624bab3
+// (userland/metal/m2v-compile-deadline.patch) read METAL2VULKAN_COMPILE_DEADLINE_S in
+// Budget::standard().
 //
-// Why (docs/s24-fps-heat-camera.md, the 2026-11-24 gpumem session): with the Camera app open, cameracaptured's compute
-// pipelines failed `oneios-gpu-text: cameracaptured[62] problem compute pipeline ...: Compile(Budget(Time))` five times
-// and more (function constants kMotionThreshold, kDirection_float, kIIRUpdateCoefficient): metal2vulkan's 20 s deadline
-// for the translation on the creating thread, on a phone whose every core was at its top clock. The capture graph
-// never started its stream (no `camera#0 q0` past the device's creation): the preview stayed black. A client that is
-// not the render server waits for its pipeline at its own creation, off the frame path, so a longer wait costs a slower
-// first use and nothing else; backboardd keeps the 20 s (a frame waits for its compiles).
+// Why (docs/s24-fps-heat-camera.md, issue #485): with the Camera app open, cameracaptured's compute
+// pipelines failed `oneios-gpu-text: cameracaptured[62] problem compute pipeline ...: Compile(Budget(Time))`
+// at metal2vulkan's 20 s deadline on a busy phone; on slower GPUs (Adreno 730, Galaxy S22+ SM-S906U1),
+// backboardd itself can also hit Compile(Budget(Time)) at 20 s. By default non-compositor clients get 120 s
+// while backboardd keeps 20 s (preserving S24 Ultra's default frame-path behavior). When
+// `oneios-compile-s=SECONDS` (1-600) is explicitly passed in boot-args, it applies to backboardd as well.
 //
-// Switch: boot argument oneios-compile-s=SECONDS (boot-args-add=oneios-compile-s=S in the image set's xnuhost.conf), 120
-// without it, 1-600; oneios-compile-s=0 keeps the runtime's 20 s everywhere (docs/switches.md).
+// Switch: boot argument oneios-compile-s=SECONDS (boot-args-add=oneios-compile-s=S in xnuhost.conf):
+// unset -> 120 s for non-backboardd clients and 20 s for backboardd; 1-600 -> S seconds for all Metal
+// clients including backboardd; 0 -> 20 s everywhere (docs/switches.md).
 //
 // What it logs: nothing of its own; the proof is no `Compile(Budget(Time))` among the oneios-gpu-text lines.
 #include <stdio.h>
@@ -22,13 +24,29 @@
 #include <sys/sysctl.h>
 
 __attribute__((constructor)) static void oneiosCompileDeadline() {
-    if (!strcmp(getprogname(), "backboardd")) return;
+    const char *prog = getprogname();
+    const bool isRenderServer = prog && !strcmp(prog, "backboardd");
+    bool explicitSwitch = false;
     unsigned seconds = 120;
     char args[1024] = {};
     size_t size = sizeof(args) - 1;
     if (!sysctlbyname("kern.bootargs", args, &size, nullptr, 0)) {
-        if (const char *word = strstr(args, "oneios-compile-s=")) seconds = (unsigned)strtoul(word + strlen("oneios-compile-s="), nullptr, 10);
+        static const char key[] = "oneios-compile-s=";
+        const size_t keyLen = sizeof(key) - 1;
+        for (const char *at = strstr(args, key); at; at = strstr(at + 1, key)) {
+            if (at != args && at[-1] != ' ') continue;
+            const char *val = at + keyLen;
+            if (*val < '0' || *val > '9') continue;
+            char *end = nullptr;
+            const unsigned long parsed = strtoul(val, &end, 10);
+            if (end != val && (*end == 0 || *end == ' ')) {
+                explicitSwitch = true;
+                seconds = parsed <= 600 ? (unsigned)parsed : 0;
+                break;
+            }
+        }
     }
+    if (isRenderServer && !explicitSwitch) return;
     if (!seconds || seconds > 600) return;
     char text[16];
     snprintf(text, sizeof text, "%u", seconds);

@@ -9,10 +9,10 @@ orders render-target reads without splitting the pass on prior buffer writes,
 while preserving shadow barrier and in-place ordering behavior.
 ---
 diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
-index 571b78c..df0820f 100644
+index 88bb1dd61d1e77f4b239ececbf35f015c5388fc7..f2be9428050a47cebff02e88ef31877526df5837 100644
 --- a/crates/metal2vulkan-runtime/src/render_encoder.rs
 +++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
-@@ -3010,16 +3010,26 @@ impl RenderCommandEncoder {
+@@ -3346,16 +3346,26 @@ impl RenderCommandEncoder {
      /// query pool or the ring takes no page for a split query; [`Error::Translation`] or
      /// [`Error::Vulkan`] where the visibility results' sum kernel cannot be made.
      pub fn memory_barrier(&mut self) -> Result<(), Error> {
@@ -42,8 +42,8 @@ index 571b78c..df0820f 100644
          Ok(())
      }
  
-@@ -6780,6 +6790,30 @@ fn around(
-     .collect()
+@@ -8115,6 +8125,30 @@ fn attachment_read(cause: AttachmentReadCause) -> Error {
+     })
  }
  
 +/// What a barrier does to a render encoder's draws so far ([`barrier_plan`]).
@@ -74,10 +74,10 @@ index 571b78c..df0820f 100644
  /// pass has that attachment: the pass stores it whatever the action, and resolves it where it
  /// names a resolve texture, so only an action the rendering could not have begun with is
 diff --git a/crates/metal2vulkan-runtime/src/tests/mod.rs b/crates/metal2vulkan-runtime/src/tests/mod.rs
-index e554e53..6ea0f81 100644
+index dc0f241fe8b65eb388078adc47c671d1d5d60c08..5d9ea526296e3f4007d676e64e8be5a23cecd932 100644
 --- a/crates/metal2vulkan-runtime/src/tests/mod.rs
 +++ b/crates/metal2vulkan-runtime/src/tests/mod.rs
-@@ -234,6 +234,7 @@ mod swizzle;
+@@ -248,6 +248,7 @@ mod swizzle;
  mod take_split;
  mod texture;
  mod texture_accesses;
@@ -87,7 +87,7 @@ index e554e53..6ea0f81 100644
  mod texture_buffers;
 diff --git a/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
 new file mode 100644
-index 0000000..22abe72
+index 0000000000000000000000000000000000000000..22abe728fcaf76102a6027e8f773011f2774c04b
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/tests/texture_barrier.rs
 @@ -0,0 +1,41 @@
