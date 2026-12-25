@@ -287,6 +287,18 @@ do_stop() {
         [ -w /sys/class/kgsl/kgsl-3d0/bus_split ] && echo "$prev_bs" > /sys/class/kgsl/kgsl-3d0/bus_split 2>/dev/null || true
         rm -f "$STAGE/session/prev_bus_split"
     fi
+    if [ -f "$STAGE/session/prev_kgsl_extra" ]; then
+        while read -r knode kval; do
+            [ -w "/sys/class/kgsl/kgsl-3d0/$knode" ] && echo "$kval" > "/sys/class/kgsl/kgsl-3d0/$knode" 2>/dev/null || true
+        done < "$STAGE/session/prev_kgsl_extra"
+        rm -f "$STAGE/session/prev_kgsl_extra"
+    fi
+    if [ -f "$STAGE/session/prev_walt_hispeed" ]; then
+        while IFS='=' read -r wpath wval; do
+            [ -w "$wpath" ] && echo "$wval" > "$wpath" 2>/dev/null || true
+        done < "$STAGE/session/prev_walt_hispeed"
+        rm -f "$STAGE/session/prev_walt_hispeed"
+    fi
     if [ -f "$STAGE/session/prev_aptouch_mask" ]; then
         prev_am=$(cat "$STAGE/session/prev_aptouch_mask" 2>/dev/null || echo e)
         ap=$(pidof aptouch_daemon 2>/dev/null || true)
@@ -446,6 +458,35 @@ do_start() {
         cat /sys/class/kgsl/kgsl-3d0/bus_split > "$STAGE/session/prev_bus_split" 2>/dev/null || true
         echo 0 > /sys/class/kgsl/kgsl-3d0/bus_split 2>/dev/null || true
     fi
+    : > "$STAGE/session/prev_kgsl_extra"
+    for kpair in "idle_timer:80" "l3_vote:1"; do
+        knode=${kpair%%:*}
+        ktarget=${kpair##*:}
+        kpath="/sys/class/kgsl/kgsl-3d0/$knode"
+        if [ -w "$kpath" ]; then
+            korig=$(cat "$kpath" 2>/dev/null | tr -d '[:space:]')
+            [ -n "$korig" ] && printf '%s %s\n' "$knode" "$korig" >> "$STAGE/session/prev_kgsl_extra"
+            echo "$ktarget" > "$kpath" 2>/dev/null || true
+        fi
+    done
+    : > "$STAGE/session/prev_walt_hispeed"
+    for wpair in \
+        "/sys/devices/system/cpu/cpufreq/policy4/walt/hispeed_freq=1804800" \
+        "/sys/devices/system/cpu/cpufreq/policy4/walt/hispeed_load=65" \
+        "/sys/devices/system/cpu/cpufreq/policy7/walt/hispeed_freq=1977600" \
+        "/sys/devices/system/cpu/cpufreq/policy7/walt/hispeed_load=65" \
+        "/proc/sys/walt/sched_min_task_util_for_uclamp=0" \
+        "/proc/sys/walt/input_boost/input_boost_freq=1401600 0 0 0 1804800 0 0 1977600" \
+        "/proc/sys/walt/input_boost/input_boost_ms=150" \
+        "/proc/sys/vm/swappiness=10"; do
+        wpath=${wpair%%=*}
+        wtarget=${wpair#*=}
+        if [ -w "$wpath" ]; then
+            worig=$(tr '\t' ' ' < "$wpath" 2>/dev/null | tr -s ' ' | sed 's/^ //; s/ $//')
+            [ -n "$worig" ] && printf '%s=%s\n' "$wpath" "$worig" >> "$STAGE/session/prev_walt_hispeed"
+            echo "$wtarget" > "$wpath" 2>/dev/null || true
+        fi
+    done
     ap=$(pidof aptouch_daemon 2>/dev/null || true)
     if [ -n "$ap" ]; then
         awk '/^Cpus_allowed:/{print $2}' "/proc/$ap/status" > "$STAGE/session/prev_aptouch_mask" 2>/dev/null || true
@@ -554,6 +595,7 @@ do_start() {
             export ONEIOS_AUDIO_PERF="${HONOR90_AUDIO_PERF:-none}"
             export ONEIOS_AUDIO_LINGER_S="${HONOR90_AUDIO_LINGER_S:-600}"
             export TU_DEBUG="${HONOR90_TU_DEBUG:-nocb}"
+            export TU_AUTOTUNE_ALGO="${HONOR90_TU_AUTOTUNE_ALGO:-prefer_gmem}"
             export ONEIOS_A6XX_FEEDBACK_PRIM_MODE="$FB_PRIM_MODE"
             if [ "${HONOR90_BASEBAND:-0}" = "1" ]; then
                 export ONEIOS_IKERNEL_BASEBAND=1

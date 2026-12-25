@@ -43,6 +43,7 @@ public class MainActivity extends Activity {
     private Switch monitorSwitch;
     private TextView monitorDetail;
     private Button btn60Hz;
+    private Button btn90Hz;
     private Button btn120Hz;
     private Button btnScale2;
     private Button btnScale3;
@@ -243,11 +244,14 @@ public class MainActivity extends Activity {
 
         LinearLayout hzRow = new LinearLayout(this);
         hzRow.setOrientation(LinearLayout.HORIZONTAL);
-        btn60Hz = makeOptionButton("60 Hz (Locked)");
+        btn60Hz = makeOptionButton("60 Hz");
+        btn90Hz = makeOptionButton("90 Hz (Smooth)");
         btn120Hz = makeOptionButton("120 Hz");
         btn60Hz.setOnClickListener(v -> applyConfig(60, lastStatus.renderScale, lastStatus.fbPrimMode));
+        btn90Hz.setOnClickListener(v -> applyConfig(90, lastStatus.renderScale, lastStatus.fbPrimMode));
         btn120Hz.setOnClickListener(v -> applyConfig(120, lastStatus.renderScale, lastStatus.fbPrimMode));
         hzRow.addView(btn60Hz);
+        hzRow.addView(btn90Hz);
         hzRow.addView(btn120Hz);
         cfgCard.addView(hzRow);
 
@@ -413,6 +417,7 @@ public class MainActivity extends Activity {
         }
 
         styleToggle(btn60Hz, st.panelHz == 60);
+        styleToggle(btn90Hz, st.panelHz == 90);
         styleToggle(btn120Hz, st.panelHz == 120);
         styleToggle(btnScale2, st.renderScale == 2);
         styleToggle(btnScale3, st.renderScale == 3);

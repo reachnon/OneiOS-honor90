@@ -354,7 +354,7 @@ impl ProactiveBgTier {
     }
 
     fn raw_for(soc_deci_c: i32, in_boot: bool, margin: i32) -> Self {
-        let (light, med, strong) = if in_boot { (480, 580, 680) } else { (600, 660, 740) };
+        let (light, med, strong) = if in_boot { (480, 580, 680) } else { (720, 780, 840) };
         if soc_deci_c >= strong - margin {
             Self::Strong
         } else if soc_deci_c >= med - margin {

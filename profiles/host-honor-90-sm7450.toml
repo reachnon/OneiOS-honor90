@@ -49,10 +49,12 @@ ram-session-reserve = "768M"
 # [F] Honor's 5.10 msm_kgsl.ko panics (AP_S_PANIC in get_mem_data+0x44) if /sys/class/kgsl/kgsl/proc/<pid>/gpumem_debug
 #     is read; ramfix.rs uses an explicit allowlist of safe KGSL proc counters.
 # [F] Native iKernel GPU: v0.1.114 ikernel-gpuhost + reims-vgpu + metal2vulkan + Turnip FD644 (TU_DEBUG=nocb,
-#     ONEIOS_A6XX_FEEDBACK_PRIM_MODE=overlap, UBWC scanout modifier 0x0500000000000001, 0013-turnip-a6xx-gmem-swap.patch):
-#     60 Hz (60 frames/1.00s, 0 dropped), 90 Hz (91 frames/1.00s, 0 >12.5ms, max 11.28-12.05 ms, p99 1 ms — sweet spot),
+#     TU_AUTOTUNE_ALGO=prefer_gmem, ONEIOS_A6XX_FEEDBACK_PRIM_MODE=overlap, UBWC scanout modifier 0x0500000000000001,
+#     0013-turnip-a6xx-gmem-swap.patch) + burst-only bus_dcvs DDR/LLCC/L3 floors (547->2092 / 300->1066 / 307->1670 MHz)
+#     + WALT sched_min_task_util_for_uclamp=0 / P+Prime input_boost: cold Home Screen swipe 6.6 ms/frame (down from 16.5 ms),
+#     60 Hz (60 frames/1.00s, 0 dropped), 90 Hz (93 frames/1.01s, 0 >12.5ms, max 11.8 ms, p99 1 ms — sweet spot),
 #     120 Hz (117 frames/1.01s, p99 1 ms). Hardware OpenGL ES 3.0 (AppleMetalGLRenderer -> Turnip Adreno (TM) 644,
-#     OpenGL ES 3.0 Metal - 105) verified live. 92.9% idle CPU, 35-40 C idle SoC, KGSL releases to 230 MHz at idle.
+#     OpenGL ES 3.0 Metal - 105) verified live. 92.9% idle CPU, 32-34 C case / 35-40 C idle SoC, KGSL releases to 230 MHz.
 chip_name = "Adreno644v1"
 chip_id = "0x06060201"
 kgsl_device = "/dev/kgsl-3d0"
@@ -96,7 +98,7 @@ modem = "[F] Opt-in HONOR90_BASEBAND=1 (Qualcomm SM7450 MSM.1D30.MPSS.DE.3.0.5.1
 sensors = "[F] QRTR SSC (lsm6dso accel/gyro 50ms FIFO batched, ak0991x mag + mag_cal, proximity) + pure-Rust HIDL android.hardware.gnss@2.1::IGnss/default hardware GPS (auto-fallback from AIDL v1 stub, cb=@2.1, time_injected=true, capabilities=0x363, clean MagicOS release): auto-rotate, 6-DOF DeviceMotion, 9-DOF Compass (IDCM), network Location, and hardware GNSS HAL verified live"
 charger = "[F] USB / bk_battery / ucsi-source-psy (/sys/class/power_supply/*)"
 vibrator = "[F] QTI AIDL IVibrator/default v2 (4/4 live effects played, 0 HAL failures)"
-thermal = "[F] 17 sysfs thermal zones; Phase A PR #508 boot-pace & SoC-aware bg uclamp backoff + KGSL relaxation to 230 MHz at idle + Honor FAS ceilings lifted/restored cleanly (~35-40 C idle SoC, ~32-34 C battery/case, 92.9% idle CPU)"
+thermal = "[F] 17 sysfs thermal zones; Phase A PR #508 boot-pace & SoC-aware bg uclamp backoff (72/78/84 C post-boot) + KGSL boost (74/80/85 C SoC step-downs, burst-only bus_dcvs DDR/LLCC/L3 floors, idle release to 230 MHz) + Honor FAS/WALT restored cleanly (~35-40 C idle SoC, ~32-34 C battery/case, 92.9% idle CPU)"
 
 [treble]
 hw_backend = "treble"

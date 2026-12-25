@@ -74,9 +74,9 @@ const CASE_CRIT_DECI_C: i32 = 490;
 const BATT_WARM_DECI_C: i32 = 460;
 const BATT_HOT_DECI_C: i32 = 490;
 const BATT_CRIT_DECI_C: i32 = 520;
-const SOC_WARM_DECI_C: i32 = 660;
-const SOC_HOT_DECI_C: i32 = 740;
-const SOC_CRIT_DECI_C: i32 = 800;
+const SOC_WARM_DECI_C: i32 = 740;
+const SOC_HOT_DECI_C: i32 = 800;
+const SOC_CRIT_DECI_C: i32 = 850;
 const THERMAL_HYSTERESIS_DECI_C: i32 = 20;
 const SOC_HYSTERESIS_DECI_C: i32 = 40;
 
@@ -256,6 +256,9 @@ trait Sysfs: Send + Sync {
     fn thermal_sample(&self) -> ThermalSample {
         ThermalSample::default()
     }
+    /// Burst-only memory bus floor (Qualcomm `bus_dcvs` DDR/LLCC/L3 `min_freq`): `Some(tier)` during an active
+    /// interactive burst, `None` when idle/display-off/stopped (restores exact saved originals).
+    fn set_bus_tier(&self, _tier: Option<ThermalTier>) {}
 }
 
 /// No KGSL floor (no KGSL, `gpu-level=governor`, or nothing to raise): the bursts still drive [`UiClamp`].
@@ -296,8 +299,110 @@ fn enclosure_sample() -> ThermalSample {
     }
 }
 
+/// One discovered Qualcomm `bus_dcvs` `min_freq` node (e.g. DDR `bwmon-ddr`, LLCC `bwmon-llcc`, L3 `memlat:l3`)
+/// raised only during active interactive bursts so Frame #1 of a cold swipe gets full memory bandwidth immediately
+/// instead of waiting ~1 s for `bwmon` to step up from idle minimum, then restored to `orig_khz` at idle/exit.
+struct BusFloor {
+    label: &'static str,
+    path: String,
+    orig_khz: u64,
+    warm_khz: u64,
+    full_khz: u64,
+    applied_khz: AtomicU64,
+}
+
+impl BusFloor {
+    fn probe_one(label: &'static str, dir: &str, name_match: &str, warm_pct: u64) -> Option<Self> {
+        let entries = std::fs::read_dir(dir).ok()?;
+        let avail_raw = xh_core::fs::read_bytes(format!("{dir}/available_frequencies"), 4096).ok();
+        let avail: Vec<u64> = avail_raw
+            .as_deref()
+            .map(|b| {
+                String::from_utf8_lossy(b)
+                    .split_ascii_whitespace()
+                    .filter_map(|s| s.parse::<u64>().ok())
+                    .filter(|&v| v > 0)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            let Some(name_s) = name.to_str() else { continue };
+            if !name_s.contains(name_match) {
+                continue;
+            }
+            let min_path = entry.path().join("min_freq");
+            let max_path = entry.path().join("max_freq");
+            let orig_khz = xh_core::fs::read_bytes(&min_path, 31)
+                .ok()
+                .and_then(|b| String::from_utf8_lossy(&b).trim().parse::<u64>().ok())?;
+            let max_khz = xh_core::fs::read_bytes(&max_path, 31)
+                .ok()
+                .and_then(|b| String::from_utf8_lossy(&b).trim().parse::<u64>().ok())?;
+            if max_khz <= orig_khz {
+                continue;
+            }
+            // Verify write permission with a no-op write of the original floor.
+            if std::fs::write(&min_path, format!("{orig_khz}\n")).is_err() {
+                continue;
+            }
+            let warm_target = max_khz * warm_pct / 100;
+            let warm_khz = avail
+                .iter()
+                .copied()
+                .filter(|&f| f >= orig_khz && f <= max_khz)
+                .min_by_key(|&f| f.abs_diff(warm_target))
+                .unwrap_or(warm_target.max(orig_khz).min(max_khz));
+            return Some(Self {
+                label,
+                path: min_path.to_string_lossy().into_owned(),
+                orig_khz,
+                warm_khz,
+                full_khz: max_khz,
+                applied_khz: AtomicU64::new(orig_khz),
+            });
+        }
+        None
+    }
+
+    fn target_for(&self, tier: Option<ThermalTier>) -> u64 {
+        match tier {
+            Some(ThermalTier::Full) => self.full_khz,
+            Some(ThermalTier::Warm) => self.warm_khz,
+            Some(ThermalTier::Hot | ThermalTier::Critical) | None => self.orig_khz,
+        }
+    }
+
+    fn apply(&self, tier: Option<ThermalTier>, force: bool) {
+        let want = self.target_for(tier);
+        let prev = self.applied_khz.load(Ordering::Relaxed);
+        if !force && prev == want {
+            return;
+        }
+        if std::fs::write(&self.path, format!("{want}\n")).is_ok() {
+            self.applied_khz.store(want, Ordering::Relaxed);
+        }
+    }
+}
+
+fn probe_bus_floors() -> Vec<BusFloor> {
+    let mut out = Vec::new();
+    for (label, dir, pat, warm_pct) in [
+        ("DDR", "/sys/devices/system/cpu/bus_dcvs/DDR", "bwmon-ddr", 75),
+        ("LLCC", "/sys/devices/system/cpu/bus_dcvs/LLCC", "bwmon-llcc", 75),
+        ("L3-gold", "/sys/devices/system/cpu/bus_dcvs/L3", "memlat:l3:gold", 72),
+        ("L3-prime", "/sys/devices/system/cpu/bus_dcvs/L3", "memlat:l3:prime", 72),
+    ] {
+        if let Some(f) = BusFloor::probe_one(label, dir, pat, warm_pct) {
+            out.push(f);
+        }
+    }
+    out
+}
+
 struct RealSysfs {
     touch_wake_ok: bool,
+    bus_floors: Vec<BusFloor>,
 }
 
 impl Sysfs for RealSysfs {
@@ -325,6 +430,13 @@ impl Sysfs for RealSysfs {
 
     fn thermal_sample(&self) -> ThermalSample {
         ThermalSample { kgsl_thermal_pwrlevel: self.kgsl_thermal_pwrlevel(), ..enclosure_sample() }
+    }
+
+    fn set_bus_tier(&self, tier: Option<ThermalTier>) {
+        let force = tier.is_none();
+        for f in &self.bus_floors {
+            f.apply(tier, force);
+        }
     }
 }
 
@@ -494,6 +606,7 @@ impl Inner {
                 None => target_idx != self.floors.orig_idx || needs_restore,
             };
             let written = !need_write || self.sysfs.write_min_pwrlevel(target_idx);
+            self.sysfs.set_bus_tier(Some(new_tier));
             if !written && !self.write_failed.swap(true, Ordering::Relaxed) {
                 let line = format!(
                     "ikernel: gpu boost: min_pwrlevel {} not written (said once); the state follows anyway",
@@ -527,8 +640,12 @@ impl Inner {
             };
             let need_write = had_applied || (force_restore && needs_restore);
             if !was_active && !need_write {
+                if force_restore {
+                    self.sysfs.set_bus_tier(None);
+                }
                 return;
             }
+            self.sysfs.set_bus_tier(None);
             let mut restored_ok = true;
             if need_write {
                 restored_ok = self.sysfs.write_min_pwrlevel(self.floors.orig_idx);
@@ -866,6 +983,24 @@ impl KgslBoost {
         };
         match kgsl {
             Some((floors, floor, touch_wake_ok)) => {
+                let bus_floors = probe_bus_floors();
+                if !bus_floors.is_empty() {
+                    let desc: Vec<String> = bus_floors
+                        .iter()
+                        .map(|f| {
+                            format!(
+                                "{} {}->{} MHz",
+                                f.label,
+                                f.orig_khz / 1000,
+                                f.full_khz / 1000
+                            )
+                        })
+                        .collect();
+                    logi!(
+                        "ikernel: gpu boost: bus_dcvs burst floors active ({}; restored at idle)",
+                        desc.join(", ")
+                    );
+                }
                 logi!(
                     "ikernel: gpu boost: KGSL min_pwrlevel floor {} MHz (idx {}, warm idx {}, hot idx {}, orig {}, hold {} ms, bursts <= {} ms apart, busy >= {}% or steady {}/70%, touch_wake={}, ui uclamp {})",
                     floor.freq_hz / 1_000_000,
@@ -880,7 +1015,7 @@ impl KgslBoost {
                     if touch_wake_ok { "on" } else { "off" },
                     if ui.is_some() { "on" } else { "off" }
                 );
-                Some(Self::with_floors(floors, hold_ms, Box::new(RealSysfs { touch_wake_ok }), true, ui))
+                Some(Self::with_floors(floors, hold_ms, Box::new(RealSysfs { touch_wake_ok, bus_floors }), true, ui))
             }
             None => {
                 let ui = ui?;
@@ -1112,7 +1247,9 @@ const APP_NICE: i32 = -4;
 const UI_UCLAMP: u32 = 768;
 const APP_UCLAMP: u32 = 512;
 /// How long the list of xnuhost's descendant processes is trusted before /proc is read again.
-const PROC_CACHE_NS: u64 = 2_000_000_000;
+/// Longer than `DEFAULT_HOLD_MS` (2.5 s) so cold swipes after an idle pause do not stall 50 ms
+/// walking all Android + iOS `/proc` entries (display PIDs are still verified on every burst).
+const PROC_CACHE_NS: u64 = 15_000_000_000;
 /// The summary line: at most this often (on a burst's start).
 const UI_LOG_NS: u64 = 60_000_000_000;
 
@@ -2974,7 +3111,7 @@ mod tests {
         boost.stop();
         assert_eq!(*writes.lock().unwrap(), vec![0, 3, 7, 13, 0, 13]);
 
-        // SoC-aware step-down (66 / 74 / 80 C) with 4.0 C recovery hysteresis while enclosure stays cool.
+        // SoC-aware step-down (74 / 80 / 85 C) with 4.0 C recovery hysteresis while enclosure stays cool.
         let soc_sample = |soc: i32| ThermalSample {
             soc_deci_c: Some(soc),
             case_deci_c: Some(350),
@@ -2982,25 +3119,25 @@ mod tests {
             kgsl_thermal_pwrlevel: Some(0),
         };
         let mut tier = ThermalTier::Full;
-        tier = tier.step(soc_sample(659));
-        assert_eq!(tier, ThermalTier::Full);
-        tier = tier.step(soc_sample(660));
-        assert_eq!(tier, ThermalTier::Warm);
-        tier = tier.step(soc_sample(630)); // only 3.0 C below 66 C: holds Warm
-        assert_eq!(tier, ThermalTier::Warm);
-        tier = tier.step(soc_sample(619)); // > 4.0 C below 66 C: recovers to Full
+        tier = tier.step(soc_sample(739));
         assert_eq!(tier, ThermalTier::Full);
         tier = tier.step(soc_sample(740));
-        assert_eq!(tier, ThermalTier::Hot);
-        tier = tier.step(soc_sample(710)); // holds Hot
-        assert_eq!(tier, ThermalTier::Hot);
+        assert_eq!(tier, ThermalTier::Warm);
+        tier = tier.step(soc_sample(710)); // only 3.0 C below 74 C: holds Warm
+        assert_eq!(tier, ThermalTier::Warm);
+        tier = tier.step(soc_sample(699)); // > 4.0 C below 74 C: recovers to Full
+        assert_eq!(tier, ThermalTier::Full);
         tier = tier.step(soc_sample(800));
-        assert_eq!(tier, ThermalTier::Critical);
-        tier = tier.step(soc_sample(770)); // holds Critical
-        assert_eq!(tier, ThermalTier::Critical);
-        tier = tier.step(soc_sample(755)); // > 4.0 C below 80 C, >= 70 C: steps to Hot
         assert_eq!(tier, ThermalTier::Hot);
-        tier = tier.step(soc_sample(610)); // below 62 C: back to Full
+        tier = tier.step(soc_sample(770)); // holds Hot
+        assert_eq!(tier, ThermalTier::Hot);
+        tier = tier.step(soc_sample(850));
+        assert_eq!(tier, ThermalTier::Critical);
+        tier = tier.step(soc_sample(820)); // holds Critical
+        assert_eq!(tier, ThermalTier::Critical);
+        tier = tier.step(soc_sample(805)); // > 4.0 C below 85 C, >= 76 C: steps to Hot
+        assert_eq!(tier, ThermalTier::Hot);
+        tier = tier.step(soc_sample(690)); // below 70 C: back to Full
         assert_eq!(tier, ThermalTier::Full);
     }
 
@@ -3038,20 +3175,20 @@ mod tests {
         assert_eq!(*sets.lock().unwrap(), vec![(100, 768), (101, 512)]);
         sets.lock().unwrap().clear();
 
-        // Warm SoC (68 C): UiClamp steps down to 512 / 320.
-        boost.update_thermal(Some(680), Some(300), Some(250));
+        // Warm SoC (75 C): UiClamp steps down to 512 / 320.
+        boost.update_thermal(Some(750), Some(300), Some(250));
         k.apply_floor_now(true, false, 14_000_000_000);
         assert_eq!(*sets.lock().unwrap(), vec![(100, 512), (101, 320)]);
         sets.lock().unwrap().clear();
 
-        // Hot SoC (75 C): UiClamp steps down to 320 / 0 (releases app clamp, keeps compositor priority).
-        boost.update_thermal(Some(750), Some(300), Some(250));
+        // Hot SoC (81 C): UiClamp steps down to 320 / 0 (releases app clamp, keeps compositor priority).
+        boost.update_thermal(Some(810), Some(300), Some(250));
         k.apply_floor_now(true, false, 14_500_000_000);
         assert_eq!(*sets.lock().unwrap(), vec![(100, 320), (101, 0)]);
         sets.lock().unwrap().clear();
 
-        // Critical SoC (81 C): releases remaining compositor clamp cleanly.
-        boost.update_thermal(Some(810), Some(300), Some(250));
+        // Critical SoC (86 C): releases remaining compositor clamp cleanly.
+        boost.update_thermal(Some(860), Some(300), Some(250));
         k.apply_floor_now(true, false, 15_000_000_000);
         assert_eq!(*sets.lock().unwrap(), vec![(100, 0)]);
     }
@@ -3108,5 +3245,50 @@ mod tests {
             // Drop must restore One UI's original min_pwrlevel (13) cleanly.
         }
         assert_eq!(*writes.0.lock().unwrap(), vec![1, 13, 1, 13]);
+    }
+
+    #[test]
+    fn bus_dcvs_burst_tiers_follow_touch_thermal_and_idle() {
+        struct BusSysfs {
+            tiers: Arc<Mutex<Vec<Option<ThermalTier>>>>,
+            sample: Arc<Mutex<ThermalSample>>,
+        }
+        impl Sysfs for BusSysfs {
+            fn write_min_pwrlevel(&self, _idx: usize) -> bool {
+                true
+            }
+            fn poke_touch_wake(&self) {}
+            fn thermal_sample(&self) -> ThermalSample {
+                *self.sample.lock().unwrap()
+            }
+            fn set_bus_tier(&self, tier: Option<ThermalTier>) {
+                self.tiers.lock().unwrap().push(tier);
+            }
+        }
+        let tiers = Arc::new(Mutex::new(Vec::new()));
+        let sample = Arc::new(Mutex::new(ThermalSample { case_deci_c: Some(320), ..ThermalSample::default() }));
+        let boost = KgslBoost::with_sysfs(
+            2,
+            0,
+            2500,
+            Box::new(BusSysfs { tiers: tiers.clone(), sample: sample.clone() }),
+            false,
+            None,
+        );
+        let k = &boost.inner;
+        // Touch-down immediately raises bus tier to Full.
+        k.touch_at(10, false);
+        assert_eq!(*tiers.lock().unwrap(), vec![Some(ThermalTier::Full)]);
+        // Hold expiry restores bus tier to None (orig_khz).
+        k.watchdog_step(10 + 3_000_000_000);
+        assert_eq!(*tiers.lock().unwrap(), vec![Some(ThermalTier::Full), None]);
+        // Touch while Warm raises bus tier to Warm; stop restores None.
+        sample.lock().unwrap().case_deci_c = Some(440);
+        k.touch_at(4_000_000_000, false);
+        boost.stop();
+        assert_eq!(
+            *tiers.lock().unwrap(),
+            vec![Some(ThermalTier::Full), None, Some(ThermalTier::Warm), None]
+        );
     }
 }
