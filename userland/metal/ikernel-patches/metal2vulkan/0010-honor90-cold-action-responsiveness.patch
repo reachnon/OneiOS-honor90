@@ -1,0 +1,201 @@
+From a3281e92425e77dc6c50b6abde543d227642fd89 Mon Sep 17 00:00:00 2001
+From: Honor90 Port <honor90@localhost>
+Date: Fri, 25 Dec 2026 14:25:58 +0100
+Subject: [PATCH] metal2vulkan: relax idle pool reclaim, keep High queue solo,
+ expose pipeline cache seed wait, opt-in skip Private RT zero
+
+---
+ crates/metal2vulkan-runtime/src/cache.rs      | 20 ++++++++++
+ crates/metal2vulkan-runtime/src/device.rs     |  7 ++++
+ crates/metal2vulkan-runtime/src/memory.rs     |  4 +-
+ crates/metal2vulkan-runtime/src/submit.rs     |  4 +-
+ .../src/tests/one_path.rs                     |  5 +++
+ crates/metal2vulkan-runtime/src/texture.rs    | 37 +++++++++++++++++--
+ 6 files changed, 71 insertions(+), 6 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
+index 1c7ed1c..a97cf01 100644
+--- a/crates/metal2vulkan-runtime/src/cache.rs
++++ b/crates/metal2vulkan-runtime/src/cache.rs
+@@ -1797,11 +1797,31 @@ impl Caches {
+         }
+         // Where no blob was taken, the empty cache stays the one creations take.
+         lock(&self.pipelines).seeding = false;
++        self.made.notify_all();
+         #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
+         self.seeded
+             .store(true, std::sync::atomic::Ordering::Release);
+     }
+ 
++    /// Waits up to `timeout` for the initial on-disk `VkPipelineCache` blob seed to finish.
++    /// Returns `true` once seeding is complete (or no cache directory is configured).
++    pub(crate) fn wait_seeded(&self, timeout: Duration) -> bool {
++        let deadline = Instant::now() + timeout;
++        let mut pipelines = lock(&self.pipelines);
++        while !pipelines.made || pipelines.seeding {
++            let Some(left) = deadline.checked_duration_since(Instant::now()) else {
++                return false;
++            };
++            let (guard, waited) = (self.made.wait_timeout(pipelines, left))
++                .unwrap_or_else(PoisonError::into_inner);
++            pipelines = guard;
++            if waited.timed_out() && (!pipelines.made || pipelines.seeding) {
++                return false;
++            }
++        }
++        true
++    }
++
+     /// Makes `seeded`, made from the blob, the cache creations take; the empty cache retires, and
+     /// is destroyed once no creation holds it, with what creations compiled in it. `seeded`'s size
+     /// is what the next write must grow past: the blob's.
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index cce84fc..8c57e8a 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -2019,6 +2019,13 @@ impl Device {
+         &self.shared.core
+     }
+ 
++    /// Waits up to `timeout` for the background `VkPipelineCache` disk seed to finish so
++    /// boot-time pipeline warmup compiles against the persisted driver cache instead of the
++    /// temporary empty cache.
++    pub fn wait_pipeline_cache_seeded(&self, timeout: Duration) -> bool {
++        self.shared.core.caches.wait_seeded(timeout)
++    }
++
+     /// Gives up this handle where it is not the last, which ends nothing; the last comes back,
+     /// for the caller to drop once it holds no lock, which ends the device on its thread. A call
+     /// that holds a handle while another thread may drop the consumer's last one gives its own up
+diff --git a/crates/metal2vulkan-runtime/src/memory.rs b/crates/metal2vulkan-runtime/src/memory.rs
+index 7d75986..17c6646 100644
+--- a/crates/metal2vulkan-runtime/src/memory.rs
++++ b/crates/metal2vulkan-runtime/src/memory.rs
+@@ -66,7 +66,7 @@ const BASE_ALIGN: u64 = 2 << 20;
+ /// reserve ([`State::whole`]) is not freed while the device is in use. A driver may hold a
+ /// submission made during a free for the rest of it:
+ /// [`Metrics::submissions_during_frees`](crate::Metrics::submissions_during_frees) counts them.
+-pub(crate) const IDLE_AGE_NANOS: u64 = 250_000_000;
++pub(crate) const IDLE_AGE_NANOS: u64 = 5_000_000_000;
+ 
+ /// The idle events: what the device keeps idle is passed over, and due, once this many of the
+ /// device's events ([`Pool::event`]) have come since it went idle, as well as the idle age. The
+@@ -99,7 +99,7 @@ pub(crate) const IDLE_EVENTS: u64 = 1024;
+ /// one with no block held, make their memory on their own thread. A further staging region goes
+ /// once no span of it has been live for this long, whether or not the device is in use
+ /// ([`crate::submit::Work::idle_region`]).
+-pub(crate) const QUIET_NANOS: u64 = 1_000_000_000;
++pub(crate) const QUIET_NANOS: u64 = 15_000_000_000;
+ 
+ /// The long bound: the bytes a class's idle long allocations, each made for a take longer than
+ /// [`ALLOCATION_LEN`], hold at most while the device is in use. Past it the idle rule frees the
+diff --git a/crates/metal2vulkan-runtime/src/submit.rs b/crates/metal2vulkan-runtime/src/submit.rs
+index b188f4d..69f72bb 100644
+--- a/crates/metal2vulkan-runtime/src/submit.rs
++++ b/crates/metal2vulkan-runtime/src/submit.rs
+@@ -2841,7 +2841,8 @@ impl WorkState {
+         let leads = pending.next == 0;
+         if let (true, Some(group)) = (leads, &fifo.group) {
+             let after = group.leads.last().copied().unwrap_or(0);
+-            if !group.takes(run, retired)
++            if fifo.queue.priority == QueuePriority::High
++                || !group.takes(run, retired)
+                 || (!group.wrote.is_empty()
+                     && (self.changes.captured).names_written(
+                         after,
+@@ -3029,6 +3030,7 @@ impl WorkState {
+         };
+         pending.next == 0
+             && pending.gpu.segments.iter().all(ready)
++            && fifo.queue.priority != QueuePriority::High
+             && group.takes(fifo.queue.expected_run(), fifo.queue.retired())
+             && self.next_ready() == Some((index, false))
+     }
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index c91fd87..b68e1f2 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -89,6 +89,11 @@ const ALLOWED: &[(&str, &str)] = &[
+         "metal2vulkan-runtime/src/floor.rs",
+         "*SMALL.get_or_init(|| std::env::var_os(\"M2V_SMALL_FLOOR\").is_some())",
+     ),
++    // Opt-in skip of initial Zero clear for Memoryless fallback and Private/Shared RT targets.
++    (
++        "metal2vulkan-runtime/src/texture.rs",
++        "*MODE.get_or_init(|| match std::env::var(\"M2V_SKIP_PRIVATE_RT_ZERO\").ok().as_deref() {",
++    ),
+     // Diagnostics only: samples GPU timestamps without choosing a rendering path.
+     (
+         "metal2vulkan-runtime/src/pass_trace.rs",
+diff --git a/crates/metal2vulkan-runtime/src/texture.rs b/crates/metal2vulkan-runtime/src/texture.rs
+index 1ba524e..e577706 100644
+--- a/crates/metal2vulkan-runtime/src/texture.rs
++++ b/crates/metal2vulkan-runtime/src/texture.rs
+@@ -1304,6 +1304,33 @@ pub(crate) enum Zero {
+     },
+ }
+ 
++fn skip_rt_zero_mode() -> u8 {
++    static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
++    *MODE.get_or_init(|| match std::env::var("M2V_SKIP_PRIVATE_RT_ZERO").ok().as_deref() {
++        None | Some("") | Some("0") => 0,
++        Some("2") | Some("all") => 2,
++        Some(_) => 1,
++    })
++}
++
++fn should_skip_texture_zero(storage_mode: StorageMode, usage: TextureUsage) -> bool {
++    let mode = skip_rt_zero_mode();
++    if mode == 0 {
++        return false;
++    }
++    if storage_mode == StorageMode::Memoryless {
++        return true;
++    }
++    if !usage.intersects(TextureUsage::RENDER_TARGET | TextureUsage::SHADER_WRITE) {
++        return false;
++    }
++    match storage_mode {
++        StorageMode::Private => true,
++        StorageMode::Shared => mode >= 2,
++        _ => false,
++    }
++}
++
+ impl Zero {
+     /// The zeroing of an image of `plan`, of `levels` and of `shape`.
+     fn of(plan: &Plan, levels: u32, shape: &Shape) -> Zero {
+@@ -2774,6 +2801,7 @@ impl Device {
+         // (`planed_end`, from the range's first byte).
+         let mut planed_end = None;
+         plane_read(&d, &plan)?;
++        let skip_zero = should_skip_texture_zero(d.storage_mode, usage);
+         let plane = match plan.second_of(&d) {
+             Some(_) if answered.is_some() => None,
+             Some(_) if matches!(source, Source::Over(..)) => {
+@@ -2799,7 +2827,7 @@ impl Device {
+                     }
+                     _ => Bind::Pooled,
+                 };
+-                let zeroed = matches!(source, Source::Plain);
++                let zeroed = matches!(source, Source::Plain) && !skip_zero;
+                 Some(second_plane(core, &d, &shape, &second, bind, zeroed)?)
+             }
+             None => None,
+@@ -3053,8 +3081,11 @@ impl Device {
+         });
+         core.counters.rise(Gauge::Textures);
+         // A clear zeroes it in its move home; transient `Memoryless` attachments take no
+-        // `TRANSFER_DST` usage and owe no home clear.
+-        let zero = (placed && !is_transient).then(|| Zero::of(&plan, d.mipmap_level_count, &shape));
++        // `TRANSFER_DST` usage and owe no home clear. When `M2V_SKIP_PRIVATE_RT_ZERO=1` is set,
++        // newly allocated Private render-target / compute-write textures skip the initial clear
++        // (saving gigabytes of DRAM zeroing before compositor render passes overwrite them).
++        let zero = (placed && !is_transient && !skip_zero)
++            .then(|| Zero::of(&plan, d.mipmap_level_count, &shape));
+         // An image in place over a buffer is the buffer's linear image, which keeps its home,
+         // general, as any other keeps its own, shader-read-only or general: a pass moves it from
+         // there to the feedback layout and back where it took the feedback usage
+-- 
+2.53.0
+

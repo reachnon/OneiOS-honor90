@@ -5063,10 +5063,26 @@ impl Host {
                 got99 = true;
             }
         }
+        let clk_suffix = if c.shared.name.contains("backboardd") {
+            let read_u64 = |p: &str| {
+                std::fs::read_to_string(p)
+                    .ok()
+                    .and_then(|s| s.trim().parse::<u64>().ok())
+            };
+            let gpu_mhz = read_u64("/sys/class/kgsl/kgsl-3d0/gpuclk").map(|hz| hz / 1_000_000);
+            let ddr_mhz = read_u64("/sys/devices/system/cpu/bus_dcvs/DDR/cur_freq").map(|khz| khz / 1000);
+            match (gpu_mhz, ddr_mhz) {
+                (Some(g), Some(d)) => format!("; clk gpu={g}MHz ddr={d}MHz"),
+                (Some(g), None) => format!("; clk gpu={g}MHz"),
+                _ => String::new(),
+            }
+        } else {
+            String::new()
+        };
         self.say(&format!(
             "delivery (an upper bound: a buffer split between encoders counts its later parts): {}: {} completions \
              over a {:.1} s window, the GPU ran {:.1} ms, placed samples seen this long after the GPU ended it: p50 \
-             {} ms, p95 {} ms, p99 {} ms, max {} ms, mean {} ms; {} placements rejected",
+             {} ms, p95 {} ms, p99 {} ms, max {} ms, mean {} ms; {} placements rejected{}",
             c.shared.name,
             c.lat_count,
             (now - c.lat_first_ns) as f64 / 1e9,
@@ -5076,7 +5092,8 @@ impl Host {
             p99,
             c.lat_max_ms,
             c.lat_sum_ms / c.lat_count.max(1),
-            c.lat_rejected
+            c.lat_rejected,
+            clk_suffix
         ));
         c.lat_first_ns = now;
         c.lat_ms.fill(0);

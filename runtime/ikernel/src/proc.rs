@@ -696,7 +696,7 @@ fn only_matches(gpath: &CStr) -> bool {
     only_buf[0] == 0 || program_matches(gpath.to_bytes(), cbuf(only_buf).to_bytes())
 }
 
-const kGuestEnvCap: usize = 24;
+const kGuestEnvCap: usize = 40;
 
 fn is_program_base(path: &[u8], target: &[u8]) -> bool {
     program_base(path) == target
@@ -775,7 +775,83 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; kGuestEnvCap]) -> usize {
             );
         }
     }
+    if is_program_base(gpath.to_bytes(), b"backboardd") {
+        let extra_ca = backboard_ca_env();
+        if !extra_ca.is_empty() {
+            for entry in extra_ca {
+                let bytes = entry.as_bytes();
+                if let Some(eq) = bytes.iter().position(|&b| b == b'=') {
+                    if !env_has_key(&out[..n], &bytes[..=eq]) && n < out.len() {
+                        out[n] = entry.as_ptr();
+                        n += 1;
+                    }
+                }
+            }
+            if !g_ca_extra_env_logged.swap(true, Ordering::Relaxed) {
+                if let Ok(raw) = std::env::var("IKERNEL_CA_ENV") {
+                    logf!(
+                        "ikernel: backboardd CA env overrides: %.*s",
+                        raw.len() as c_int,
+                        raw.as_ptr()
+                    );
+                }
+            }
+        }
+    }
+    if is_program_base(gpath.to_bytes(), b"SpringBoard") {
+        if let Some(entry) = home_cache_mode_env() {
+            if !env_has_key(&out[..n], b"ONEIOS_HOME_CACHE_MODE=") && n < out.len() {
+                out[n] = entry.as_ptr();
+                n += 1;
+            }
+        }
+    }
     n
+}
+
+fn home_cache_mode_env() -> Option<&'static CString> {
+    static ENTRY: OnceLock<Option<CString>> = OnceLock::new();
+    ENTRY
+        .get_or_init(|| {
+            let val = std::env::var("ONEIOS_HOME_CACHE_MODE").ok()?;
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                return None;
+            }
+            CString::new(format!("ONEIOS_HOME_CACHE_MODE={trimmed}")).ok()
+        })
+        .as_ref()
+}
+
+static g_ca_extra_env_logged: AtomicBool = AtomicBool::new(false);
+
+fn parse_ca_env_list(raw: &str) -> Vec<CString> {
+    let mut out = Vec::new();
+    for part in raw.split(';') {
+        if out.len() >= 16 {
+            break;
+        }
+        let trimmed = part.trim();
+        let Some((key, _val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !key.starts_with("CA_") || key.len() <= 3 {
+            continue;
+        }
+        if let Ok(cstr) = CString::new(trimmed) {
+            out.push(cstr);
+        }
+    }
+    out
+}
+
+fn backboard_ca_env() -> &'static [CString] {
+    static ENTRIES: OnceLock<Vec<CString>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        std::env::var("IKERNEL_CA_ENV")
+            .map(|raw| parse_ca_env_list(&raw))
+            .unwrap_or_default()
+    })
 }
 
 // 24B156 QuartzCore removed CA_FORCE_TIMER and always paces IOMFBServer via CADisplayTimer
@@ -804,10 +880,15 @@ fn wants_ca_disable_apt(path: &[u8], vsync_on: bool) -> bool {
 // /usr/local/lib/liboneios-ultra-island.dylib. Inject it cleanly at spawn/exec time whenever the
 // dylib is present in the guest root (ikernel's AMFI policy already allows library insertion).
 const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dylib";
+// Optional Home Screen rasterization / cache-retention dylib for SpringBoard.
+const kHomeCacheDylibPath: &CStr = c"/usr/local/lib/liboneios-home-cache.dylib";
+const kSpringBoardCombinedDylibs: &CStr =
+    c"/usr/local/lib/liboneios-ultra-island.dylib:/usr/local/lib/liboneios-home-cache.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
+static g_home_cache_logged: AtomicBool = AtomicBool::new(false);
 
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 // Keep the catalog client separate from account authentication, provisioning and protected media.
@@ -851,7 +932,50 @@ fn service_dylib(program: &CStr) -> Option<&'static [u8]> {
     if camera_zoom.is_some() && camera_zoom_dylib_exists() {
         return camera_zoom;
     }
-    wants_ultra_island_dylib(path, is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists())
+    let want_island =
+        wants_ultra_island_dylib(path, is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists());
+    let want_hc = wants_home_cache_dylib(
+        path,
+        is_program_base(path, b"SpringBoard") && home_cache_enabled() && home_cache_dylib_exists(),
+    );
+    match (want_island, want_hc) {
+        (Some(_), Some(_)) => {
+            if !g_home_cache_logged.swap(true, Ordering::Relaxed) {
+                logf!("ikernel: home-cache: injecting /usr/local/lib/liboneios-home-cache.dylib (+ ultra-island) into SpringBoard");
+            }
+            Some(kSpringBoardCombinedDylibs.to_bytes())
+        }
+        (Some(island), None) => Some(island),
+        (None, Some(hc)) => {
+            if !g_home_cache_logged.swap(true, Ordering::Relaxed) {
+                logf!("ikernel: home-cache: injecting /usr/local/lib/liboneios-home-cache.dylib into SpringBoard");
+            }
+            Some(hc)
+        }
+        (None, None) => None,
+    }
+}
+
+fn home_cache_enabled() -> bool {
+    std::env::var("IKERNEL_HOME_CACHE").map(|v| v != "0").unwrap_or(true)
+}
+
+fn home_cache_dylib_exists() -> bool {
+    let mut hp = [0u8; path::kMax];
+    if path::resolve(kHomeCacheDylibPath, true, &mut hp, None, None) != 0 {
+        return false;
+    }
+    // SAFETY: hp is NUL-terminated by path::resolve.
+    let mut st: libc::stat = unsafe { core::mem::zeroed() };
+    unsafe {
+        libc::stat(hp.as_ptr().cast(), &mut st) == 0
+            && (st.st_mode & libc::S_IFMT) == libc::S_IFREG
+            && libc::access(hp.as_ptr().cast(), libc::R_OK) == 0
+    }
+}
+
+fn wants_home_cache_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
+    (exists && is_program_base(path, b"SpringBoard")).then_some(kHomeCacheDylibPath.to_bytes())
 }
 
 fn ultra_island_dylib_exists() -> bool {
@@ -6093,6 +6217,35 @@ pub(crate) mod tests {
         }
         g_nguest_env.store(0, Ordering::Relaxed);
         g_panel_env.store(null_mut(), Ordering::Relaxed);
+    }
+
+    #[test]
+    fn parse_ca_env_list_filters_non_ca_and_caps_count() {
+        let parsed = parse_ca_env_list(
+            " CA_ENABLE_MEMORYLESS=1 ; FOO=bar ; CA_=bad ; CA_PERSISTENT_HEAP_FACTOR=4 ; noequals ; CA_TRANSIENT_HEAP_FACTOR=2 ",
+        );
+        let strings: Vec<&str> = parsed.iter().map(|s| s.to_str().unwrap()).collect();
+        assert_eq!(
+            strings,
+            vec![
+                "CA_ENABLE_MEMORYLESS=1",
+                "CA_PERSISTENT_HEAP_FACTOR=4",
+                "CA_TRANSIENT_HEAP_FACTOR=2",
+            ]
+        );
+    }
+
+    #[test]
+    fn wants_home_cache_dylib_targets_springboard_only() {
+        assert_eq!(
+            wants_home_cache_dylib(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true),
+            Some(kHomeCacheDylibPath.to_bytes())
+        );
+        assert_eq!(
+            wants_home_cache_dylib(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", false),
+            None
+        );
+        assert_eq!(wants_home_cache_dylib(b"/usr/libexec/backboardd", true), None);
     }
 
     #[test]

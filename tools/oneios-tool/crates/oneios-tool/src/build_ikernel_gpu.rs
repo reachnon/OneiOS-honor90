@@ -1818,6 +1818,7 @@ int main() {}
                 "0009-exchange-bgra10-xr-in-place-reads-once.patch",
                 "fn an_in_place_xr_colour_exchanges_red_and_blue_once",
             ),
+            ("0010-honor90-cold-action-responsiveness.patch", "wait_pipeline_cache_seeded"),
         ];
         assert_eq!(m2v.len(), expected.len());
         for (patch, (name, marker)) in m2v.iter().zip(expected) {

@@ -257,6 +257,46 @@ do_stop() {
 
     rm -f "$STAGE/session/xnuhost.pid" "$STAGE/session/ready" "$STAGE/session/return.request"
 
+    # Harvest any newly seen pipeline-trace keys into hot.list (prioritizing backboardd context=1
+    # and highest first_use_wait_ns, capped at 300 keys) so future boots warm them automatically.
+    if [ -s "$STAGE/logs/xnuhost.log" ] && [ -d "$STAGE/data/.cache/gpu-warmup" ]; then
+        awk '
+            /pipeline-trace/ && /key=[0-9a-f]{64}/ {
+                k = ""; w = 0; c = 99
+                for (i = 1; i <= NF; i++) {
+                    if (index($i, "key=") == 1) k = substr($i, 5)
+                    else if (index($i, "first_use_wait_ns=") == 1) w = substr($i, 19) + 0
+                    else if (index($i, "context=") == 1) c = substr($i, 9) + 0
+                }
+                if (length(k) == 64) {
+                    if (c == 1) ctx1[k] = 1
+                    if (w > maxw[k]) maxw[k] = w
+                    seen[k] = 1
+                }
+            }
+            END {
+                for (k in seen) {
+                    printf "%d %015.0f %s\n", (ctx1[k] ? 1 : 0), maxw[k], k
+                }
+            }
+        ' "$STAGE/logs/xnuhost.log" 2>/dev/null \
+            | sort -r \
+            | awk '{print $3}' > "$STAGE/session/harvested.keys" 2>/dev/null || true
+        if [ -s "$STAGE/session/harvested.keys" ]; then
+            {
+                cat "$STAGE/session/harvested.keys"
+                [ -f "$STAGE/data/.cache/gpu-warmup/hot.list" ] && cat "$STAGE/data/.cache/gpu-warmup/hot.list"
+            } | awk 'length($0)==64 && !seen[$0]++ { print; if (++n >= 300) exit }' \
+              > "$STAGE/data/.cache/gpu-warmup/hot.list.new" 2>/dev/null || true
+            if [ -s "$STAGE/data/.cache/gpu-warmup/hot.list.new" ]; then
+                mv -f "$STAGE/data/.cache/gpu-warmup/hot.list.new" "$STAGE/data/.cache/gpu-warmup/hot.list"
+            else
+                rm -f "$STAGE/data/.cache/gpu-warmup/hot.list.new"
+            fi
+        fi
+        rm -f "$STAGE/session/harvested.keys"
+    fi
+
     # Restore display composer + SurfaceFlinger first, then MagicOS zygote.
     setprop ctl.start vendor.qti.hardware.display.composer 2>/dev/null || true
     sleep 1
@@ -298,6 +338,17 @@ do_stop() {
             [ -w "$wpath" ] && echo "$wval" > "$wpath" 2>/dev/null || true
         done < "$STAGE/session/prev_walt_hispeed"
         rm -f "$STAGE/session/prev_walt_hispeed"
+    fi
+    if [ -f "$STAGE/session/prev_memcg_swap" ]; then
+        while IFS='=' read -r mpath mval; do
+            [ -w "$mpath" ] && echo "$mval" > "$mpath" 2>/dev/null || true
+        done < "$STAGE/session/prev_memcg_swap"
+        rm -f "$STAGE/session/prev_memcg_swap"
+    fi
+    if [ -f "$STAGE/session/prev_hh_zswapd" ]; then
+        prev_hh=$(cat "$STAGE/session/prev_hh_zswapd" 2>/dev/null || echo 1)
+        [ -w /sys/block/zram0/hyperhold_zswapd_shrink_enable ] && echo "$prev_hh" > /sys/block/zram0/hyperhold_zswapd_shrink_enable 2>/dev/null || true
+        rm -f "$STAGE/session/prev_hh_zswapd"
     fi
     if [ -f "$STAGE/session/prev_aptouch_mask" ]; then
         prev_am=$(cat "$STAGE/session/prev_aptouch_mask" 2>/dev/null || echo e)
@@ -459,7 +510,8 @@ do_start() {
         echo 0 > /sys/class/kgsl/kgsl-3d0/bus_split 2>/dev/null || true
     fi
     : > "$STAGE/session/prev_kgsl_extra"
-    for kpair in "idle_timer:80" "l3_vote:1"; do
+    KGSL_IDLE_TIMER="${HONOR90_KGSL_IDLE_TIMER:-400}"
+    for kpair in "idle_timer:$KGSL_IDLE_TIMER" "l3_vote:1" "default_pwrlevel:0"; do
         knode=${kpair%%:*}
         ktarget=${kpair##*:}
         kpath="/sys/class/kgsl/kgsl-3d0/$knode"
@@ -470,6 +522,9 @@ do_start() {
         fi
     done
     : > "$STAGE/session/prev_walt_hispeed"
+    VM_SWAPPINESS="${HONOR90_SWAPPINESS:-0}"
+    VM_VFS_PRESSURE="${HONOR90_VFS_CACHE_PRESSURE:-20}"
+    DDR_BOOST_FREQ="${HONOR90_DDR_BOOST_FREQ:-}"
     for wpair in \
         "/sys/devices/system/cpu/cpufreq/policy4/walt/hispeed_freq=1804800" \
         "/sys/devices/system/cpu/cpufreq/policy4/walt/hispeed_load=65" \
@@ -478,7 +533,7 @@ do_start() {
         "/proc/sys/walt/sched_min_task_util_for_uclamp=0" \
         "/proc/sys/walt/input_boost/input_boost_freq=1401600 0 0 0 1804800 0 0 1977600" \
         "/proc/sys/walt/input_boost/input_boost_ms=150" \
-        "/proc/sys/vm/swappiness=10"; do
+        "/proc/sys/vm/swappiness=$VM_SWAPPINESS"; do
         wpath=${wpair%%=*}
         wtarget=${wpair#*=}
         if [ -w "$wpath" ]; then
@@ -487,6 +542,37 @@ do_start() {
             echo "$wtarget" > "$wpath" 2>/dev/null || true
         fi
     done
+    # Leave DDR/boost_freq untouched by default so xnuhost's kgsl_boost dynamically bursts
+    # DDR 547->2092 MHz on touch/animation and steps back down at idle or warm thermals.
+    if [ -n "$DDR_BOOST_FREQ" ] && [ -w /sys/devices/system/cpu/bus_dcvs/DDR/boost_freq ]; then
+        worig=$(cat /sys/devices/system/cpu/bus_dcvs/DDR/boost_freq 2>/dev/null | tr -d '[:space:]')
+        [ -n "$worig" ] && printf '%s=%s\n' "/sys/devices/system/cpu/bus_dcvs/DDR/boost_freq" "$worig" >> "$STAGE/session/prev_walt_hispeed"
+        echo "$DDR_BOOST_FREQ" > /sys/devices/system/cpu/bus_dcvs/DDR/boost_freq 2>/dev/null || true
+    fi
+    if [ -n "$VM_VFS_PRESSURE" ] && [ -w /proc/sys/vm/vfs_cache_pressure ]; then
+        worig=$(cat /proc/sys/vm/vfs_cache_pressure 2>/dev/null | tr -d '[:space:]')
+        [ -n "$worig" ] && printf '%s=%s\n' "/proc/sys/vm/vfs_cache_pressure" "$worig" >> "$STAGE/session/prev_walt_hispeed"
+        echo "$VM_VFS_PRESSURE" > /proc/sys/vm/vfs_cache_pressure 2>/dev/null || true
+    fi
+    # Honor MagicOS enforces per-memcg swappiness (/dev/memcg/*/memory.swappiness = 60..100)
+    # overriding /proc/sys/vm/swappiness, plus HyperHold hhgki_zswapd background shrinking;
+    # pause both during iOS so compositor/Home pages are not paged out to zram mid-session.
+    : > "$STAGE/session/prev_memcg_swap"
+    for mpath in /dev/memcg/memory.swappiness /dev/memcg/*/memory.swappiness; do
+        if [ -w "$mpath" ]; then
+            morig=$(cat "$mpath" 2>/dev/null | tr -d '[:space:]')
+            [ -n "$morig" ] && printf '%s=%s\n' "$mpath" "$morig" >> "$STAGE/session/prev_memcg_swap"
+            echo "$VM_SWAPPINESS" > "$mpath" 2>/dev/null || true
+        fi
+    done
+    if [ -w /sys/block/zram0/hyperhold_zswapd_shrink_enable ]; then
+        if grep -q enable /sys/block/zram0/hyperhold_zswapd_shrink_enable 2>/dev/null; then
+            echo 1 > "$STAGE/session/prev_hh_zswapd"
+        else
+            echo 0 > "$STAGE/session/prev_hh_zswapd"
+        fi
+        echo 0 > /sys/block/zram0/hyperhold_zswapd_shrink_enable 2>/dev/null || true
+    fi
     ap=$(pidof aptouch_daemon 2>/dev/null || true)
     if [ -n "$ap" ]; then
         awk '/^Cpus_allowed:/{print $2}' "/proc/$ap/status" > "$STAGE/session/prev_aptouch_mask" 2>/dev/null || true
@@ -600,9 +686,39 @@ do_start() {
             export TU_DEBUG="${HONOR90_TU_DEBUG:-nocb}"
             export TU_DEBUG_FILE="$STAGE/session/tu_debug"
             export TU_AUTOTUNE_ALGO="${HONOR90_TU_AUTOTUNE_ALGO:-prefer_gmem}"
+            export TU_AUTOTUNE_FLAGS="${HONOR90_TU_AUTOTUNE_FLAGS:-tune_small}"
             export ONEIOS_A6XX_FEEDBACK_PRIM_MODE="$FB_PRIM_MODE"
-            if [ -n "${HONOR90_POSTER_PACING:-}" ]; then
-                export REIMS_VGPU_POSTER_PACING="$HONOR90_POSTER_PACING"
+            export REIMS_VGPU_POSTER_PACING="${HONOR90_POSTER_PACING:-1}"
+            reims_log_filters=""
+            if [ "${HONOR90_RT_GAUGES:-0}" = "1" ]; then
+                reims_log_filters="${reims_log_filters},reims_vgpu::rt_gauges=debug"
+            fi
+            if [ "${HONOR90_RT_SUMMARY:-0}" = "1" ]; then
+                reims_log_filters="${reims_log_filters},reims_vgpu::summary=debug"
+            fi
+            if [ -n "$reims_log_filters" ]; then
+                export REIMS_VGPU_LOG="info${reims_log_filters}"
+            fi
+            # Note: CA_DISABLE_BACKDROP_COMPUTE / CA_DISABLE_LUMA_COMPUTE / CA_BACKDROP_SCALE=0.5
+            # trigger a NULL vertex-buffer dereference in QuartzCore (0x18439cb7c) on iOS 27.2.1.
+            # Keep only the verified crash-free 4x heap expansion (~45 MiB transient + persistent).
+            CA_ENV_DEFAULT="CA_TRANSIENT_HEAP_FACTOR=4;CA_PERSISTENT_HEAP_FACTOR=4"
+            CA_ENV_VAL="${HONOR90_CA_ENV-$CA_ENV_DEFAULT}"
+            if [ -n "$CA_ENV_VAL" ] && [ "$CA_ENV_VAL" != "none" ]; then
+                export IKERNEL_CA_ENV="$CA_ENV_VAL"
+            fi
+            SKIP_RT_ZERO="${HONOR90_SKIP_PRIVATE_RT_ZERO:-2}"
+            if [ -n "$SKIP_RT_ZERO" ] && [ "$SKIP_RT_ZERO" != "0" ]; then
+                export M2V_SKIP_PRIVATE_RT_ZERO="$SKIP_RT_ZERO"
+            fi
+            if [ -n "${HONOR90_HOME_CACHE:-}" ]; then
+                export IKERNEL_HOME_CACHE="$HONOR90_HOME_CACHE"
+            fi
+            if [ -n "${HONOR90_HOME_CACHE_MODE:-}" ]; then
+                export ONEIOS_HOME_CACHE_MODE="$HONOR90_HOME_CACHE_MODE"
+            fi
+            if [ "${HONOR90_HOME_CACHE_LOG:-0}" = "1" ]; then
+                export ONEIOS_HOME_CACHE_LOG=1
             fi
             if [ "${HONOR90_GPU_WARMUP:-auto}" != "0" ]; then
                 if [ -n "${HONOR90_GPU_WARMUP_DIR:-}" ]; then

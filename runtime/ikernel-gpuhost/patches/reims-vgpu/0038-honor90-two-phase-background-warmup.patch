@@ -1,0 +1,163 @@
+From 80d229e4b00f5bd92ab2958713d310859e66c996 Mon Sep 17 00:00:00 2001
+From: Honor90 Port <honor90@localhost>
+Date: Fri, 25 Dec 2026 14:26:10 +0100
+Subject: [PATCH] reims-vgpu: wait for pipeline cache seed and drain hot.list
+ in background Phase 2
+
+---
+ .../src/core/platform/device.rs               |  5 +
+ .../src/rt_platform/device.rs                 |  4 +
+ crates/reims-vgpu/src/graphics.rs             | 99 +++++++++++++++++++
+ 3 files changed, 108 insertions(+)
+
+diff --git a/crates/reims-vgpu-vulkan/src/core/platform/device.rs b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+index 7f94f14..3788449 100644
+--- a/crates/reims-vgpu-vulkan/src/core/platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/core/platform/device.rs
+@@ -654,6 +654,11 @@ pub trait GpuDevice<P: Platform>: Handle {
+     /// Waits for all submitted GPU work on this device to complete without tearing down the device.
+     fn wait_idle(&self) {}
+ 
++    /// Waits up to `timeout` for the persisted driver pipeline cache blob to finish seeding.
++    fn wait_pipeline_cache_seeded(&self, _timeout: std::time::Duration) -> bool {
++        true
++    }
++
+     /// Reads the current timeline value of a non-shared `MTLEvent` (0 if unsupported).
+     fn event_signaled_value(&self, _event: &P::Event) -> u64 {
+         0
+diff --git a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+index 5af7fff..4477a02 100644
+--- a/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
++++ b/crates/reims-vgpu-vulkan/src/rt_platform/device.rs
+@@ -4452,6 +4452,10 @@ impl GpuDevice<RtPlatform> for RtObj<RtDevice> {
+         true
+     }
+ 
++    fn wait_pipeline_cache_seeded(&self, timeout: std::time::Duration) -> bool {
++        self.rt().wait_pipeline_cache_seeded(timeout)
++    }
++
+     fn read_standalone_buffer(
+         &self,
+         buffer: &<RtPlatform as Platform>::Buffer,
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index cdf5a13..fad09ca 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5915,6 +5915,20 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+         let mut libraries: HashMap<decode::LibraryKey, u64> = HashMap::new();
+         let mut next_id: u64 = 1;
+         let base = u64::from(precompile::CONTEXT) << RGFX_CONTEXT_OBJ_ID_SHIFT;
++        // Wait briefly for metal2vulkan's async VkPipelineCache blob seed before warming so
++        // precompiled pipelines hit the persisted Turnip binary cache rather than compiling cold
++        // into the throwaway empty cache.
++        if let Some(me) = weak.upgrade() {
++            let seed_wait_ns = warmup
++                .deadline_ns
++                .saturating_sub(precompile::monotonic_ns())
++                .min(400_000_000);
++            if seed_wait_ns > 0 {
++                let _ = me
++                    .device
++                    .wait_pipeline_cache_seeded(std::time::Duration::from_nanos(seed_wait_ns));
++            }
++        }
+         // Collect per-key results; emit them after the terminal ACK.
+         let ReplayPass {
+             loaded,
+@@ -6061,6 +6075,91 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             warmup.id,
+             started.elapsed().as_secs_f64(),
+         );
++        // Phase 2: after signaling `progress.<id>` so guest launch proceeds immediately with zero
++        // added boot latency, continue draining the remaining hot.list keys at background priority
++        // during the launchd -> SpringBoard boot window and idle gaps (yielding to any live guest
++        // compile). Disable with REIMS_VGPU_PRECOMPILE_BG=0.
++        let bg_enabled = std::env::var_os("REIMS_VGPU_PRECOMPILE_BG")
++            .is_none_or(|v| v != "0" && !v.is_empty());
++        if bg_enabled && done < total && !keys.is_empty() {
++            const BG_BUDGET_NS: u64 = 60_000_000_000;
++            const BG_BATCH: usize = 16;
++            let bg_started = Instant::now();
++            let bg_deadline_ns = precompile::monotonic_ns().saturating_add(BG_BUDGET_NS);
++            let (mut bg_made, mut bg_skipped, mut bg_done) = (0usize, 0usize, 0usize);
++            libraries.clear();
++            for key in &keys[done..] {
++                if precompile::monotonic_ns() >= bg_deadline_ns {
++                    break;
++                }
++                let Some(me) = weak.upgrade() else {
++                    break;
++                };
++                // Yield whenever live guest compiles are active; wait patiently in short slices
++                // rather than aborting Phase 2 on transient SpringBoard boot bursts.
++                while !me.pool.wait_idle_for(std::time::Duration::from_millis(50)) {
++                    if precompile::monotonic_ns() >= bg_deadline_ns || weak.upgrade().is_none() {
++                        break;
++                    }
++                    std::thread::sleep(std::time::Duration::from_millis(25));
++                }
++                if precompile::monotonic_ns() >= bg_deadline_ns {
++                    break;
++                }
++                let Ok(kept) = warmup.load_entry(key) else {
++                    bg_skipped += 1;
++                    bg_done += 1;
++                    continue;
++                };
++                let mut bg_overrun_ns = 0u64;
++                let outcome = entry::run(|_| {
++                    if precompile::monotonic_ns() >= bg_deadline_ns {
++                        return None;
++                    }
++                    precompile::making(Some(&kept.hash));
++                    let decoder = me
++                        .decoders
++                        .sender(Some(precompile::CONTEXT), Sinks::default());
++                    let outcome = me.precompile_one(
++                        &decoder,
++                        &kept,
++                        &mut libraries,
++                        base,
++                        &mut next_id,
++                        bg_deadline_ns,
++                        &mut bg_overrun_ns,
++                    );
++                    precompile::making(None);
++                    Some(outcome)
++                });
++                match outcome {
++                    Some(Ok(Replayed::Made)) => {
++                        bg_made += 1;
++                        bg_done += 1;
++                    }
++                    Some(Ok(Replayed::NotStarted)) | None => break,
++                    Some(_) => {
++                        bg_skipped += 1;
++                        bg_done += 1;
++                    }
++                }
++                if bg_done % BG_BATCH == 0 {
++                    me.precompile_let_go();
++                    libraries.clear();
++                }
++                // Brief breather so background precompile never steals a frame from backboardd.
++                std::thread::sleep(std::time::Duration::from_millis(8));
++            }
++            if let Some(me) = weak.upgrade() {
++                me.precompile_let_go();
++            }
++            eprintln!(
++                "reims-vgpu: precompile bg request {}: +{bg_made} made ({bg_skipped} skipped) in {:.1} s; total={}/{total}",
++                warmup.id,
++                bg_started.elapsed().as_secs_f64(),
++                done + bg_done,
++            );
++        }
+     }
+ 
+     /// Lets go of everything the replay made: its pipelines, and its libraries into the cache.
+-- 
+2.53.0
+

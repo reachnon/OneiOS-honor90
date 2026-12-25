@@ -487,6 +487,8 @@ struct Inner {
     sysfs: Box<dyn Sysfs>,
     /// The CPU side of the bursts (None: off).
     ui: Option<UiClamp>,
+    /// Keep core compositor/submit threads at a lightweight standby uclamp floor while display is On.
+    ui_standby: bool,
     /// Serializes actual sysfs writes off the `state` lock so `on_touch()`/`on_frame()` never block on kernel I/O.
     sysfs_lock: Mutex<()>,
     /// Optional display-power listener (wired by `ScanoutReceiver::start_drm` so `IDPW` lock/unlock blanks and resumes
@@ -634,14 +636,25 @@ impl Inner {
                 UiBoostLevel::for_tier(new_tier)
             }
         } else {
-            let (was_active, had_applied, needs_restore) = {
+            let (was_active, had_applied, needs_restore, can_standby) = {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                (st.active, st.applied_idx.is_some(), st.needs_restore)
+                (
+                    st.active,
+                    st.applied_idx.is_some(),
+                    st.needs_restore,
+                    !force_restore && self.ui_standby && st.showing() && st.thermal_tier != ThermalTier::Critical,
+                )
             };
+            let idle_ui = if can_standby { UiBoostLevel::Standby } else { UiBoostLevel::Off };
             let need_write = had_applied || (force_restore && needs_restore);
             if !was_active && !need_write {
                 if force_restore {
                     self.sysfs.set_bus_tier(None);
+                }
+                if let Some(ui) = &self.ui {
+                    if idle_ui == UiBoostLevel::Off {
+                        ui.set_level(UiBoostLevel::Off, xh_core::time::monotonic_ns());
+                    }
                 }
                 return;
             }
@@ -670,7 +683,7 @@ impl Inner {
             if restored_ok || force_restore {
                 st.needs_restore = false;
             }
-            UiBoostLevel::Off
+            idle_ui
         };
         // The /proc walk and hundreds of scheduler updates can take several frame periods.
         // Apply the thermally checked floor (or restore it) first, even if the CPU scan is slow.
@@ -847,10 +860,11 @@ impl Inner {
                 st.gpu_only = false;
                 st.last_input_ns = 0;
                 if self.async_sysfs {
+                    st.refresh_pending |= self.ui_standby;
                     self.wake.notify_one();
                     (false, false)
                 } else {
-                    (false, st.active)
+                    (false, st.active || self.ui_standby)
                 }
             } else {
                 // AOD keeps scanout live and any existing lock animation hold intact.
@@ -1015,12 +1029,26 @@ impl KgslBoost {
                     if touch_wake_ok { "on" } else { "off" },
                     if ui.is_some() { "on" } else { "off" }
                 );
-                Some(Self::with_floors(floors, hold_ms, Box::new(RealSysfs { touch_wake_ok, bus_floors }), true, ui))
+                Some(Self::with_floors_standby(
+                    floors,
+                    hold_ms,
+                    Box::new(RealSysfs { touch_wake_ok, bus_floors }),
+                    true,
+                    ui,
+                    ui_standby_enabled(),
+                ))
             }
             None => {
                 let ui = ui?;
                 logi!("ikernel: gpu boost: no KGSL floor; ui uclamp on (hold {} ms)", hold_ms);
-                Some(Self::with_floors(FloorProfile::simple(0, 0), hold_ms, Box::new(NullSysfs), true, Some(ui)))
+                Some(Self::with_floors_standby(
+                    FloorProfile::simple(0, 0),
+                    hold_ms,
+                    Box::new(NullSysfs),
+                    true,
+                    Some(ui),
+                    ui_standby_enabled(),
+                ))
             }
         }
     }
@@ -1034,9 +1062,10 @@ impl KgslBoost {
         spawn_watchdog: bool,
         ui: Option<UiClamp>,
     ) -> Arc<Self> {
-        Self::with_floors(FloorProfile::simple(orig_idx, boost_idx), hold_ms, sysfs, spawn_watchdog, ui)
+        Self::with_floors_standby(FloorProfile::simple(orig_idx, boost_idx), hold_ms, sysfs, spawn_watchdog, ui, false)
     }
 
+    #[cfg(test)]
     fn with_floors(
         floors: FloorProfile,
         hold_ms: u64,
@@ -1044,12 +1073,24 @@ impl KgslBoost {
         spawn_watchdog: bool,
         ui: Option<UiClamp>,
     ) -> Arc<Self> {
+        Self::with_floors_standby(floors, hold_ms, sysfs, spawn_watchdog, ui, false)
+    }
+
+    fn with_floors_standby(
+        floors: FloorProfile,
+        hold_ms: u64,
+        sysfs: Box<dyn Sysfs>,
+        spawn_watchdog: bool,
+        ui: Option<UiClamp>,
+        ui_standby: bool,
+    ) -> Arc<Self> {
         let inner = Arc::new(Inner {
             floors,
             hold_ns: hold_ms.saturating_mul(1_000_000),
             async_sysfs: spawn_watchdog,
             sysfs,
             ui,
+            ui_standby,
             sysfs_lock: Mutex::new(()),
             display_power_hook: Mutex::new(None),
             control: Mutex::new(None),
@@ -1639,10 +1680,20 @@ impl SchedOps for KernelSched {
 /// Smooth thermal scaling for [`UiClamp`] `uclamp.min` ceilings (`Full -> Warm -> Hot -> Off`).
 /// Keeps `backboardd`/`SpringBoard` prioritized on Big cores while eliminating unnecessary 3.15–3.40 GHz OPP
 /// boosts as SoC warms.
+/// Lightweight standby floor (`uclamp.min = 320`) held on core compositor/submit threads while the display is ON
+/// so Frame #0 of a cold swipe wakes directly onto Gold/Prime cores instead of 691 MHz Silver cores. A sleeping
+/// thread consumes zero power regardless of `uclamp.min`, and all threads restore to 0 on display-off or stop.
+const STANDBY_UI_UCLAMP: u32 = 320;
+
+fn ui_standby_enabled() -> bool {
+    !std::env::var_os("IKERNEL_UI_STANDBY").is_some_and(|v| v == "0")
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 enum UiBoostLevel {
     #[default]
     Off,
+    Standby,
     Hot,
     Warm,
     Full,
@@ -1661,6 +1712,13 @@ impl UiBoostLevel {
     fn scale(self, base: u32) -> u32 {
         match self {
             Self::Off => 0,
+            Self::Standby => {
+                if base >= UI_UCLAMP {
+                    STANDBY_UI_UCLAMP
+                } else {
+                    0
+                }
+            }
             Self::Full => base,
             Self::Warm => {
                 if base >= UI_UCLAMP {
@@ -1766,7 +1824,8 @@ impl UiClamp {
         if !level_changed && now_ns.saturating_sub(st.last_scan_ns) < UI_REFRESH_NS {
             return None;
         }
-        let first = st.level == UiBoostLevel::Off;
+        let first = matches!(st.level, UiBoostLevel::Off | UiBoostLevel::Standby)
+            && !matches!(level, UiBoostLevel::Off | UiBoostLevel::Standby);
         st.level = level;
         st.last_scan_ns = now_ns;
         self.last_scan_ns.store(now_ns, Ordering::Relaxed);
@@ -3290,5 +3349,38 @@ mod tests {
             *tiers.lock().unwrap(),
             vec![Some(ThermalTier::Full), None, Some(ThermalTier::Warm), None]
         );
+    }
+
+    #[test]
+    fn ui_uclamp_standby_holds_compositor_on_idle_and_restores_on_off_and_stop() {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let wakes = Arc::new(AtomicU64::new(0));
+        let (ui, _, sets) = mock_ui(
+            vec![
+                tn(200, SCHED_OTHER, UI_NICE, 0, "backboardd", "backboardd"),
+                tn(201, SCHED_OTHER, APP_NICE, 0, "Safari", "Safari"),
+            ],
+            None,
+        );
+        let boost = KgslBoost::with_floors_standby(
+            FloorProfile::simple(2, 0),
+            2500,
+            Box::new(MockSysfs { writes, wakes }),
+            false,
+            Some(ui),
+            true,
+        );
+        let k = &boost.inner;
+        // Active touch burst raises backboardd to 768 and Safari to 512.
+        k.touch_at(10, false);
+        assert_eq!(*sets.lock().unwrap(), vec![(200, 768), (201, 512)]);
+        sets.lock().unwrap().clear();
+        // Idle hold expiry with display ON drops Safari to 0 while holding backboardd at standby 320.
+        k.watchdog_step(10 + 3_000_000_000);
+        assert_eq!(*sets.lock().unwrap(), vec![(200, STANDBY_UI_UCLAMP), (201, 0)]);
+        sets.lock().unwrap().clear();
+        // Display Off drops standby cleanly back to 0.
+        k.display_power_at(10 + 4_000_000_000, PowerMode::Off);
+        assert_eq!(*sets.lock().unwrap(), vec![(200, 0)]);
     }
 }
