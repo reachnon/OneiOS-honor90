@@ -44,6 +44,12 @@ void *oneios_qmux_new(unsigned interface, bool simulated, bool block_euicc_manag
     return q;
 }
 
+void oneios_qmux_refresh_slot_map(void *opaque)
+{
+    struct oneios_qmux *q = opaque;
+    if (q) qmux_proxy_refresh_slot_map(q->proxy);
+}
+
 void oneios_qmux_push(void *opaque, const uint8_t *data, size_t len)
 {
     struct oneios_qmux *q = opaque;

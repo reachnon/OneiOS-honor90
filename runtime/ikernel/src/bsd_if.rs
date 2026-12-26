@@ -524,25 +524,17 @@ fn ipv4_source(destination: u32) -> u32 {
 }
 
 fn read_network_v4_entry(target_addr: u32) -> Option<(u32, u32, bool)> {
-    // SAFETY: plain stdio calls on local buffers of the stated sizes.
-    unsafe {
-        let mut file = [0u8; path::kMax + 32];
-        libc::snprintf(file.as_mut_ptr().cast(), file.len(), c"%s/../network-v4".as_ptr(), path::root().as_ptr());
-        let f = libc::fopen(file.as_ptr().cast(), c"rb".as_ptr());
-        if f.is_null() {
-            return None;
+    use std::os::unix::ffi::OsStrExt;
+    let root = std::path::Path::new(std::ffi::OsStr::from_bytes(path::root().to_bytes()));
+    let data = std::fs::read(root.join("../network-v4")).ok()?;
+    for record in data.chunks_exact(16) {
+        // Preserve network byte order without holding the C FILE lock across fork.
+        let word = |i: usize| u32::from_ne_bytes(record[i..i + 4].try_into().unwrap());
+        if word(0) == target_addr {
+            return Some((word(4), word(8), word(12) != 0));
         }
-        let mut entry = [0u32; 4]; // address, mask, gateway and default route presence in network order
-        let mut found = None;
-        while libc::fread(entry.as_mut_ptr().cast(), size_of::<[u32; 4]>(), 1, f) == 1 {
-            if entry[0] == target_addr {
-                found = Some((entry[1], entry[2], entry[3] != 0));
-                break;
-            }
-        }
-        libc::fclose(f);
-        found
     }
+    None
 }
 
 fn is_non_loopback_unicast(addr_be: u32) -> bool {
@@ -1352,6 +1344,10 @@ pub struct NecpRoutes {
     pub primary: u32,
     pub wifi_addr: u32,
     pub wifi_mask: u32,
+    /// Source address of the cellular default route also advertised by NET_RT_DUMP (zero if absent).
+    pub cell_route_addr: u32,
+    /// Actual Linux link backing that default; distinct PDNs may reuse an IPv4 address.
+    pub cell_route_device: [u8; 16],
     pub wifi_ipv6_ll: [u8; 16],
     pub awdl_ready: bool,
 }
@@ -1362,6 +1358,8 @@ pub fn net_necp_interfaces() -> NecpRoutes {
         primary: ifaces.primary_index,
         wifi_addr: ifaces.wifi.addr,
         wifi_mask: ifaces.wifi.mask,
+        cell_route_addr: if ifaces.cell.has_default { ifaces.cell.addr } else { 0 },
+        cell_route_device: if ifaces.cell.has_default { ifaces.cell.linux_name } else { [0; 16] },
         // Match the addresses published by NET_RT_IFLIST, including late link-local assignment.
         wifi_ipv6_ll: ifaces.wifi.ipv6_ll,
         awdl_ready: ifaces.awdl.is_some_and(|info| info.ipv6_ll.is_some()),

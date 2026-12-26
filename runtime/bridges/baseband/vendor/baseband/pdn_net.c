@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
-// Session-owned S25 Ultra cellular networking. Leave Android's addresses and
+// Session-owned native cellular networking. Leave Android's addresses and
 // connected routes installed. Only an exclusive, acknowledged add owns a delete.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "pdn_net.h"
 
 #include <arpa/inet.h>
@@ -19,14 +22,6 @@
 #include <unistd.h>
 
 #define PDN_RULE_PREF 30500u   // after Android's marked rules, before unreachable
-#define PDN_FILE_LIMIT 65536
-
-struct pdn_file {
-    char *before;
-    mode_t mode;
-    bool changed;
-    struct stat written;
-};
 
 struct link_state {
     unsigned index;
@@ -41,8 +36,11 @@ struct br_pdn_state {
     uint8_t prefix;
     int changed_mtu;
     bool raised, address_added, route_added, rule_added;
+    // A held fd pins the published inode until release. A stale generation
+    // must not remove a replacement, even if its IPv4/DNS text is identical.
+    int dns_fd;
+    struct stat dns_written;
     char *scratch;
-    struct pdn_file uplink, resolv;
 };
 
 static void failure(const char *what) {
@@ -125,11 +123,15 @@ static int rule(struct br_pdn_state *p, bool add) {
         struct fib_rule_hdr r;
         struct attr32 priority;
         struct { struct rtattr attr; uint8_t protocol, pad[3]; } proto;
+        struct { struct rtattr attr; char name[RTA_ALIGN(sizeof PDN_NETDEV)]; } oif;
     } msg = {
         .r = { .family = AF_INET, .table = RT_TABLE_MAIN, .action = FR_ACT_TO_TBL },
         .priority = { { RTA_LENGTH(4), FRA_PRIORITY }, PDN_RULE_PREF },
         .proto = { { RTA_LENGTH(1), FRA_PROTOCOL }, RTPROT_STATIC, { 0 } },
+        .oif = { { RTA_LENGTH(sizeof PDN_NETDEV), FRA_OIFNAME }, PDN_NETDEV },
     };
+    // This native fallback serves PDN-bound sockets only. Unbound traffic is
+    // owned by NetUplink's table 208, independent of Wi-Fi state at PDN start.
     return transact(&msg.h, sizeof msg, add ? RTM_NEWRULE : RTM_DELRULE, add, &p->rule_added);
 }
 
@@ -201,151 +203,86 @@ static void restore_link(int fd, struct br_pdn_state *p) {
     if (p->raised && now.up && set_up(fd, false)) failure("restore link flags");
 }
 
-// NetUplink can publish a newer Wi-Fi plan during the call. Do not overwrite
-// or unlink its files when the bearer ends. An absent original has no backup.
-static bool unchanged(const char *path, const struct stat *expected) {
-    struct stat st;
-    if (lstat(path, &st)) return !expected->st_mode && errno == ENOENT;
-    return st.st_dev == expected->st_dev && st.st_ino == expected->st_ino &&
-           st.st_size == expected->st_size && st.st_mtim.tv_sec == expected->st_mtim.tv_sec &&
-           st.st_mtim.tv_nsec == expected->st_mtim.tv_nsec;
+// Reject exactly the DNS classes the planner cannot use. A bad secondary
+// should not cause Rust to reject the valid primary (or vice versa).
+static bool usable_ipv4(const char *ip) {
+    struct in_addr addr;
+    if (inet_pton(AF_INET, ip, &addr) != 1) return false;
+    uint32_t u = ntohl(addr.s_addr);
+    return u && u != INADDR_BROADCAST && (u >> 24) != 127 && !IN_MULTICAST(u);
 }
 
-static int read_original(const char *path, struct pdn_file *file) {
-    int fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
-    if (fd < 0) return errno == ENOENT ? 0 : -1;
-    struct stat *st = &file->written;
-    int rc = -1;
-    if (fstat(fd, st)) goto done;
-    if (!S_ISREG(st->st_mode) || st->st_size < 0 || st->st_size > PDN_FILE_LIMIT) {
-        errno = EINVAL;
-        goto done;
+static int write_all(int fd, const char *bytes, size_t len) {
+    while (len) {
+        ssize_t n = write(fd, bytes, len);
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0) return -1;
+        if (!n) { errno = EIO; return -1; }
+        bytes += n;
+        len -= (size_t)n;
     }
-    size_t n = st->st_size;
-    file->before = malloc(n + 1);
-    if (!file->before) goto done;
-    if (read(fd, file->before, n) != (ssize_t)n || memchr(file->before, 0, n)) {
-        errno = EIO;
-        goto done;
-    }
-    file->before[n] = 0;
-    file->mode = st->st_mode & 0777;
-    rc = 0;
-done:
-    close(fd);
-    return rc;
+    return 0;
 }
 
-static int publish(const char *path, const char *text, struct pdn_file *file) {
-    char tmp[PATH_MAX];
-    if (snprintf(tmp, sizeof tmp, "%s.pdn.XXXXXX", path) >= (int)sizeof tmp) {
-        errno = ENAMETOOLONG;
+// Publish QMI's actual bearer DNS independently of whichever uplink is primary.
+// The sidecar is replaced atomically and cleanup is limited to this exact inode.
+static int publish_pdn_dns(struct br_pdn_state *p, const qmi_wds_settings *s) {
+    char path[PATH_MAX], tmp[PATH_MAX], text[256];
+    int n = snprintf(path, sizeof path, "%s/pdn-dns.state", p->scratch);
+    if (n < 0 || (size_t)n >= sizeof path) { errno = ENAMETOOLONG; return -1; }
+    n = snprintf(text, sizeof text, "ifname=%s\nipv4=%s\n", PDN_NETDEV, s->ipv4);
+    if (n < 0 || (size_t)n >= sizeof text) { errno = EOVERFLOW; return -1; }
+    const char *dns[] = { s->dns1, s->dns2 };
+    unsigned count = 0;
+    for (unsigned i = 0; i < 2; ++i) {
+        if (!usable_ipv4(dns[i]) || (i && !strcmp(dns[0], dns[1]))) continue;
+        size_t used = strlen(text);
+        n = snprintf(text + used, sizeof text - used, "dns%u=%s\n", ++count, dns[i]);
+        if (n < 0 || (size_t)n >= sizeof text - used) { errno = EOVERFLOW; return -1; }
+    }
+    n = snprintf(tmp, sizeof tmp, "%s.pdn.XXXXXX", path);
+    if (n < 0 || (size_t)n >= sizeof tmp) { errno = ENAMETOOLONG; return -1; }
+    // The only scratch file written by the bearer. Do not shadow the
+    // planner's resolver or uplink.state, even when there is no Wi-Fi.
+    int fd = mkostemp(tmp, O_CLOEXEC);
+    if (fd < 0) return -1;
+    struct stat written;
+    if (write_all(fd, text, strlen(text)) || fstat(fd, &written) || rename(tmp, path)) {
+        int err = errno;
+        close(fd);
+        unlink(tmp);
+        errno = err;
         return -1;
     }
-    int fd = mkstemp(tmp);
-    if (fd < 0) return -1;
-    size_t len = strlen(text);
-    struct stat written;
-    int rc = -1;
-    if (fchmod(fd, file->before ? file->mode : 0644) || write(fd, text, len) != (ssize_t)len ||
-        fstat(fd, &written)) goto done;
-    if (!unchanged(path, &file->written)) { errno = EAGAIN; goto done; }
-    if (rename(tmp, path)) goto done;
-    file->written = written;
-    file->changed = true;
-    rc = 0;
-done:
-    close(fd);
-    if (rc) unlink(tmp);
-    return rc;
+    p->dns_written = written;
+    p->dns_fd = fd;
+    return 0;
 }
 
-static void restore_file(const char *path, struct pdn_file *file) {
-    if (file->changed && unchanged(path, &file->written)) {
-        if (file->before ? publish(path, file->before, file) : unlink(path)) failure("restore uplink file");
-    }
-    free(file->before);
-}
-
-static bool valid_ip(const char *ip) {
-    struct in_addr addr;
-    return inet_pton(AF_INET, ip, &addr) == 1 && addr.s_addr && addr.s_addr != INADDR_BROADCAST;
-}
-
-static int publish_uplink(struct br_pdn_state *p, const qmi_wds_settings *s, const char *mask) {
+static void restore_pdn_dns(struct br_pdn_state *p) {
+    if (p->dns_fd < 0) return;
     char path[PATH_MAX];
-    snprintf(path, sizeof path, "%s/uplink.state", p->scratch);
-    if (read_original(path, &p->uplink)) return -1;
-    const char *orig = p->uplink.before ? p->uplink.before : "";
-    // Preserve a Wi-Fi primary, its resolver and its DNS hints. Replace only
-    // the cellular keys while Wi-Fi has priority.
-    bool primary = true;
-    for (const char *line = orig; line && *line; ) {
-        const char *end = strchr(line, '\n');
-        if (!strncmp(line, "primary=", 8) && strncmp(line + 8, "rmnet_", 6)) primary = false;
-        line = end ? end + 1 : NULL;
+    snprintf(path, sizeof path, "%s/pdn-dns.state", p->scratch);
+    struct stat st;
+    const struct stat *own = &p->dns_written;
+    // The PDN has a single serialized publishing worker. Never restore a
+    // previous session's sidecar and never remove one replaced by a new owner.
+    if (lstat(path, &st)) {
+        if (errno != ENOENT) failure("stat PDN DNS state for release");
+    } else if (st.st_dev == own->st_dev && st.st_ino == own->st_ino && st.st_size == own->st_size &&
+               st.st_mtim.tv_sec == own->st_mtim.tv_sec && st.st_mtim.tv_nsec == own->st_mtim.tv_nsec) {
+        if (unlink(path) && errno != ENOENT) failure("remove PDN DNS state");
     }
-    // Reserve space for the bounded IPv4 fields and at most one missing
-    // newline. Android's cross compiler does not always expose open_memstream.
-    size_t cap = strlen(orig) + 512, used = 0;
-    char *merged = malloc(cap);
-    if (!merged) return -1;
-    for (const char *line = orig; line && *line; ) {
-        const char *end = strchr(line, '\n');
-        size_t len = end ? (size_t)(end - line) : strlen(line);
-        if (strncmp(line, "cell_", 5) && (!primary || (strncmp(line, "primary=", 8) &&
-            strncmp(line, "dns1=", 5) && strncmp(line, "dns2=", 5)))) {
-            memcpy(merged + used, line, len);
-            used += len;
-            merged[used++] = '\n';
-        }
-        line = end ? end + 1 : NULL;
-    }
-    int n = snprintf(merged + used, cap - used, "cell_ifname=%s\ncell_ip=%s\ncell_mask=%s\ncell_prefix=%u\ncell_mtu=%d\ncell_gateway=%s\n",
-            PDN_NETDEV, s->ipv4, mask, p->prefix, p->changed_mtu ? p->changed_mtu : p->original.mtu,
-            valid_ip(s->gateway) ? s->gateway : s->ipv4);
-    if (n < 0 || (size_t)n >= cap - used) goto overflow;
-    used += n;
-    char resolv[160] = "# OneiOS cellular PDN\n";
-    if (primary) {
-        n = snprintf(merged + used, cap - used, "primary=%s\n", PDN_NETDEV);
-        if (n < 0 || (size_t)n >= cap - used) goto overflow;
-        used += n;
-        const char *dns[] = { s->dns1, s->dns2 };
-        int count = 0;
-        for (unsigned i = 0; i < 2; i++) {
-            if (!valid_ip(dns[i])) continue;
-            n = snprintf(merged + used, cap - used, "dns%d=%s\n", ++count, dns[i]);
-            if (n < 0 || (size_t)n >= cap - used) goto overflow;
-            used += n;
-            size_t len = strlen(resolv);
-            snprintf(resolv + len, sizeof resolv - len, "nameserver %s\n", dns[i]);
-        }
-    }
-    int rc = publish(path, merged, &p->uplink);
-    free(merged);
-    if (rc || !primary) return rc;
-    snprintf(path, sizeof path, "%s/resolv.conf", p->scratch);
-    if (read_original(path, &p->resolv)) return -1;
-    return publish(path, resolv, &p->resolv);
-overflow:
-    free(merged);
-    errno = EOVERFLOW;
-    return -1;
+    close(p->dns_fd);
+    p->dns_fd = -1;
 }
 
 void br_pdn_net_restore(struct br_pdn_net *net) {
     struct br_pdn_state *p = net->state;
     if (!p) return;
     net->state = NULL;
-    if (p->scratch) {
-        char path[PATH_MAX];
-        snprintf(path, sizeof path, "%s/resolv.conf", p->scratch);
-        restore_file(path, &p->resolv);
-        snprintf(path, sizeof path, "%s/uplink.state", p->scratch);
-        restore_file(path, &p->uplink);
-        free(p->scratch);
-    }
+    restore_pdn_dns(p);
+    free(p->scratch);
     // The policy rule outlives a removed rmnet interface, so undo it even
     // when the original device is gone.
     if (p->rule_added && rule(p, false)) failure("remove policy rule");
@@ -361,11 +298,12 @@ static int apply(struct br_pdn_net *net, const qmi_wds_settings *s, const char *
     if (net->state) { errno = EALREADY; return -1; }
     struct br_pdn_state *p = calloc(1, sizeof *p);
     if (!p) return -1;
+    p->dns_fd = -1;
     net->state = p;
     const char *mask = s && s->mask[0] ? s->mask : "255.255.255.255";
     if (s) {
         struct in_addr addr;
-        if (!s->have_ipv4 || !valid_ip(s->ipv4) || inet_pton(AF_INET, mask, &addr) != 1 ||
+        if (!s->have_ipv4 || !usable_ipv4(s->ipv4) || inet_pton(AF_INET, mask, &addr) != 1 ||
             !scratch || !*scratch || strlen(scratch) + 32 >= PATH_MAX) {
             errno = EINVAL;
             goto failed;
@@ -383,7 +321,9 @@ static int apply(struct br_pdn_net *net, const qmi_wds_settings *s, const char *
     int rc = configure_link(fd, p, s);
     close(fd);
     if (rc) goto failed;
-    if (s && (route(p, true) || rule(p, true) || publish_uplink(p, s, mask))) goto failed;
+    if (s) {
+        if (route(p, true) || rule(p, true) || publish_pdn_dns(p, s)) goto failed;
+    }
     return 0;
 failed:
     {

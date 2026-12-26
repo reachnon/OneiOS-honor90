@@ -96,9 +96,9 @@ fn publish(id: [u8; 16], params: &mut Parameters) -> Result<(), c_int> {
 }
 
 fn client(id: [u8; 16], params: &Parameters) -> NecpClient {
-    let (scope, socket_wifi) = necp_policy(params.data());
+    let (scope, socket_wifi, socket_cell) = necp_policy(params.data());
     // SAFETY: the host pid owns local socket associations, independently of the guest unique ID.
-    NecpClient { id, read: false, scope, socket_wifi, pid: unsafe { getpid() } }
+    NecpClient { id, read: false, scope, socket_wifi, socket_cell, pid: unsafe { getpid() } }
 }
 
 impl NecpInner {

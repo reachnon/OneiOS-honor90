@@ -15,8 +15,14 @@ if [ "$#" -eq 1 ] && [ "$1" = --oneios-print-ar ]; then
   printf '%s\n' "$ar"
   exit 0
 fi
+# cc-rs can add an unversioned target when it sees this wrapper rather than the
+# NDK clang name. Forwarding it would override android30 and hide Bionic's API-
+# gated declarations (e.g. mkostemp). Keep the wrapper's target in that case.
 for arg do
   shift
-  [ "$arg" = -no-pie ] || set -- "$@" "$arg"
+  case "$arg" in
+    -no-pie|--target=aarch64-linux-android) ;;
+    *) set -- "$@" "$arg" ;;
+  esac
 done
 exec "$ndk/toolchains/llvm/prebuilt/$host/bin/aarch64-linux-android30-clang" "$@"

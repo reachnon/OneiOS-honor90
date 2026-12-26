@@ -80,6 +80,8 @@ typedef struct {
   const char *name;                             // label in the log ("qmux1"); NULL: "qmux"
   FILE *log;                                    // one line per frame and decision; never TLV payloads. NULL: none
   const char *trace_path;                       // every frame hex-dumped here (append, mode 0600). NULL: none
+  FILE *wds_metadata_log;                       // selected WDS message IDs/results only, never payloads
+  unsigned wds_metadata_interface;             // 4 or 5: guest QMUX interface
   // The calls of a subscription each time the modem lists them (on every VOICE client of that subscription: the same list
   // may come more than once). From the reader thread with the proxy's lock held: must not block or call back in. NULL: none.
   void (*calls)(void *ctx, const qmux_calls *calls);
@@ -95,6 +97,9 @@ void qmux_proxy_config_default(qmux_proxy_config *cfg);     // bind NONE, everyt
 // the name service announces them.
 qmux_proxy *qmux_proxy_create(const qmux_proxy_config *cfg, void (*to_guest)(void *ctx, const uint8_t *frame, size_t len), void *ctx);
 void qmux_proxy_from_guest(qmux_proxy *p, const uint8_t *bytes, size_t len);
+// Refresh cached SIM identities and subscription-to-slot mapping after native radio-on.
+// The call serializes with proxy traffic and leaves the PDN map unchanged on failure.
+void qmux_proxy_refresh_slot_map(qmux_proxy *p);
 void qmux_proxy_destroy(qmux_proxy *p);
 
 // For the tests and tools.

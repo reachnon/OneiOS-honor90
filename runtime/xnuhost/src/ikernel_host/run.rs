@@ -12,6 +12,8 @@
 //!    the signalfd and the graceful timer (supervisor::wait).
 //! 6. The end, always: every descendant killed and reaped, the panel given back, the exit code (supervisor.rs).
 
+use std::ffi::CString;
+use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -354,6 +356,7 @@ pub fn main(config: &Config) -> i32 {
     configure_hw_backends(&config.hw);
     // 4. the panel
     let Ok((width, height, hz)) = display::init(config) else { return EXIT_SETUP };
+    start_boot_splash_monitor();
     let panel = Panel { width, height, hz };
     let host_root = if config.host_root.is_empty() { "/" } else { &config.host_root };
     let facts = host_read(&config.host_props, &config.host_root).unwrap_or_default();
@@ -446,6 +449,7 @@ pub fn main(config: &Config) -> i32 {
         baseband_enabled,
         baseband_sim,
         s25_pdn,
+        s26_slot_preferences_root: None,
         codec_socket: s.codec_socket(),
         carplay_enabled: s.carplay || std::env::var("ONEIOS_IKERNEL_CARPLAY").is_ok_and(|v| v == "1"),
         carplay_socket: s.carplay_socket(),
@@ -625,6 +629,16 @@ fn run_children(
     swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra() || bridge.is_honor_90());
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
+    // AppleAuthStore / Anisette / FairPlay compat switches (default on, off with =0 in boot_args or env).
+    let appleid_compat = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-appleid-compat")
+        && std::env::var("ONEIOS_IKERNEL_APPLEID_COMPAT").as_deref() != Ok("0");
+    let fairplay_on = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-fairplay")
+        && std::env::var("ONEIOS_IKERNEL_FAIRPLAY").as_deref() != Ok("0");
+    let store_download = !crate::config::boot_arg_is_zero(&config.boot_args, "oneios-store-download")
+        && std::env::var("ONEIOS_IKERNEL_STORE_DOWNLOAD").as_deref() != Ok("0");
+    set_env_var(&mut ik_env, "ONEIOS_IKERNEL_APPLEID_COMPAT", if appleid_compat { "1" } else { "0" });
+    set_env_var(&mut ik_env, "ONEIOS_IKERNEL_FAIRPLAY", if fairplay_on { "1" } else { "0" });
+    set_env_var(&mut ik_env, "ONEIOS_IKERNEL_STORE_DOWNLOAD", if store_download { "1" } else { "0" });
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
     if bridge.pen_stylus_active() {
         set_env_var(&mut ik_env, "IDROID_PEN", "1");
@@ -669,6 +683,108 @@ fn run_children(
     let code = supervisor::exit_code(end);
     logi!("ikernel: end: {} process(es) killed, exit {}", n, code);
     code
+}
+
+/// Watches the root-owned OneiOS switch status directory and updates the KMS boot frame until the guest presents its
+/// first DMA-BUF. The directory is fixed by the switcher; each read is no-follow and capped at 128 bytes.
+fn start_boot_splash_monitor() {
+    let Some(dir) = std::env::var_os("ONEIOS_BOOT_STATUS_DIR") else { return };
+    let dir = std::path::PathBuf::from(dir);
+    let Ok(meta) = std::fs::symlink_metadata(&dir) else { return };
+    if !dir.is_absolute() || !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != 0 {
+        return;
+    }
+    let _ = display::boot_splash_begin(1, 12, 0, "Starting iKernel");
+    let _ = std::thread::Builder::new().name("xh-ik-boot-status".into()).spawn(move || {
+        let Ok(meta) = std::fs::symlink_metadata(&dir) else { return };
+        if !meta.is_dir() || meta.file_type().is_symlink() || meta.uid() != 0 {
+            return;
+        }
+        let Ok(path) = CString::new(dir.as_os_str().as_encoded_bytes()) else { return };
+        // SAFETY: path is a NUL-terminated absolute directory path; the fd is owned by this thread.
+        let fd = unsafe { libc::inotify_init1(libc::IN_CLOEXEC | libc::IN_NONBLOCK) };
+        if fd < 0 {
+            return;
+        }
+        // SAFETY: fd and path remain valid for the duration of this watcher.
+        let watch = unsafe {
+            libc::inotify_add_watch(fd, path.as_ptr(), libc::IN_MOVED_TO | libc::IN_CLOSE_WRITE | libc::IN_ATTRIB)
+        };
+        if watch < 0 {
+            // SAFETY: closes the inotify fd owned above.
+            unsafe { libc::close(fd) };
+            return;
+        }
+        if let Some((step, steps, fraction, status)) = read_boot_progress(&dir) {
+            let _ = display::boot_splash_update(step, steps, fraction, &status);
+        }
+        let mut buf = [0u8; 1024];
+        while display::boot_splash_active() {
+            let mut pfd = libc::pollfd { fd, events: libc::POLLIN, revents: 0 };
+            // Bounded 1 s wait also notices guest takeover if the final progress rename races its first frame.
+            // SAFETY: pfd is a valid one-element poll array.
+            let ready = unsafe { libc::poll(&mut pfd, 1, 1000) };
+            if ready == 0 {
+                continue;
+            }
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break;
+            }
+            // SAFETY: buf is writable and fd is nonblocking; EAGAIN is harmless.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n <= 0 {
+                continue;
+            }
+            if let Some((step, steps, fraction, status)) = read_boot_progress(&dir) {
+                let _ = display::boot_splash_update(step, steps, fraction, &status);
+            }
+        }
+        // SAFETY: closes the inotify fd owned above.
+        unsafe { libc::close(fd) };
+    });
+}
+
+fn read_boot_progress(dir: &Path) -> Option<(u32, u32, u32, String)> {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let path = dir.join("progress");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() || meta.uid() != 0 || meta.len() > 128 {
+        return None;
+    }
+    let file =
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC).open(path).ok()?;
+    let mut text = String::new();
+    file.take(129).read_to_string(&mut text).ok()?;
+    let mut fields = text.split_whitespace();
+    let step = fields.next()?.parse::<u32>().ok()?;
+    let steps = fields.next()?.parse::<u32>().ok()?;
+    let fraction = fields.next()?.parse::<f32>().ok()?;
+    if fields.next().is_some() || steps == 0 || steps > 99 || step == 0 || step > steps || !fraction.is_finite() {
+        return None;
+    }
+    let overall = ((step.saturating_sub(1) as f32 + fraction.clamp(0.0, 1.0)) / steps as f32) * 1000.0;
+    let status_path = dir.join("status");
+    let status_meta = std::fs::symlink_metadata(&status_path).ok()?;
+    if !status_meta.is_file()
+        || status_meta.file_type().is_symlink()
+        || status_meta.uid() != 0
+        || status_meta.len() > 128
+    {
+        return None;
+    }
+    let status_file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(status_path)
+        .ok()?;
+    let mut status = String::new();
+    status_file.take(129).read_to_string(&mut status).ok()?;
+    let status: String = status.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(36).collect();
+    Some((step, steps, overall as u32, status))
 }
 
 #[cfg(test)]

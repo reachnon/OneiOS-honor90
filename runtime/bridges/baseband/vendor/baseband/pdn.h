@@ -12,6 +12,8 @@ typedef struct br_pdn br_pdn;
 br_pdn *br_pdn_create(const char *scratch, bool radio, bool enabled, unsigned slot);
 void br_pdn_destroy(br_pdn *p);
 void br_pdn_configure(br_pdn *p, bool radio, bool enabled, unsigned slot);
+void br_pdn_update_slot_map(br_pdn *p, unsigned primary_slot, unsigned secondary_slot, bool sole);
+void br_pdn_invalidate_attach(br_pdn *p, int sub, unsigned slot);
 // Slots are physical (1 or 2), subscriptions are QMI GW primary/secondary
 // (0 or 1). An automatic selection is safe only for a single usable SIM.
 bool br_pdn_note_attach(br_pdn *p, int sub, unsigned slot, bool sole, const uint8_t *v, size_t n);

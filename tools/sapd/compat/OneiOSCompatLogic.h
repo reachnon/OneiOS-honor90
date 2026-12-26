@@ -38,6 +38,12 @@ static inline unsigned oneios_appleid_roles_for_process_c(const char *progname)
     // akd fail. It carries only the keychain role (it is not a store daemon).
     if (!strcmp(progname, "akd") || !strcmp(progname, "adid"))
         return kOneiOSAppleIDRoleKeychain;
+    // cdpd (Core Device Protection / iCloud Keychain escrow), cloudd (CloudKit) and apsd (APNs push)
+    // all write device-local keychain items that hit the same passcode-bound (akpu /
+    // kSecAttrAccessControl) path akd fails on, with no store/bag/FairPlay work: keychain-only
+    // downgrade, matching the vendored rw_proc_needs_kc_compat roster (compat_policy.h).
+    if (!strcmp(progname, "cdpd") || !strcmp(progname, "cloudd") || !strcmp(progname, "apsd"))
+        return kOneiOSAppleIDRoleKeychain;
     // redfin's libmescal also injects into accountsd: the SSV signing and storefront
     // normalization run there alongside the keychain downgrade.
     if (!strcmp(progname, "accountsd"))
@@ -46,6 +52,41 @@ static inline unsigned oneios_appleid_roles_for_process_c(const char *progname)
         !strcmp(progname, "amsaccountsd"))
         return kOneiOSAppleIDRoleBagShim | kOneiOSAppleIDRoleFairPlay | kOneiOSAppleIDRoleStore;
     return kOneiOSAppleIDRoleNone;
+}
+
+/*
+ * Processes that get the AuthKit Anisette-v3 provider hooks (AKAnisetteProvisioningService /
+ * AKNativeAnisetteService / AKAnisetteProvisioningController) and the Type-2 store AMD relay.
+ * These are the AuthKit/BAA sign-in daemons; akd hosts the provisioning XPC services, the rest
+ * drive AuthKit from AccountFramework. Kept separate from oneios_appleid_roles_for_process_c so
+ * the keychain/store/bag/FairPlay roles (and their host tests) are unchanged.
+ */
+static inline int oneios_appleid_wants_anisette_c(const char *progname)
+{
+    if (!progname || progname[0] == '\0')
+        return 0;
+    return !strcmp(progname, "akd") || !strcmp(progname, "adid") || !strcmp(progname, "accountsd") ||
+           !strcmp(progname, "appleaccountd") || !strcmp(progname, "Preferences");
+}
+
+/*
+ * Processes that get the iOS-27 clean sign-in / sign-out compatibility hooks (the BAA attestation
+ * exemption, the cdpd repair-loop guard, the IDSSignInController 180 s APNs stall kill, the Find-My
+ * veto override, the fast legacy sign-out path, and the mobileactivationd local-activation state).
+ * These daemons are exactly the ones iauth's AuthCompat injects the matching hooks into; the UI
+ * sign-out flow runs in Preferences. Each hook is also class-gated (objc_getClass returns Nil where
+ * the framework is not loaded) and ABI-checked by oneios_replace_method, so this predicate only
+ * decides where the shim bothers to look. Kept separate from the anisette/keychain/store rosters so
+ * their host tests are unchanged.
+ */
+static inline int oneios_appleid_wants_signin_compat_c(const char *progname)
+{
+    if (!progname || progname[0] == '\0')
+        return 0;
+    return !strcmp(progname, "akd") || !strcmp(progname, "adid") || !strcmp(progname, "accountsd") ||
+           !strcmp(progname, "appleaccountd") || !strcmp(progname, "cdpd") ||
+           !strcmp(progname, "mobileactivationd") || !strcmp(progname, "identityservicesd") ||
+           !strcmp(progname, "Preferences");
 }
 
 /*
@@ -245,18 +286,96 @@ static inline int oneios_type_is_integer_c(const char *type)
  *   "@"     an object: `@`, or a block `@?`. A completion handler is declared `@?`, and a hook that takes
  *           an `id` parameter passes the block through unchanged, so both are the same hook;
  *   else    the encoding itself, byte for byte (`:` for a selector, `^@` for an `NSError **`, `v`, `d`, `q`).
- * A NULL `actual` (the runtime gave no type) never matches. */
+ * Leading ObjC method qualifiers (`r` const, `n` in, `N` inout, `o` out, `O` bycopy, `R` byref, `V` oneway)
+ * are stripped from `actual` so `Vv` (`oneway void`, used on iOS 27.2.1 XPC service selectors like
+ * `refreshBAADeviceTokenWithCompletion:` and `shouldPerformSilentEscrowRecordRepairWithContext:...`)
+ * matches `"v"`. A NULL `actual` (the runtime gave no type) never matches. */
 static inline int oneios_type_matches_c(const char *expected, const char *actual)
 {
     if (expected == NULL || actual == NULL)
         return 0;
+    while (*actual != '\0' && strchr("rnNoORV", *actual) != NULL && actual[1] != '\0')
+        ++actual;
     if (!strcmp(expected, "BOOL"))
         return oneios_type_is_bool_c(actual);
     if (!strcmp(expected, "INT"))
         return oneios_type_is_integer_c(actual);
     if (!strcmp(expected, "@"))
         return !strcmp(actual, "@") || !strcmp(actual, "@?");
+    if (!strcmp(expected, "CFDICT"))
+        return !strcmp(actual, "@") || !strcmp(actual, "^{__CFDictionary=}");
     return !strcmp(expected, actual);
+}
+
+/* --- GSA & iCloud identity alignment classifiers (for oneios-anisetted ADI identity parity) --- */
+
+static inline int oneios_appleid_wants_icloud_align_c(const char *progname)
+{
+    if (!progname || progname[0] == '\0')
+        return 0;
+    return !strcmp(progname, "akd") || !strcmp(progname, "accountsd") || !strcmp(progname, "appleaccountd") ||
+           !strcmp(progname, "Preferences");
+}
+
+/* Extracts lowercase host and path pointer from an https:// URL. Returns host length (0 on invalid/non-https). */
+static inline size_t oneios_https_url_host_c(const char *url, char *host_out, size_t host_cap, const char **path_out)
+{
+    if (path_out)
+        *path_out = NULL;
+    if (!url || !host_out || host_cap < 2u)
+        return 0u;
+    const char *p = url;
+    if ((p[0] != 'h' && p[0] != 'H') || (p[1] != 't' && p[1] != 'T') || (p[2] != 't' && p[2] != 'T') ||
+        (p[3] != 'p' && p[3] != 'P') || (p[4] != 's' && p[4] != 'S') || p[5] != ':' || p[6] != '/' || p[7] != '/')
+        return 0u;
+    p += 8;
+    size_t len = 0u;
+    while (*p != '\0' && *p != '/' && *p != ':' && *p != '?' && *p != '#') {
+        if (len + 1u >= host_cap)
+            return 0u;
+        host_out[len++] = oneios_store_lower_char_c(*p++);
+    }
+    host_out[len] = '\0';
+    while (*p != '\0' && *p != '/' && *p != '?' && *p != '#')
+        ++p;
+    if (path_out)
+        *path_out = (*p == '/') ? p : "/";
+    return len;
+}
+
+static inline int oneios_url_is_gsa_host_c(const char *url)
+{
+    char host[128];
+    if (oneios_https_url_host_c(url, host, sizeof(host), NULL) == 0u)
+        return 0;
+    return !strcmp(host, "gsa.apple.com") || !strcmp(host, "gsas.apple.com") || !strcmp(host, "idmsa.apple.com");
+}
+
+static inline int oneios_url_is_icloud_host_c(const char *url)
+{
+    char host[128];
+    size_t len = oneios_https_url_host_c(url, host, sizeof(host), NULL);
+    if (len == 0u)
+        return 0;
+    if (!strcmp(host, "icloud.com") || !strcmp(host, "icloud.com.cn"))
+        return 1;
+    if (len > 11u && !strcmp(host + len - 11u, ".icloud.com"))
+        return 1;
+    if (len > 14u && !strcmp(host + len - 14u, ".icloud.com.cn"))
+        return 1;
+    return 0;
+}
+
+static inline int oneios_url_is_aa_token_exchange_c(const char *url)
+{
+    char host[128];
+    const char *path = NULL;
+    if (oneios_https_url_host_c(url, host, sizeof(host), &path) == 0u || !path)
+        return 0;
+    if (strcmp(host, "setup.icloud.com") != 0 && strcmp(host, "setup.icloud.com.cn") != 0)
+        return 0;
+    return !strncmp(path, "/setup/iosbuddy/loginDelegates", 30u) || !strncmp(path, "/setup/signin/v2/login", 22u) ||
+           !strncmp(path, "/setup/account/loginOrCreateAccount", 35u);
 }
 
 #ifdef __cplusplus

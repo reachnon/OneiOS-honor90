@@ -256,6 +256,7 @@ do_stop() {
     pkill -KILL -f "$STAGE/runtime/bin/oneios-encoder" 2>/dev/null || true
 
     rm -f "$STAGE/session/xnuhost.pid" "$STAGE/session/ready" "$STAGE/session/return.request"
+    rm -rf "$STAGE/session/boot-status"
 
     # Harvest any newly seen pipeline-trace keys into hot.list (prioritizing backboardd context=1
     # and highest first_use_wait_ns, capped at 300 keys) so future boots warm them automatically.
@@ -430,9 +431,12 @@ do_start() {
     # Disarm Android-side volume-hold monitor immediately so it yields control cleanly.
     printf 'switching-%s\n' "$$" > "$KEY_SESSION"
 
-    mkdir -p "$STAGE/data/ikernel-scratch" "$STAGE/session" "$STAGE/config" "$STAGE/logs"
+    mkdir -p "$STAGE/data/ikernel-scratch" "$STAGE/session" "$STAGE/session/boot-status" "$STAGE/config" "$STAGE/logs"
     rm -f "$STAGE/session/xnuhost.pid" "$STAGE/session/stoploop.pid" "$STAGE/session/watch.pid" \
-          "$STAGE/session/ready" "$STAGE/session/return.request" "$STAGE/session/chord.triggered"
+          "$STAGE/session/ready" "$STAGE/session/return.request" "$STAGE/session/chord.triggered" \
+          "$STAGE/session/boot-status/progress" "$STAGE/session/boot-status/status"
+    printf '1 12 0.000\n' > "$STAGE/session/boot-status/progress"
+    printf 'Starting iKernel\n' > "$STAGE/session/boot-status/status"
     [ -f "$STAGE/logs/xnuhost.log" ] && mv -f "$STAGE/logs/xnuhost.log" "$STAGE/logs/xnuhost.prev.log" || true
 
     # Prime AudioFlinger's FastMixer HAL write path while system_server (scheduling_policy) is still up.
@@ -672,6 +676,13 @@ do_start() {
     # Ensure wpa_supplicant (HIDL ISupplicant@1.4 on Honor 90) is running; keep audioserver untouched.
     setprop ctl.start wpa_supplicant 2>/dev/null || true
 
+    if [ "${HONOR90_BOOT_SPLASH:-1}" != "0" ]; then
+        rm -rf "$STAGE/session/boot-status"
+        mkdir -p "$STAGE/session/boot-status"
+        printf 'Starting iKernel\n' > "$STAGE/session/boot-status/status" 2>/dev/null || true
+        printf '1 12 0.500\n' > "$STAGE/session/boot-status/progress" 2>/dev/null || true
+    fi
+
     (
         trap '' HUP
         (
@@ -733,6 +744,18 @@ do_start() {
             if [ -n "${HONOR90_GPU_WARMUP_MAX_MS:-}" ]; then
                 export REIMS_VGPU_PRECOMPILE_MAX_MS="$HONOR90_GPU_WARMUP_MAX_MS"
             fi
+            if [ "${HONOR90_BOOT_SPLASH:-1}" != "0" ]; then
+                export ONEIOS_BOOT_STATUS_DIR="$STAGE/session/boot-status"
+            fi
+            if [ "${HONOR90_APPLEID_COMPAT:-1}" = "0" ]; then
+                export ONEIOS_IKERNEL_APPLEID_COMPAT=0
+            fi
+            if [ "${HONOR90_FAIRPLAY:-1}" = "0" ]; then
+                export ONEIOS_IKERNEL_FAIRPLAY=0
+            fi
+            if [ "${HONOR90_STORE_DOWNLOAD:-1}" = "0" ]; then
+                export ONEIOS_IKERNEL_STORE_DOWNLOAD=0
+            fi
             if [ "${HONOR90_BASEBAND:-0}" = "1" ]; then
                 export ONEIOS_IKERNEL_BASEBAND=1
             fi
@@ -755,7 +778,42 @@ do_start() {
     # Start detached session watcher (handles Vol Up + Vol Down 3.5s return chord, return.request, and crash auto-recovery).
     if [ -n "$xp" ]; then
         start_detached /system/bin/sh "$SELF" _session-watch "$xp"
+        if [ "${HONOR90_BOOT_SPLASH:-1}" != "0" ]; then
+            start_detached /system/bin/sh "$SELF" _boot-splash-feed "$xp"
+        fi
     fi
+}
+
+do_boot_splash_feed() {
+    escape_cgroup
+    xp="$1"
+    bdir="$STAGE/session/boot-status"
+    logf="$STAGE/logs/xnuhost.log"
+    [ -d "$bdir" ] || exit 0
+    write_stage() {
+        printf '%s\n' "$2" > "$bdir/.status.tmp" 2>/dev/null && mv -f "$bdir/.status.tmp" "$bdir/status" 2>/dev/null || true
+        printf '%s 12 %s\n' "$1" "$3" > "$bdir/.progress.tmp" 2>/dev/null && mv -f "$bdir/.progress.tmp" "$bdir/progress" 2>/dev/null || true
+    }
+    step=1
+    i=0
+    while [ "$i" -lt 120 ] && kill -0 "$xp" 2>/dev/null; do
+        if grep -Eq 'guest ready: first frame|the guest.s first frame|frames flipped|frames to the panel' "$logf" 2>/dev/null; then
+            write_stage 12 "iOS Ready" "1.000"
+            break
+        elif [ "$step" -lt 11 ] && grep -Eq 'display vsync: backboardd starts|panel power on' "$logf" 2>/dev/null; then
+            step=11; write_stage 11 "Starting WindowServer" "0.900"
+        elif [ "$step" -lt 9 ] && grep -Eq 'home-cache: injecting|wifi: connected to control' "$logf" 2>/dev/null; then
+            step=9; write_stage 9 "Starting SpringBoard" "0.750"
+        elif [ "$step" -lt 7 ] && grep -Eq 'display timing: IOMFBDisplayRefresh|sapd-compat: injecting' "$logf" 2>/dev/null; then
+            step=7; write_stage 7 "Starting Services" "0.550"
+        elif [ "$step" -lt 5 ] && grep -Eq 'ikernel: started, pid' "$logf" 2>/dev/null; then
+            step=5; write_stage 5 "Booting iOS 27" "0.400"
+        elif [ "$step" -lt 3 ] && grep -Eq 'ikernel: gpu host:' "$logf" 2>/dev/null; then
+            step=3; write_stage 3 "Starting GPU Host" "0.200"
+        fi
+        sleep 0.3 2>/dev/null || sleep 1
+        i=$((i + 1))
+    done
 }
 
 do_session_watch() {
@@ -928,6 +986,7 @@ case "$CMD" in
         tail -n "$n" "$SWITCH_LOG" 2>/dev/null || echo "no switch.log yet"
         ;;
     _session-watch) do_session_watch "$@" ;;
+    _boot-splash-feed) do_boot_splash_feed "$@" ;;
     _monitor-loop) do_monitor_loop "$@" ;;
     *)
         echo "unknown command: $CMD (expected launch|start|stop|status|monitor|config|log)" >&2

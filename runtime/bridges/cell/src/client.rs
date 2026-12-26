@@ -182,6 +182,8 @@ pub struct RadioSlotState {
     pub slot: Option<RadioSlot>,
     pub ril_connected: bool,
     pub radio_state: RadioState,
+    /// True once `rild` sent `radioStateChanged`; before it `radio_state` is only the default, not a reading.
+    pub radio_state_reported: bool,
     pub baseband_version: Option<String>,
     pub card: Option<CardStatus>,
     pub operator: Option<OperatorInfo>,
@@ -195,6 +197,19 @@ pub struct RadioSlotState {
 }
 
 impl RadioSlotState {
+    /// The radio's state as the log says it. `rild` reports it only by `radioStateChanged`, which a fresh client
+    /// may not have had yet (report 68: `radio unavailable` beside `data home, LTE-CA`): a registration in service
+    /// proves the radio on; otherwise the line says it is unreported rather than a made-up `unavailable`.
+    pub fn radio_word(&self) -> &'static str {
+        if self.radio_state_reported {
+            return self.radio_state.word();
+        }
+        match self.data_reg.as_ref().map(|r| r.reg_state) {
+            Some(RegState::RegHome | RegState::RegRoaming) => "on (registered; no radioStateChanged yet)",
+            _ => "unreported",
+        }
+    }
+
     /// One-line privacy-safe summary suitable for `xnuhost.log` or `cellctl status`.
     pub fn summary_line(&self) -> String {
         let slot_label = self.slot.map_or_else(|| "slot?".into(), |s| format!("SIM{}", s.number()));
@@ -228,7 +243,7 @@ impl RadioSlotState {
         let bb_part = self.baseband_version.as_deref().map(|b| format!("; baseband {b}")).unwrap_or_default();
         format!(
             "cell: iradio {slot_label}: radio {}; card {card_part}; data {reg_part}{op_part}{sig_part}{data_part}{bb_part}",
-            self.radio_state.word()
+            self.radio_word()
         )
     }
 }
@@ -244,6 +259,8 @@ struct DispatcherInner {
     state: RadioSlotState,
     replies: BTreeMap<i32, SolicitedReply>,
     acks_sent: u64,
+    /// The client closed: a request still waiting returns at once (the way back never waits out a timeout).
+    closed: bool,
 }
 
 impl RadioDispatcher {
@@ -254,6 +271,7 @@ impl RadioDispatcher {
                 state: RadioSlotState { slot: Some(slot), ..Default::default() },
                 replies: BTreeMap::new(),
                 acks_sent: 0,
+                closed: false,
             }),
             wake: Condvar::new(),
         })
@@ -277,6 +295,12 @@ impl RadioDispatcher {
         self.wake.notify_all();
     }
 
+    /// Wakes every waiter with [`RadioClientError::Closed`] (called by [`RadioClient::close`]).
+    pub fn on_close(&self) {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner).closed = true;
+        self.wake.notify_all();
+    }
+
     /// Waits on `Condvar` (zero polling!) until a solicited reply with `serial` arrives or `timeout` elapses.
     pub fn wait_reply(&self, serial: i32, timeout: Duration) -> Result<SolicitedReply, RadioClientError> {
         let deadline = Instant::now() + timeout;
@@ -287,6 +311,9 @@ impl RadioDispatcher {
             }
             if g.state.hal_died {
                 return Err(RadioClientError::HalDied);
+            }
+            if g.closed {
+                return Err(RadioClientError::Closed);
             }
             let Some(rem) = deadline.checked_duration_since(Instant::now()) else {
                 return Err(RadioClientError::Timeout);
@@ -395,7 +422,9 @@ impl RadioDispatcher {
                     if r.is_bad() {
                         return Err(aidl::BAD_TYPE);
                     }
-                    self.inner.lock().unwrap_or_else(PoisonError::into_inner).state.radio_state = st;
+                    let mut g = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                    g.state.radio_state = st;
+                    g.state.radio_state_reported = true;
                 }
                 MODEM_IND_MODEM_RESET => {
                     let _reason = r.string(128);
@@ -576,6 +605,7 @@ pub enum RadioClientError {
     RadioError(i32),
     Timeout,
     HalDied,
+    Closed,
     UnexpectedPayload,
 }
 
@@ -588,6 +618,7 @@ impl std::fmt::Display for RadioClientError {
             RadioClientError::RadioError(e) => write!(f, "rild returned RadioError {e}"),
             RadioClientError::Timeout => write!(f, "timed out waiting for rild callback"),
             RadioClientError::HalDied => write!(f, "rild binder died"),
+            RadioClientError::Closed => write!(f, "the client closed"),
             RadioClientError::UnexpectedPayload => write!(f, "unexpected response payload for serial"),
         }
     }
@@ -851,7 +882,19 @@ impl RadioClient {
         match self.request(RadioDomain::Data, DATA_SETUP_DATA_CALL, &p, s, timeout)? {
             ResponsePayload::SetupDataCall(dc) => {
                 if dc.cause == 0 && dc.cid >= 0 {
-                    self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).insert(dc.cid);
+                    let mut owned = self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner);
+                    if self.closed.load(Ordering::Acquire) {
+                        // The reply raced close(), which already deactivated what it knew of: take this one back too.
+                        // (Its handles may be released already; then One UI's phone process reconciles the call.)
+                        drop(owned);
+                        if let Ok(handle) = self.handle(RadioDomain::Data) {
+                            let s = self.next_serial();
+                            let p = encode_deactivate_data_call(s, dc.cid, DataRequestReason::Shutdown);
+                            let _ = self.conn.oneway(handle, DATA_DEACTIVATE_DATA_CALL, &p);
+                        }
+                        return Err(RadioClientError::Closed);
+                    }
+                    owned.insert(dc.cid);
                 }
                 Ok(dc)
             }
@@ -887,11 +930,16 @@ impl RadioClient {
     /// `setResponseFunctions(null, null)`, and releases all binder handles so One UI's `com.android.phone`
     /// recovers cleanly at session return.
     pub fn close(&self) {
+        // The owned-call lock across the flag: a setupDataCall reply either lands in the list read here or sees the
+        // flag (and deactivates its call itself while the data handle is still bound).
+        let mut owned = self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner);
         if self.closed.swap(true, Ordering::AcqRel) {
             return;
         }
+        self.dispatcher.on_close();
         // 1. Deactivate only data calls opened by this client.
-        let cids: Vec<i32> = self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).iter().copied().collect();
+        let cids: Vec<i32> = std::mem::take(&mut *owned).into_iter().collect();
+        drop(owned);
         if let Ok(data_handle) = self.handle(RadioDomain::Data) {
             for cid in cids {
                 let s = self.next_serial();
@@ -899,7 +947,6 @@ impl RadioClient {
                 let _ = self.conn.oneway(data_handle, DATA_DEACTIVATE_DATA_CALL, &p);
             }
         }
-        self.owned_cids.lock().unwrap_or_else(PoisonError::into_inner).clear();
 
         // 2. Detach callbacks on every bound domain and release remote handles.
         self.ack.clear();
@@ -928,6 +975,40 @@ impl Drop for RadioClient {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn radio_state_is_not_called_unavailable_before_rild_reports_it() {
+        // Report 68 (SM-S942W): `radio unavailable` beside `data home, LTE-CA`, the default before radioStateChanged.
+        let mut st = RadioSlotState {
+            slot: Some(RadioSlot::Slot1),
+            data_reg: Some(RegStateResult {
+                reg_state: RegState::RegHome,
+                rat: RadioTech::LteCa,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert_eq!(st.radio_word(), "on (registered; no radioStateChanged yet)");
+        assert!(st.summary_line().starts_with("cell: iradio SIM1: radio on (registered; no radioStateChanged yet);"));
+        st.data_reg = None;
+        assert_eq!(st.radio_word(), "unreported");
+        st.radio_state_reported = true; // rild's own word wins, `unavailable` included
+        assert_eq!(st.radio_word(), "unavailable");
+        st.radio_state = RadioState::Off;
+        assert_eq!(st.radio_word(), "off");
+    }
+
+    #[test]
+    fn close_wakes_a_waiting_request() {
+        let d = RadioDispatcher::new(RadioSlot::Slot1);
+        let waiter = {
+            let d = Arc::clone(&d);
+            std::thread::spawn(move || d.wait_reply(7, Duration::from_secs(60)))
+        };
+        d.on_close();
+        assert_eq!(waiter.join().unwrap(), Err(RadioClientError::Closed));
+        assert_eq!(d.wait_reply(8, Duration::from_secs(60)), Err(RadioClientError::Closed));
+    }
 
     #[test]
     fn ack_callback_neither_owns_nor_uses_a_retired_connection() {

@@ -673,6 +673,9 @@ struct Drm {
     hdr: Option<kms::hdr::Output>,
     w: u32,
     h: u32,
+    /// Active source scanout rectangle (differs from panel `w x h` when QSEED3/SDE hardware scaling is active).
+    src_w: u32,
+    src_h: u32,
     stride: u32,
     /// Samsung LTPO panel VRR / LFD state (read-only on unknown panels, restored on close if touched).
     panel_vrr: Option<panel_vrr::PanelVrr>,
@@ -4543,6 +4546,7 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
         );
         let panel_vrr = panel_vrr::PanelVrr::init(panel_vrr::vrr_auto(c));
         let (w, h) = (mode.hdisplay as u32, mode.vdisplay as u32);
+        let (src_w, src_h) = if used_atomic_modeset { src } else { (w, h) };
         let mut chain = Chain::new(bufs.len(), w, h);
         chain.set_max_inflight(max_inflight);
         let hdr = if c.engine == config::Engine::Ikernel && c.ikernel.hdr && present == Present::Atomic {
@@ -4564,6 +4568,8 @@ fn drm_init(c: &Config) -> Result<Drm, ()> {
             atomic,
             w,
             h,
+            src_w,
+            src_h,
             stride: pitch,
             panel_vrr,
             closed: false,
@@ -4849,6 +4855,8 @@ fn drm_frame_locked(
     if drm.closed {
         return false;
     }
+    // Any real guest frame retires the DRM-native boot splash atomically under `Mutex<Drm>` before writing or queueing.
+    boot_splash_retire();
     drm.chain.damage_many(damage.rects());
     if drm.present == Present::Dirty {
         let front = drm.chain.front;
@@ -5667,8 +5675,217 @@ pub fn flip_dma_buf(fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> st
     let raw = drm.fd.as_raw_fd();
     let in_fence_props = resolve_in_fence_props(raw, target);
     let out = kms::atomic_flip_in_fence(raw, target, fb_id, in_fence_fd, in_fence_props, &mut drm.hdr, transfer)?;
+    boot_splash_retire();
     crate::input::frame_shown();
     Ok(out)
+}
+
+static BOOT_SPLASH_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// Retire the DRM-native boot splash so no later splash draw can overwrite a live guest frame or keep the
+/// status-watcher thread alive after shutdown.
+pub fn boot_splash_retire() {
+    BOOT_SPLASH_ACTIVE.store(false, Ordering::Release);
+}
+
+fn boot_splash_can_draw(
+    active: bool,
+    closed: bool,
+    present: Present,
+    bufs_len: usize,
+    w: u32,
+    h: u32,
+    chain: &Chain,
+) -> bool {
+    active
+        && !closed
+        && present == Present::Atomic
+        && bufs_len > 0
+        && w > 0
+        && h > 0
+        && chain.submitting.is_none()
+        && chain.inflight_len == 0
+        && chain.ready.is_none()
+}
+
+fn boot_splash_mark_drawn(chain: &mut Chain, idx: usize, w: u32, h: u32) {
+    chain.front = idx;
+    if idx < chain.stale.len() {
+        chain.stale[idx] = DamageSet::full(w, h);
+    }
+}
+
+/// Start the DRM-native OneiOS progress splash. It uses an existing spare dumb buffer and never allocates a second
+/// framebuffer or touches the guest's DMA-BUFs. The first successful guest flip (DMA-BUF or dumb-buffer) retires it
+/// atomically.
+pub fn boot_splash_begin(step: u32, steps: u32, fraction_milli: u32, status: &str) -> bool {
+    BOOT_SPLASH_ACTIVE.store(true, Ordering::Release);
+    boot_splash_update(step, steps, fraction_milli, status)
+}
+
+/// Draw an updated DRM-native progress frame if the guest has not presented yet.
+pub fn boot_splash_update(step: u32, steps: u32, fraction_milli: u32, status: &str) -> bool {
+    if !BOOT_SPLASH_ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    let Some(d) = DISPLAY.get() else { return false };
+    let Some(m) = d.drm.as_ref() else { return false };
+    let mut drm = lock_drm(m);
+    if !boot_splash_can_draw(
+        BOOT_SPLASH_ACTIVE.load(Ordering::Acquire),
+        drm.closed,
+        drm.present,
+        drm.bufs.len(),
+        drm.w,
+        drm.h,
+        &drm.chain,
+    ) {
+        return false;
+    }
+    let idx = if drm.bufs.len() > 1 { (drm.chain.front + 1) % drm.bufs.len() } else { 0 };
+    let buf = &drm.bufs[idx];
+    clear_dumb_buf_parallel(buf);
+    let (width, height) = boot_splash_canvas(drm.src_w, drm.src_h, drm.w, drm.h);
+    let stride = drm.stride as usize;
+    let scale = (width.min(height) / 180).clamp(2, 10);
+    let track_w = width * 2 / 3;
+    let track_h = 8 * scale;
+    let left = (width - track_w) / 2;
+    let top = height / 2 + 28 * scale;
+    let done = if steps == 0 { 0 } else { (fraction_milli.min(1000) as usize * track_w / 1000).min(track_w) };
+    fill_rgb(buf, stride, width, height, left, top, track_w, track_h, [54, 54, 62]);
+    fill_rgb(buf, stride, width, height, left, top, done, track_h, [242, 242, 247]);
+    draw_small_text(buf, stride, width, height, "ONEIOS", width / 2, height / 2 - 76 * scale, scale, [242, 242, 247]);
+    let label = format!("{} / {}", step.min(steps), steps);
+    draw_small_text(buf, stride, width, height, &label, width / 2, top + track_h + 18 * scale, scale, [224, 224, 232]);
+    let percent = format!("{}%", fraction_milli.min(1000) / 10);
+    draw_small_text(buf, stride, width, height, &percent, width / 2, top - 28 * scale, scale, [242, 242, 247]);
+    let status: String = status.chars().filter(|c| c.is_ascii_graphic() || *c == ' ').take(36).collect();
+    draw_small_text(buf, stride, width, height, &status, width / 2, top + track_h + 42 * scale, scale, [174, 174, 184]);
+    let Some(target) = drm.atomic else { return false };
+    match kms::atomic_flip_in_fence(drm.fd.as_raw_fd(), target, buf.fb, None, (None, None), &mut drm.hdr, 0) {
+        Ok(_) => {
+            let (w, h) = (drm.w, drm.h);
+            boot_splash_mark_drawn(&mut drm.chain, idx, w, h);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Whether the DRM splash still owns the screen (until a guest frame succeeds).
+pub fn boot_splash_active() -> bool {
+    BOOT_SPLASH_ACTIVE.load(Ordering::Acquire)
+}
+
+fn boot_splash_canvas(src_w: u32, src_h: u32, panel_w: u32, panel_h: u32) -> (usize, usize) {
+    let w = if src_w > 0 { src_w.min(panel_w) } else { panel_w };
+    let h = if src_h > 0 { src_h.min(panel_h) } else { panel_h };
+    (w as usize, h as usize)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn fill_rgb(
+    buf: &DrmBuf,
+    stride: usize,
+    width: usize,
+    height: usize,
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+    rgb: [u8; 3],
+) {
+    if buf.map.is_null() || w == 0 || h == 0 || x >= width || y >= height {
+        return;
+    }
+    let end_x = x.saturating_add(w).min(width);
+    let end_y = y.saturating_add(h).min(height);
+    for row in y..end_y {
+        // SAFETY: the dumb-buffer mapping covers `buf.len` bytes, and the checked row/column bounds stay inside it.
+        let line = unsafe { std::slice::from_raw_parts_mut(buf.map.add(row * stride + x * 4), (end_x - x) * 4) };
+        for px in line.chunks_exact_mut(4) {
+            px.copy_from_slice(&[rgb[2], rgb[1], rgb[0], 0xff]);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_small_text(
+    buf: &DrmBuf,
+    stride: usize,
+    width: usize,
+    height: usize,
+    text: &str,
+    center: usize,
+    y: usize,
+    scale: usize,
+    rgb: [u8; 3],
+) {
+    let chars: Vec<_> = text.chars().map(|c| c.to_ascii_uppercase()).collect();
+    let char_w = 4 * scale;
+    let start = center.saturating_sub(chars.len() * char_w / 2);
+    for (i, ch) in chars.iter().enumerate() {
+        let rows = match ch {
+            'A' => [2, 5, 7, 5, 5],
+            'B' => [6, 5, 6, 5, 6],
+            'C' => [3, 4, 4, 4, 3],
+            'D' => [6, 5, 5, 5, 6],
+            'E' => [7, 4, 6, 4, 7],
+            'F' => [7, 4, 6, 4, 4],
+            'G' => [3, 4, 5, 5, 3],
+            'H' => [5, 5, 7, 5, 5],
+            'I' => [7, 2, 2, 2, 7],
+            'J' => [1, 1, 1, 5, 2],
+            'K' => [5, 5, 6, 5, 5],
+            'L' => [4, 4, 4, 4, 7],
+            'M' => [5, 7, 7, 5, 5],
+            'N' => [5, 7, 7, 7, 5],
+            'O' => [2, 5, 5, 5, 2],
+            'P' => [6, 5, 6, 4, 4],
+            'Q' => [2, 5, 5, 3, 1],
+            'R' => [6, 5, 6, 5, 5],
+            'S' => [3, 4, 2, 1, 6],
+            'T' => [7, 2, 2, 2, 2],
+            'U' => [5, 5, 5, 5, 7],
+            'V' => [5, 5, 5, 5, 2],
+            'W' => [5, 5, 7, 7, 5],
+            'X' => [5, 5, 2, 5, 5],
+            'Y' => [5, 5, 2, 2, 2],
+            'Z' => [7, 1, 2, 4, 7],
+            ' ' => [0; 5],
+            '0' => [7, 5, 5, 5, 7],
+            '1' => [2, 6, 2, 2, 7],
+            '2' => [7, 1, 7, 4, 7],
+            '3' => [7, 1, 7, 1, 7],
+            '4' => [5, 5, 7, 1, 1],
+            '5' => [7, 4, 7, 1, 7],
+            '6' => [7, 4, 7, 5, 7],
+            '7' => [7, 1, 1, 1, 1],
+            '8' => [7, 5, 7, 5, 7],
+            '9' => [7, 5, 7, 1, 7],
+            '%' => [5, 1, 2, 4, 5],
+            '/' => [1, 1, 2, 4, 4],
+            _ => [0; 5],
+        };
+        for (row, bits) in rows.iter().enumerate() {
+            for col in 0..3 {
+                if bits & (1 << (2 - col)) != 0 {
+                    fill_rgb(
+                        buf,
+                        stride,
+                        width,
+                        height,
+                        start + i * char_w + col * scale,
+                        y + row * scale,
+                        scale,
+                        scale,
+                        rgb,
+                    );
+                }
+            }
+        }
+    }
 }
 
 /// Zeroes a KMS dumb buffer to solid black (`0x00`, BGRX/XRGB) in parallel strips across worker threads so lock/blank
@@ -6684,6 +6901,7 @@ pub fn flush(x: u32, y: u32, w: u32, h: u32) {
 /// The socket removed, the active helper socket shut down, the DRM copy/flip threads woken to exit, and the DRM master
 /// given back.
 pub fn close() {
+    boot_splash_retire();
     let Some(d) = DISPLAY.get() else { return };
     d.headless.store(true, Ordering::Release);
     if let Some(listen) = d.listen.as_ref() {
@@ -6951,5 +7169,40 @@ mod scanout_kms_tests {
         ));
         assert_eq!(cache.cached(single, UBWC), Some(false));
         assert_eq!(cache.cached(split, UBWC), Some(true));
+    }
+
+    #[test]
+    fn boot_splash_retire_and_chain_guards_protect_nativemetal_dumb_frames() {
+        use super::{Chain, DamageSet, Present};
+        let mut chain = Chain::new(2, 1080, 2340);
+        assert!(super::boot_splash_can_draw(true, false, Present::Atomic, 2, 1080, 2340, &chain));
+        assert!(!super::boot_splash_can_draw(false, false, Present::Atomic, 2, 1080, 2340, &chain));
+        assert!(!super::boot_splash_can_draw(true, true, Present::Atomic, 2, 1080, 2340, &chain));
+        assert!(!super::boot_splash_can_draw(true, false, Present::Flip, 2, 1080, 2340, &chain));
+
+        chain.stale[1] = DamageSet::default();
+        super::boot_splash_mark_drawn(&mut chain, 1, 1080, 2340);
+        assert_eq!(chain.front, 1);
+        assert_eq!(chain.stale[1].bbox(), (0, 0, 1080, 2340));
+
+        chain.ready = Some(0);
+        assert!(!super::boot_splash_can_draw(true, false, Present::Atomic, 2, 1080, 2340, &chain));
+        chain.ready = None;
+        chain.submitting = Some(0);
+        assert!(!super::boot_splash_can_draw(true, false, Present::Atomic, 2, 1080, 2340, &chain));
+        chain.submitting = None;
+        chain.inflight_len = 1;
+        assert!(!super::boot_splash_can_draw(true, false, Present::Atomic, 2, 1080, 2340, &chain));
+
+        super::BOOT_SPLASH_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+        assert!(super::boot_splash_active());
+        super::boot_splash_retire();
+        assert!(!super::boot_splash_active());
+
+        // Hardware SDE/QSEED3 scaling crops `src_w x src_h` (e.g. 800x1776 @2x) out of the panel dumb buffer
+        // (1200x2664); the boot splash must draw centered inside the active source rect, not the full panel size.
+        assert_eq!(super::boot_splash_canvas(800, 1776, 1200, 2664), (800, 1776));
+        assert_eq!(super::boot_splash_canvas(1200, 2664, 1200, 2664), (1200, 2664));
+        assert_eq!(super::boot_splash_canvas(0, 0, 1200, 2664), (1200, 2664));
     }
 }

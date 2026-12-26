@@ -291,6 +291,38 @@ int qmi_wds_get_packet_status(qmi_client *c, int *status, uint16_t *qmi_err)
   *status = qmi_rd_u8(&r);
   return ok(&r);
 }
+// Get LTE Attach Parameters (0x85): TLV 0x10 is the APN as an exact byte string, without a length prefix.
+static bool valid_attach_apn(const uint8_t *p, size_t n)
+{
+  if (!p || !n || n > 100) return false;
+  size_t label = 0;
+  for (size_t i = 0; i < n; i++) {
+    unsigned char c = p[i];
+    if (c == '.') {
+      if (!label || label > 63 || p[i - 1] == '-') return false;
+      label = 0;
+    } else if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-') {
+      if (!label && c == '-') return false;
+      if (++label > 63) return false;
+    } else return false; // Includes embedded NUL; never sanitize an APN.
+  }
+  return label && label <= 63 && p[n - 1] != '-';
+}
+
+int qmi_wds_get_lte_attach_apn(qmi_client *c, char *out, size_t size, uint16_t *qmi_err)
+{
+  if (!out || !size) return -EINVAL;
+  out[0] = 0;
+  qmi_buf rb; qmi_msg m;
+  int rc = SIMPLE(0x85, &rb, &m);
+  if (rc) return rc;
+  size_t n = 0;
+  const uint8_t *apn = qmi_find(&m, 0x10, &n);
+  if (!valid_attach_apn(apn, n) || n >= size) return -EPROTO;
+  memcpy(out, apn, n);
+  out[n] = 0;
+  return 0;
+}
 
 // The u32 of an IPv4 address in a QMI TLV is the address in host order: 10.117.84.243 is 0x0a7554f3.
 static void ip4(uint32_t v, char *out, size_t size) { snprintf(out, size, "%u.%u.%u.%u", v >> 24, v >> 16 & 255, v >> 8 & 255, v & 255); }

@@ -114,6 +114,13 @@ pub struct Security {
     pub pmf_required: bool,
 }
 
+impl Security {
+    /// A WPA2 PMK cannot authenticate to this AP. SAE needs the password itself.
+    pub fn sae_only(&self) -> bool {
+        self.sae && !self.psk && !self.psk_sha256
+    }
+}
+
 fn suites(p: &[u8], wpa1: bool, out: &mut Security, akm: bool) {
     const RSN_OUI: [u8; 3] = [0x00, 0x0f, 0xac];
     const WPA_OUI: [u8; 3] = [0x00, 0x50, 0xf2];
@@ -387,6 +394,8 @@ pub enum Event {
     Died,
 }
 pub type EventFn = Box<dyn Fn(Event) + Send + Sync>;
+/// A worker can receive a previous result after starting another selection.
+pub type SelectionEventFn = Box<dyn Fn(u64, Event) + Send + Sync>;
 
 const CALLBACK_OBJECT: u64 = 0x4f57_434b; // "OWCB": our one object
 const DEATH_COOKIE: u64 = 0x4f57_5350;
@@ -394,6 +403,7 @@ const DEATH_COOKIE: u64 = 0x4f57_5350;
 #[derive(Default)]
 struct JoinState {
     dead: bool,
+    selection: u64,
     joining: bool,
     joined: bool,
     keyed: bool,
@@ -401,14 +411,21 @@ struct JoinState {
     not_found: u32,
     shown: u32,
     frequency: i32,
+    bssid: [u8; 6],
 }
 
 impl JoinState {
+    fn association(&self) -> Option<([u8; 6], u32)> {
+        self.joined.then_some((self.bssid, self.frequency.max(0) as u32))
+    }
+
     fn start_selection(&mut self) {
+        self.selection = self.selection.wrapping_add(1);
         self.joining = true;
         self.joined = false;
         self.reached = 0;
         self.not_found = 0;
+        self.bssid = [0; 6];
     }
 
     // The worker can retry a scan timeout or the two no-network callbacks.
@@ -485,7 +502,7 @@ impl BssidPin {
 /// What the looper's callbacks share with the calls.
 pub(super) struct Shared {
     state: Mutex<JoinState>,
-    events: Option<EventFn>,
+    events: Option<SelectionEventFn>,
     pub(super) quiet: AtomicBool, // closing: no more events
 }
 
@@ -530,9 +547,9 @@ impl Shared {
     fn lock(&self) -> MutexGuard<'_, JoinState> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    fn emit(&self, e: Event) {
+    fn emit(&self, selection: u64, e: Event) {
         if let (Some(f), false) = (&self.events, self.quiet.load(Ordering::Relaxed)) {
-            f(e)
+            f(selection, e)
         }
     }
 
@@ -551,8 +568,10 @@ impl Shared {
             "completed",
         ];
         let mut event = None;
+        let selection;
         {
             let mut s = self.lock();
+            selection = s.selection;
             let show = s.shown < 200;
             if show {
                 s.shown += 1;
@@ -561,6 +580,9 @@ impl Shared {
                 CB_STATE_CHANGED | CB_SUPPLICANT_STATE_CHANGED => {
                     if e.frequency > 0 {
                         s.frequency = e.frequency;
+                    }
+                    if e.bssid != [0; 6] {
+                        s.bssid = e.bssid;
                     }
                     s.reached = s.reached.max(e.state);
                     if e.state == ST_COMPLETED && s.joining {
@@ -636,7 +658,7 @@ impl Shared {
             }
         }
         if let Some(e) = event {
-            self.emit(e);
+            self.emit(selection, e);
         }
     }
 
@@ -668,14 +690,16 @@ impl Shared {
         if cookie != DEATH_COOKIE {
             return;
         }
+        let selection;
         {
             let mut s = self.lock();
+            selection = s.selection;
             s.dead = true;
             s.joining = false;
             s.joined = false;
         }
         br_error!("wifi: supplicant: its process died (init starts it again on the next lookup)");
-        self.emit(Event::Died);
+        self.emit(selection, Event::Died);
     }
 }
 
@@ -743,6 +767,11 @@ impl Supplicant {
     /// `android.hardware.wifi.supplicant@1.0..1.4::ISupplicant/default` over `/dev/hwbinder`), takes or adds the
     /// station interface, registers the callback and removes leftover networks.
     pub fn open(ifname: &str, wait_ms: u32, events: Option<EventFn>) -> Option<Supplicant> {
+        Self::open_for_joins(ifname, wait_ms, events.map(|f| Box::new(move |_, e| f(e)) as SelectionEventFn))
+    }
+
+    /// Same as `open`, with a selection number for asynchronous event queues.
+    pub fn open_for_joins(ifname: &str, wait_ms: u32, events: Option<SelectionEventFn>) -> Option<Supplicant> {
         let shared = Arc::new(Shared {
             state: Mutex::new(JoinState { dead: true, ..Default::default() }),
             events,
@@ -810,6 +839,16 @@ impl Supplicant {
 
     pub fn frequency(&self) -> u32 {
         self.shared.lock().frequency.max(0) as u32
+    }
+
+    /// Changes on every selection, even when reusing the same network ID.
+    pub fn selection(&self) -> u64 {
+        self.shared.lock().selection
+    }
+
+    /// The selected AP as soon as the vendor reports COMPLETED.
+    pub fn association(&self) -> Option<([u8; 6], u32)> {
+        self.shared.lock().association()
     }
 
     pub fn status(&self, max: usize) -> Result<Status, i32> {

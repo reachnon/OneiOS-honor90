@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Exercise the production ioctl, rtnetlink and scratch-file transactions without
 // a modem, privileges or any network access. Scratch files are real and private.
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <assert.h>
 #include <arpa/inet.h>
 #include <errno.h>
@@ -14,31 +17,46 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+static ssize_t fake_write(int fd, const void *data, size_t n);
 static int fake_socket(int family, int type, int protocol);
 static int fake_ioctl(int fd, unsigned long op, struct ifreq *req);
 static ssize_t fake_send(int fd, const void *data, size_t n);
 static ssize_t fake_reply(int fd, void *reply, size_t n, struct sockaddr *peer);
+#define write fake_write
 #define socket fake_socket
 #define ioctl fake_ioctl
 #define sendto(fd, data, n, flags, dest, len) ((void)(dest), fake_send(fd, data, n))
 #define recvfrom(fd, data, n, flags, peer, len) fake_reply(fd, data, n, peer)
 #define poll(fds, n, ms) ((void)(fds), 1)
 #include "../baseband/pdn_net.c"
+#undef write
 #undef socket
 #undef ioctl
 #undef sendto
 #undef recvfrom
 #undef poll
 
+enum { WRITE_NORMAL, WRITE_SHORT_EINTR, WRITE_PARTIAL_ENOSPC };
 static struct {
+    unsigned write_mode, write_calls;
     int index, flags, mtu;
     uint32_t ip, mask;
-    bool route, rule, race_address;
+    bool route, rule, rule_oif, race_address;
     unsigned adds, deletes, changes;
     unsigned fail;
     struct nlmsghdr sent;
     int err;
 } sim;
+
+// Only the PDN sidecar write is intercepted. Everything after that is a
+// real file operation in the fixture's private directory.
+static ssize_t fake_write(int fd, const void *data, size_t n) {
+    unsigned call = sim.write_calls++;
+    if (sim.write_mode == WRITE_SHORT_EINTR && !call) { errno = EINTR; return -1; }
+    if (sim.write_mode == WRITE_PARTIAL_ENOSPC && call) { errno = ENOSPC; return -1; }
+    if (sim.write_mode != WRITE_NORMAL && n > 3) n = 3;
+    return write(fd, data, n);
+}
 
 static int fake_socket(int family, int type, int protocol) {
     assert(type & SOCK_CLOEXEC);
@@ -114,8 +132,18 @@ static ssize_t fake_send(int fd, const void *data, size_t n) {
         struct fib_rule_hdr *r = NLMSG_DATA(h);
         assert(r->family == AF_INET && r->table == RT_TABLE_MAIN && r->action == FR_ACT_TO_TBL);
         assert(attr((struct rtattr *)(r + 1), FRA_PRIORITY) == PDN_RULE_PREF);
+        // An optional output interface selector follows the protocol.
+        size_t base = NLMSG_LENGTH(sizeof *r) + RTA_SPACE(4) + RTA_SPACE(1);
+        bool oif = h->nlmsg_len > base;
+        if (oif) {
+            const struct rtattr *a = (const void *)((const char *)h + base);
+            assert(a->rta_type == FRA_OIFNAME && h->nlmsg_len == base + RTA_ALIGN(a->rta_len));
+            assert(!strcmp(RTA_DATA(a), PDN_NETDEV));
+        }
+        if (!add) assert(oif == sim.rule_oif);
         if (add && sim.rule) { sim.err = EEXIST; break; }
         sim.rule = add;
+        sim.rule_oif = add && oif;
         break;
     }
     default: assert(0 && "unexpected netlink request");
@@ -202,42 +230,93 @@ static void rollback(void) {
         assert(sim.mtu == 1500 && sim.flags == IFF_POINTOPOINT && sim.adds == sim.deletes);
     }
     reset();
-    // Failed resolver publication after successful uplink write and network setup.
-    replace("uplink.state", "keep=1\n");
+    // A failed atomic sidecar rename must roll back the completed network
+    // setup without touching the planner's files or leaving a partial record.
+    replace("uplink.state", "primary=wlan0\n");
     assert(!symlink("uplink.state", "resolv.conf"));
+    assert(!mkdir("pdn-dns.state", 0700));
     assert(br_pdn_net_apply(&net, &cell, ".") == -1);
-    assert(!sim.route && !sim.rule && !sim.ip && sim.adds == sim.deletes);
+    assert(!net.state && !sim.route && !sim.rule && !sim.ip && sim.adds == sim.deletes);
     assert(!(sim.flags & IFF_UP) && sim.mtu == 1500);
-    contains("uplink.state", "keep=1\n");
-    assert(!unlink("resolv.conf") && !unlink("uplink.state"));
+    contains("uplink.state", "primary=wlan0\n");
+    assert(!rmdir("pdn-dns.state") && !unlink("resolv.conf") && !unlink("uplink.state"));
+
+    reset();
+    // A short write followed by ENOSPC cannot replace an existing record.
+    replace("pdn-dns.state", "previous-owner\n");
+    sim.write_mode = WRITE_PARTIAL_ENOSPC;
+    assert(br_pdn_net_apply(&net, &cell, ".") == -1 && errno == ENOSPC);
+    assert(!net.state && !sim.route && !sim.rule && !sim.ip && sim.adds == sim.deletes);
+    contains("pdn-dns.state", "previous-owner\n");
+    assert(!unlink("pdn-dns.state"));
 }
 
-static void restore_files(void) {
+static struct stat file_stat(const char *path) {
+    struct stat st;
+    assert(!stat(path, &st));
+    return st;
+}
+
+static void same_file(const char *path, struct stat expected, const char *text) {
+    struct stat st = file_stat(path);
+    assert(st.st_dev == expected.st_dev && st.st_ino == expected.st_ino && st.st_size == expected.st_size);
+    contains(path, text);
+}
+
+static void planner_owns_files(void) {
     reset();
     struct br_pdn_net net = {0};
-    replace("uplink.state", "keep=1\ncell_ip=198.51.100.1\n");
-    replace("resolv.conf", "nameserver 198.51.100.53\n");
+    // Wi-Fi is primary when the PDN activates. NetUplink is the only
+    // publisher, not just the last writer: no transient replacement either.
+    const char *wifi = "primary=wlan0\ndns1=203.0.113.53\n";
+    const char *wifi_resolver = "nameserver 203.0.113.53\n";
+    replace("uplink.state", wifi);
+    replace("resolv.conf", wifi_resolver);
+    struct stat before = file_stat("uplink.state"), before_dns = file_stat("resolv.conf");
     assert(!br_pdn_net_apply(&net, &cell, "."));
-    contains("uplink.state", "keep=1\n");
-    contains("uplink.state", "cell_ip=192.0.2.2\n");
-    contains("resolv.conf", "nameserver 192.0.2.53\n");
+    same_file("uplink.state", before, wifi);
+    same_file("resolv.conf", before_dns, wifi_resolver);
     assert(sim.ip == inet_addr(cell.ipv4) && sim.mtu == 1400 && (sim.flags & IFF_UP));
+    // Simulate NetUplink publishing the live cellular plan on a Wi-Fi leave.
+    const char *mobile = "primary=rmnet_data7\n";
+    const char *mobile_resolver = "nameserver 192.0.2.53\n";
+    replace("uplink.state", mobile);
+    replace("resolv.conf", mobile_resolver);
+    before = file_stat("uplink.state");
+    before_dns = file_stat("resolv.conf");
     sim.flags |= IFF_MULTICAST;
     br_pdn_net_restore(&net);
-    contains("uplink.state", "keep=1\ncell_ip=198.51.100.1\n");
-    contains("resolv.conf", "nameserver 198.51.100.53\n");
+    same_file("uplink.state", before, mobile);
+    same_file("resolv.conf", before_dns, mobile_resolver);
     assert(sim.flags == (IFF_POINTOPOINT | IFF_MULTICAST) && !sim.ip && sim.mtu == 1500);
     assert(!br_pdn_net_apply(&net, &cell, "."));
-    replace("uplink.state", "primary=wlan0\n");
-    replace("resolv.conf", "nameserver 203.0.113.53\n");
-    br_pdn_net_restore(&net);
-    contains("uplink.state", "primary=wlan0\n");
-    contains("resolv.conf", "nameserver 203.0.113.53\n");
-    assert(!br_pdn_net_apply(&net, &cell, "."));
-    contains("uplink.state", "primary=wlan0\n");
-    contains("resolv.conf", "nameserver 203.0.113.53\n");
+    same_file("uplink.state", before, mobile);
+    same_file("resolv.conf", before_dns, mobile_resolver);
     br_pdn_net_restore(&net);
     assert(!unlink("uplink.state") && !unlink("resolv.conf"));
+
+    // No manager state published yet: C must not create surrogate plan files.
+    assert(!br_pdn_net_apply(&net, &cell, "."));
+    assert(access("uplink.state", F_OK) == -1 && errno == ENOENT);
+    assert(access("resolv.conf", F_OK) == -1 && errno == ENOENT);
+    br_pdn_net_restore(&net);
+}
+
+static void bound_only_rule(void) {
+    struct br_pdn_net net = {0};
+    const char *states[] = {"primary=wlan0\n", "primary=rmnet_data7\n", "keep=1\n", NULL};
+    for (unsigned i = 0; i < sizeof states / sizeof *states; i++) {
+        reset();
+        if (states[i]) replace("uplink.state", states[i]);
+        assert(!br_pdn_net_apply(&net, &cell, "."));
+        assert(sim.rule && sim.route && sim.rule_oif);
+        br_pdn_net_restore(&net);
+        assert(!sim.rule && !sim.route && sim.adds == sim.deletes);
+        if (states[i]) {
+            contains("uplink.state", states[i]);
+            assert(!unlink("uplink.state"));
+        }
+    }
 }
 
 static void replace_link(void) {
@@ -260,6 +339,57 @@ static void replace_link(void) {
     br_pdn_net_restore(&net);
     assert(sim.ip == inet_addr("198.51.100.3") && !sim.rule && !sim.route);
     assert(sim.deletes == 2 && sim.flags & IFF_UP);
+}
+
+static void pdn_dns_owner(void) {
+    struct br_pdn_net net = {0};
+    reset();
+    replace("uplink.state", "primary=wlan0\ndns1=203.0.113.53\n");
+    replace("pdn-dns.state", "stale=previous-session\n");
+    // EINTR and partial writes are retried before one atomic replacement.
+    sim.write_mode = WRITE_SHORT_EINTR;
+    assert(!br_pdn_net_apply(&net, &cell, "."));
+    assert(sim.write_calls > 2);
+    int fdflags = fcntl(net.state->dns_fd, F_GETFD);
+    assert(fdflags >= 0 && (fdflags & FD_CLOEXEC));
+    assert((file_stat("pdn-dns.state").st_mode & 0777) == 0600);
+    const char *record = "ifname=rmnet_data7\nipv4=192.0.2.2\ndns1=192.0.2.53\n";
+    contains("pdn-dns.state", record);
+    contains("uplink.state", "primary=wlan0\n");
+    br_pdn_net_restore(&net);
+    assert(access("pdn-dns.state", F_OK) == -1 && errno == ENOENT);
+
+    reset();
+    qmi_wds_settings dns = cell;
+    dns.dns1[0] = dns.dns2[0] = 0;
+    assert(!br_pdn_net_apply(&net, &dns, "."));
+    const char *empty_dns = "ifname=rmnet_data7\nipv4=192.0.2.2\n";
+    assert((size_t)file_stat("pdn-dns.state").st_size == strlen(empty_dns));
+    contains("pdn-dns.state", empty_dns);
+    br_pdn_net_restore(&net);
+    assert(access("pdn-dns.state", F_OK) == -1 && errno == ENOENT);
+
+    // Unsupported DNS addresses cannot invalidate the rest of the record;
+    // a valid secondary is compacted into dns1, a duplicate is omitted.
+    const char *bad[] = {"0.0.0.0", "127.0.0.1", "224.0.0.1", "255.255.255.255", "bad", "192.0.2.53"};
+    for (unsigned i = 0; i < sizeof bad / sizeof *bad; i++) {
+        strcpy(dns.dns1, bad[i]);
+        strcpy(dns.dns2, "192.0.2.53");
+        assert(!br_pdn_net_apply(&net, &dns, "."));
+        assert((size_t)file_stat("pdn-dns.state").st_size == strlen(record));
+        contains("pdn-dns.state", record);
+        br_pdn_net_restore(&net);
+    }
+
+    // Even identical content at the same pathname must not confer ownership:
+    // the new generation can reconnect to the exact same bearer.
+    assert(!br_pdn_net_apply(&net, &cell, "."));
+    replace("pdn-dns.state", record);
+    struct stat next = file_stat("pdn-dns.state");
+    br_pdn_net_restore(&net);
+    same_file("pdn-dns.state", next, record);
+    assert(!unlink("pdn-dns.state"));
+    assert(!unlink("uplink.state") || errno == ENOENT);
 }
 
 static void guest_link(void) {
@@ -285,9 +415,11 @@ int main(void) {
     assert(mkdtemp(dir) && !chdir(dir));
     existing_network();
     rollback();
-    restore_files();
+    planner_owns_files();
+    bound_only_rule();
     replace_link();
     guest_link();
+    pdn_dns_owner();
     assert(!chdir("/") && !rmdir(dir));
     puts("PDN network ownership tests passed");
     return 0;

@@ -3099,20 +3099,27 @@ fn bind_socket_to_darwin_if(fd: c_int, darwin_ifindex: u32) -> Sys {
 }
 
 fn bound_ifindex(fd: c_int) -> Result<u32, c_int> {
-    let mut device = [0u8; IFNAMSIZ];
-    let mut device_len = device.len() as socklen_t;
-    // SAFETY: the output is bounded by device_len and terminated before if_nametoindex.
-    unsafe {
-        if getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, device.as_mut_ptr().cast(), &mut device_len) < 0 {
-            return Err(d::err(errno()));
-        }
-        if device_len == 0 {
-            return Ok(0);
-        }
-        device[IFNAMSIZ - 1] = 0;
-        let linux_index = if_nametoindex(device.as_ptr().cast());
-        Ok(bsd_if::net_if_darwin_index_for_linux(linux_index).unwrap_or(0))
+    let device = socket_bound_device(fd)?;
+    if device[0] == 0 {
+        return Ok(0);
     }
+    // SAFETY: socket_bound_device returns a NUL-terminated Linux interface name.
+    let linux_index = unsafe { if_nametoindex(device.as_ptr().cast()) };
+    Ok(bsd_if::net_if_darwin_index_for_linux(linux_index).unwrap_or(0))
+}
+
+fn socket_bound_device(fd: c_int) -> Result<[u8; IFNAMSIZ], c_int> {
+    let mut device = [0u8; IFNAMSIZ];
+    let mut len = device.len() as socklen_t;
+    // SAFETY: getsockopt only writes into the provided name buffer.
+    if unsafe { getsockopt(fd, SOL_SOCKET, SO_BINDTODEVICE, device.as_mut_ptr().cast(), &mut len) } < 0 {
+        return Err(d::err(errno()));
+    }
+    if len == 0 {
+        device[0] = 0; // Linux reports zero length for an unbound socket.
+    }
+    device[IFNAMSIZ - 1] = 0;
+    Ok(device)
 }
 
 fn socket_bound_if(fd: c_int, a: &[u64], get: bool) -> Sys {
@@ -4740,6 +4747,7 @@ struct NecpClient {
     id: [u8; 16],
     read: bool,
     socket_wifi: bool,
+    socket_cell: bool,
     scope: NecpScope,
     pid: pid_t,
 }
@@ -4747,7 +4755,7 @@ struct NecpClient {
 impl NecpClient {
     fn socket_interface(&self, routes: NecpRoutes) -> u32 {
         let active = self.scope.interface(routes);
-        if active == INTERFACE_INDEX && !self.socket_wifi {
+        if (active == INTERFACE_INDEX && !self.socket_wifi) || (active == CELL_INTERFACE_INDEX && !self.socket_cell) {
             0
         } else {
             active
@@ -4763,6 +4771,8 @@ enum NecpScope {
     WifiLinkLocal,
     Awdl,
     Ipv4Peer(u32),
+    Cellular,
+    Unavailable,
 }
 
 impl NecpScope {
@@ -4781,6 +4791,7 @@ impl NecpScope {
             }
             Self::Ipv4Peer(_) => routes.primary,
             Self::Wifi if routes.wifi_addr != 0 => INTERFACE_INDEX,
+            Self::Cellular if routes.cell_route_addr != 0 => CELL_INTERFACE_INDEX,
             Self::WifiLinkLocal if routes.wifi_ipv6_ll != [0; 16] => INTERFACE_INDEX,
             Self::Awdl if routes.awdl_ready => bsd_if::IFINDEX_AWDL,
             _ => 0,
@@ -4790,6 +4801,8 @@ impl NecpScope {
     fn changed(self, old: NecpRoutes, new: NecpRoutes) -> bool {
         let index = self.interface(new);
         index != self.interface(old)
+            || (index == CELL_INTERFACE_INDEX
+                && (old.cell_route_addr != new.cell_route_addr || old.cell_route_device != new.cell_route_device))
             || (index == INTERFACE_INDEX
                 && (old.wifi_ipv6_ll != new.wifi_ipv6_ll
                     || (self != Self::WifiLinkLocal && old.wifi_addr != new.wifi_addr)))
@@ -4806,11 +4819,22 @@ struct NecpFlow {
     stream: bool,
     updated: bool,
     path: NecpSocketPath,
+    // Fixed at verified TCP assignment; route changes never relabel the old socket.
+    stream_scope: NecpScope,
 }
 
 impl NecpFlow {
     fn new(id: [u8; 16], client: [u8; 16], implicit: bool) -> Self {
-        Self { id, client, implicit, cookie: 0, stream: false, updated: false, path: NecpSocketPath::default() }
+        Self {
+            id,
+            client,
+            implicit,
+            cookie: 0,
+            stream: false,
+            updated: false,
+            path: NecpSocketPath::default(),
+            stream_scope: NecpScope::Unavailable,
+        }
     }
 
     fn socket_id(&self) -> [u8; 16] {
@@ -4824,6 +4848,11 @@ impl NecpFlow {
     fn waiting_for_peer(&self) -> bool {
         self.stream && self.cookie != 0 && self.path.interface == 0
     }
+
+    fn stream_viability_changed(&self, old: NecpRoutes, new: NecpRoutes) -> bool {
+        let viable = |routes| self.path.stream_viable(self.stream_scope.interface(routes), routes);
+        self.stream && self.cookie != 0 && self.path.interface != 0 && viable(old) != viable(new)
+    }
 }
 
 // The connected tuple comes from Linux, never from an unverified NECP
@@ -4836,10 +4865,12 @@ struct NecpSocketPath {
     remote: u32,
     local_port: u16,
     remote_port: u16,
+    // Host evidence only; never encoded in the Darwin FLOW TLV.
+    cell_device: [u8; IFNAMSIZ],
 }
 
 impl NecpSocketPath {
-    fn sample(fd: c_int, routes: NecpRoutes) -> Option<Self> {
+    fn sample(fd: c_int, routes: NecpRoutes, stream_interface: Option<u32>) -> Option<Self> {
         // SAFETY: both calls provide full IPv4 buffers and validate the family.
         unsafe {
             let mut local: sockaddr_in = zeroed();
@@ -4859,16 +4890,41 @@ impl NecpSocketPath {
             }
             let src = local.sin_addr.s_addr;
             let dst = remote.sin_addr.s_addr;
-            let interface =
-                if Ipv4Addr::from(dst.to_ne_bytes()).is_loopback() && Ipv4Addr::from(src.to_ne_bytes()).is_loopback() {
-                    bsd_if::IFINDEX_LO
-                } else if src != 0 && src == routes.wifi_addr {
-                    INTERFACE_INDEX
-                } else {
-                    return None;
-                };
-            Some(Self { interface, local: src, remote: dst, local_port: local.sin_port, remote_port: remote.sin_port })
+            let interface = if Ipv4Addr::from(dst.to_ne_bytes()).is_loopback()
+                && Ipv4Addr::from(src.to_ne_bytes()).is_loopback()
+            {
+                bsd_if::IFINDEX_LO
+            } else if let Some(active) = stream_interface {
+                verified_stream_interface(src, routes, || {
+                    active == CELL_INTERFACE_INDEX && verified_cell_endpoint(fd, src, dst, &routes.cell_route_device)
+                })?
+            } else if src != 0 && src == routes.wifi_addr {
+                INTERFACE_INDEX
+            } else {
+                return None;
+            };
+            let cell_device = if interface == CELL_INTERFACE_INDEX { routes.cell_route_device } else { [0; IFNAMSIZ] };
+            Some(Self {
+                interface,
+                local: src,
+                remote: dst,
+                local_port: local.sin_port,
+                remote_port: remote.sin_port,
+                cell_device,
+            })
         }
+    }
+
+    fn stream_viable(&self, active: u32, routes: NecpRoutes) -> bool {
+        if self.interface == CELL_INTERFACE_INDEX {
+            return active == CELL_INTERFACE_INDEX
+                && self.local != 0
+                && self.local == routes.cell_route_addr
+                && self.cell_device[0] != 0
+                && self.cell_device == routes.cell_route_device
+                && self.local != routes.wifi_addr;
+        }
+        self.viable(active, routes) && (self.interface != INTERFACE_INDEX || self.local != routes.cell_route_addr)
     }
 
     fn viable(&self, active: u32, routes: NecpRoutes) -> bool {
@@ -4878,6 +4934,209 @@ impl NecpSocketPath {
                 && self.local != 0
                 && self.local == routes.wifi_addr)
     }
+}
+
+// Called only on real connected IPv4 stream tuples, never on DNS, the packet path, or
+// QUIC admission. An ambiguous source cannot identify which link accepted a socket.
+fn verified_stream_interface(src: u32, routes: NecpRoutes, cell_evidence: impl FnOnce() -> bool) -> Option<u32> {
+    if src == 0 || src == routes.wifi_addr && src == routes.cell_route_addr {
+        return None;
+    }
+    if src == routes.wifi_addr {
+        return Some(INTERFACE_INDEX);
+    }
+    (src == routes.cell_route_addr && cell_evidence()).then_some(CELL_INTERFACE_INDEX)
+}
+
+// Only for a previously unassigned, connected and policy-eligible cellular TCP flow;
+// never queried by the packet path, by UDP, or to refresh a published flow.
+fn verified_cell_endpoint(fd: c_int, src: u32, dst: u32, expected: &[u8; IFNAMSIZ]) -> bool {
+    let Ok(bound) = socket_bound_device(fd) else { return false };
+    let expected = cbuf(expected).to_bytes();
+    if !cell_binding_matches(cbuf(&bound).to_bytes(), expected) || !cell_peer_is_valid(src, dst) {
+        return false;
+    }
+    // SAFETY: the iterator borrows live AF_INET records and names from this list. Consume it
+    // before freeing the head; if bionic returns no IPv4 records, use the ioctl-only walk.
+    unsafe {
+        let mut list = ptr::null_mut();
+        if getifaddrs(&mut list) != 0 {
+            return cell_addresses_or_fallback(
+                expected,
+                src,
+                dst,
+                None::<std::iter::Empty<(&[u8], u32, bool)>>,
+                || cell_ioctl_addresses_match(expected, src, dst),
+            );
+        }
+        let mut cursor = list;
+        let addresses = std::iter::from_fn(|| {
+            while let Some(entry) = cursor.as_ref() {
+                cursor = entry.ifa_next;
+                if !entry.ifa_name.is_null()
+                    && !entry.ifa_addr.is_null()
+                    && (*entry.ifa_addr).sa_family as c_int == AF_INET
+                {
+                    let addr = (*entry.ifa_addr.cast::<sockaddr_in>()).sin_addr.s_addr;
+                    let up = entry.ifa_flags & IFF_UP as u32 != 0;
+                    return Some((CStr::from_ptr(entry.ifa_name).to_bytes(), addr, up));
+                }
+            }
+            None
+        });
+        let verified = cell_addresses_or_fallback(expected, src, dst, Some(addresses), || {
+            cell_ioctl_addresses_match(expected, src, dst)
+        });
+        freeifaddrs(list);
+        verified
+    }
+}
+
+fn cell_binding_matches(bound: &[u8], expected: &[u8]) -> bool {
+    !expected.is_empty() && (bound.is_empty() || bound == expected)
+}
+
+fn cell_peer_is_valid(src: u32, dst: u32) -> bool {
+    let dst_ip = Ipv4Addr::from(dst.to_ne_bytes());
+    src != 0 && src != dst && dst != 0 && !dst_ip.is_loopback() && !dst_ip.is_multicast() && !dst_ip.is_broadcast()
+}
+
+// A local destination routes through the host, even when its address belongs to rmnet.
+// Two active owners (e.g. two SIMs or a VPN) cannot establish a unique source.
+fn cell_addresses_match<'a>(
+    expected: &[u8],
+    src: u32,
+    dst: u32,
+    addresses: impl Iterator<Item = (&'a [u8], u32, bool)>,
+) -> bool {
+    if expected.is_empty() || !cell_peer_is_valid(src, dst) {
+        return false;
+    }
+    let mut owned = false;
+    for (name, addr, up) in addresses {
+        if addr == dst || (up && addr == src && name != expected) {
+            return false;
+        }
+        owned |= up && addr == src && name == expected;
+    }
+    owned
+}
+
+fn cell_addresses_or_fallback<'a, I>(
+    expected: &[u8],
+    src: u32,
+    dst: u32,
+    addresses: Option<I>,
+    fallback: impl FnOnce() -> bool,
+) -> bool
+where
+    I: Iterator<Item = (&'a [u8], u32, bool)>,
+{
+    let Some(mut addresses) = addresses.map(|iter| iter.peekable()) else { return fallback() };
+    if addresses.peek().is_some() {
+        cell_addresses_match(expected, src, dst, addresses)
+    } else {
+        fallback()
+    }
+}
+
+const LINUX_SIOCGIFCONF: c_int = 0x8912;
+const LINUX_SIOCGIFFLAGS: c_int = 0x8913;
+const LINUX_SIOCGIFADDR: c_int = 0x8915;
+const LINUX_IFREQ_BYTES: usize = size_of::<libc::ifreq>();
+const _: () = assert!(LINUX_IFREQ_BYTES >= 24);
+
+#[repr(C)]
+struct LinuxIfconf {
+    len: c_int,
+    buf: *mut c_char,
+}
+
+fn linux_ifreq_ioctl(fd: c_int, request: c_int, name: &[u8]) -> Option<[u8; LINUX_IFREQ_BYTES]> {
+    if name.is_empty() || name.len() >= IFNAMSIZ {
+        return None;
+    }
+    let mut ifreq = [0u8; LINUX_IFREQ_BYTES];
+    ifreq[..name.len()].copy_from_slice(name);
+    // SAFETY: Linux accepts an architecture-sized ifreq for these SIOCGIF* requests.
+    (unsafe { ioctl(fd, request as _, ifreq.as_mut_ptr()) } == 0).then_some(ifreq)
+}
+
+fn linux_ifreq_is_up(fd: c_int, name: &[u8]) -> Option<bool> {
+    let flags = linux_ifreq_ioctl(fd, LINUX_SIOCGIFFLAGS, name)?;
+    Some(i16::from_ne_bytes([flags[16], flags[17]]) & IFF_UP as i16 != 0)
+}
+
+fn linux_ifreq_ipv4(fd: c_int, name: &[u8]) -> Option<u32> {
+    let address = linux_ifreq_ioctl(fd, LINUX_SIOCGIFADDR, name)?;
+    (i16::from_ne_bytes([address[16], address[17]]) as c_int == AF_INET)
+        .then(|| u32::from_ne_bytes([address[20], address[21], address[22], address[23]]))
+}
+
+fn linux_ifconf_list(fd: c_int) -> Option<Vec<u8>> {
+    let mut buffer = vec![0u8; LINUX_IFREQ_BYTES * 16];
+    loop {
+        let capacity = c_int::try_from(buffer.len()).ok()?;
+        let mut ifconf = LinuxIfconf { len: capacity, buf: buffer.as_mut_ptr().cast() };
+        // SAFETY: ifconf points at a writable, architecture-sized ifreq array.
+        if unsafe { ioctl(fd, LINUX_SIOCGIFCONF as _, ptr::from_mut(&mut ifconf)) } != 0
+            || ifconf.len < 0
+            || ifconf.len as usize > buffer.len()
+        {
+            return None;
+        }
+        let listed = ifconf.len as usize;
+        if listed < buffer.len() {
+            if listed % LINUX_IFREQ_BYTES != 0 {
+                return None;
+            }
+            buffer.truncate(listed);
+            return Some(buffer);
+        }
+        let capacity = buffer.len().checked_mul(2).filter(|n| *n <= 1024 * 1024)?;
+        buffer.resize(capacity, 0);
+    }
+}
+
+fn linux_ifconf_addresses_match(fd: c_int, expected: &[u8], src: u32, dst: u32) -> bool {
+    let Some(buffer) = linux_ifconf_list(fd) else { return false };
+    let mut flags_failed = false;
+    let addresses = buffer.chunks_exact(LINUX_IFREQ_BYTES).filter_map(|entry| {
+        if i16::from_ne_bytes([entry[16], entry[17]]) as c_int != AF_INET {
+            return None;
+        }
+        let name = before_nul(&entry[..IFNAMSIZ]);
+        let address = u32::from_ne_bytes([entry[20], entry[21], entry[22], entry[23]]);
+        let up = if address != src || name == expected {
+            address == src && name == expected
+        } else if let Some(up) = linux_ifreq_is_up(fd, name) {
+            up
+        } else {
+            flags_failed = true;
+            false
+        };
+        Some((name, address, up))
+    });
+    cell_addresses_match(expected, src, dst, addresses) && !flags_failed
+}
+
+// ioctl covers the selected native link even on bionic builds whose getifaddrs list is empty.
+// SIOCGIFCONF must be complete before its addresses can establish uniqueness.
+fn cell_ioctl_addresses_match(expected: &[u8], src: u32, dst: u32) -> bool {
+    if expected.is_empty() {
+        return false;
+    }
+    // SAFETY: a private AF_INET datagram socket is used only for read-only interface ioctls.
+    let fd = unsafe { socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+    if fd < 0 {
+        return false;
+    }
+    let verified = linux_ifreq_is_up(fd, expected) == Some(true)
+        && linux_ifreq_ipv4(fd, expected) == Some(src)
+        && linux_ifconf_addresses_match(fd, expected, src, dst);
+    // SAFETY: fd is the socket opened above.
+    unsafe { close(fd) };
+    verified
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -4927,6 +5186,32 @@ struct NecpState {
 }
 
 impl NecpInner {
+    fn install_routes(&mut self, routes: NecpRoutes, dns_hash: u32) -> bool {
+        let old = self.routes;
+        let old_dns = self.dns_hash;
+        if old == routes && old_dns == dns_hash {
+            return false;
+        }
+        if old != routes {
+            // COPY_UPDATED_RESULT may consume the shared client result for just one
+            // flow. Wake every affected assigned stream independently; no fd scan.
+            for flow in &mut self.flow[..self.nflows] {
+                if flow.stream_viability_changed(old, routes) {
+                    flow.updated = true;
+                    self.flow_updates = true;
+                }
+            }
+        }
+        self.routes = routes;
+        self.dns_hash = dns_hash;
+        for c in self.clients_mut() {
+            if old_dns != dns_hash || c.scope.changed(old, routes) {
+                c.read = false;
+            }
+        }
+        true
+    }
+
     // Both the connected tuple and the owning alias must still exist. Never
     // manufacture an assignment from the requested destination on EINPROGRESS.
     fn assign_stream(&mut self, index: usize, fd: c_int, owner: pid_t) {
@@ -4937,8 +5222,10 @@ impl NecpInner {
         let Some(client) = self.clients().iter().find(|c| c.id == flow.client && c.pid == owner) else {
             return;
         };
-        let Some(path) = NecpSocketPath::sample(fd, self.routes) else { return };
-        if path.viable(client.socket_interface(self.routes), self.routes) && socket_cookie(fd) == Some(flow.cookie) {
+        let active = client.socket_interface(self.routes);
+        let Some(path) = NecpSocketPath::sample(fd, self.routes, Some(active)) else { return };
+        if path.stream_viable(active, self.routes) && socket_cookie(fd) == Some(flow.cookie) {
+            self.flow[index].stream_scope = client.scope;
             self.flow[index].path = path;
             self.flow[index].updated = true;
             self.flow_updates = true;
@@ -5271,7 +5558,7 @@ fn necp_socket_path(fd: c_int, check: SocketCheck) -> bool {
             if matches!(check, SocketCheck::Candidate) {
                 return active == INTERFACE_INDEX && routes.wifi_addr != 0;
             }
-            let mut path = NecpSocketPath::sample(fd, routes).unwrap_or_default();
+            let mut path = NecpSocketPath::sample(fd, routes, None).unwrap_or_default();
             let verified = path.interface == INTERFACE_INDEX && path.viable(active, routes);
             if matches!(check, SocketCheck::WebKit(_)) && !verified {
                 path = NecpSocketPath::default(); // the rejected connect is undone below
@@ -5361,17 +5648,8 @@ unsafe fn refresh_route() {
             let _hold = shm::Hold::new(&(*state_ptr).lock);
             let state = &mut (*state_ptr).inner;
             state.withdraw_claimed(desc);
-            let old = state.routes;
-            let old_dns = state.dns_hash;
-            if old == routes && old_dns == dns_hash {
+            if !state.install_routes(routes, dns_hash) {
                 continue;
-            }
-            state.routes = routes;
-            state.dns_hash = dns_hash;
-            for c in state.clients_mut() {
-                if old_dns != dns_hash || c.scope.changed(old, routes) {
-                    c.read = false;
-                }
             }
             if let Some(fd) = desc.fds.first() {
                 state.sync(fd.number);
@@ -5418,35 +5696,66 @@ fn necp_open() -> Sys {
 // that interface again, as its generation and index. TLVs have a one-byte type and a 32-bit length.
 const NECP_RESULT_MAX: usize = 3 * 5 + 16 + 4 + 4 + 3 * 5 + 4 + 4 + 8;
 
-// Client policy reporting retains its primary route fallback. That fallback
-// cannot establish a Wi-Fi socket path for a client bound to another interface.
-fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool) {
+// A cellular binding is a requirement, not a preference for whichever interface is primary.
+// Unsupported interface names retain the legacy reporting fallback but cannot authorize a Wi-Fi socket path.
+fn valid_necp_ifname(value: &[u8]) -> bool {
+    let name = before_nul(value);
+    !name.is_empty() && name.len() < IFNAMSIZ && value[name.len()..].iter().all(|b| *b == 0)
+}
+
+fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool, bool) {
     const BOUND_INTERFACE: u8 = 9;
     const PROHIBIT_INTERFACE: u8 = 100;
     const PROHIBIT_IF_TYPE: u8 = 101;
     const REQUIRE_IF_TYPE: u8 = 111;
     const LOCAL_ENDPOINT: u8 = 200;
     const REMOTE_ENDPOINT: u8 = 201;
+    const FLAGS: u8 = 250;
+    const PROHIBIT_EXPENSIVE: u32 = 0x0004; // XNU NECP_CLIENT_PARAMETER_FLAG_PROHIBIT_EXPENSIVE
     let mut scope = NecpScope::Primary;
     let mut peer = None;
     let mut constrained = false;
     let mut socket_wifi = true;
+    let mut require_cell = false;
+    let mut allow_cell = true;
+    let mut valid_cell = true;
+    let mut awdl = false;
     while let Some(header) = parameters.get(..5) {
         let len = u32::from_ne_bytes(header[1..5].try_into().unwrap()) as usize;
         let Some((value, next)) = parameters[5..].split_at_checked(len) else { break };
         match header[0] {
-            BOUND_INTERFACE if before_nul(value) == bsd_if::IFNAME_AWDL.to_bytes() => return (NecpScope::Awdl, false),
-            REQUIRE_IF_TYPE if value == [4] => return (NecpScope::Awdl, false), // IFRTYPE_FUNCTIONAL_WIFI_AWDL
             BOUND_INTERFACE | REQUIRE_IF_TYPE => {
                 constrained = true;
-                let wifi = if header[0] == BOUND_INTERFACE { before_nul(value) == b"en0" } else { value == [3] };
+                let (wifi, cell, require_awdl) = if header[0] == BOUND_INTERFACE {
+                    valid_cell &= valid_necp_ifname(value);
+                    let name = before_nul(value);
+                    (name == b"en0", name == b"pdp_ip0", name == bsd_if::IFNAME_AWDL.to_bytes())
+                } else {
+                    (value == [3], value == [5], value == [4]) // Wi-Fi infrastructure, cellular, AWDL
+                };
+                require_cell |= cell;
+                allow_cell &= cell;
+                awdl |= require_awdl;
                 socket_wifi &= wifi;
                 if wifi && scope == NecpScope::Primary {
                     scope = NecpScope::Wifi;
                 }
             }
-            PROHIBIT_INTERFACE => socket_wifi &= !matches!(before_nul(value), b"" | b"en0"),
-            PROHIBIT_IF_TYPE => socket_wifi &= value.len() == 1 && value != [3],
+            PROHIBIT_INTERFACE => {
+                valid_cell &= valid_necp_ifname(value);
+                socket_wifi &= !matches!(before_nul(value), b"" | b"en0");
+                allow_cell &= !matches!(before_nul(value), b"" | b"pdp_ip0");
+            }
+            PROHIBIT_IF_TYPE => {
+                socket_wifi &= value.len() == 1 && value != [3];
+                allow_cell &= value.len() == 1 && value != [5];
+            }
+            FLAGS => {
+                // COPY_INTERFACE advertises pdp_ip0 as EXPENSIVE. Do not broaden the
+                // old (non-socket) base result or change existing Wi-Fi/UDP policy.
+                valid_cell &=
+                    <[u8; 4]>::try_from(value).is_ok_and(|bytes| u32::from_ne_bytes(bytes) & PROHIBIT_EXPENSIVE == 0);
+            }
             REMOTE_ENDPOINT if value.len() >= 16 && value[..2] == [16, 2] => {
                 peer = Some(u32::from_ne_bytes(value[4..8].try_into().unwrap()));
             }
@@ -5463,8 +5772,14 @@ fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool) {
                 };
                 if addr.is_unicast_link_local() || (value[8] == 0xff && value[9] & 0xf == 2) {
                     match index {
-                        bsd_if::IFINDEX_AWDL => return (NecpScope::Awdl, false),
-                        INTERFACE_INDEX => scope = NecpScope::WifiLinkLocal,
+                        bsd_if::IFINDEX_AWDL => {
+                            awdl = true;
+                            allow_cell = false;
+                        }
+                        INTERFACE_INDEX => {
+                            scope = NecpScope::WifiLinkLocal;
+                            allow_cell = false;
+                        }
                         _ => {}
                     }
                 }
@@ -5473,12 +5788,20 @@ fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool) {
         }
         parameters = next;
     }
+    if require_cell {
+        let allowed = allow_cell && parameters.is_empty();
+        return (if allowed { NecpScope::Cellular } else { NecpScope::Unavailable }, false, allowed && valid_cell);
+    }
+    if awdl {
+        return (NecpScope::Awdl, false, false);
+    }
     if scope == NecpScope::Primary && !constrained {
         if let Some(ip) = peer {
             scope = NecpScope::Ipv4Peer(ip);
         }
     }
-    (scope, socket_wifi && parameters.is_empty() && scope != NecpScope::WifiLinkLocal)
+    let valid = parameters.is_empty() && scope != NecpScope::WifiLinkLocal;
+    (scope, socket_wifi && valid, allow_cell && valid_cell && valid)
 }
 
 fn necp_result(id: &[u8; 16], active_if: u32, scope: NecpScope, mtu: u32, out: &mut [u8; NECP_RESULT_MAX]) -> usize {
@@ -5527,7 +5850,8 @@ fn necp_socket_result(flow: NecpFlow, active: u32, routes: NecpRoutes) -> [u8; N
         at += 5 + value.len();
     };
     put(16, &flow.id);
-    let flags: u32 = 0x40 | if path.viable(active, routes) { 0x80 } else { 0 }; // ASSIGNED, VIABLE
+    let viable = if flow.stream { path.stream_viable(active, routes) } else { path.viable(active, routes) };
+    let flags: u32 = 0x40 | if viable { 0x80 } else { 0 }; // ASSIGNED, VIABLE
     put(7, &flags.to_ne_bytes());
     let mut interface = [0u8; 8];
     interface[4..].copy_from_slice(&path.interface.to_ne_bytes());
@@ -6384,7 +6708,7 @@ mod tests {
 
     #[test]
     fn airplay_necp_tracks_a_resolved_lan_peer_with_cellular_primary() {
-        let cell = NecpRoutes { primary: CELL_INTERFACE_INDEX, ..Default::default() };
+        let cell = NecpRoutes { primary: CELL_INTERFACE_INDEX, cell_route_addr: 1, ..Default::default() };
         let joined = NecpRoutes {
             wifi_addr: u32::from_ne_bytes([192, 168, 1, 10]),
             wifi_mask: u32::from_ne_bytes([255, 255, 255, 0]),
@@ -6411,6 +6735,38 @@ mod tests {
             let other = necp_scope(&[b"\x09\x08\0\0\0pdp_ip0\0", endpoint.as_slice()].concat());
             assert_eq!(other.interface(joined), CELL_INTERFACE_INDEX);
         }
+    }
+
+    #[test]
+    fn cellular_necp_never_substitutes_the_wifi_default() {
+        let wifi_only = NecpRoutes { primary: INTERFACE_INDEX, wifi_addr: 1, ..Default::default() };
+        let both = NecpRoutes { cell_route_addr: 2, ..wifi_only };
+        let cell_only = NecpRoutes { primary: CELL_INTERFACE_INDEX, cell_route_addr: 2, ..Default::default() };
+        let new_pdn = NecpRoutes { cell_route_addr: 3, ..both };
+        for selector in [&b"\x09\x08\0\0\0pdp_ip0\0"[..], &b"\x6f\x01\0\0\0\x05"[..]] {
+            let (scope, wifi_socket, cell_socket) = necp_policy(selector);
+            assert!(cell_socket);
+            assert!(!wifi_socket);
+            assert_eq!(scope.interface(wifi_only), 0);
+            assert_eq!(scope.interface(both), CELL_INTERFACE_INDEX);
+            assert_eq!(scope.interface(cell_only), CELL_INTERFACE_INDEX);
+            assert!(scope.changed(wifi_only, both));
+            assert!(!scope.changed(both, cell_only));
+            assert!(scope.changed(both, new_pdn));
+            assert!(scope.changed(both, wifi_only));
+            for conflict in [
+                &b"\x09\x04\0\0\0en0\0"[..],     // bound to Wi-Fi
+                &b"\x6f\x01\0\0\0\x04"[..],      // requires AWDL
+                &b"\x64\x08\0\0\0pdp_ip0\0"[..], // prohibits cellular by name
+                &b"\x65\x01\0\0\0\x05"[..],      // prohibits cellular by type
+            ] {
+                for policy in [[selector, conflict].concat(), [conflict, selector].concat()] {
+                    assert_eq!(necp_scope(&policy).interface(both), 0);
+                }
+            }
+            assert_eq!(necp_scope(&[selector, &[0x6f, 1, 0, 0, 0]].concat()).interface(both), 0);
+        }
+        assert_eq!(NecpScope::Primary.interface(both), INTERFACE_INDEX);
     }
 
     #[test]
@@ -7686,7 +8042,8 @@ mod tests {
                 let desc = necp_descriptor(monitor).unwrap();
                 let _hold = shm::Hold::new(&(*desc.state.0).lock);
                 let state = &mut (*desc.state.0).inner;
-                state.client[0] = NecpClient { id, read: true, scope: NecpScope::Wifi, socket_wifi: true, pid };
+                state.client[0] =
+                    NecpClient { id, read: true, scope: NecpScope::Wifi, socket_wifi: true, socket_cell: false, pid };
                 state.nclients.store(1, Ordering::SeqCst);
             };
             owner(-1);
@@ -7712,8 +8069,8 @@ mod tests {
     fn necp_udp_wifi_respects_the_clients_interface_constraints() {
         let routes = NecpRoutes { primary: INTERFACE_INDEX, wifi_addr: 1, ..Default::default() };
         let allowed = |parameters| {
-            let (scope, socket_wifi) = necp_policy(parameters);
-            let client = NecpClient { id: [0; 16], read: true, socket_wifi, scope, pid: 1 };
+            let (scope, socket_wifi, socket_cell) = necp_policy(parameters);
+            let client = NecpClient { id: [0; 16], read: true, socket_wifi, socket_cell, scope, pid: 1 };
             client.socket_interface(routes) == INTERFACE_INDEX
         };
         assert!(allowed(b""));
@@ -7728,6 +8085,293 @@ mod tests {
     }
 
     #[test]
+    fn necp_cellular_tcp_requires_a_unique_source_and_valid_scope() {
+        let cell = NecpRoutes { primary: CELL_INTERFACE_INDEX, cell_route_addr: 2, ..Default::default() };
+        let both = NecpRoutes { wifi_addr: 1, ..cell };
+        assert_eq!(verified_stream_interface(2, both, || true), Some(CELL_INTERFACE_INDEX));
+        assert_eq!(verified_stream_interface(2, both, || false), None);
+        for s in [0, 3] {
+            assert_eq!(verified_stream_interface(s, both, || panic!("no matching source")), None);
+        }
+        assert_eq!(verified_stream_interface(2, NecpRoutes { wifi_addr: 2, ..cell }, || panic!("ambiguous")), None);
+        assert_eq!(verified_stream_interface(1, both, || panic!("unchanged Wi-Fi route")), Some(INTERFACE_INDEX));
+
+        let allowed = |params: &[u8]| {
+            let (scope, socket_wifi, socket_cell) = necp_policy(params);
+            let c = NecpClient { id: [0; 16], scope, socket_wifi, socket_cell, read: true, pid: 1 };
+            c.socket_interface(cell) == CELL_INTERFACE_INDEX
+        };
+        for p in [&b""[..], b"\x09\x08\0\0\0pdp_ip0\0", b"\x6f\x01\0\0\0\x05", b"\x65\x01\0\0\0\x03"] {
+            assert!(allowed(p));
+        }
+        let require = b"\x6f\x01\0\0\0\x05";
+        for p in [
+            &b"\x09\x04\0\0\0en0\0"[..],   // bound to Wi-Fi
+            b"\x64\x08\0\0\0pdp_ip0\0",    // forbids cellular by name
+            b"\x65\x01\0\0\0\x05",         // forbids cellular by type
+            b"\x09\x04\0\0\0bad\0",        // bound to an unknown link
+            b"\x09\x0b\0\0\0pdp_ip0\0en0", // hidden second bound name
+            b"\x64\x08\0\0\0en0\0junk",    // malformed prohibition
+            b"\x65\x02\0\0\0\x03\x04",
+            b"\xfa\x04\0\0\0\x04\0\0\0", // PROHIBIT_EXPENSIVE: pdp_ip0 is expensive
+            b"\xfa\x02\0\0\0\0\0",       // incomplete flag word
+            b"\x09\x08\0",
+            b"\x01",
+        ] {
+            assert!(!allowed(p), "{p:?}");
+            // Truncated trailers can eat the following TLV; only semantically complete
+            // constraints can be placed in both orders.
+            assert!(!allowed(&[require.as_slice(), p].concat()));
+            if p.len() >= 5 {
+                assert!(!allowed(&[p, require.as_slice()].concat()));
+            }
+        }
+    }
+
+    #[test]
+    fn necp_cellular_tcp_requires_actual_unique_owner_and_nonlocal_peer() {
+        let rmnet = &b"rmnet_data7"[..];
+        assert!(cell_binding_matches(b"", rmnet) && cell_binding_matches(rmnet, rmnet));
+        assert!(!cell_binding_matches(b"rmnet_data3", rmnet) && !cell_binding_matches(b"", b""));
+        let up = (rmnet, 2, true);
+        let ok = |addresses: &[(&[u8], u32, bool)]| cell_addresses_match(rmnet, 2, 3, addresses.iter().copied());
+        assert!(ok(&[up, up, (b"wlan0", 4, true)])); // duplicate alias on same interface
+        assert!(!ok(&[]) && !ok(&[(rmnet, 2, false)]));
+        assert!(!ok(&[up, (b"rmnet_data3", 2, true)]) && !ok(&[(b"tun0", 2, true), up]));
+        assert!(!ok(&[up, (b"eth0", 3, true)]) && !ok(&[up, (rmnet, 3, true)]));
+        assert!(!cell_addresses_match(rmnet, 2, 2, [up].into_iter()));
+        assert!(!cell_addresses_match(rmnet, 2, u32::from_ne_bytes([224, 0, 0, 1]), [up].into_iter())); // multicast peer
+        let ioctl_owner = || cell_addresses_match(rmnet, 2, 3, [up].into_iter());
+        assert!(cell_addresses_or_fallback(rmnet, 2, 3, None::<std::iter::Empty<(&[u8], u32, bool)>>, ioctl_owner)); // getifaddrs failure
+        assert!(cell_addresses_or_fallback(rmnet, 2, 3, Some(std::iter::empty()), ioctl_owner)); // empty list
+        assert!(cell_addresses_or_fallback(rmnet, 2, 3, Some([up].into_iter()), || {
+            panic!("non-empty getifaddrs is authoritative")
+        }));
+        assert!(!cell_addresses_or_fallback(rmnet, 2, 3, Some(std::iter::empty()), || cell_addresses_match(
+            rmnet,
+            2,
+            3,
+            [up, (b"rmnet_data3", 2, true)].into_iter()
+        )));
+        assert!(!cell_addresses_or_fallback(rmnet, 2, 3, Some(std::iter::empty()), || cell_addresses_match(
+            rmnet,
+            2,
+            3,
+            [(b"rmnet_data3".as_slice(), 2, true)].into_iter()
+        )));
+        assert!(!cell_peer_is_valid(0, 3) && !cell_peer_is_valid(2, 0));
+        assert!(!cell_peer_is_valid(2, u32::from_ne_bytes([127, 0, 0, 1])));
+        assert!(!cell_peer_is_valid(2, u32::from_ne_bytes([224, 0, 0, 1])));
+        assert!(!cell_addresses_or_fallback(rmnet, 2, 3, Some(std::iter::empty()), || {
+            cell_addresses_match(rmnet, 2, 3, [(rmnet, 4, true)].into_iter())
+        }));
+        // A new SIM/PDN reusing an IPv4 address never relabels an existing stream.
+        let device = *b"rmnet_data7\0\0\0\0\0";
+        let routes = NecpRoutes {
+            primary: CELL_INTERFACE_INDEX,
+            cell_route_addr: 2,
+            cell_route_device: device,
+            ..Default::default()
+        };
+        let path =
+            NecpSocketPath { interface: CELL_INTERFACE_INDEX, local: 2, cell_device: device, ..Default::default() };
+        assert!(path.stream_viable(CELL_INTERFACE_INDEX, routes));
+        let same_ip_other_sim = NecpRoutes { cell_route_device: *b"rmnet_data3\0\0\0\0\0", ..routes };
+        assert!(!path.stream_viable(CELL_INTERFACE_INDEX, same_ip_other_sim));
+        assert!(NecpScope::Cellular.changed(routes, same_ip_other_sim));
+        assert!(NecpScope::Primary.changed(routes, same_ip_other_sim));
+        assert!(!NecpScope::Wifi.changed(routes, same_ip_other_sim));
+        assert!(!NecpScope::Cellular.changed(routes, routes));
+    }
+
+    #[test]
+    fn necp_cellular_tcp_keeps_other_assigned_flow_unread_after_handoff() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        let fd = necp_open();
+        assert_eq!(fd.err, 0);
+        let fd = fd.v0 as c_int;
+        // SAFETY: an isolated process owns the descriptor, mapping and eventfd.
+        unsafe {
+            let guard = lock::Hold::new(&G_NECP_LOCK);
+            let state = &mut (*necp_descriptor(fd).unwrap().state.0).inner;
+            let client_id = [0x10; 16];
+            let wifi = NecpRoutes { primary: INTERFACE_INDEX, wifi_addr: 1, cell_route_addr: 2, ..Default::default() };
+            let cell = NecpRoutes { primary: CELL_INTERFACE_INDEX, wifi_addr: 0, ..wifi };
+            state.routes = wifi;
+            state.client[0] = NecpClient {
+                id: client_id,
+                scope: NecpScope::Primary,
+                socket_wifi: true,
+                socket_cell: true,
+                read: true,
+                pid: getpid(),
+            };
+            state.nclients.store(1, Ordering::SeqCst);
+            let ids = [[0x11; 16], [0x13; 16]];
+            for (i, &id) in ids.iter().enumerate() {
+                let mut f = NecpFlow::new(id, client_id, false);
+                f.stream = true;
+                f.cookie = i as u64 + 1;
+                f.stream_scope = NecpScope::Primary;
+                f.path = NecpSocketPath {
+                    interface: INTERFACE_INDEX,
+                    local: 1,
+                    remote: 3,
+                    local_port: 123,
+                    remote_port: 443,
+                    ..Default::default()
+                };
+                state.flow[i] = f;
+            }
+            state.nflows = ids.len();
+            for (after, flags) in [(cell, 0x40), (wifi, 0xc0)] {
+                assert!(state.install_routes(after, 0));
+                state.sync(fd);
+                assert!(state.signalled);
+                for (i, &id) in ids.iter().enumerate() {
+                    let mut out = [0; NECP_RESULT_MAX + NECP_SOCKET_FLOW_LEN];
+                    assert_eq!(necp_copy_result(state, &[], 16, id, &mut out), Sys::ok(out.len() as u64));
+                    assert_eq!(out[NECP_RESULT_MAX + 31], flags);
+                    assert_eq!(out[NECP_RESULT_MAX + 44], INTERFACE_INDEX as u8);
+                    state.sync(fd);
+                    assert_eq!(state.signalled, i == 0);
+                }
+                assert!(!state.install_routes(after, 0));
+            }
+            drop(guard);
+            net_fd_closed(fd);
+            close(fd);
+        }
+    }
+
+    #[test]
+    fn necp_cellular_tcp_keeps_real_loopback_connection_local() {
+        use std::net::{TcpListener, TcpStream};
+        if !isolated_necp_monitor() {
+            return;
+        }
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let stream = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let _accepted = listener.accept().unwrap();
+        let routes = NecpRoutes {
+            primary: CELL_INTERFACE_INDEX,
+            cell_route_addr: u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets()),
+            cell_route_device: *b"rmnet_data7\0\0\0\0\0",
+            ..Default::default()
+        };
+        verify_necp_tcp_assignment(&stream, routes, bsd_if::IFINDEX_LO);
+    }
+
+    // Opt-in fixture: isolate two Linux netns and connect them with a veth pair.
+    // Source: rmnet_data7=198.51.100.1/30, default via 198.51.100.2 on that veth.
+    // Peer namespace: active listener at 198.51.100.2:49546. Neither address is the
+    // 192.0.2.1 default-route probe. No public service or handset is used.
+    #[test]
+    #[ignore = "requires isolated rmnet_data7 veth and a peer in a second network namespace"]
+    fn necp_cellular_tcp_reports_a_real_connected_tuple() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        let ip = Ipv4Addr::new(198, 51, 100, 1);
+        let peer = SocketAddr::from((Ipv4Addr::new(198, 51, 100, 2), 49546));
+        let routes = bsd_if::net_necp_interfaces();
+        assert_eq!(routes.primary, CELL_INTERFACE_INDEX);
+        assert_eq!(routes.cell_route_addr, u32::from_ne_bytes(ip.octets()));
+        assert_eq!(cbuf(&routes.cell_route_device).to_bytes(), b"rmnet_data7");
+        let stream = std::net::TcpStream::connect_timeout(&peer, std::time::Duration::from_secs(2)).unwrap();
+        assert_eq!(stream.local_addr().unwrap().ip(), IpAddr::V4(ip));
+        verify_necp_tcp_assignment(&stream, routes, CELL_INTERFACE_INDEX);
+    }
+
+    // Opt-in read-only ioctl fallback regression. Run in an isolated netns containing
+    // rmnet_data7=198.51.100.1/30; its peer need not listen because this tests SIOCGIF* directly.
+    #[test]
+    #[ignore = "requires isolated rmnet_data7 veth namespace"]
+    fn necp_cellular_ioctl_fallback_requires_real_selected_unique_address() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        let source = u32::from_ne_bytes(Ipv4Addr::new(198, 51, 100, 1).octets());
+        let peer = u32::from_ne_bytes(Ipv4Addr::new(198, 51, 100, 2).octets());
+        assert!(cell_ioctl_addresses_match(b"rmnet_data7", source, peer));
+        assert!(!cell_ioctl_addresses_match(b"rmnet_data7", source.wrapping_add(1), peer));
+        assert!(!cell_ioctl_addresses_match(b"rmnet_data6", source, peer));
+    }
+
+    // Opt-in ambiguity regression. In addition to rmnet_data7's /30 veth and peer,
+    // create an UP rmnet_data8 dummy link with 198.51.100.1/32 in the same namespace.
+    #[test]
+    #[ignore = "requires isolated rmnet_data7 veth plus live rmnet_data8 duplicate-address link"]
+    fn necp_cellular_ioctl_fallback_rejects_duplicate_live_source() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        let source = u32::from_ne_bytes(Ipv4Addr::new(198, 51, 100, 1).octets());
+        let peer = u32::from_ne_bytes(Ipv4Addr::new(198, 51, 100, 2).octets());
+        // SAFETY: a private AF_INET datagram socket is used to confirm the fixture link.
+        let fd = unsafe { socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+        assert!(fd >= 0);
+        assert_eq!(linux_ifreq_is_up(fd, b"rmnet_data8"), Some(true));
+        assert_eq!(linux_ifreq_ipv4(fd, b"rmnet_data8"), Some(source));
+        // SAFETY: fd is the socket opened above.
+        unsafe { close(fd) };
+        assert!(!cell_ioctl_addresses_match(b"rmnet_data7", source, peer));
+    }
+
+    fn verify_necp_tcp_assignment(stream: &std::net::TcpStream, routes: NecpRoutes, expected_if: u32) {
+        use std::os::fd::AsRawFd;
+        let fd = stream.as_raw_fd();
+        let SocketAddr::V4(local) = stream.local_addr().unwrap() else { panic!("not IPv4") };
+        let SocketAddr::V4(peer) = stream.peer_addr().unwrap() else { panic!("not IPv4") };
+        let monitor = necp_open();
+        assert_eq!(monitor.err, 0);
+        let monitor = monitor.v0 as c_int;
+        unsafe {
+            let guard = lock::Hold::new(&G_NECP_LOCK);
+            let state = &mut (*necp_descriptor(monitor).unwrap().state.0).inner;
+            let id = [0x10; 16];
+            let (scope, socket_wifi, socket_cell) = necp_policy(b"\x09\x08\0\0\0pdp_ip0\0");
+            state.client[0] = NecpClient { id, scope, socket_wifi, socket_cell, read: true, pid: getpid() };
+            state.nclients.store(1, Ordering::SeqCst);
+            state.routes = routes;
+            let i = state.add_flow(id, false).unwrap();
+            let flow = state.flow[i].id;
+            state.flow[i].stream = true;
+            let cookie = socket_cookie(fd).unwrap();
+            let check = |s: &mut NecpInner| assert_eq!(s.flow[i].path.interface, 0);
+
+            state.flow[i].cookie = cookie;
+            state.assign_stream(i, fd, getpid() + 1);
+            check(state);
+            state.flow[i].cookie = cookie.wrapping_add(1);
+            state.assign_stream(i, fd, getpid());
+            check(state);
+            state.flow[i].cookie = cookie;
+            if expected_if == CELL_INTERFACE_INDEX {
+                state.routes.wifi_addr = routes.cell_route_addr;
+                state.assign_stream(i, fd, getpid());
+                check(state);
+            }
+            state.routes = routes;
+            state.assign_stream(i, fd, getpid());
+            let mut out = [0; NECP_RESULT_MAX + NECP_SOCKET_FLOW_LEN];
+            assert_eq!(necp_copy_result(state, &[], 16, flow, &mut out), Sys::ok(out.len() as u64));
+            let record = &out[NECP_RESULT_MAX..];
+            assert_eq!(record[31], 0xc0);
+            assert_eq!(record[44], expected_if as u8);
+            assert_eq!(&record[55..57], &local.port().to_be_bytes());
+            assert_eq!(&record[57..61], &local.ip().octets());
+            assert_eq!(&record[88..90], &peer.port().to_be_bytes());
+            assert_eq!(&record[90..94], &peer.ip().octets());
+            drop(guard);
+            net_fd_closed(monitor);
+            close(monitor);
+        }
+    }
+
+    #[test]
     fn necp_udp_lease_loss_or_a_changed_source_clears_viability() {
         let mut flow = NecpFlow::new([1; 16], [2; 16], false);
         flow.cookie = 1;
@@ -7737,6 +8381,7 @@ mod tests {
             remote: u32::from_ne_bytes([192, 0, 2, 3]),
             local_port: 2000u16.to_be(),
             remote_port: 443u16.to_be(),
+            ..Default::default()
         };
         let mut routes = NecpRoutes { primary: INTERFACE_INDEX, wifi_addr: flow.path.local, ..Default::default() };
         assert_eq!(necp_socket_result(flow, INTERFACE_INDEX, routes)[31], 0xc0);
@@ -7832,6 +8477,7 @@ mod tests {
                     read: false,
                     scope: NecpScope::Primary,
                     socket_wifi: true,
+                    socket_cell: false,
                     pid: getpid(),
                 };
                 state.nclients.store(1, Ordering::SeqCst);
@@ -7879,6 +8525,7 @@ mod tests {
                     read: false,
                     scope: NecpScope::Primary,
                     socket_wifi: true,
+                    socket_cell: false,
                     pid: getpid(),
                 };
                 state.nclients.store(1, Ordering::SeqCst);

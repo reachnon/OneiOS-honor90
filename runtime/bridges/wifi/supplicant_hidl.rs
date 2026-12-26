@@ -108,12 +108,15 @@ fn decode_hidl_callback(code: u32, r: &mut HidlReader<'_>) -> SupEvent {
         H_CB_STATE_CHANGED | H_CB_STATE_CHANGED_1_3 => {
             // onStateChanged[_1_3](State newState, Bssid bssid, SupplicantNetworkId id, Ssid ssid[, bool filsHlpSent])
             let state = r.i32();
-            let _bssid = r.buffer(6);
+            let bssid = r.buffer(6);
             let _id = r.i32();
             let _ssid = r.bytes();
             if !r.is_bad() {
                 e.kind = CB_STATE_CHANGED;
                 e.state = state;
+                if let Some(b) = bssid {
+                    e.bssid.copy_from_slice(b);
+                }
             }
         }
         H_CB_DISCONNECTED => {

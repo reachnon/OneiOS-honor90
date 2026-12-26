@@ -142,6 +142,7 @@ typedef struct { int nslots; struct { int card_state, slot_state, logical; char 
 int qmi_uim_get_slot_status(qmi_client *c, qmi_uim_slots *out, uint16_t *qmi_err);
 
 int qmi_wds_get_packet_status(qmi_client *c, int *connection_status, uint16_t *qmi_err);   // 1 disconnected, 2 connected, 3 suspended, 4 authenticating
+int qmi_wds_get_lte_attach_apn(qmi_client *c, char *out, size_t size, uint16_t *qmi_err); // 0x0085, read-only attach APN
 typedef struct { bool have_ipv4; char profile[32], apn[64]; int pdp_type; char ipv4[16], gateway[16], mask[16], dns1[16], dns2[16]; unsigned mtu; } qmi_wds_settings;
 int qmi_wds_get_current_settings(qmi_client *c, qmi_wds_settings *out, uint16_t *qmi_err);
 typedef struct { int n; struct { int type, index; char name[32]; } p[16]; } qmi_wds_profiles;

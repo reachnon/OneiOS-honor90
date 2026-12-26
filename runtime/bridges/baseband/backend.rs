@@ -42,6 +42,7 @@ unsafe extern "C" {
         ctx: *mut c_void,
     ) -> *mut c_void;
     fn oneios_qmux_push(p: *mut c_void, data: *const u8, len: usize);
+    fn oneios_qmux_refresh_slot_map(p: *mut c_void);
     fn oneios_qmux_free(p: *mut c_void);
     fn br_pdn_create(scratch: *const libc::c_char, radio: bool, enabled: bool, slot: u32) -> *mut c_void;
     fn br_pdn_configure(p: *mut c_void, radio: bool, enabled: bool, slot: u32);
@@ -228,6 +229,13 @@ impl Pipe {
         };
         Some(Self { raw, context: ctx, _pdn: pdn.cloned() })
     }
+    fn refresh_slot_map(&self) {
+        if matches!(self.context.kind, PipeKind::Guest(_)) {
+            // SAFETY: the worker owns this live QMUX Pipe throughout radio-on handling.
+            unsafe { oneios_qmux_refresh_slot_map(self.raw.as_ptr()) };
+        }
+    }
+
     fn push(&self, unit: u32, bytes: &[u8]) {
         // SAFETY: the live Pipe owns this pointer and calls its matching API on its worker.
         unsafe {
@@ -363,6 +371,11 @@ impl Backend {
                         }
                         if !on {
                             ip = None;
+                        }
+                    }
+                    if on {
+                        for slot in slots.iter().flatten() {
+                            slot.refresh_slot_map();
                         }
                     }
                     if on && watcher.is_none() {

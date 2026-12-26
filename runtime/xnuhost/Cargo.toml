@@ -56,3 +56,9 @@ path = "examples/machine_smoke.rs"
 [[bin]]
 name = "oneios-drm-blit"
 path = "src/display/oneios_drm_blit.rs"
+
+# The process itself must be the subreaper/thread-group leader (not a libtest worker).
+[[test]]
+name = "supervisor_child_ownership"
+path = "tests/supervisor_child_ownership.rs"
+harness = false

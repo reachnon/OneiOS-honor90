@@ -840,6 +840,16 @@ fn owner_for_path(hp: &[u8], mac: bool) -> (u32, u32) {
             return user;
         }
     }
+    if !mac {
+        for sub in [b"/private/var/oneios/adi".as_slice(), b"/private/var/oneios/fairplay".as_slice()] {
+            if let Some(i) = find(hp, sub) {
+                let m = &hp[i + sub.len()..];
+                if m.is_empty() || m[0] == b'/' {
+                    return user;
+                }
+            }
+        }
+    }
     if let Some(i) = find(hp, b"/Users/") {
         let u = &hp[i + 7..];
         if !u.is_empty() && u != b"Shared" && !u.starts_with(b"Shared/") {

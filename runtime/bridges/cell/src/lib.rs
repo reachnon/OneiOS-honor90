@@ -8,8 +8,11 @@
 //!   privacy-safe parcel codecs for `IRadio{Modem,Sim,Network,Data}`.
 //! - [`client`]: read-only HAL discovery (`probe_slot`, `probe_config`) and active session binder client
 //!   (`RadioClient`) with callback dispatcher, `*_ACK_EXP` wakelock acks, and clean shutdown restore.
+//! - [`data`]: the host's own data bearer in an exclusive iKernel Takeover (what to ask `rild` for, the interface's
+//!   address and its restore).
 
 pub use onecell_parse::{isub, props, registry, uplink, CellUplink, Snapshot};
 
 pub mod client;
+pub mod data;
 pub mod iradio;

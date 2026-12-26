@@ -27,6 +27,44 @@ static void test_appleid_roles(void)
     assert(oneios_appleid_roles_for_process_c("itunesstored") == store_roles);
     assert(oneios_appleid_roles_for_process_c("AppStore") == store_roles);
     assert(oneios_appleid_roles_for_process_c("amsaccountsd") == store_roles);
+
+    // cdpd/cloudd/apsd get keychain-only downgrade (no store/bag/FairPlay), matching the vendored
+    // rw_proc_needs_kc_compat roster used by the injected-compat port.
+    assert(oneios_appleid_roles_for_process_c("cdpd") == kOneiOSAppleIDRoleKeychain);
+    assert(oneios_appleid_roles_for_process_c("cloudd") == kOneiOSAppleIDRoleKeychain);
+    assert(oneios_appleid_roles_for_process_c("apsd") == kOneiOSAppleIDRoleKeychain);
+}
+
+static void test_anisette_provider_procs(void)
+{
+    // The AuthKit Anisette-v3 provider hooks are scoped to the sign-in daemons.
+    assert(oneios_appleid_wants_anisette_c("akd") == 1);
+    assert(oneios_appleid_wants_anisette_c("adid") == 1);
+    assert(oneios_appleid_wants_anisette_c("accountsd") == 1);
+    assert(oneios_appleid_wants_anisette_c("appleaccountd") == 1);
+    assert(oneios_appleid_wants_anisette_c("Preferences") == 1);
+    assert(oneios_appleid_wants_anisette_c("appstored") == 0);
+    assert(oneios_appleid_wants_anisette_c("SpringBoard") == 0);
+    assert(oneios_appleid_wants_anisette_c("") == 0);
+    assert(oneios_appleid_wants_anisette_c(NULL) == 0);
+}
+
+static void test_signin_compat_procs(void)
+{
+    // The iOS-27 sign-in / sign-out compatibility hooks are scoped to the auth daemons, cdpd,
+    // mobileactivationd, identityservicesd and the Settings (Preferences) sign-out UI.
+    assert(oneios_appleid_wants_signin_compat_c("akd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("adid") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("accountsd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("appleaccountd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("cdpd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("mobileactivationd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("identityservicesd") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("Preferences") == 1);
+    assert(oneios_appleid_wants_signin_compat_c("cloudd") == 0);
+    assert(oneios_appleid_wants_signin_compat_c("SpringBoard") == 0);
+    assert(oneios_appleid_wants_signin_compat_c("") == 0);
+    assert(oneios_appleid_wants_signin_compat_c(NULL) == 0);
 }
 
 static void test_fairplay_agent_guard(void)
@@ -254,22 +292,61 @@ static void test_type_matching(void)
     assert(oneios_type_matches_c("INT", "Q") == 1);
     assert(oneios_type_matches_c("INT", "@") == 0);
 
-    /* Everything else is the encoding itself, byte for byte. */
+    /* Everything else is the encoding itself, byte for byte (with ObjC qualifiers stripped). */
     assert(oneios_type_matches_c(":", ":") == 1);
     assert(oneios_type_matches_c("^@", "^@") == 1);
     assert(oneios_type_matches_c("d", "d") == 1);
+    assert(oneios_type_matches_c("v", "Vv") == 1);
+    assert(oneios_type_matches_c("v", "v") == 1);
+    assert(oneios_type_matches_c("CFDICT", "@") == 1);
+    assert(oneios_type_matches_c("CFDICT", "^{__CFDictionary=}") == 1);
+    assert(oneios_type_matches_c("CFDICT", "i") == 0);
     assert(oneios_type_matches_c("q", "i") == 0);
     assert(oneios_type_matches_c("d", "f") == 0);
     assert(oneios_type_matches_c(NULL, "@") == 0);
     assert(oneios_type_matches_c("@", NULL) == 0);
 }
 
+static void test_gsa_and_icloud_classifiers(void)
+{
+    assert(oneios_url_is_gsa_host_c("https://gsa.apple.com/grandslam/GsService2") == 1);
+    assert(oneios_url_is_gsa_host_c("https://GSA.APPLE.COM:443/grandslam/GsService2") == 1);
+    assert(oneios_url_is_gsa_host_c("https://gsas.apple.com/auth") == 1);
+    assert(oneios_url_is_gsa_host_c("https://idmsa.apple.com/appleauth/auth") == 1);
+    assert(oneios_url_is_gsa_host_c("http://gsa.apple.com/grandslam/GsService2") == 0);
+    assert(oneios_url_is_gsa_host_c("https://p12-buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/buyProduct") == 0);
+    assert(oneios_url_is_gsa_host_c(NULL) == 0);
+
+    assert(oneios_url_is_icloud_host_c("https://setup.icloud.com/setup/iosbuddy/loginDelegates") == 1);
+    assert(oneios_url_is_icloud_host_c("https://p158-quota.icloud.com/quotaservice") == 1);
+    assert(oneios_url_is_icloud_host_c("https://icloud.com.cn/foo") == 1);
+    assert(oneios_url_is_icloud_host_c("https://evil-icloud.com/foo") == 0);
+    assert(oneios_url_is_icloud_host_c("https://p12-buy.itunes.apple.com/") == 0);
+
+    assert(oneios_url_is_aa_token_exchange_c("https://setup.icloud.com/setup/iosbuddy/loginDelegates") == 1);
+    assert(oneios_url_is_aa_token_exchange_c("https://setup.icloud.com/setup/signin/v2/login") == 1);
+    assert(oneios_url_is_aa_token_exchange_c("https://setup.icloud.com.cn/setup/account/loginOrCreateAccount") == 1);
+    assert(oneios_url_is_aa_token_exchange_c("https://setup.icloud.com/setup/get_account_settings") == 0);
+    assert(oneios_url_is_aa_token_exchange_c("https://gsa.apple.com/setup/signin/v2/login") == 0);
+
+    assert(oneios_appleid_wants_icloud_align_c("akd") == 1);
+    assert(oneios_appleid_wants_icloud_align_c("accountsd") == 1);
+    assert(oneios_appleid_wants_icloud_align_c("appleaccountd") == 1);
+    assert(oneios_appleid_wants_icloud_align_c("Preferences") == 1);
+    assert(oneios_appleid_wants_icloud_align_c("AppStore") == 0);
+    assert(oneios_appleid_wants_icloud_align_c("appstored") == 0);
+    assert(oneios_appleid_wants_icloud_align_c("cloudd") == 0);
+}
+
 int main(void)
 {
     test_appleid_roles();
+    test_anisette_provider_procs();
+    test_signin_compat_procs();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
     test_type_matching();
+    test_gsa_and_icloud_classifiers();
     test_activation_mg_filter();
     test_location_target();
     test_store_host_and_headers();

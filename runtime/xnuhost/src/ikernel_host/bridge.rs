@@ -29,7 +29,7 @@ use super::brightness_link::BrightnessServer;
 use super::bt_link::BtServer;
 use super::camera_link::{CameraServer, SharedCamera};
 use super::carplay_link::{CarPlayConfig, CarPlayServer};
-use super::cell_link::CellLink;
+use super::cell_link::{CellLink, DataOptions};
 use super::childlog::Event;
 use super::codec_link::{CodecConfig, CodecServer};
 use super::control_link::{BridgeState, Bridges, ControlReporter};
@@ -38,7 +38,7 @@ use super::gnss_link::GnssServer;
 use super::haptic::HapticServer;
 use super::kgsl_boost::KgslBoost;
 use super::mic_link::{self, MicLink};
-use super::net_uplink::NetUplink;
+use super::net_uplink::{CellOwner, NetUplink};
 use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
 use super::scanout_link::ScanoutReceiver;
@@ -84,6 +84,8 @@ pub struct Paths {
     /// Opt-in gate for Boot #19 A/B validation (`native-cellular=1` / `ONEIOS_IKERNEL_BASEBAND=1`)
     pub baseband_enabled: bool,
     pub s25_pdn: bool,
+    /// Root of the S26 iOS 24C69 guest, for read-only CommCenter data-SIM selection sync.
+    pub s26_slot_preferences_root: Option<String>,
     /// Use simulated QRTR/QMUX endpoint (`ONEIOS_BASEBAND_SIM=1`, host tests)
     pub baseband_sim: bool,
     /// Host-served VideoToolbox paravirtualization codec socket (`<scratch>/codec.sock`, empty to disable)
@@ -148,6 +150,7 @@ impl Default for Paths {
             baseband_socket: String::new(),
             baseband_enabled: false,
             s25_pdn: false,
+            s26_slot_preferences_root: None,
             baseband_sim: false,
             codec_socket: String::new(),
             carplay_enabled: false,
@@ -352,13 +355,38 @@ impl Bridge {
             drop(mic.take());
             *mic = MicLink::start(self.paths.mic_dir.clone().into(), self.paths.mic_headroom_db, open);
         }
+        // Use the same policy for the QMI producer and the route consumer. In native
+        // mode an existing IMS/other-SIM rmnet isn't the requested data connection.
+        let native_pdn = self.paths.s25_pdn
+            && self.paths.baseband_enabled
+            && !self.paths.baseband_sim
+            && !self.paths.baseband_socket.is_empty()
+            && !self.paths.scratch.is_empty();
+        let cell_env = std::env::var("ONEIOS_CELL_DATA").ok();
+        let mut data = DataOptions::new(self.paths.baseband_enabled, cell_env.as_deref(), None);
+        let owner = if native_pdn {
+            CellOwner::NativePdn
+        } else if self.paths.cell_iradio && data.enabled {
+            CellOwner::IRadio
+        } else {
+            CellOwner::Legacy
+        };
         if !self.paths.scratch.is_empty() {
             let root_parent = (!self.paths.root_parent.is_empty()).then_some(self.paths.root_parent.as_str());
             *self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()) =
-                NetUplink::start(&self.paths.scratch, root_parent, self.paths.s24_ultra);
+                NetUplink::start_with_policy(&self.paths.scratch, root_parent, self.paths.s24_ultra, owner);
         }
         if self.paths.cell_iradio {
-            *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = CellLink::start();
+            // The uplink (just started) replans when the link's own bearer comes up (report 68: cell=[down]).
+            data.notifier =
+                self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(NetUplink::cell_notifier);
+            let cell = CellLink::start(data);
+            if cell.is_none() && owner == CellOwner::IRadio {
+                if let Some(uplink) = self.net_uplink.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
+                    uplink.iradio_start_failed();
+                }
+            }
+            *self.cell.lock().unwrap_or_else(|e| e.into_inner()) = cell;
         }
         let boost = KgslBoost::start(self.paths.gpu_level, self.paths.gpu_anim_hold_ms);
         if let (Some(k), Some(control)) = (&boost, &self.control) {
@@ -451,7 +479,8 @@ impl Bridge {
             *self.baseband.lock().unwrap_or_else(|e| e.into_inner()) = BasebandServer::start_configured(
                 self.paths.baseband_socket.clone(),
                 self.paths.baseband_sim,
-                self.paths.s25_pdn.then(|| self.paths.scratch.clone()),
+                native_pdn.then(|| self.paths.scratch.clone()),
+                self.paths.s26_slot_preferences_root.clone(),
             );
         }
         if !self.paths.codec_socket.is_empty() && !self.paths.bin.is_empty() {
