@@ -814,8 +814,19 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; kGuestEnvCap]) -> usize {
         n += 1;
     }
     if is_program_base(gpath.to_bytes(), b"SpringBoard") {
-        if let Some(entry) = home_cache_mode_env() {
-            if !env_has_key(&out[..n], b"ONEIOS_HOME_CACHE_MODE=") && n < out.len() {
+        for entry in home_cache_forwarded_envs() {
+            let bytes = entry.as_bytes();
+            if let Some(eq) = bytes.iter().position(|&b| b == b'=') {
+                if !env_has_key(&out[..n], &bytes[..=eq]) && n < out.len() {
+                    out[n] = entry.as_ptr();
+                    n += 1;
+                }
+            }
+        }
+    }
+    if wants_kb_cache_dylib(gpath.to_bytes(), true).is_some() {
+        if let Some(entry) = kb_cache_log_env() {
+            if !env_has_key(&out[..n], b"ONEIOS_KB_CACHE_LOG=") && n < out.len() {
                 out[n] = entry.as_ptr();
                 n += 1;
             }
@@ -824,16 +835,47 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; kGuestEnvCap]) -> usize {
     n
 }
 
-fn home_cache_mode_env() -> Option<&'static CString> {
+fn home_cache_forwarded_envs() -> &'static [CString] {
+    static ENTRIES: OnceLock<Vec<CString>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        const KEYS: &[&str] = &[
+            "ONEIOS_HOME_CACHE_MODE",
+            "ONEIOS_HOME_CACHE_LOG",
+            "ONEIOS_HOME_CACHE_CC",
+            "ONEIOS_HOME_CACHE_CC_BARS",
+            "ONEIOS_HOME_CACHE_BLUR",
+            "ONEIOS_HOME_CACHE_POD_BLUR",
+            "ONEIOS_HOME_CACHE_LB_FREEZE",
+            "ONEIOS_HOME_CACHE_IDLE",
+            "ONEIOS_HOME_CACHE_TODAY_WARM",
+        ];
+        let mut out = Vec::new();
+        for key in KEYS {
+            let Ok(val) = std::env::var(key) else {
+                continue;
+            };
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(entry) = CString::new(format!("{key}={trimmed}")) {
+                out.push(entry);
+            }
+        }
+        out
+    })
+}
+
+fn kb_cache_log_env() -> Option<&'static CString> {
     static ENTRY: OnceLock<Option<CString>> = OnceLock::new();
     ENTRY
         .get_or_init(|| {
-            let val = std::env::var("ONEIOS_HOME_CACHE_MODE").ok()?;
+            let val = std::env::var("ONEIOS_KB_CACHE_LOG").ok()?;
             let trimmed = val.trim();
             if trimmed.is_empty() {
                 return None;
             }
-            CString::new(format!("ONEIOS_HOME_CACHE_MODE={trimmed}")).ok()
+            CString::new(format!("ONEIOS_KB_CACHE_LOG={trimmed}")).ok()
         })
         .as_ref()
 }
@@ -895,13 +937,16 @@ fn wants_ca_disable_apt(path: &[u8], vsync_on: bool) -> bool {
 // /usr/local/lib/liboneios-ultra-island.dylib. Inject it cleanly at spawn/exec time whenever the
 // dylib is present in the guest root (ikernel's AMFI policy already allows library insertion).
 const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dylib";
-// Optional Home Screen anti-eviction dylib for SpringBoard.
+// Optional Home Screen anti-eviction & SpringBoard optimization dylib.
 const kHomeCacheDylibPath: &CStr = c"/usr/local/lib/liboneios-home-cache.dylib";
+// Optional per-runloop-turn UIKeyboardImpl padding memoizer for foreground UIKit apps.
+const kKbCacheDylibPath: &CStr = c"/usr/local/lib/liboneios-kb-cache.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
 static g_home_cache_logged: AtomicBool = AtomicBool::new(false);
+static g_kb_cache_logged: AtomicBool = AtomicBool::new(false);
 
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 // Keep the catalog client separate from account authentication, provisioning and protected media.
@@ -983,6 +1028,7 @@ struct CompatAvail {
     camera_zoom: bool,
     ultra_island: bool,
     home_cache: bool,
+    kb_cache: bool,
 }
 
 fn guest_regular_file_exists(cpath: &CStr) -> bool {
@@ -1006,9 +1052,10 @@ fn classify_service_dylibs(
     sapd_on: bool,
     compat_on: bool,
     avail: CompatAvail,
-    out: &mut [&'static [u8]; 2],
+    out: &mut [&'static [u8]; 3],
 ) -> usize {
     let mut n = 0usize;
+    let mut matched_primary = false;
     if sapd_on && is_system_guest_binary(path) {
         let leaf = program_base(path);
         // fairplayd gets only the FairPlay shim; never the catalog or Apple ID client.
@@ -1085,34 +1132,34 @@ fn classify_service_dylibs(
             }
         }
         if n != 0 {
-            return n;
+            matched_primary = true;
         }
     }
-    if let Some(cam) = wants_camera_zoom(path, avail.camera_zoom) {
-        out[0] = cam;
-        return 1;
+    if !matched_primary {
+        if let Some(cam) = wants_camera_zoom(path, avail.camera_zoom) {
+            out[0] = cam;
+            n = 1;
+        } else {
+            if let Some(island) = wants_ultra_island_dylib(path, avail.ultra_island) {
+                out[n] = island;
+                n += 1;
+            }
+            if let Some(hc) = wants_home_cache_dylib(path, avail.home_cache) {
+                out[n] = hc;
+                n += 1;
+            }
+        }
     }
-    let want_island = wants_ultra_island_dylib(path, avail.ultra_island);
-    let want_hc = wants_home_cache_dylib(path, avail.home_cache);
-    match (want_island, want_hc) {
-        (Some(island), Some(hc)) => {
-            out[0] = island;
-            out[1] = hc;
-            2
+    if n < out.len() {
+        if let Some(kb) = wants_kb_cache_dylib(path, avail.kb_cache) {
+            out[n] = kb;
+            n += 1;
         }
-        (Some(island), None) => {
-            out[0] = island;
-            1
-        }
-        (None, Some(hc)) => {
-            out[0] = hc;
-            1
-        }
-        (None, None) => 0,
     }
+    n
 }
 
-fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
+fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 3]) -> usize {
     let path = program.to_bytes();
     let sapd_on = NATIVE_SAPD.load(Ordering::Relaxed);
     let compat_on = APPLEID_COMPAT.load(Ordering::Relaxed);
@@ -1125,16 +1172,21 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 2]) -> usize {
         camera_zoom: wants_camera_zoom(path, true).is_some() && camera_zoom_dylib_exists(),
         ultra_island: is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists(),
         home_cache: is_program_base(path, b"SpringBoard") && home_cache_enabled() && home_cache_dylib_exists(),
+        kb_cache: wants_kb_cache_dylib(path, true).is_some() && kb_cache_enabled() && kb_cache_dylib_exists(),
     };
     let n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
     if n != 0 {
         if out[..n].contains(&kHomeCacheDylibPath.to_bytes()) && !g_home_cache_logged.swap(true, Ordering::Relaxed) {
             logf!("ikernel: home-cache: injecting /usr/local/lib/liboneios-home-cache.dylib into SpringBoard");
         }
+        if out[..n].contains(&kKbCacheDylibPath.to_bytes()) && !g_kb_cache_logged.swap(true, Ordering::Relaxed) {
+            logf!("ikernel: kb-cache: injecting /usr/local/lib/liboneios-kb-cache.dylib into UIKit apps (first: %s)", program.as_ptr());
+        }
         if sapd_on
             && out[0] != kCameraZoomDylibPath.to_bytes()
             && out[0] != kUltraIslandDylibPath.to_bytes()
             && out[0] != kHomeCacheDylibPath.to_bytes()
+            && out[0] != kKbCacheDylibPath.to_bytes()
         {
             logf!("ikernel: sapd-compat: injecting %zu shim(s) into %s", n, program.as_ptr());
         }
@@ -1152,6 +1204,19 @@ fn home_cache_dylib_exists() -> bool {
 
 fn wants_home_cache_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
     (exists && is_program_base(path, b"SpringBoard")).then_some(kHomeCacheDylibPath.to_bytes())
+}
+
+fn kb_cache_enabled() -> bool {
+    std::env::var("IKERNEL_KB_CACHE").map(|v| v != "0").unwrap_or(true)
+}
+
+fn kb_cache_dylib_exists() -> bool {
+    guest_regular_file_exists(kKbCacheDylibPath)
+}
+
+fn wants_kb_cache_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
+    (exists && find(path, b".app/").is_some() && find(path, b".appex/").is_none())
+        .then_some(kKbCacheDylibPath.to_bytes())
 }
 
 fn ultra_island_dylib_exists() -> bool {
@@ -3069,7 +3134,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(a[3], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
+    let mut dylib_slots: [&'static [u8]; 3] = [b"", b"", b""];
     let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
@@ -3590,7 +3655,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(a[1], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 2] = [b"", b""];
+    let mut dylib_slots: [&'static [u8]; 3] = [b"", b"", b""];
     let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
@@ -5489,8 +5554,9 @@ pub(crate) mod tests {
             camera_zoom: true,
             ultra_island: false,
             home_cache: true,
+            kb_cache: false,
         };
-        let mut slots: [&'static [u8]; 2] = [b"", b""];
+        let mut slots: [&'static [u8]; 3] = [b"", b"", b""];
         assert_eq!(classify_service_dylibs(b"/Applications/AppStore.app/AppStore", true, true, all, &mut slots), 2);
         assert_eq!(slots[0], kMescalDylibPath.to_bytes());
         assert_eq!(slots[1], kAppleIdDylibPath.to_bytes());
@@ -6464,6 +6530,52 @@ pub(crate) mod tests {
             None
         );
         assert_eq!(wants_home_cache_dylib(b"/usr/libexec/backboardd", true), None);
+    }
+
+    #[test]
+    fn kb_cache_injects_into_uikit_apps_alongside_sapd_and_home_cache() {
+        assert_eq!(
+            wants_kb_cache_dylib(b"/Applications/MobileSafari.app/MobileSafari", true),
+            Some(kKbCacheDylibPath.to_bytes())
+        );
+        assert_eq!(
+            wants_kb_cache_dylib(b"/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget", true),
+            None
+        );
+        assert_eq!(wants_kb_cache_dylib(b"/usr/libexec/backboardd", true), None);
+
+        let all = CompatAvail {
+            mescal: true,
+            appleid: true,
+            activation: true,
+            location: true,
+            fairplay: true,
+            camera_zoom: true,
+            ultra_island: false,
+            home_cache: true,
+            kb_cache: true,
+        };
+        let mut slots: [&'static [u8]; 3] = [b"", b"", b""];
+        assert_eq!(
+            classify_service_dylibs(b"/Applications/AppStore.app/AppStore", true, true, all, &mut slots),
+            3
+        );
+        assert_eq!(slots[0], kMescalDylibPath.to_bytes());
+        assert_eq!(slots[1], kAppleIdDylibPath.to_bytes());
+        assert_eq!(slots[2], kKbCacheDylibPath.to_bytes());
+
+        assert_eq!(
+            classify_service_dylibs(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true, true, all, &mut slots),
+            2
+        );
+        assert_eq!(slots[0], kHomeCacheDylibPath.to_bytes());
+        assert_eq!(slots[1], kKbCacheDylibPath.to_bytes());
+
+        assert_eq!(
+            classify_service_dylibs(b"/Applications/MobileSafari.app/MobileSafari", true, true, all, &mut slots),
+            1
+        );
+        assert_eq!(slots[0], kKbCacheDylibPath.to_bytes());
     }
 
     #[test]

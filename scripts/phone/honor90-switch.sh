@@ -731,6 +731,18 @@ do_start() {
             if [ "${HONOR90_HOME_CACHE_LOG:-0}" = "1" ]; then
                 export ONEIOS_HOME_CACHE_LOG=1
             fi
+            for hc_sub in CC CC_BARS BLUR POD_BLUR LB_FREEZE IDLE TODAY_WARM; do
+                eval "hc_val=\${HONOR90_HOME_CACHE_${hc_sub}:-}"
+                if [ -n "$hc_val" ]; then
+                    export "ONEIOS_HOME_CACHE_${hc_sub}=$hc_val"
+                fi
+            done
+            if [ -n "${HONOR90_KB_CACHE:-}" ]; then
+                export IKERNEL_KB_CACHE="$HONOR90_KB_CACHE"
+            fi
+            if [ "${HONOR90_KB_CACHE_LOG:-0}" = "1" ]; then
+                export ONEIOS_KB_CACHE_LOG=1
+            fi
             if [ "${HONOR90_GPU_WARMUP:-auto}" != "0" ]; then
                 if [ -n "${HONOR90_GPU_WARMUP_DIR:-}" ]; then
                     export REIMS_VGPU_PRECOMPILE="$HONOR90_GPU_WARMUP_DIR"

@@ -1,37 +1,85 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * HomeCacheTweak.m — SpringBoardHome anti-eviction & pre-population dylib for Honor 90.
+ * HomeCacheTweak.m — SpringBoard performance & anti-eviction dylib for Honor 90 (iOS 27.2.1).
  *
- * v3 (zero-rasterization + full cellVisibility retention):
- *   On iOS 27.2.1, SpringBoardHome sets cellVisibility=2 (None) and contentVisibility=2/3
- *   on off-screen Home pages (Page 2+) and Today View, destroying all their SBIconView
- *   subviews (subviews=0) until the user starts swiping. That teardown/recreation is what
- *   triggers cold Swipe #1 hitches and Home smoothness resets after Today View or apps.
+ * v4 (Pack 1 — SpringBoardHome + Control Centre + App Library/Spotlight + Idle cuts):
+ *   1. Home / Dock / Today View anti-eviction (proven v3):
+ *      Keeps Home pages, Dock, and Today View at cellVisibility=0 (All) and Home/Dock at
+ *      contentVisibility=0 (Normal) with settled prefetching enabled, leaving Today View
+ *      contentVisibility native so widgets slide in smoothly without staying blank.
+ *   2. Control Centre Liquid Glass retention:
+ *      Suppresses redundant UIView -_updateBackground glass rebuilds inside
+ *      SBControlCenterWindow when -_traitCollectionDidChangeInternal: carries no public
+ *      trait changes, while invalidating on Reduce Transparency / Darker System Colors /
+ *      Glass Legibility / Glass Tint changes.
+ *   3. Control Centre status bar reuse & deferred makeKeyAndVisible:
+ *      Reuses portrait CCUIStatusBar and STUIStatusBar_Wrapper instances across openings
+ *      and makes SBControlCenterWindow visible immediately while deferring makeKeyAndVisible
+ *      by 1.2 s so first-frame presentation skips keyboard/responder machinery.
+ *   4. Boot-time Control Centre module pre-warm (boot + 11 s, 150 ms stagger while hidden).
+ *   5. App Library / Spotlight blur optimizations:
+ *      - Clamps MTMaterialLayer setScale: (>0.25 -> 0.25 for full-screen >=380x700, 16x fewer
+ *        blur pixels; >0.50 -> 0.50 for frosted pods >=120x120 when POD_BLUR=1, 4x fewer pixels).
+ *      - Covers settled SBSearchBackdropView on bare Home with an opaque static CALayer
+ *        rendered once via CARenderServerSnapshot + vImageBoxConvolve_ARGB8888, thawing
+ *        immediately on any transition, CoverSheet, or foreground app.
+ *   6. Idle CPU & thermal cuts:
+ *      - Disables Home Screen parallax (_UIMotionEffectEngine -_shouldGenerateUpdates -> NO).
+ *      - Switches Clock app icon from 90 Hz sweep to 1 Hz tick (sweepsSecondHand -> NO).
+ *   7. Boot-time off-screen Today View pre-warm (boot + 15 s, 5 s settled).
+ *   8. Boot-loop safety guard: 2 consecutive SpringBoard starts ending within 40 s auto-disable
+ *      all hooks on the next start; counter resets cleanly after 40 s of uptime.
  *
- *   v3 keeps Home pages, Dock, and Today View at cellVisibility=0 (All) and
- *   contentVisibility=0 (Normal) with settled prefetching enabled, without touching
- *   CALayer.shouldRasterize (preserving native Liquid Glass rendering and VRAM budget).
+ * Environment / rollback controls (forwarded by ikernel):
+ *   ONEIOS_HOME_CACHE_MODE=0..3     Home/Dock/Today anti-eviction mode (default: 3)
+ *   ONEIOS_HOME_CACHE_CC=0          disable Control Centre glass retention & module pre-warm
+ *   ONEIOS_HOME_CACHE_CC_BARS=0     disable Control Centre status bar reuse & deferred key window
+ *   ONEIOS_HOME_CACHE_BLUR=0        disable full-screen MTMaterialLayer/CABackdropLayer 0.25 cap
+ *   ONEIOS_HOME_CACHE_POD_BLUR=0    disable medium/pod blurred layer 0.50 scale cap
+ *   ONEIOS_HOME_CACHE_LB_FREEZE=0   disable settled SBSearchBackdropView static opaque freeze
+ *   ONEIOS_HOME_CACHE_IDLE=0        disable parallax-off & Clock 1 Hz tick
+ *   ONEIOS_HOME_CACHE_TODAY_WARM=0  disable boot+15s off-screen Today View pre-warm
+ *   ONEIOS_HOME_CACHE_LOG=1         enable diagnostic log at /tmp/oneios-home-cache.log
  *
- * Controlled via environment variables forwarded by ikernel:
- *   ONEIOS_HOME_CACHE_MODE=0  diagnostics only (no mutations)
- *   ONEIOS_HOME_CACHE_MODE=1  settled prefetching + contentVisibility=0 only
- *   ONEIOS_HOME_CACHE_MODE=2  same as 1 + cellVisibility=0 on Home pages & Dock (default)
- *   ONEIOS_HOME_CACHE_MODE=3  same as 2 + cellVisibility=0 on Today View too
+ * File rollback switches (instant, no rebuild):
+ *   /private/var/db/oneios-home-cache.off   disable entire dylib
+ *   /private/var/db/hc-cc.off               disable CC glass retention & pre-warm
+ *   /private/var/db/ccb.off                 disable CC status bar reuse & deferred key window
+ *   /private/var/db/hc-blur.off             disable MTMaterialLayer scale cap
+ *   /private/var/db/lb.off                  disable settled SBSearchBackdropView freeze
+ *   /private/var/db/hc-idle.off             disable parallax-off & Clock 1 Hz tick
+ *   /private/var/db/hc-today-warm.off       disable Today View boot pre-warm
  */
 
+#import <Accelerate/Accelerate.h>
+#import <CoreGraphics/CoreGraphics.h>
 #import <Foundation/Foundation.h>
+#import <IOSurface/IOSurfaceRef.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include <dlfcn.h>
 #include <fcntl.h>
+#include <math.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+/* ---- Global configuration & logging ---- */
 static int gMode = 3;
+static BOOL gCcEnabled = YES;
+static BOOL gCcBarsEnabled = YES;
+static BOOL gBlurEnabled = YES;
+static BOOL gPodBlurEnabled = YES;
+static BOOL gLbFreezeEnabled = YES;
+static BOOL gIdleEnabled = YES;
+static BOOL gTodayWarmEnabled = YES;
+
 static int gLogFd = -1;
 static int gLogEnabled = 0;
 static int gVisLogs = 0;
@@ -60,6 +108,35 @@ static void hcLog(const char *fmt, ...)
     (void)write(gLogFd, buf, (size_t)n);
 }
 
+static BOOL envDisabled(const char *envName, const char *offFile)
+{
+    if (offFile && access(offFile, F_OK) == 0)
+        return YES;
+    if (envName) {
+        const char *v = getenv(envName);
+        if (v && strcmp(v, "0") == 0)
+            return YES;
+    }
+    return NO;
+}
+
+static void hcAfter(double seconds, dispatch_block_t block)
+{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(seconds * (double)NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), block);
+}
+
+static double hcNow(void)
+{
+    typedef double (*MediaTimeFn)(void);
+    static MediaTimeFn fn;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fn = (MediaTimeFn)dlsym(RTLD_DEFAULT, "CACurrentMediaTime");
+    });
+    return fn ? fn() : 0.0;
+}
+
 static BOOL typePrefix(const char *actual, const char *expected)
 {
     if (!actual || !expected)
@@ -83,12 +160,76 @@ static Method checkedMethodN(Class cls, SEL sel, const char *retEnc, unsigned in
     return m;
 }
 
+static Method checkedClassMethodN(Class cls, SEL sel, const char *retEnc, unsigned int wantArgs)
+{
+    if (!cls || !sel)
+        return NULL;
+    Method m = class_getClassMethod(cls, sel);
+    if (!m)
+        return NULL;
+    if (method_getNumberOfArguments(m) != wantArgs)
+        return NULL;
+    char ret[32] = {0};
+    method_getReturnType(m, ret, sizeof(ret));
+    if (!typePrefix(ret, retEnc))
+        return NULL;
+    return m;
+}
+
 static void installMethod(Class cls, SEL sel, Method m, IMP replacement)
 {
     const char *types = method_getTypeEncoding(m);
     if (!class_addMethod(cls, sel, replacement, types))
         method_setImplementation(m, replacement);
 }
+
+static BOOL hookInstanceMethod(Class cls, const char *selName, IMP replacement, IMP *origOut)
+{
+    if (!cls || !selName)
+        return NO;
+    SEL sel = sel_registerName(selName);
+    Method m = class_getInstanceMethod(cls, sel);
+    if (!m)
+        return NO;
+    if (origOut)
+        *origOut = method_getImplementation(m);
+    method_setImplementation(m, replacement);
+    return YES;
+}
+
+/* ---- Boot-loop safety guard ---- */
+static BOOL checkBootLoopGuard(void)
+{
+    const char *p = "/private/var/mobile/Library/oneios-home-cache.starts";
+    char b[2] = {'0', 0};
+    int fd = open(p, O_RDWR | O_CREAT, 0644);
+    if (fd < 0)
+        return NO;
+    if (read(fd, b, 1) != 1 || b[0] < '0' || b[0] > '9')
+        b[0] = '0';
+    int n = b[0] - '0';
+    b[0] = (char)(n < 9 ? (n + '1') : '9');
+    (void)pwrite(fd, b, 1, 0);
+    close(fd);
+
+    hcAfter(40.0, ^{
+        int f = open(p, O_WRONLY);
+        if (f >= 0) {
+            (void)pwrite(f, "0", 1, 0);
+            close(f);
+        }
+    });
+
+    if (n >= 2) {
+        hcLog("home-cache v4: boot-loop guard tripped (%d short starts <40s); disabling hooks this boot", n);
+        return YES;
+    }
+    return NO;
+}
+
+/* ============================================================================
+ * PART 1: Home / Dock / Today View anti-eviction (proven v3)
+ * ============================================================================ */
 
 typedef enum {
     HCListNone = 0,
@@ -109,7 +250,7 @@ static HCListKind classifyList(UIView *view)
         return (f.size.width >= 300.0 && f.size.height >= 60.0) ? HCListDock : HCListNone;
     }
     if (strcmp(cls, "SBIconListView") == 0) {
-        // Home Screen icon pages (~400x888).
+        // Home Screen icon pages (~400x888 on Honor 90 @2x).
         if (f.size.width >= 380.0 && f.size.height >= 700.0 && f.size.height <= 960.0) {
             return HCListHomePage;
         }
@@ -139,7 +280,6 @@ static BOOL shouldKeepContentWarm(HCListKind kind)
     return NO;
 }
 
-/* ---- Original IMP storage ---- */
 typedef void (*IntFn)(id, SEL, NSUInteger);
 typedef void (*SignedIntFn)(id, SEL, NSInteger);
 typedef void (*BoolFn)(id, SEL, BOOL);
@@ -151,7 +291,6 @@ static SignedIntFn origListSetCellVis;
 static CellVisFn origListSetCellVisFull;
 static BoolFn origFolderSetAllowsPrefetch;
 
-/* ---- SBIconListView hooks ---- */
 static void hookListSetContentVis(id self, SEL _cmd, NSUInteger vis)
 {
     UIView *v = (UIView *)self;
@@ -182,7 +321,6 @@ static void hookListSetCellVis(id self, SEL _cmd, NSInteger vis)
     HCListKind kind = classifyList(v);
     NSInteger effective = vis;
     if (shouldKeepCellsPopulated(kind)) {
-        // For Today View, only block full unload (vis==2) so incremental reveal (vis==1) works natively.
         if (kind == HCListToday) {
             if (vis == 2)
                 effective = 0;
@@ -239,7 +377,6 @@ static void hookFolderSetAllowsPrefetch(id self, SEL _cmd, BOOL allows)
     origFolderSetAllowsPrefetch(self, _cmd, effective);
 }
 
-/* ---- Warmup & diagnostics ---- */
 static void inspectAndWarmTree(UIView *view, int *lists, int *folders)
 {
     if (!view)
@@ -319,9 +456,1069 @@ static void warmAllWindows(const char *reason)
           reason, gMode, lists, folders);
 }
 
-static void installHooks(void)
+/* ============================================================================
+ * PART 2: Control Centre Liquid Glass retention, status bar reuse & pre-warm
+ * ============================================================================ */
+
+static Class gCcWindowClass;
+static NSInteger gGlassGen = 1;
+static int gGlassSkipDepth = 0;
+static unsigned gGlassSkipped = 0;
+static unsigned gGlassBuilt = 0;
+static unsigned gGlassLastLogged = 0;
+static char kGlassBuiltGenKey;
+
+typedef void (*TraitChangeInternalFn)(void *, SEL, void **);
+typedef void (*UpdateBgFn)(id, SEL);
+typedef size_t (*MallocSizeFn)(const void *);
+
+static TraitChangeInternalFn origViewTraitChangeInternal;
+static UpdateBgFn origViewUpdateBackground;
+static MallocSizeFn gMallocSizeFn;
+
+static id safeHeapObj(void *p)
 {
-    hcLog("home-cache v3: installing hooks (mode=%d, zero-raster, cellVis=0)", gMode);
+    if (!p || ((uintptr_t)p & 7) != 0 || ((uintptr_t)p >> 32) == 0)
+        return nil;
+    if (!gMallocSizeFn || gMallocSizeFn(p) == 0)
+        return nil;
+    return (__bridge id)p;
+}
+
+static void hookViewTraitChangeInternal(void *selfPtr, SEL _cmd, void **ctx)
+{
+    if (gCcEnabled && gCcWindowClass && selfPtr && ctx && NSThread.isMainThread) {
+        UIView *v = (__bridge UIView *)selfPtr;
+        if ([v.window isKindOfClass:gCcWindowClass] &&
+            [objc_getAssociatedObject(v, &kGlassBuiltGenKey) integerValue] == gGlassGen) {
+            id oldTc = safeHeapObj(ctx[0]);
+            id newTc = safeHeapObj(ctx[1]);
+            SEL changedSel = sel_registerName("changedTraitsFromTraitCollection:");
+            if ([oldTc isKindOfClass:UITraitCollection.class] &&
+                [newTc isKindOfClass:UITraitCollection.class] &&
+                [newTc respondsToSelector:changedSel]) {
+                NSSet *diff = ((id (*)(id, SEL, id))objc_msgSend)(newTc, changedSel, oldTc);
+                if (diff.count == 0) {
+                    gGlassSkipDepth++;
+                    origViewTraitChangeInternal(selfPtr, _cmd, ctx);
+                    gGlassSkipDepth--;
+                    return;
+                }
+            }
+        }
+    }
+    int savedDepth = gGlassSkipDepth;
+    gGlassSkipDepth = 0;
+    origViewTraitChangeInternal(selfPtr, _cmd, ctx);
+    gGlassSkipDepth = savedDepth;
+}
+
+static void hookViewUpdateBackground(id self, SEL _cmd)
+{
+    if (gGlassSkipDepth > 0) {
+        gGlassSkipped++;
+        if (gLogEnabled && (gGlassSkipped - gGlassLastLogged >= 24 || gGlassSkipped == 1)) {
+            gGlassLastLogged = gGlassSkipped;
+            hcLog("cc-glass: skipped=%u built=%u gen=%ld", gGlassSkipped, gGlassBuilt, (long)gGlassGen);
+        }
+        return;
+    }
+    origViewUpdateBackground(self, _cmd);
+    gGlassBuilt++;
+    if (gCcEnabled && gCcWindowClass && NSThread.isMainThread &&
+        [((UIView *)self).window isKindOfClass:gCcWindowClass]) {
+        objc_setAssociatedObject(self, &kGlassBuiltGenKey, @(gGlassGen), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+/* Control Centre status bar reuse & deferred makeKeyAndVisible */
+static int gCcInBegin = 0;
+static int gCcInBar = 0;
+static long gCcOrientationHint = 1;
+static UIView *gKeptCcBar = nil;
+static UIView *gKeptCcWrapper = nil;
+static __weak id gKeptCcScene = nil;
+
+typedef void *(*CcBarInitRawFn)(void *, SEL, CGRect, id);
+typedef void *(*CcWrapperInitRawFn)(void *, SEL, CGRect, BOOL, BOOL, id);
+typedef void (*CcHeaderModeFn)(id, SEL, unsigned long, long);
+typedef id (*CcBeginPresentFn)(id, SEL, BOOL, BOOL);
+typedef void (*CcMakeKeyFn)(id, SEL);
+
+static CcBarInitRawFn origCcBarInit;
+static CcWrapperInitRawFn origCcWrapperInit;
+static CcHeaderModeFn origCcHeaderMode;
+static CcBeginPresentFn origCcBeginPresent;
+static CcMakeKeyFn origCcMakeKey;
+
+static BOOL ccBarsDisabledNow(void)
+{
+    return !gCcBarsEnabled || access("/private/var/db/ccb.off", F_OK) == 0;
+}
+
+static BOOL reuseStatusBarView(UIView *v, CGRect f)
+{
+    if (!v || v.superview || gCcOrientationHint != 1 || ccBarsDisabledNow())
+        return NO;
+    v.transform = CGAffineTransformIdentity;
+    v.frame = f;
+    v.alpha = 1.0;
+    v.hidden = NO;
+    return YES;
+}
+
+static __attribute__((ns_returns_retained)) id
+hookCcBarInit(__attribute__((ns_consumed)) id self, SEL _cmd, CGRect frame, id scene)
+{
+    if (scene && gKeptCcScene == scene && reuseStatusBarView(gKeptCcBar, frame)) {
+        return gKeptCcBar;
+    }
+    gCcInBar++;
+    id res = (__bridge_transfer id)origCcBarInit((__bridge_retained void *)self, _cmd, frame, scene);
+    gCcInBar--;
+    if (gCcOrientationHint == 1 && [res isKindOfClass:UIView.class]) {
+        gKeptCcBar = (UIView *)res;
+        gKeptCcScene = scene;
+    }
+    return res;
+}
+
+static __attribute__((ns_returns_retained)) id
+hookCcWrapperInit(__attribute__((ns_consumed)) id self, SEL _cmd, CGRect frame,
+                  BOOL showFg, BOOL wantsServer, id provider)
+{
+    BOOL mine = (gCcInBegin > 0 && gCcInBar == 0 && NSThread.isMainThread);
+    if (mine && reuseStatusBarView(gKeptCcWrapper, frame)) {
+        return gKeptCcWrapper;
+    }
+    id res = (__bridge_transfer id)origCcWrapperInit((__bridge_retained void *)self, _cmd,
+                                                     frame, showFg, wantsServer, provider);
+    if (mine && gCcOrientationHint == 1 && [res isKindOfClass:UIView.class]) {
+        gKeptCcWrapper = (UIView *)res;
+    }
+    return res;
+}
+
+static void hookCcHeaderMode(id self, SEL _cmd, unsigned long mode, long orientHint)
+{
+    if (mode != 0)
+        gCcOrientationHint = orientHint;
+    origCcHeaderMode(self, _cmd, mode, orientHint);
+}
+
+static id hookCcBeginPresent(id self, SEL _cmd, BOOL animated, BOOL interactive)
+{
+    gCcInBegin++;
+    id r = origCcBeginPresent(self, _cmd, animated, interactive);
+    gCcInBegin--;
+    return r;
+}
+
+static void hookCcMakeKeyAndVisible(UIWindow *self, SEL _cmd)
+{
+    if (ccBarsDisabledNow()) {
+        origCcMakeKey(self, _cmd);
+        return;
+    }
+    self.hidden = NO;
+    __weak UIWindow *weakWin = self;
+    hcAfter(1.2, ^{
+        UIWindow *win = weakWin;
+        if (win && !win.hidden && !win.isKeyWindow) {
+            origCcMakeKey(win, _cmd);
+        }
+    });
+}
+
+static void installCcHooks(void)
+{
+    gCcWindowClass = objc_getClass("SBControlCenterWindow");
+    gMallocSizeFn = (MallocSizeFn)dlsym(RTLD_DEFAULT, "malloc_size");
+
+    BOOL gotTrait = NO, gotBg = NO;
+    if (gCcEnabled && gCcWindowClass && gMallocSizeFn) {
+        for (NSString *name in @[
+                 UIAccessibilityReduceTransparencyStatusDidChangeNotification,
+                 UIAccessibilityDarkerSystemColorsStatusDidChangeNotification,
+             ]) {
+            [NSNotificationCenter.defaultCenter addObserverForName:name
+                                                            object:nil
+                                                             queue:NSOperationQueue.mainQueue
+                                                        usingBlock:^(__unused NSNotification *note) {
+                                                            gGlassGen++;
+                                                        }];
+        }
+        typedef uint32_t (*NotifyRegDispatchFn)(const char *, int *, dispatch_queue_t, void (^)(int));
+        NotifyRegDispatchFn notifyReg = (NotifyRegDispatchFn)dlsym(RTLD_DEFAULT, "notify_register_dispatch");
+        if (notifyReg) {
+            for (NSString *name in @[
+                     @"UIViewGlassLegibilityUpdateNotification",
+                     @"UIViewGlassTintAmountUpdateNotification",
+                 ]) {
+                int token = 0;
+                notifyReg(name.UTF8String, &token, dispatch_get_main_queue(), ^(__unused int t) {
+                    gGlassGen++;
+                });
+            }
+        }
+        gotBg = hookInstanceMethod(UIView.class, "_updateBackground",
+                                   (IMP)hookViewUpdateBackground, (IMP *)&origViewUpdateBackground);
+        gotTrait = hookInstanceMethod(UIView.class, "_traitCollectionDidChangeInternal:",
+                                      (IMP)hookViewTraitChangeInternal, (IMP *)&origViewTraitChangeInternal);
+    }
+
+    BOOL gotBar = NO, gotWrap = NO, gotMode = NO, gotBeg = NO, gotKey = NO;
+    if (gCcBarsEnabled && gCcWindowClass) {
+        gotBar = hookInstanceMethod(objc_getClass("CCUIStatusBar"), "initWithFrame:windowScene:",
+                                    (IMP)hookCcBarInit, (IMP *)&origCcBarInit);
+        gotWrap = hookInstanceMethod(objc_getClass("STUIStatusBar_Wrapper"),
+                                     "_initWithFrame:showForegroundView:wantsServer:inProcessStateProvider:",
+                                     (IMP)hookCcWrapperInit, (IMP *)&origCcWrapperInit);
+        gotMode = hookInstanceMethod(objc_getClass("CCUIHeaderPocketView"), "setMode:orientationHint:",
+                                     (IMP)hookCcHeaderMode, (IMP *)&origCcHeaderMode);
+        gotBeg = hookInstanceMethod(objc_getClass("CCUIMainViewController"),
+                                    "_beginPresentationAnimated:interactive:",
+                                    (IMP)hookCcBeginPresent, (IMP *)&origCcBeginPresent);
+        SEL keySel = sel_registerName("makeKeyAndVisible");
+        Method m = class_getInstanceMethod(gCcWindowClass, keySel);
+        if (m) {
+            origCcMakeKey = (CcMakeKeyFn)method_getImplementation(m);
+            installMethod(gCcWindowClass, keySel, m, (IMP)hookCcMakeKeyAndVisible);
+            gotKey = YES;
+        }
+    }
+
+    hcLog("cc hooks: glass(trait=%d bg=%d) bars(bar=%d wrap=%d mode=%d beg=%d key=%d)",
+          gotTrait, gotBg, gotBar, gotWrap, gotMode, gotBeg, gotKey);
+}
+
+static int vcAppearState(id vc)
+{
+    SEL s = sel_registerName("_appearState");
+    if (![vc respondsToSelector:s])
+        return -1;
+    return ((int (*)(id, SEL))objc_msgSend)(vc, s);
+}
+
+static void collectCcModules(UIViewController *vc, NSMutableArray<UIViewController *> *out)
+{
+    Class containerCls = objc_getClass("CCUIContentModuleContainerViewController");
+    for (UIViewController *child in vc.childViewControllers) {
+        if (containerCls && [child isKindOfClass:containerCls]) {
+            [out addObjectsFromArray:child.childViewControllers];
+        } else {
+            collectCcModules(child, out);
+        }
+    }
+}
+
+static void warmNextCcModule(NSMutableArray<UIViewController *> *mods, UIWindow *win, double spent)
+{
+    if (mods.count == 0 || !win || !win.hidden) {
+        hcLog("cc pre-warm finished in %.0f ms (%lu modules left, hidden=%d)",
+              spent * 1e3, (unsigned long)mods.count, win ? (int)win.hidden : -1);
+        return;
+    }
+    UIViewController *k = mods.firstObject;
+    [mods removeObjectAtIndex:0];
+    double t0 = hcNow();
+    @try {
+        if (vcAppearState(k) == 0 && k.isViewLoaded) {
+            [k beginAppearanceTransition:YES animated:NO];
+            [k.view setNeedsLayout];
+            [k.view layoutIfNeeded];
+            [k endAppearanceTransition];
+            [k beginAppearanceTransition:NO animated:NO];
+            [k endAppearanceTransition];
+        }
+    } @catch (NSException *e) {
+        hcLog("cc pre-warm module %s threw: %s", object_getClassName(k), e.reason.UTF8String);
+    }
+    double dt = hcNow() - t0;
+    hcAfter(0.15, ^{
+        warmNextCcModule(mods, win, spent + dt);
+    });
+}
+
+static void startCcPrewarm(void)
+{
+    if (!gCcEnabled || !gCcWindowClass)
+        return;
+    for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+        if (![s isKindOfClass:UIWindowScene.class])
+            continue;
+        for (UIWindow *w in ((UIWindowScene *)s).windows) {
+            if ([w isKindOfClass:gCcWindowClass] && w.hidden) {
+                NSMutableArray<UIViewController *> *mods = [NSMutableArray new];
+                if (w.rootViewController)
+                    collectCcModules(w.rootViewController, mods);
+                hcLog("cc pre-warm: starting for %lu modules", (unsigned long)mods.count);
+                warmNextCcModule(mods, w, 0.0);
+                if (!gKeptCcBar && !ccBarsDisabledNow() && origCcBarInit) {
+                    Class barCls = objc_getClass("CCUIStatusBar");
+                    if (barCls) {
+                        id primed = hookCcBarInit([barCls alloc],
+                                                  sel_registerName("initWithFrame:windowScene:"),
+                                                  CGRectZero, s);
+                        (void)primed;
+                    }
+                }
+                return;
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * PART 3: App Library & Spotlight blur scale cap + settled backdrop freeze
+ * ============================================================================ */
+
+typedef void (*SetScaleFn)(id, SEL, double);
+static SetScaleFn origMaterialSetScale;
+static int gMatClampLogs = 0;
+
+static BOOL layerHasBlurFilter(CALayer *l)
+{
+    NSArray *filters = l.filters;
+    if (!filters || filters.count == 0)
+        return NO;
+    for (id f in filters) {
+        @try {
+            NSString *t = [f valueForKey:@"type"];
+            if (t && ([t isEqualToString:@"gaussianBlur"] || [t isEqualToString:@"variableBlur"])) {
+                return YES;
+            }
+        } @catch (__unused id e) {
+        }
+    }
+    return NO;
+}
+
+static void hookMaterialSetScale(CALayer *self, SEL _cmd, double scale)
+{
+    double eff = scale;
+    if (gBlurEnabled) {
+        CGRect b = self.bounds;
+        if (b.size.width >= 380.0 && b.size.height >= 700.0 && scale > 0.25) {
+            eff = 0.25;
+        } else if (gPodBlurEnabled && b.size.width >= 120.0 && b.size.height >= 120.0 && scale > 0.50) {
+            eff = 0.50;
+        }
+        if (gLogEnabled && gMatClampLogs < 30 && fabs(scale - eff) > 0.01) {
+            gMatClampLogs++;
+            hcLog("mat-scale: %s %.0fx%.0f %.2f->%.2f",
+                  object_getClassName(self), b.size.width, b.size.height, scale, eff);
+        }
+    }
+    origMaterialSetScale(self, _cmd, eff);
+}
+
+/* Dynamic symbol table for settled SBSearchBackdropView freeze (zero extra link stubs) */
+typedef IOSurfaceRef (*IOSurfaceCreateFn)(CFDictionaryRef);
+typedef kern_return_t (*IOSurfaceLockFn)(IOSurfaceRef, IOSurfaceLockOptions, uint32_t *);
+typedef kern_return_t (*IOSurfaceUnlockFn)(IOSurfaceRef, IOSurfaceLockOptions, uint32_t *);
+typedef void *(*IOSurfaceBaseFn)(IOSurfaceRef);
+typedef size_t (*IOSurfaceDimFn)(IOSurfaceRef);
+typedef int (*CARenderServerSnapshotFn)(int, CFDictionaryRef);
+typedef vImage_Error (*VImageBoxConvolveFn)(const vImage_Buffer *, const vImage_Buffer *, void *,
+                                            vImagePixelCount, vImagePixelCount, uint32_t, uint32_t,
+                                            const Pixel_8888, vImage_Flags);
+typedef CGColorSpaceRef (*CGColorSpaceCreateWithNameFn)(CFStringRef);
+typedef void (*CGColorSpaceReleaseFn)(CGColorSpaceRef);
+typedef CGDataProviderRef (*CGDataProviderCreateWithCFDataFn)(CFDataRef);
+typedef void (*CGDataProviderReleaseFn)(CGDataProviderRef);
+typedef CGImageRef (*CGImageCreateFn)(size_t, size_t, size_t, size_t, size_t, CGColorSpaceRef,
+                                      CGBitmapInfo, CGDataProviderRef, const CGFloat *, bool,
+                                      CGColorRenderingIntent);
+
+static struct {
+    BOOL resolved;
+    BOOL ok;
+    IOSurfaceCreateFn surfCreate;
+    IOSurfaceLockFn surfLock;
+    IOSurfaceUnlockFn surfUnlock;
+    IOSurfaceBaseFn surfBase;
+    IOSurfaceDimFn surfW;
+    IOSurfaceDimFn surfH;
+    IOSurfaceDimFn surfBpr;
+    CARenderServerSnapshotFn caSnapshot;
+    VImageBoxConvolveFn boxConvolve;
+    CGColorSpaceCreateWithNameFn csCreate;
+    CGColorSpaceReleaseFn csRelease;
+    CGDataProviderCreateWithCFDataFn dpCreate;
+    CGDataProviderReleaseFn dpRelease;
+    CGImageCreateFn imgCreate;
+    id kSurfWidth;
+    id kSurfHeight;
+    id kSurfBpe;
+    id kSurfPixFmt;
+    id kSnapMode;
+    id kSnapModeInclude;
+    id kSnapContextList;
+    id kSnapDest;
+    id kSnapDisplayName;
+    id kSnapFormatOpaque;
+    CFStringRef kCsSRGB;
+    NSString *kGravityResize;
+    Class caLayerCls;
+    Class caTransactionCls;
+} gLbSym;
+
+static id loadGlobalObj(const char *sym)
+{
+    void **p = (void **)dlsym(RTLD_DEFAULT, sym);
+    return (p && *p) ? (__bridge id)(*p) : nil;
+}
+
+static BOOL resolveLbSymbols(void)
+{
+    if (gLbSym.resolved)
+        return gLbSym.ok;
+    gLbSym.resolved = YES;
+    gLbSym.surfCreate = (IOSurfaceCreateFn)dlsym(RTLD_DEFAULT, "IOSurfaceCreate");
+    gLbSym.surfLock = (IOSurfaceLockFn)dlsym(RTLD_DEFAULT, "IOSurfaceLock");
+    gLbSym.surfUnlock = (IOSurfaceUnlockFn)dlsym(RTLD_DEFAULT, "IOSurfaceUnlock");
+    gLbSym.surfBase = (IOSurfaceBaseFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetBaseAddress");
+    gLbSym.surfW = (IOSurfaceDimFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetWidth");
+    gLbSym.surfH = (IOSurfaceDimFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetHeight");
+    gLbSym.surfBpr = (IOSurfaceDimFn)dlsym(RTLD_DEFAULT, "IOSurfaceGetBytesPerRow");
+    gLbSym.caSnapshot = (CARenderServerSnapshotFn)dlsym(RTLD_DEFAULT, "CARenderServerSnapshot");
+    gLbSym.boxConvolve = (VImageBoxConvolveFn)dlsym(RTLD_DEFAULT, "vImageBoxConvolve_ARGB8888");
+    gLbSym.csCreate = (CGColorSpaceCreateWithNameFn)dlsym(RTLD_DEFAULT, "CGColorSpaceCreateWithName");
+    gLbSym.csRelease = (CGColorSpaceReleaseFn)dlsym(RTLD_DEFAULT, "CGColorSpaceRelease");
+    gLbSym.dpCreate = (CGDataProviderCreateWithCFDataFn)dlsym(RTLD_DEFAULT, "CGDataProviderCreateWithCFData");
+    gLbSym.dpRelease = (CGDataProviderReleaseFn)dlsym(RTLD_DEFAULT, "CGDataProviderRelease");
+    gLbSym.imgCreate = (CGImageCreateFn)dlsym(RTLD_DEFAULT, "CGImageCreate");
+
+    gLbSym.kSurfWidth = loadGlobalObj("kIOSurfaceWidth");
+    gLbSym.kSurfHeight = loadGlobalObj("kIOSurfaceHeight");
+    gLbSym.kSurfBpe = loadGlobalObj("kIOSurfaceBytesPerElement");
+    gLbSym.kSurfPixFmt = loadGlobalObj("kIOSurfacePixelFormat");
+    gLbSym.kSnapMode = loadGlobalObj("kCASnapshotMode");
+    gLbSym.kSnapModeInclude = loadGlobalObj("kCASnapshotModeIncludeContextList");
+    gLbSym.kSnapContextList = loadGlobalObj("kCASnapshotContextList");
+    gLbSym.kSnapDest = loadGlobalObj("kCASnapshotDestination");
+    gLbSym.kSnapDisplayName = loadGlobalObj("kCASnapshotDisplayName");
+    gLbSym.kSnapFormatOpaque = loadGlobalObj("kCASnapshotFormatOpaque");
+    void **csPtr = (void **)dlsym(RTLD_DEFAULT, "kCGColorSpaceSRGB");
+    gLbSym.kCsSRGB = (csPtr && *csPtr) ? (CFStringRef)(*csPtr) : NULL;
+    gLbSym.kGravityResize = (NSString *)loadGlobalObj("kCAGravityResize");
+    gLbSym.caLayerCls = objc_getClass("CALayer");
+    gLbSym.caTransactionCls = objc_getClass("CATransaction");
+
+    gLbSym.ok = (gLbSym.surfCreate && gLbSym.surfLock && gLbSym.surfUnlock &&
+                 gLbSym.surfBase && gLbSym.surfW && gLbSym.surfH && gLbSym.surfBpr &&
+                 gLbSym.caSnapshot && gLbSym.boxConvolve &&
+                 gLbSym.csCreate && gLbSym.csRelease && gLbSym.dpCreate &&
+                 gLbSym.dpRelease && gLbSym.imgCreate &&
+                 gLbSym.kSurfWidth && gLbSym.kSurfHeight && gLbSym.kSurfBpe &&
+                 gLbSym.kSurfPixFmt && gLbSym.kSnapMode && gLbSym.kSnapModeInclude &&
+                 gLbSym.kSnapContextList && gLbSym.kSnapDest && gLbSym.kSnapDisplayName &&
+                 gLbSym.kSnapFormatOpaque && gLbSym.kCsSRGB &&
+                 gLbSym.caLayerCls && gLbSym.caTransactionCls);
+    if (!gLbSym.ok) {
+        hcLog("lb: missing dynamic symbols (snap=%p vimg=%p surf=%p cg=%p)",
+              (void *)gLbSym.caSnapshot, (void *)gLbSym.boxConvolve,
+              (void *)gLbSym.surfCreate, (void *)gLbSym.imgCreate);
+    }
+    return gLbSym.ok;
+}
+
+static char kLbPicKey;
+static char kLbGenKey;
+static NSUInteger gLbGenSeq = 0;
+static __weak UIView *gLbView = nil;
+static int gLbLastState = -1;
+static BOOL gSbReady = NO;
+static dispatch_source_t gLbTimer = nil;
+static BOOL gLbTimerActive = NO;
+
+static double safeDoubleForKey(id obj, NSString *key, double fallback)
+{
+    @try {
+        id v = [obj valueForKey:key];
+        return v ? [v doubleValue] : fallback;
+    } @catch (__unused id e) {
+        return fallback;
+    }
+}
+
+static BOOL lbDisabledNow(void)
+{
+    return !gLbFreezeEnabled || access("/private/var/db/lb.off", F_OK) == 0;
+}
+
+static int gLbMovedLogs = 0;
+static int gLbBailLogs = 0;
+
+static UIView *findMaterialSubviewDepth(UIView *v, Class matCls, int depth)
+{
+    if (!v || depth > 4)
+        return nil;
+    for (UIView *sub in v.subviews) {
+        if (matCls && [sub isKindOfClass:matCls])
+            return sub;
+        if (sub.layer.filters.count > 0 && layerHasBlurFilter(sub.layer))
+            return sub;
+        UIView *nested = findMaterialSubviewDepth(sub, matCls, depth + 1);
+        if (nested)
+            return nested;
+    }
+    return nil;
+}
+
+static UIView *findMaterialSubview(UIView *v)
+{
+    Class matCls = objc_getClass("MTMaterialView");
+    return findMaterialSubviewDepth(v, matCls, 0);
+}
+
+static int lbState(void)
+{
+    if (!gSbReady)
+        return 4;
+    int r = 0;
+    @try {
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if (![s isKindOfClass:UIWindowScene.class])
+                continue;
+            for (UIWindow *w in ((UIWindowScene *)s).windows) {
+                if (!w.hidden && w.alpha > 0.01 && strstr(object_getClassName(w), "CoverSheet")) {
+                    r |= 1;
+                    break;
+                }
+            }
+        }
+        SEL frontSel = sel_registerName("_accessibilityFrontMostApplication");
+        if ([UIApplication.sharedApplication respondsToSelector:frontSel] &&
+            ((id (*)(id, SEL))objc_msgSend)(UIApplication.sharedApplication, frontSel) != nil) {
+            r |= 2;
+        }
+    } @catch (__unused id e) {
+        return 4;
+    }
+    return r;
+}
+
+static void lbSetTimerRunning(BOOL wantRunning)
+{
+    if (!NSThread.isMainThread || !gLbTimer || gLbTimerActive == wantRunning)
+        return;
+    if (wantRunning) {
+        dispatch_resume(gLbTimer);
+    } else {
+        dispatch_suspend(gLbTimer);
+    }
+    gLbTimerActive = wantRunning;
+}
+
+static void lbThaw(UIView *v)
+{
+    if (!v)
+        return;
+    objc_setAssociatedObject(v, &kLbGenKey, @(++gLbGenSeq), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    CALayer *pic = objc_getAssociatedObject(v, &kLbPicKey);
+    if (pic && gLbSym.caTransactionCls) {
+        ((void (*)(id, SEL))objc_msgSend)(gLbSym.caTransactionCls, sel_registerName("begin"));
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(gLbSym.caTransactionCls, sel_registerName("setDisableActions:"), YES);
+        [pic removeFromSuperlayer];
+        ((void (*)(id, SEL))objc_msgSend)(gLbSym.caTransactionCls, sel_registerName("commit"));
+        objc_setAssociatedObject(v, &kLbPicKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+}
+
+static IOSurfaceRef lbCaptureSnapshot(NSArray<NSNumber *> *ctxIds, int w, int h)
+{
+    NSDictionary *props = @{
+        gLbSym.kSurfWidth : @(w),
+        gLbSym.kSurfHeight : @(h),
+        gLbSym.kSurfBpe : @4,
+        gLbSym.kSurfPixFmt : @(0x42475241), /* 'BGRA' */
+    };
+    IOSurfaceRef surf = gLbSym.surfCreate((__bridge CFDictionaryRef)props);
+    if (!surf)
+        return NULL;
+
+    NSMutableArray *ctxList = [NSMutableArray arrayWithCapacity:ctxIds.count];
+    for (NSNumber *cid in ctxIds) {
+        [ctxList addObject:@{@"contextId" : cid}];
+    }
+    NSDictionary *opts = @{
+        gLbSym.kSnapMode : gLbSym.kSnapModeInclude,
+        gLbSym.kSnapContextList : ctxList,
+        gLbSym.kSnapDest : (__bridge id)surf,
+        gLbSym.kSnapDisplayName : @"LCD",
+        gLbSym.kSnapFormatOpaque : @YES,
+    };
+
+    int rc = 0;
+    @try {
+        rc = gLbSym.caSnapshot(0, (__bridge CFDictionaryRef)opts);
+    } @catch (id e) {
+        hcLog("lb: snapshot threw: %s", [[e description] UTF8String]);
+        CFRelease(surf);
+        return NULL;
+    }
+    // CARenderServerSnapshot returns BOOL (non-zero = success, 0 = failure).
+    if (rc == 0) {
+        hcLog("lb: snapshot failed rc=0 (ctxs=%lu)", (unsigned long)ctxIds.count);
+        CFRelease(surf);
+        return NULL;
+    }
+    return surf;
+}
+
+static CGImageRef lbBlurAndColorize(IOSurfaceRef surf, double sigma, double sat, double bri)
+{
+    int w = (int)gLbSym.surfW(surf);
+    int h = (int)gLbSym.surfH(surf);
+    if (w <= 0 || h <= 0)
+        return NULL;
+    size_t row = (size_t)w * 4;
+    size_t bytes = row * (size_t)h;
+    uint8_t *a = (uint8_t *)malloc(bytes);
+    uint8_t *b = (uint8_t *)malloc(bytes);
+    if (!a || !b) {
+        free(a);
+        free(b);
+        return NULL;
+    }
+
+    gLbSym.surfLock(surf, kIOSurfaceLockReadOnly, NULL);
+    const uint8_t *src = (const uint8_t *)gLbSym.surfBase(surf);
+    size_t srcBpr = gLbSym.surfBpr(surf);
+    if (!src || srcBpr < row) {
+        gLbSym.surfUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+        free(a);
+        free(b);
+        return NULL;
+    }
+    for (int y = 0; y < h; y++) {
+        memcpy(a + (size_t)y * row, src + (size_t)y * srcBpr, row);
+    }
+    gLbSym.surfUnlock(surf, kIOSurfaceLockReadOnly, NULL);
+
+    if (sigma > 0.3) {
+        vImage_Buffer bufA = {a, (vImagePixelCount)h, (vImagePixelCount)w, row};
+        vImage_Buffer bufB = {b, (vImagePixelCount)h, (vImagePixelCount)w, row};
+        uint32_t d = (uint32_t)floor(sigma * 3.0 * sqrt(2.0 * M_PI) / 4.0 + 0.5) | 1u;
+        if (d < 3u)
+            d = 3u;
+        gLbSym.boxConvolve(&bufA, &bufB, NULL, 0, 0, d, d, NULL, kvImageEdgeExtend);
+        gLbSym.boxConvolve(&bufB, &bufA, NULL, 0, 0, d, d, NULL, kvImageEdgeExtend);
+        gLbSym.boxConvolve(&bufA, &bufB, NULL, 0, 0, d, d, NULL, kvImageEdgeExtend);
+        uint8_t *tmp = a;
+        a = b;
+        b = tmp;
+    }
+    free(b);
+
+    float satF = (float)sat;
+    float bri255 = (float)(bri * 255.0);
+    for (size_t i = 0; i < bytes; i += 4) {
+        float B = a[i];
+        float G = a[i + 1];
+        float R = a[i + 2];
+        float luma = 0.2126f * R + 0.7152f * G + 0.0722f * B;
+        float c[3] = {B, G, R};
+        for (int j = 0; j < 3; j++) {
+            float val = luma + (c[j] - luma) * satF + bri255;
+            a[i + j] = (uint8_t)(val < 0.0f ? 0.0f : (val > 255.0f ? 255.0f : val + 0.5f));
+        }
+        a[i + 3] = 255;
+    }
+
+    CGColorSpaceRef cs = gLbSym.csCreate(gLbSym.kCsSRGB);
+    if (!cs) {
+        free(a);
+        return NULL;
+    }
+    NSData *data = [NSData dataWithBytesNoCopy:a length:bytes freeWhenDone:YES];
+    CGDataProviderRef dp = gLbSym.dpCreate((__bridge CFDataRef)data);
+    if (!dp) {
+        gLbSym.csRelease(cs);
+        return NULL;
+    }
+    CGImageRef img = gLbSym.imgCreate((size_t)w, (size_t)h, 8, 32, row, cs,
+                                      kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
+                                      dp, NULL, true, kCGRenderingIntentDefault);
+    gLbSym.dpRelease(dp);
+    gLbSym.csRelease(cs);
+    return img;
+}
+
+static void lbSettle(UIView *v, id gen);
+
+static void lbMoved(UIView *v)
+{
+    gLbView = v;
+    lbThaw(v);
+    if (gLogEnabled && gLbMovedLogs < 15) {
+        gLbMovedLogs++;
+        hcLog("lb: moved %s %p frame=(%.0f,%.0f,%.0fx%.0f) subviews=%lu",
+              object_getClassName(v), v,
+              v.frame.origin.x, v.frame.origin.y, v.frame.size.width, v.frame.size.height,
+              (unsigned long)v.subviews.count);
+    }
+    if (lbDisabledNow() || !resolveLbSymbols()) {
+        lbSetTimerRunning(NO);
+        return;
+    }
+    id gen = objc_getAssociatedObject(v, &kLbGenKey);
+    __weak UIView *weakV = v;
+    hcAfter(0.35, ^{
+        UIView *strongV = weakV;
+        if (strongV)
+            lbSettle(strongV, gen);
+    });
+}
+
+static void lbLogBail(const char *reason, UIView *v, int st, double w)
+{
+    if (gLogEnabled && gLbBailLogs < 25) {
+        gLbBailLogs++;
+        hcLog("lb: bail(%s) %p state=%d weighting=%.3f alpha=%.2f hidden=%d",
+              reason, v, st, w, v.alpha, (int)v.hidden);
+    }
+}
+
+static void lbSettle(UIView *v, id gen)
+{
+    int st = lbState();
+    if (st != 0 || lbDisabledNow()) {
+        lbLogBail("state", v, st, -1.0);
+        lbSetTimerRunning(NO);
+        return;
+    }
+    UIView *mat = findMaterialSubview(v);
+    if (objc_getAssociatedObject(v, &kLbGenKey) != gen) {
+        return;
+    }
+    if (!v.window || !mat || UIAccessibilityIsReduceTransparencyEnabled()) {
+        lbLogBail(!v.window ? "no-win" : (!mat ? "no-mat" : "reduce-transp"), v, st, -1.0);
+        lbSetTimerRunning(NO);
+        return;
+    }
+    for (UIView *p = v; p; p = p.superview) {
+        if (p.hidden || p.alpha < 0.999) {
+            lbLogBail("anc-hidden-alpha", v, st, p.alpha);
+            lbSetTimerRunning(NO);
+            return;
+        }
+    }
+    double wgt = safeDoubleForKey(mat, @"weighting", 1.0);
+    if (wgt < 0.999) {
+        lbLogBail("weighting", v, st, wgt);
+        lbSetTimerRunning(NO);
+        return;
+    }
+
+    NSArray *filters = mat.layer.filters;
+    if (filters.count == 0) {
+        lbLogBail("no-filters", v, st, wgt);
+        lbSetTimerRunning(NO);
+        return;
+    }
+    double radius = 0.0, sat = 1.0, bri = 0.0;
+    for (id f in filters) {
+        NSString *t = [f valueForKey:@"type"];
+        if ([t isEqual:@"gaussianBlur"])
+            radius = safeDoubleForKey(f, @"inputRadius", 0.0);
+        else if ([t isEqual:@"colorSaturate"])
+            sat = safeDoubleForKey(f, @"inputAmount", 1.0);
+        else if ([t isEqual:@"colorBrightness"])
+            bri = safeDoubleForKey(f, @"inputAmount", 0.0);
+        else {
+            hcLog("lb: unsupported filter %s, leaving live", t.UTF8String);
+            lbSetTimerRunning(NO);
+            return;
+        }
+    }
+
+    NSMutableArray<NSNumber *> *ctxIds = [NSMutableArray new];
+    SEL ctxSel = sel_registerName("_contextId");
+    for (UIWindow *w in v.window.windowScene.windows) {
+        if (!w.hidden && w.windowLevel < v.window.windowLevel && [w respondsToSelector:ctxSel]) {
+            [ctxIds addObject:@(((unsigned (*)(id, SEL))objc_msgSend)(w, ctxSel))];
+        }
+    }
+    if (ctxIds.count == 0) {
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) {
+            if (![s isKindOfClass:UIWindowScene.class])
+                continue;
+            for (UIWindow *w in ((UIWindowScene *)s).windows) {
+                if (!w.hidden && w.windowLevel < v.window.windowLevel && [w respondsToSelector:ctxSel]) {
+                    [ctxIds addObject:@(((unsigned (*)(id, SEL))objc_msgSend)(w, ctxSel))];
+                }
+            }
+        }
+    }
+    if (ctxIds.count == 0) {
+        lbSetTimerRunning(NO);
+        return;
+    }
+
+    CGRect scr = v.window.screen.bounds;
+    int W = (int)ceil(scr.size.width);
+    int H = (int)ceil(scr.size.height);
+    if (W <= 0 || H <= 0)
+        return;
+
+    __weak UIView *weakV = v;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        IOSurfaceRef surf = lbCaptureSnapshot(ctxIds, W, H);
+        if (!surf)
+            return;
+        CGImageRef imgRef = lbBlurAndColorize(surf, radius, sat, bri);
+        CFRelease(surf);
+        if (!imgRef)
+            return;
+        id imgObj = CFBridgingRelease(imgRef);
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            UIView *u = weakV;
+            if (!u || objc_getAssociatedObject(u, &kLbGenKey) != gen || !u.window || lbState() != 0)
+                return;
+            CALayer *pic = ((id (*)(id, SEL))objc_msgSend)(gLbSym.caLayerCls, sel_registerName("layer"));
+            pic.contents = imgObj;
+            pic.opaque = YES;
+            if (gLbSym.kGravityResize)
+                pic.contentsGravity = gLbSym.kGravityResize;
+            ((void (*)(id, SEL))objc_msgSend)(gLbSym.caTransactionCls, sel_registerName("begin"));
+            ((void (*)(id, SEL, BOOL))objc_msgSend)(gLbSym.caTransactionCls, sel_registerName("setDisableActions:"), YES);
+            pic.frame = [u.layer convertRect:CGRectMake(0, 0, (CGFloat)W, (CGFloat)H) fromLayer:u.window.layer];
+            [u.layer addSublayer:pic];
+            ((void (*)(id, SEL))objc_msgSend)(gLbSym.caTransactionCls, sel_registerName("commit"));
+            objc_setAssociatedObject(u, &kLbPicKey, pic, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            gLbLastState = 0;
+            lbSetTimerRunning(YES);
+            hcLog("lb: frozen opaque backdrop %dx%d (blur=%.1f sat=%.2f bri=%.3f)", W, H, radius, sat, bri);
+        });
+    });
+}
+
+static void lbTick(void)
+{
+    UIView *v = gLbView;
+    if (!v || !v.window) {
+        lbSetTimerRunning(NO);
+        return;
+    }
+    int st = lbState();
+    if (st == gLbLastState)
+        return;
+    gLbLastState = st;
+    if (st != 0) {
+        lbThaw(v);
+    } else {
+        lbMoved(v);
+    }
+}
+
+#define DEFINE_LB_HOOK(NAME, ARG_T)                                           \
+    static void (*origLb_##NAME)(id, SEL, ARG_T);                             \
+    static void hookLb_##NAME(UIView *self, SEL _cmd, ARG_T arg)              \
+    {                                                                         \
+        lbMoved(self);                                                        \
+        origLb_##NAME(self, _cmd, arg);                                       \
+    }
+
+DEFINE_LB_HOOK(tp, double)
+DEFINE_LB_HOOK(sw, double)
+DEFINE_LB_HOOK(ct, BOOL)
+DEFINE_LB_HOOK(ci, BOOL)
+DEFINE_LB_HOOK(pb, BOOL)
+DEFINE_LB_HOOK(pt, long)
+
+static void installBlurHooks(void)
+{
+    BOOL gotMatScale = NO;
+    if (gBlurEnabled) {
+        Class matLayerCls = objc_getClass("MTMaterialLayer");
+        SEL scaleSel = sel_registerName("setScale:");
+        Method m = matLayerCls ? class_getInstanceMethod(matLayerCls, scaleSel) : NULL;
+        if (m) {
+            origMaterialSetScale = (SetScaleFn)method_getImplementation(m);
+            installMethod(matLayerCls, scaleSel, m, (IMP)hookMaterialSetScale);
+            gotMatScale = YES;
+        }
+    }
+
+    int gotLb = 0;
+    if (gLbFreezeEnabled) {
+        Class sbCls = objc_getClass("SBSearchBackdropView");
+        if (sbCls) {
+            gotLb += hookInstanceMethod(sbCls, "setTransitionProgress:", (IMP)hookLb_tp, (IMP *)&origLb_tp);
+            gotLb += hookInstanceMethod(sbCls, "setSpotlightBackgroundWeighting:", (IMP)hookLb_sw, (IMP *)&origLb_sw);
+            gotLb += hookInstanceMethod(sbCls, "completeTransitionSuccessfully:", (IMP)hookLb_ct, (IMP *)&origLb_ct);
+            gotLb += hookInstanceMethod(sbCls, "completeIncrementalTransitionSuccessfully:", (IMP)hookLb_ci, (IMP *)&origLb_ci);
+            gotLb += hookInstanceMethod(sbCls, "prepareForTransitionToBlurred:", (IMP)hookLb_pb, (IMP *)&origLb_pb);
+            gotLb += hookInstanceMethod(sbCls, "prepareForTransitionType:", (IMP)hookLb_pt, (IMP *)&origLb_pt);
+        }
+        gLbTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+        dispatch_source_set_timer(gLbTimer, DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC, 150 * NSEC_PER_MSEC);
+        dispatch_source_set_event_handler(gLbTimer, ^{
+            lbTick();
+        });
+    }
+
+    hcLog("blur hooks: MTMaterialLayer.setScale=%d podBlur=%d SBSearchBackdropView=%d/6",
+          gotMatScale, gPodBlurEnabled, gotLb);
+}
+
+/* ============================================================================
+ * PART 4: Idle CPU & thermal cuts (parallax off + Clock icon 1 Hz tick)
+ * ============================================================================ */
+
+static BOOL hookReturnNO(__unused id self, __unused SEL _cmd)
+{
+    return NO;
+}
+
+static void installIdleHooks(void)
+{
+    if (!gIdleEnabled)
+        return;
+
+    BOOL gotParallax = NO;
+    Class motionCls = objc_getClass("_UIMotionEffectEngine");
+    if (motionCls) {
+        SEL sel = sel_registerName("_shouldGenerateUpdates");
+        Method m = checkedMethodN(motionCls, sel, @encode(BOOL), 2);
+        if (m) {
+            installMethod(motionCls, sel, m, (IMP)hookReturnNO);
+            gotParallax = YES;
+        }
+    }
+
+    int gotClock = 0;
+    SEL sweepSel = sel_registerName("sweepsSecondHand");
+    const char *clockClasses[] = {
+        "SBHClockApplicationIconImageView",
+        "SBClockApplicationIconImageView",
+    };
+    for (size_t i = 0; i < sizeof(clockClasses) / sizeof(clockClasses[0]); i++) {
+        Class cls = objc_getClass(clockClasses[i]);
+        if (!cls)
+            continue;
+        Method im = checkedMethodN(cls, sweepSel, @encode(BOOL), 2);
+        if (im) {
+            installMethod(cls, sweepSel, im, (IMP)hookReturnNO);
+            gotClock++;
+            hcLog("idle: hooked -[%s sweepsSecondHand] -> NO", clockClasses[i]);
+        }
+        Method cm = checkedClassMethodN(cls, sweepSel, @encode(BOOL), 2);
+        if (cm) {
+            Class meta = object_getClass(cls);
+            installMethod(meta, sweepSel, cm, (IMP)hookReturnNO);
+            gotClock++;
+            hcLog("idle: hooked +[%s sweepsSecondHand] -> NO", clockClasses[i]);
+        }
+    }
+
+    hcLog("idle hooks: parallax=%d clock1Hz=%d", gotParallax, gotClock);
+}
+
+/* ============================================================================
+ * PART 5: Boot-time off-screen Today View pre-warm (boot + 15 s)
+ * ============================================================================ */
+
+typedef id (*NewTodayVcFn)(id, SEL, id, id, id, long) __attribute__((ns_returns_retained));
+static NewTodayVcFn origNewTodayVc;
+
+static BOOL todayVcIsOnScreen(UIViewController *vc)
+{
+    if (!vc.isViewLoaded)
+        return NO;
+    UIWindow *w = vc.view.window;
+    if (!w)
+        return NO;
+    CGRect r = [vc.view convertRect:vc.view.bounds toView:nil];
+    return CGRectIntersectsRect(CGRectInset(r, 20.0, 20.0), w.bounds);
+}
+
+static BOOL appIsIgnoringEvents(void)
+{
+    SEL s = sel_registerName("isIgnoringInteractionEvents");
+    UIApplication *app = UIApplication.sharedApplication;
+    return [app respondsToSelector:s] ? ((BOOL (*)(id, SEL))objc_msgSend)(app, s) : NO;
+}
+
+static void warmTodayViewController(UIViewController *vc)
+{
+    if (!gTodayWarmEnabled || !vc || !vc.isViewLoaded || !vc.view.window ||
+        todayVcIsOnScreen(vc) || appIsIgnoringEvents()) {
+        return;
+    }
+    double t0 = hcNow();
+    @try {
+        [vc beginAppearanceTransition:YES animated:NO];
+        [vc.view layoutIfNeeded];
+        [vc endAppearanceTransition];
+        hcLog("today-warm: warmed off-screen in %.0f ms", (hcNow() - t0) * 1e3);
+    } @catch (NSException *e) {
+        hcLog("today-warm: appear threw: %s", e.reason.UTF8String);
+        return;
+    }
+    __weak UIViewController *weakVc = vc;
+    hcAfter(5.0, ^{
+        UIViewController *strongVc = weakVc;
+        if (!strongVc || todayVcIsOnScreen(strongVc)) {
+            hcLog("today-warm: visible at +5s, leaving active");
+            return;
+        }
+        @try {
+            [strongVc beginAppearanceTransition:NO animated:NO];
+            [strongVc endAppearanceTransition];
+        } @catch (__unused NSException *e) {
+        }
+    });
+}
+
+static __attribute__((ns_returns_retained)) id
+hookNewTodayVc(id self, SEL _cmd, id iconMgr, id listModel, id rootFolder, long location)
+{
+    id vc = origNewTodayVc(self, _cmd, iconMgr, listModel, rootFolder, location);
+    if (gTodayWarmEnabled && vc && location == 1 && [vc isKindOfClass:UIViewController.class]) {
+        __weak UIViewController *weakVc = (UIViewController *)vc;
+        hcAfter(15.0, ^{
+            UIViewController *strongVc = weakVc;
+            if (strongVc)
+                warmTodayViewController(strongVc);
+        });
+    }
+    return vc;
+}
+
+static void installEarlyHooks(void)
+{
+    // Install blur, backdrop freeze, and Today VC factory hooks immediately in ctor
+    // so they are in place before SpringBoard constructs Home/Today/App Library controllers.
+    installBlurHooks();
+
+    BOOL gotToday = NO;
+    if (gTodayWarmEnabled) {
+        Class homeCtrlCls = objc_getClass("SBHomeScreenController");
+        gotToday = hookInstanceMethod(
+            homeCtrlCls,
+            "_newTodayViewControllerWithIconManager:iconListModel:rootFolder:location:",
+            (IMP)hookNewTodayVc,
+            (IMP *)&origNewTodayVc);
+    }
+    hcLog("early hooks: todayFactory=%d", gotToday);
+
+    hcAfter(8.0, ^{
+        gSbReady = YES;
+    });
+    hcAfter(11.0, ^{
+        startCcPrewarm();
+    });
+}
+
+static void installMainQueueHooks(void)
+{
+    hcLog("home-cache v4: installing main-queue hooks (mode=%d cc=%d ccbars=%d blur=%d lb=%d idle=%d today=%d)",
+          gMode, gCcEnabled, gCcBarsEnabled, gBlurEnabled, gLbFreezeEnabled, gIdleEnabled, gTodayWarmEnabled);
 
     Class listCls = objc_getClass("SBIconListView");
     if (listCls && [listCls isSubclassOfClass:UIView.class]) {
@@ -358,19 +1555,20 @@ static void installHooks(void)
         }
     }
 
-    hcLog("home-cache v3: hooks installed (cvis=%d occ=%d cell=%d cellFull=%d prefetch=%d)",
+    hcLog("home-cache v4: list hooks (cvis=%d occ=%d cell=%d cellFull=%d prefetch=%d)",
           origListSetContentVis != NULL, origListSetOccluded != NULL,
           origListSetCellVis != NULL, origListSetCellVisFull != NULL,
           origFolderSetAllowsPrefetch != NULL);
 
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-                       warmAllWindows("boot+5s");
-                   });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-                       warmAllWindows("boot+12s");
-                   });
+    installCcHooks();
+    installIdleHooks();
+
+    hcAfter(5.0, ^{
+        warmAllWindows("boot+5s");
+    });
+    hcAfter(12.0, ^{
+        warmAllWindows("boot+12s");
+    });
 }
 
 __attribute__((constructor))
@@ -380,16 +1578,36 @@ static void initialize(void)
         NSString *bundleId = [NSBundle mainBundle].bundleIdentifier;
         if (!bundleId || [bundleId caseInsensitiveCompare:@"com.apple.springboard"] != NSOrderedSame)
             return;
-        const char *modeEnv = getenv("ONEIOS_HOME_CACHE_MODE");
-        if (modeEnv && *modeEnv) {
-            gMode = atoi(modeEnv);
-        }
+
         const char *logEnv = getenv("ONEIOS_HOME_CACHE_LOG");
-        if (logEnv && strcmp(logEnv, "1") == 0) {
+        if (logEnv && strcmp(logEnv, "1") == 0)
             gLogEnabled = 1;
+
+        if (access("/private/var/db/oneios-home-cache.off", F_OK) == 0) {
+            hcLog("home-cache v4: disabled via /private/var/db/oneios-home-cache.off");
+            return;
         }
-        hcLog("home-cache v3: loaded in %s (pid=%d, mode=%d)",
-              bundleId.UTF8String, getpid(), gMode);
-        dispatch_async(dispatch_get_main_queue(), ^{ installHooks(); });
+        if (checkBootLoopGuard())
+            return;
+
+        const char *modeEnv = getenv("ONEIOS_HOME_CACHE_MODE");
+        if (modeEnv && *modeEnv)
+            gMode = atoi(modeEnv);
+
+        gCcEnabled = !envDisabled("ONEIOS_HOME_CACHE_CC", "/private/var/db/hc-cc.off");
+        gCcBarsEnabled = !envDisabled("ONEIOS_HOME_CACHE_CC_BARS", "/private/var/db/ccb.off");
+        gBlurEnabled = !envDisabled("ONEIOS_HOME_CACHE_BLUR", "/private/var/db/hc-blur.off");
+        gPodBlurEnabled = !envDisabled("ONEIOS_HOME_CACHE_POD_BLUR", "/private/var/db/hc-pod-blur.off");
+        gLbFreezeEnabled = !envDisabled("ONEIOS_HOME_CACHE_LB_FREEZE", "/private/var/db/lb.off");
+        gIdleEnabled = !envDisabled("ONEIOS_HOME_CACHE_IDLE", "/private/var/db/hc-idle.off");
+        gTodayWarmEnabled = !envDisabled("ONEIOS_HOME_CACHE_TODAY_WARM", "/private/var/db/hc-today-warm.off");
+
+        hcLog("home-cache v5: loaded in %s (pid=%d, mode=%d, podBlur=%d)",
+              bundleId.UTF8String, getpid(), gMode, (int)gPodBlurEnabled);
+
+        installEarlyHooks();
+        dispatch_async(dispatch_get_main_queue(), ^{
+            installMainQueueHooks();
+        });
     }
 }
