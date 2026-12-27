@@ -2,7 +2,7 @@
 # Not Apple's IPSW profile. A record for the port docs; no code reads it. What xnuhost does differently on this phone
 # comes from its row in runtime/bridges/hw/host_device.rs (honor-90, the source of truth).
 #
-# Marks: [F] read/verified on the live REA-NX9 (2026-12-18 to 2026-12-23), [I] inferred from SM7450 / Android 15 Treble conventions.
+# Marks: [F] read/verified on the live REA-NX9 (2026-12-18 to 2026-12-27), [I] inferred from SM7450 / Android 15 Treble conventions.
 
 [host]
 name = "honor-90"
@@ -94,7 +94,7 @@ audio = "[F] AAudio fastMixer 48 kHz stereo PCM (ONEIOS_AUDIO_MMAP=off, ONEIOS_A
 video_codec = "[F] Codec2 HEVC & H.264 via oneencoder (encoder-10bit=nv12, Android 15 fallback_coded_size <128->128x128 for 96x96 HEIC tiles, MediaCodec csd-0/csd-1 header fallback); live H.264 encode/decode and smooth in-Gallery video playback verified on v0.1.113"
 camera = "[F] Pure-Rust HIDL ICameraProvider@2.4 + configureStreams_3_5 + 2-lens V54 plist + v0.1.113 ISP.mediacapture: fast launch, rear wide & front photo, panorama + recovery, rear & front live video preview, hardware H.264 recording, and smooth in-Gallery playback verified live"
 apple_services = "[F] native-sapd (sapd-ios rebuilt with b64d7168 64 MiB Unicorn JIT cache + owner-fetched Apple SAP assets + ONEIOS_NATIVE_SAPD_LOCAL=1 private mount namespace + weatherd LaunchEvents 322d5d38): App Store, Stocks, Apple Music, and Weather verified live (Weather precipitation map hits Adreno Metal refusal)"
-modem = "[F] Opt-in HONOR90_BASEBAND=1 (Qualcomm SM7450 MSM.1D30.MPSS.DE.3.0.5.101, AF_QIPCRTR, BasebandServer): CommCenter opens qmux1/qmux2 (link 1, stage 3, NAS registration=2, 256+ TX / 287+ RX live QMI frames) and releases cleanly on return; SIM registration/data/calls/SMS untested (no SIM)"
+modem = "[F] Opt-in HONOR90_BASEBAND=1 (Qualcomm SM7450 MSM.1D30.MPSS.DE.3.0.5.101, AF_QIPCRTR, rmnet_data3, taro PAL call audio): verified live with real SIM (5G/LTE registration & signal bars, Settings -> Cellular, 5G/LTE mobile data on rmnet_data3, SMS send/receive via imagent, incoming & outgoing voice calls with live timer & two-way audio/mic via async taro PAL binder routing, zero ResetModem loops, clean MagicOS IMS + rmnet_data3 restore); Personal Hotspot deferred"
 sensors = "[F] QRTR SSC (lsm6dso accel/gyro 50ms FIFO batched, ak0991x mag + mag_cal, proximity) + pure-Rust HIDL android.hardware.gnss@2.1::IGnss/default hardware GPS (auto-fallback from AIDL v1 stub, cb=@2.1, time_injected=true, capabilities=0x363, clean MagicOS release): auto-rotate, 6-DOF DeviceMotion, 9-DOF Compass (IDCM), network Location, and hardware GNSS HAL verified live"
 charger = "[F] USB / bk_battery / ucsi-source-psy (/sys/class/power_supply/*)"
 vibrator = "[F] QTI AIDL IVibrator/default v2 (4/4 live effects played, 0 HAL failures)"

@@ -19,9 +19,39 @@
 #include "qmi.h"
 #include <stdio.h>
 
-// CommCenter's mux id m (the packets of pdp_ip<m-1>) is the phone's mux id m + QMUX_DATA_MUX_BASE: the netdev
-// rmnet_data<m + QMUX_DATA_MUX_BASE - 1>, in the range Android's own data calls use (qmux_proxy.c, baseband/celldata.c).
+// CommCenter's mux id m (the packets of pdp_ip<m-1>) is the phone's mux id m + qmux_data_mux_base(): the netdev
+// rmnet_data<m + qmux_data_mux_base() - 1>, in the range Android's own data calls use (qmux_proxy.c, baseband/celldata.c).
+// Samsung S24/S25/S26 Ultra provide rmnet_data7..14 (mux 8..15); devices with fewer rmnet_data links (e.g. Honor 90 SM7450
+// with rmnet_data0..5, where 0..2 belong to Android/IMS and 3..5 are free) fall back to rmnet_data3..5 (mux 4..6).
 enum { QMUX_DATA_MUX_BASE = 7, QMUX_DATA_MUX_LAST = 14 };
+
+#ifdef __ANDROID__
+#include <net/if.h>
+static inline unsigned qmux_data_mux_base(void)
+{
+  static unsigned cached;
+  unsigned v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
+  if (!v) {
+    if (if_nametoindex("rmnet_data7")) v = QMUX_DATA_MUX_BASE;
+    else if (if_nametoindex("rmnet_data3")) v = 3u;
+    else v = QMUX_DATA_MUX_BASE;
+    __atomic_store_n(&cached, v, __ATOMIC_RELAXED);
+  }
+  return v;
+}
+static inline unsigned qmux_data_mux_last(void)
+{
+  return qmux_data_mux_base() == 3u ? 6u : (unsigned)QMUX_DATA_MUX_LAST;
+}
+static inline const char *qmux_pdn_netdev(void)
+{
+  return qmux_data_mux_base() == 3u ? "rmnet_data3" : "rmnet_data7";
+}
+#else
+static inline unsigned qmux_data_mux_base(void) { return QMUX_DATA_MUX_BASE; }
+static inline unsigned qmux_data_mux_last(void) { return QMUX_DATA_MUX_LAST; }
+static inline const char *qmux_pdn_netdev(void) { return "rmnet_data7"; }
+#endif
 
 typedef struct qmux_proxy qmux_proxy;
 

@@ -13,6 +13,7 @@
 #include <linux/fib_rules.h>
 #include <net/if.h>
 #include <poll.h>
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -118,25 +119,32 @@ static int route(struct br_pdn_state *p, bool add) {
 }
 
 static int rule(struct br_pdn_state *p, bool add) {
-    struct {
+    const char *dev = qmux_pdn_netdev();
+    size_t dev_sz = strlen(dev) + 1;
+    struct rule_msg {
         struct nlmsghdr h;
         struct fib_rule_hdr r;
         struct attr32 priority;
         struct { struct rtattr attr; uint8_t protocol, pad[3]; } proto;
-        struct { struct rtattr attr; char name[RTA_ALIGN(sizeof PDN_NETDEV)]; } oif;
+        struct { struct rtattr attr; char name[RTA_ALIGN(IFNAMSIZ)]; } oif;
     } msg = {
         .r = { .family = AF_INET, .table = RT_TABLE_MAIN, .action = FR_ACT_TO_TBL },
         .priority = { { RTA_LENGTH(4), FRA_PRIORITY }, PDN_RULE_PREF },
         .proto = { { RTA_LENGTH(1), FRA_PROTOCOL }, RTPROT_STATIC, { 0 } },
-        .oif = { { RTA_LENGTH(sizeof PDN_NETDEV), FRA_OIFNAME }, PDN_NETDEV },
+        .oif = { { (unsigned short)RTA_LENGTH(dev_sz), FRA_OIFNAME }, { 0 } },
     };
+    if (dev_sz > sizeof msg.oif.name) { errno = ENAMETOOLONG; return -1; }
+    memcpy(msg.oif.name, dev, dev_sz);
+    size_t len = offsetof(struct rule_msg, oif) + RTA_SPACE(dev_sz);
     // This native fallback serves PDN-bound sockets only. Unbound traffic is
     // owned by NetUplink's table 208, independent of Wi-Fi state at PDN start.
-    return transact(&msg.h, sizeof msg, add ? RTM_NEWRULE : RTM_DELRULE, add, &p->rule_added);
+    return transact(&msg.h, len, add ? RTM_NEWRULE : RTM_DELRULE, add, &p->rule_added);
 }
 
 static int snapshot(int fd, struct link_state *link) {
-    struct ifreq req = { .ifr_name = PDN_NETDEV };
+    struct ifreq req;
+    memset(&req, 0, sizeof req);
+    snprintf(req.ifr_name, sizeof req.ifr_name, "%s", qmux_pdn_netdev());
     if (ioctl(fd, SIOCGIFINDEX, &req)) return -1;
     link->index = req.ifr_ifindex;
     if (ioctl(fd, SIOCGIFFLAGS, &req)) return -1;
@@ -153,7 +161,9 @@ static int snapshot(int fd, struct link_state *link) {
 
 // Preserve all flags except the one bit this session changed.
 static int set_up(int fd, bool up) {
-    struct ifreq req = { .ifr_name = PDN_NETDEV };
+    struct ifreq req;
+    memset(&req, 0, sizeof req);
+    snprintf(req.ifr_name, sizeof req.ifr_name, "%s", qmux_pdn_netdev());
     if (ioctl(fd, SIOCGIFFLAGS, &req)) return -1;
     if (up) req.ifr_flags |= IFF_UP;
     else req.ifr_flags &= (short)~IFF_UP;
@@ -161,7 +171,10 @@ static int set_up(int fd, bool up) {
 }
 
 static int set_mtu(int fd, int mtu) {
-    struct ifreq req = { .ifr_name = PDN_NETDEV, .ifr_mtu = mtu };
+    struct ifreq req;
+    memset(&req, 0, sizeof req);
+    snprintf(req.ifr_name, sizeof req.ifr_name, "%s", qmux_pdn_netdev());
+    req.ifr_mtu = mtu;
     return ioctl(fd, SIOCSIFMTU, &req);
 }
 
@@ -230,7 +243,7 @@ static int publish_pdn_dns(struct br_pdn_state *p, const qmi_wds_settings *s) {
     char path[PATH_MAX], tmp[PATH_MAX], text[256];
     int n = snprintf(path, sizeof path, "%s/pdn-dns.state", p->scratch);
     if (n < 0 || (size_t)n >= sizeof path) { errno = ENAMETOOLONG; return -1; }
-    n = snprintf(text, sizeof text, "ifname=%s\nipv4=%s\n", PDN_NETDEV, s->ipv4);
+    n = snprintf(text, sizeof text, "ifname=%s\nipv4=%s\n", qmux_pdn_netdev(), s->ipv4);
     if (n < 0 || (size_t)n >= sizeof text) { errno = EOVERFLOW; return -1; }
     const char *dns[] = { s->dns1, s->dns2 };
     unsigned count = 0;

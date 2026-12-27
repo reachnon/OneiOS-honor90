@@ -884,6 +884,11 @@ pub(crate) fn native_cellular_host(host: &str, facts: &HostFacts) -> bool {
                 && facts.device == "m3q"
                 && facts.soc_model.eq_ignore_ascii_case("SM8850")
         }
+        "honor-90" => {
+            facts.model.as_bytes().get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"REA-"))
+                && facts.device == "HNREA"
+                && facts.soc_model.eq_ignore_ascii_case("SM7450")
+        }
         _ => false,
     }
 }
@@ -1650,6 +1655,13 @@ mod tests {
         facts.device = "m3q".into();
         facts.soc_model = "SM8750".into();
         assert!(!native_cellular_host("galaxy-s26-ultra", &facts));
+        facts.model = "REA-NX9".into();
+        facts.device = "HNREA".into();
+        facts.soc_model = "SM7450".into();
+        assert!(native_cellular_host("honor-90", &facts));
+        assert!(!native_cellular_host("galaxy-s25-ultra", &facts));
+        facts.soc_model = "SM8650".into();
+        assert!(!native_cellular_host("honor-90", &facts));
     }
 
     #[test]

@@ -35,7 +35,10 @@ enum { SVC_PDC = 0x24, PDC_ACTIVATE_CONFIG = 0x27 };
 #define WDS_LTE_ATTACH_PARAMS_INDICATION 0x00c6
 #define WDS_ERR_CALL_FAILED 0x000e   // IMS PDN already held by host imsd
 #define VOICE_DIAL_CALL 0x20
+#define VOICE_INDICATION_REGISTER 0x0003
+#define VOICE_IND_CALL_EVENTS_TLV 0x13
 #define VOICE_ERR_CS_UNSUPPORTED 0x005a // CS voice dial refused on VoNR/IMS-only carriers (ril.cs_svc=0)
+#define QMUX_VOICE_IND_TXN 0xfffd
 // UIM's card and slot status, which the guest gets without the cards Android has turned off (uim_for_guest),
 // plus logical channel tracking for safe read-only eUICC ES10a/b/c discovery and clean One UI teardown.
 enum {
@@ -75,6 +78,7 @@ typedef struct client {
   // to the owner and to all that share it. Clients are grouped by the subscription they are bound to (bindval, -1: not set).
   struct client *via;
   int bindval;
+  bool voice_no_call_ind;          // guest explicitly disabled VOICE call_events (0x13=0)
   int wds_sub;                     // only an acknowledged bind can supply an attach APN
   uint8_t wds_mux;
   struct { uint16_t up, guest; struct client *c; uint8_t uim_slot, uim_ch, uim_flags, mux; int8_t sub; } map[4 * MAX_PENDING];
@@ -83,6 +87,7 @@ typedef struct client {
   struct client *next;
 } client;
 #define NAS_UPSTREAMS 3          // sockets to the modem's NAS at most: the proxy's own subscription and the guest's two
+#define VOICE_UPSTREAMS 1        // share modem VOICE endpoints per subscription (Honor 90 SM7450 caps total VOICE clients at ~5)
 
 struct qmux_proxy {
   qmux_proxy_config cfg;
@@ -115,6 +120,7 @@ struct qmux_proxy {
   // CommCenter's start, and SpringBoard never left the Apple logo waiting for it).
   uint8_t *out;
   size_t outn, outcap;
+  uint32_t cs_call_ids;           // bitmask of call_ids originated as CS voice (for CSFB transient LTE/VOICE_IP fix)
   bsp_card cards[2];              // by the card index of UIM's card status: CommCenter's SIM slot 1 and 2
   bool card_off[MAX_CARDS];       // by the same index: a card Android has turned off, an empty slot to the guest
   struct { bool active, is_isdr; uint8_t slot, channel, cid; } uim_channels[MAX_UIM_CHANNELS];
@@ -408,6 +414,26 @@ static int bind_msg(const qmux_proxy *p, unsigned service)
   switch (service) { case QMI_SVC_NAS: at = 0; break; case QMI_SVC_VOICE: at = 1; break; case QMI_SVC_WMS: at = 2; break; case QMI_SVC_PBM: at = 3; break; case QMI_SVC_WDS: at = 4; break; default: return -1; }
   return p->cfg.bind_ids_set ? p->cfg.bind_id[at] : builtin[at];
 }
+static void send_voice_ind_reg(qmux_proxy *p, client *c)
+{
+  if (p->bind < 0 || c->service != QMI_SVC_VOICE || c->fake || !c->up || c->via || !c->t) return;
+  qmi_buf b;
+  qmi_msg_begin(&b, QMI_REQUEST, QMUX_VOICE_IND_TXN, VOICE_INDICATION_REGISTER);
+  qmi_tlv_u8(&b, VOICE_IND_CALL_EVENTS_TLV, 1);
+  qmi_msg_end(&b);
+  int rc = c->t->send(c->t, c->srv.node, c->srv.port, b.data, b.size);
+  if (rc < 0) {
+    char why[64];
+    snprintf(why, sizeof why, "rc=%d node=%u port=%u", rc, c->srv.node, c->srv.port);
+    note_line(p, c->service, c->cid, "proxy voice ind_reg send failed", VOICE_INDICATION_REGISTER, why);
+  }
+  uint8_t f[QMI_BUF + 16];
+  size_t len = 5 + b.size;
+  f[0] = 1; f[1] = (uint8_t)len; f[2] = (uint8_t)(len >> 8); f[3] = 0; f[4] = c->service; f[5] = c->cid;
+  memcpy(f + 6, b.data, b.size);
+  trace_frame(p, '>', f, b.size + 6, "proxy voice ind_reg");
+}
+
 static void send_bind(qmux_proxy *p, client *c)
 {
   int msg = bind_msg(p, c->service);
@@ -420,12 +446,18 @@ static void send_bind(qmux_proxy *p, client *c)
     qmi_tlv_u32(&b, 0x01, (uint32_t)id);
   } else qmi_tlv_u8(&b, 0x01, (uint8_t)p->bind);
   qmi_msg_end(&b);
-  c->t->send(c->t, c->srv.node, c->srv.port, b.data, b.size);
+  int brc = c->t->send(c->t, c->srv.node, c->srv.port, b.data, b.size);
+  if (brc < 0) {
+    char why[64];
+    snprintf(why, sizeof why, "rc=%d node=%u port=%u", brc, c->srv.node, c->srv.port);
+    note_line(p, c->service, c->cid, "proxy bind send failed", msg, why);
+  }
   uint8_t f[QMI_BUF + 16];
   size_t len = 5 + b.size;
   f[0] = 1; f[1] = (uint8_t)len; f[2] = (uint8_t)(len >> 8); f[3] = 0; f[4] = c->service; f[5] = c->cid;
   memcpy(f + 6, b.data, b.size);
   trace_frame(p, '>', f, b.size + 6, "proxy bind");
+  if (c->service == QMI_SVC_VOICE) send_voice_ind_reg(p, c);
 }
 
 static void fail_one(qmux_proxy *p, client *c)
@@ -923,6 +955,45 @@ static void uim_close_all_channels(qmux_proxy *p)
   }
 }
 
+// During LTE/5G CSFB origination on Qualcomm SM7450 (Honor 90), after DialCall (0x20)
+// starts a CS call (CC_IN_PROGRESS with type=0 VOICE), the modem transiently emits the
+// ORIGINATING (st=1, dir=1 MO) indication with type=2 (VOICE_IP, which Apple's Eureka CS
+// driver misreads as OTASP) and mode=4 (LTE) / 8 (NR5G) before falling back to UMTS (mode=3,
+// type=0) for ALERTING and CONVERSATION. Apple's CommCenter rejects CallTechnology::LTE and
+// OTASP and drops ORIGINATING, leaving outgoing calls stuck in InitializingMedia ("calling...").
+// For calls known to be CS-originated (seen in CC_IN_PROGRESS with type=0/1/9), rewrite that
+// transient ORIGINATING entry in-place to type=0 (VOICE) and mode=3 (UMTS).
+static bool voice_fix_csfb_mode(qmux_proxy *p, uint8_t *buf, size_t sdu)
+{
+  qmi_msg m;
+  if (!qmi_parse(buf, sdu, &m) || m.type != QMI_INDICATION || m.msg != QMUX_VOICE_ALL_CALL_STATUS) return false;
+  size_t n = 0;
+  const uint8_t *v = qmi_find(&m, 0x01, &n);
+  if (!v || n < 1) return false;
+  uint8_t *mv = (uint8_t *)v;
+  unsigned count = mv[0];
+  bool changed = false;
+  for (unsigned i = 0; i < count && 1u + (i + 1u) * 7u <= n; i++) {
+    uint8_t *e = mv + 1u + i * 7u;
+    uint8_t id = e[0], st = e[1], ty = e[2], dir = e[3], mode = e[4];
+    uint32_t bit = (id < 32) ? (1u << id) : 0u;
+    if (st == 9) { // END
+      p->cs_call_ids &= ~bit;
+      continue;
+    }
+    if (dir == 1 && (ty == 0 || ty == 1 || ty == 9)) {
+      p->cs_call_ids |= bit;
+    }
+    bool is_cs = (ty == 0 || ty == 1 || ty == 9) || ((p->cs_call_ids & bit) != 0);
+    if (is_cs && dir == 1 && (mode == 4 || mode == 8)) {
+      if (ty == 2) e[2] = 0; // VOICE
+      e[4] = 3;              // UMTS
+      changed = true;
+    }
+  }
+  return changed;
+}
+
 // ---- the modem's side ----
 // VOICE All Call Status (0x2e), TLV 0x01: u8 count, then per call u8 id, state, type, direction, mode, is multiparty, ALS.
 static void report_calls(qmux_proxy *p, const client *c, const qmi_msg *m)
@@ -934,12 +1005,19 @@ static void report_calls(qmux_proxy *p, const client *c, const qmi_msg *m)
   qmi_rd_init(&r, v, n);
   qmux_calls calls = { .subscription = c->bindval >= 0 ? c->bindval : p->bind };
   unsigned count = qmi_rd_u8(&r);
+  char dbg[160];
+  size_t dn = 0;
   for (unsigned i = 0; i < count && !r.bad; i++) {
     const uint8_t *e = qmi_rd_bytes(&r, 7);
     if (!e || calls.n == QMUX_CALLS_MAX) break;
     calls.call[calls.n++] = (qmux_call){ e[0], e[1], e[2], e[3], e[4] };
+    if (p->cfg.log && dn + 36 < sizeof dbg) {
+      dn += (size_t)snprintf(dbg + dn, sizeof dbg - dn, "%sid=%u st=%u ty=%u dir=%u mode=%u",
+                             dn ? " " : "", e[0], e[1], e[2], e[3], e[4]);
+    }
   }
   if (r.bad) return;
+  if (p->cfg.log && dn) note_line(p, c->service, c->cid, "voice calls", QMUX_VOICE_ALL_CALL_STATUS, dbg);
   p->cfg.calls(p->cfg.calls_ctx, &calls);
 }
 
@@ -1004,6 +1082,14 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
       trace_frame(p, '<', f, sdu + 6, "proxy bind, not forwarded");
       return;
     }
+    if (c->service == QMI_SVC_VOICE && m.txn == QMUX_VOICE_IND_TXN && m.msg == VOICE_INDICATION_REGISTER) {
+      uint8_t f[QMI_BUF + 16];
+      size_t len = 5 + sdu;
+      f[0] = 1; f[1] = (uint8_t)len; f[2] = (uint8_t)(len >> 8); f[3] = 0x80; f[4] = c->service; f[5] = c->cid;
+      memcpy(f + 6, d, sdu);
+      trace_frame(p, '<', f, sdu + 6, "proxy voice ind_reg, not forwarded");
+      return;
+    }
     for (unsigned i = 0; i < c->nmap; i++) {
       if (c->map[i].up != m.txn) continue;
       client *to = c->map[i].c;
@@ -1048,7 +1134,7 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
             fprintf(stderr, "qmux: pdn guest-bind sub=%d ok=%u error=0x%04x\n", sub, ok, err);
         }
         if (m.msg == WDS_BIND_MUX_DATA_PORT && ok) to->wds_mux = mux;
-        if (ok && to->wds_mux == DATA_MUX_BASE + 1 &&
+        if (ok && to->wds_mux == qmux_data_mux_base() + 1 &&
             (m.msg == WDS_START_NETWORK_INTERFACE || m.msg == 0x21))
           br_pdn_guest_link(p->cfg.pdn, m.msg == WDS_START_NETWORK_INTERFACE);
         // Raw frames are available only through the explicit, private trace_path.
@@ -1060,7 +1146,19 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
     }
     return;                                    // nobody asked (a client released meanwhile)
   } else if (m.type != QMI_INDICATION) return;
-  if (c->service == QMI_SVC_VOICE && m.msg == QMUX_VOICE_ALL_CALL_STATUS && p->cfg.calls) report_calls(p, c, &m);
+  uint8_t ind[QMI_BUF];
+  const char *ind_note = NULL;
+  if (c->service == QMI_SVC_VOICE && m.msg == QMUX_VOICE_ALL_CALL_STATUS) {
+    if (sdu <= sizeof ind) {
+      memcpy(ind, d, sdu);
+      if (voice_fix_csfb_mode(p, ind, sdu)) {
+        d = ind;
+        ind_note = "csfb ty->VOICE mode->UMTS";
+        qmi_parse(d, sdu, &m);
+      }
+    }
+    if (p->cfg.calls) report_calls(p, c, &m);
+  }
   if (p->cfg.pdn && c->service == QMI_SVC_WDS && m.msg == WDS_LTE_ATTACH_PARAMS_INDICATION) {
     size_t valid_len = 0, len = 0;
     const uint8_t *valid = qmi_find(&m, 0x01, &valid_len);
@@ -1078,7 +1176,6 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
               c->wds_sub, slot, p->single_card, attach_valid, apn != NULL && len != 0, accepted,
               attach_invalid);
   }
-  uint8_t ind[QMI_BUF];
   if (c->service == SVC_UIM) {
     if (sdu > sizeof ind) return;
     memcpy(ind, d, sdu);
@@ -1086,8 +1183,13 @@ static void modem_packet(qmux_proxy *p, client *c, const uint8_t *d, size_t n)
     if (!sdu) return;
     d = ind;
   }
-  emit(p, c->service, c->cid, d, sdu, NULL);
-  for (client *s = p->clients; s; s = s->next) if (s->via == c) emit(p, s->service, s->cid, d, sdu, "shared endpoint");
+  bool is_voice_call_ind = (c->service == QMI_SVC_VOICE && m.msg == QMUX_VOICE_ALL_CALL_STATUS);
+  if (!is_voice_call_ind || !c->voice_no_call_ind) emit(p, c->service, c->cid, d, sdu, ind_note);
+  for (client *s = p->clients; s; s = s->next) {
+    if (s->via != c) continue;
+    if (is_voice_call_ind && s->voice_no_call_ind) continue;
+    emit(p, s->service, s->cid, d, sdu, "shared endpoint");
+  }
 }
 
 static void drain(qmux_proxy *p, qmi_transport *t, client *c)
@@ -1175,7 +1277,8 @@ static void ctl_handle(qmux_proxy *p, const uint8_t *sdu, size_t n)
     c->service = (uint8_t)svc; c->cid = (uint8_t)cid; c->fake = fake;
     c->bindval = p->bind;
     c->wds_sub = -1;
-    if (!fake && svc == QMI_SVC_NAS) {
+    if (!fake && (svc == QMI_SVC_NAS || svc == QMI_SVC_VOICE)) {
+      unsigned max_up = svc == QMI_SVC_VOICE ? VOICE_UPSTREAMS : NAS_UPSTREAMS;
       unsigned owners = 0;
       client *o = NULL;
       for (client *k = p->clients; k; k = k->next) {
@@ -1183,7 +1286,7 @@ static void ctl_handle(qmux_proxy *p, const uint8_t *sdu, size_t n)
         owners++;
         if (!o || (k->bindval == p->bind && o->bindval != p->bind)) o = k;
       }
-      if (owners >= NAS_UPSTREAMS && o) { c->via = o; c->bindval = o->bindval; }
+      if (owners >= max_up && o) { c->via = o; c->bindval = o->bindval; }
     }
     if (c->via) note_line(p, svc, cid, "shares an endpoint", -1, NULL);
     else if (!fake) {
@@ -1422,11 +1525,12 @@ static size_t wds_bind_for_modem(uint8_t *d, size_t n, size_t cap)
   size_t len = 0;
   if (!qmi_parse(d, n, &m) || qmi_find(&m, 0x10, &len)) return n;
   const uint8_t *mux = qmi_find(&m, 0x11, &len);
-  if (!mux || len != 1 || !mux[0] || mux[0] + DATA_MUX_BASE > DATA_MUX_LAST) return n;
+  unsigned base = qmux_data_mux_base(), last = qmux_data_mux_last();
+  if (!mux || len != 1 || !mux[0] || mux[0] + base > last) return n;
   qmi_buf b;
   qmi_msg_begin(&b, m.type, m.txn, m.msg);
   qmi_tlv(&b, 0x10, ep, sizeof ep);
-  qmi_tlv_u8(&b, 0x11, (uint8_t)(mux[0] + DATA_MUX_BASE));
+  qmi_tlv_u8(&b, 0x11, (uint8_t)(mux[0] + base));
   for (size_t at = 0; at + 3 <= m.length; ) {
     len = (size_t)(m.tlvs[at + 1] | m.tlvs[at + 2] << 8);
     if (at + 3 + len > m.length) return n;
@@ -1483,13 +1587,7 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
     }
   }
   if (service == SVC_WDA && wda_handle(p, c, &m)) return;
-  if (service == QMI_SVC_VOICE && (int)m.msg == bind_msg(p, service)) {
-    // Which subscription this client's calls are on (report_calls); the bind itself goes to the modem as it is.
-    size_t tl;
-    const uint8_t *v = qmi_find(&m, 0x01, &tl);
-    if (v && tl >= 1) c->bindval = v[0];
-  }
-  if (service == QMI_SVC_NAS && (int)m.msg == bind_msg(p, service)) {
+  if ((service == QMI_SVC_NAS || service == QMI_SVC_VOICE) && (int)m.msg == bind_msg(p, service)) {
     // The guest binds this client to a subscription: it must talk through a socket bound to the same one.
     size_t tl;
     const uint8_t *v = qmi_find(&m, 0x01, &tl);
@@ -1508,10 +1606,50 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
         c->t = srv ? open_t(p) : NULL;
         if (!c->t) { reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "no endpoint for this subscription"); return; }
         c->srv = *srv; c->up = true; c->nmap = 0;
+        if (service == QMI_SVC_VOICE) send_voice_ind_reg(p, c);
         wake(p);
       }
     } else if (val >= 0 && !shared) c->bindval = val;
     if (c->via) { reply_svc(p, service, cid, m.txn, m.msg, 0, 0, NULL, 0, "shared endpoint, already bound"); return; }
+  }
+  // On a shared VOICE upstream socket, never let one guest client turn OFF an indication
+  // (e.g. TLV 0x13 call_events = 0) that another client on the same socket needs for 0x002e.
+  qmi_buf voice_ind_buf;
+  bool use_voice_ind_buf = false;
+  if (service == QMI_SVC_VOICE && m.msg == VOICE_INDICATION_REGISTER) {
+    char dbg[160];
+    size_t dn = 0;
+    unsigned kept = 0, dropped = 0;
+    qmi_msg_begin(&voice_ind_buf, m.type, m.txn, m.msg);
+    for (size_t at = 0; at + 3 <= m.length; ) {
+      uint8_t tag = m.tlvs[at];
+      size_t tlen = (size_t)(m.tlvs[at + 1] | (m.tlvs[at + 2] << 8));
+      if (at + 3 + tlen > m.length) break;
+      const uint8_t *tv = m.tlvs + at + 3;
+      if (p->cfg.log && dn + 16 < sizeof dbg) {
+        if (tlen == 1) dn += (size_t)snprintf(dbg + dn, sizeof dbg - dn, "%s0x%02x=%u", dn ? " " : "", tag, tv[0]);
+        else dn += (size_t)snprintf(dbg + dn, sizeof dbg - dn, "%s0x%02x(len=%zu)", dn ? " " : "", tag, tlen);
+      }
+      if (tag == VOICE_IND_CALL_EVENTS_TLV && tlen == 1) {
+        c->voice_no_call_ind = (tv[0] == 0);
+      }
+      if (tlen == 1 && tv[0] == 0) {
+        dropped++;
+      } else {
+        qmi_tlv(&voice_ind_buf, tag, tv, tlen);
+        kept++;
+      }
+      at += 3 + tlen;
+    }
+    qmi_msg_end(&voice_ind_buf);
+    if (p->cfg.log && dn) note_line(p, service, cid, "voice ind_reg", m.msg, dbg);
+    if (dropped > 0) {
+      if (kept == 0) {
+        reply_svc(p, service, cid, m.txn, m.msg, 0, 0, NULL, 0, "shared endpoint, keep indications");
+        return;
+      }
+      if (!voice_ind_buf.overflow) use_voice_ind_buf = true;
+    }
   }
   client *o = c->via ? c->via : c;
   if (!o->up) { reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "modem endpoint down"); return; }
@@ -1519,19 +1657,28 @@ static void service_handle(qmux_proxy *p, unsigned service, unsigned cid, const 
   // The PDN worker never takes a proxy lock. It restores the host link and
   // stops its call on its own client before we forward the guest request.
   if (p->cfg.pdn && service == QMI_SVC_WDS && m.msg == WDS_START_NETWORK_INTERFACE &&
-      (!c->wds_mux || c->wds_mux == DATA_MUX_BASE + 1) && !br_pdn_guest_start(p->cfg.pdn)) {
+      (!c->wds_mux || c->wds_mux == qmux_data_mux_base() + 1) && !br_pdn_guest_start(p->cfg.pdn)) {
     reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "data disabled or host bearer busy");
     return;
   }
   uint8_t out[QMI_BUF];
-  if (sn > sizeof out) return;
-  memcpy(out, sdu, sn);
+  if (use_voice_ind_buf) {
+    sn = voice_ind_buf.size;
+    if (sn > sizeof out) return;
+    memcpy(out, voice_ind_buf.data, sn);
+  } else {
+    if (sn > sizeof out) return;
+    memcpy(out, sdu, sn);
+  }
   if (service == QMI_SVC_WDS && m.msg == WDS_BIND_MUX_DATA_PORT) sn = wds_bind_for_modem(out, sn, sizeof out);
   uint16_t up = ++o->next_txn;
   if (up == 0 || up >= 0xfff0) up = o->next_txn = 1;      // QMUX_BIND_TXN is above
   out[1] = (uint8_t)up; out[2] = (uint8_t)(up >> 8);
   int rc = o->t->send(o->t, o->srv.node, o->srv.port, out, sn);
   if (rc < 0) {
+    char why[64];
+    snprintf(why, sizeof why, "rc=%d node=%u port=%u", rc, o->srv.node, o->srv.port);
+    note_line(p, service, cid, "send failed", m.msg, why);
     if (dead_errno(rc)) { fail_pending(p, o); o->up = false; }
     reply_svc(p, service, cid, m.txn, m.msg, 1, QMUX_ERR_INTERNAL, NULL, 0, "send to the modem failed");
     return;

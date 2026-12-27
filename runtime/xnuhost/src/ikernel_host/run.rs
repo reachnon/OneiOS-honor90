@@ -273,7 +273,10 @@ fn baseband_enabled(config: &Config, env_requested: bool) -> bool {
 }
 
 fn s25_pdn_allowed(profile: &str, facts: &onebridges::hw::HostFacts, enabled: bool, simulated: bool) -> bool {
-    enabled && !simulated && profile == "galaxy-s25-ultra" && crate::session::native_cellular_host(profile, facts)
+    enabled
+        && !simulated
+        && matches!(profile, "galaxy-s25-ultra" | "honor-90")
+        && crate::session::native_cellular_host(profile, facts)
 }
 
 fn sensor_hub_options(config: &Config) -> Option<onebridges::sensors::Options> {
@@ -809,6 +812,13 @@ mod tests {
         facts.soc_model = "SM8650".into();
         assert!(!s25_pdn_allowed(profile, &facts, true, false));
         assert!(!s25_pdn_allowed("galaxy-s24-ultra", &facts, true, false));
+        facts.model = "REA-NX9".into();
+        facts.device = "HNREA".into();
+        facts.soc_model = "SM7450".into();
+        assert!(s25_pdn_allowed("honor-90", &facts, true, false));
+        assert!(!s25_pdn_allowed("honor-90", &facts, false, false));
+        assert!(!s25_pdn_allowed("honor-90", &facts, true, true));
+        assert!(!s25_pdn_allowed("galaxy-s25-ultra", &facts, true, false));
     }
 
     #[test]

@@ -470,13 +470,29 @@ do_start() {
     [ -w /proc/hangdetect/userpet_disable ] && echo 1 > /proc/hangdetect/userpet_disable 2>/dev/null || true
     [ -w /sys/kernel/hungtask/enable ] && echo off > /sys/kernel/hungtask/enable 2>/dev/null || true
 
+    # Ensure display + Honor THP0 touch IC are awake (not in AOD/sleep) before stopping MagicOS.
+    if command -v input >/dev/null 2>&1; then
+        input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
+        sleep 1
+    fi
+
     # Stop MagicOS userspace, SurfaceFlinger, and QTI display composer so xnuhost acquires DRM master.
     stopped=""
-    for svc in mediaextractor media.tuner; do
-        if [ "$(getprop init.svc.$svc)" = "running" ]; then
-            setprop ctl.stop "$svc" 2>/dev/null || true
-            stopped="$stopped $svc"
-        fi
+    extra_stop="mediaextractor media.tuner"
+    if [ "${HONOR90_BASEBAND:-0}" = "1" ]; then
+        # Pause vendor IMS daemons during iOS cellular takeover so incoming and outgoing
+        # voice calls fall back to CSFB (QMI_SVC_VOICE -> iOS CallKit) instead of silently
+        # landing in Android's VoLTE stack while zygote is stopped. Both are restarted
+        # automatically on clean return to MagicOS via takeover.stopped.
+        extra_stop="$extra_stop vendor.ims_rtp_daemon vendor.imsdaemon"
+    fi
+    for svc in $extra_stop; do
+        case "$(getprop init.svc.$svc)" in
+            running|restarting)
+                setprop ctl.stop "$svc" 2>/dev/null || true
+                stopped="$stopped $svc"
+                ;;
+        esac
     done
     printf '%s\n' "$stopped" > "$STAGE/session/takeover.stopped"
     setprop ctl.stop zygote_secondary 2>/dev/null || true

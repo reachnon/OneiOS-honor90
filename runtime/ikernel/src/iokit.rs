@@ -8710,6 +8710,15 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 }
                 inband_out = (inband.len() - 8) as u32;
                 obytes = inband[8..].to_vec();
+            } else if cls == b"AppleKeyStore" && crate::proc::self_comm().starts_with(b"ctkd\0") {
+                // ctkd invokes SEP ref-key selectors (aks_ref_key_create / get_type) on
+                // AppleKeyStore. Returning fake success with zeroed output yields
+                // aks_key_type == 0, which throws NSInternalInconsistencyException in ctkd
+                // and deadlocks identityservicesd (freezing MobileSMS / Settings). Refuse
+                // cleanly so ctkd reports errSecUnimplemented and callers fall back to
+                // software keys.
+                out.ret = kIOReturnUnsupported;
+                return true;
             } else if cls == b"IOPMrootDomain" && selector == 17 && scalar_out >= 1 {
                 // kPMRequestIdleSleepRevert -> bool (1 = awake / revert succeeded).
                 // powerd calls this in IOPMAssertionDeclareSystemActivityWithProperties;

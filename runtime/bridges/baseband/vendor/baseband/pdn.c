@@ -14,7 +14,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { PDN_MUX_ID = QMUX_DATA_MUX_BASE + 1, APN_SIZE = 101, ATTEMPTS = 3 };
+enum { APN_SIZE = 101, ATTEMPTS = 3 };
 struct attach {
     int sub;
     bool mapped, sole;
@@ -138,7 +138,7 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
         const char *step = "bind subscription";
         if (cancelled(p, epoch, 0) || qmi_bind_subscription(c, a->sub, &err)) goto release;
         step = "bind mux";
-        if (cancelled(p, epoch, 0) || qmi_wds_bind_mux_data_port(c, 4, 1, PDN_MUX_ID, &err)) goto release;
+        if (cancelled(p, epoch, 0) || qmi_wds_bind_mux_data_port(c, 4, 1, (int)(qmux_data_mux_base() + 1), &err)) goto release;
         char apn[APN_SIZE];
         const char *selected_apn = a->apn;
         if (!selected_apn[0]) {
@@ -169,7 +169,7 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
                 break;
             }
             up = true;
-            fprintf(stderr, "pdn: PDN up on %s, subscription %d\n", PDN_NETDEV, a->sub);
+            fprintf(stderr, "pdn: PDN up on %s, subscription %d\n", qmux_pdn_netdev(), a->sub);
             cancelled(p, epoch, -1);
             break;
         }
@@ -179,7 +179,10 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
         br_pdn_net_restore(&net);
         // Even cancellation between StartNetwork and GetCurrentSettings,
         // or a failed setup, must stop the exact handle on its owning client.
-        bool failed = started && qmi_wds_stop_network(c, handle.handle, &err);
+        // QMI_ERR_NO_EFFECT (0x001a) means the modem already dropped the bearer
+        // (e.g. during LTE/5G NSA attach transition): the mux is already free.
+        bool stop_err = started && qmi_wds_stop_network(c, handle.handle, &err);
+        bool failed = stop_err && err != QMUX_ERR_NO_EFFECT;
         qmi_client_close(c);
         if (failed) {
             fprintf(stderr, "pdn: StopNetwork failed (QMI 0x%04x), mux unavailable\n", err);

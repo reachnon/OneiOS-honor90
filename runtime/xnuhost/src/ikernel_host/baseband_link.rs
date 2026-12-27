@@ -1112,7 +1112,7 @@ fn scan_active_rmnet(data_prefix: Option<&str>, pdn: bool) -> Option<(String, St
         }
         // SAFETY: ifa_name is a NUL-terminated C string.
         let Ok(name) = unsafe { CStr::from_ptr(ifa.ifa_name) }.to_str() else { continue };
-        if (pdn && name != "rmnet_data7") || kind_of(name, data_prefix) != UplinkKind::Cellular {
+        if (pdn && name != onebridges::baseband::pdn_netdev()) || kind_of(name, data_prefix) != UplinkKind::Cellular {
             continue;
         }
         let up = (ifa.ifa_flags & (libc::IFF_UP as libc::c_uint)) != 0;

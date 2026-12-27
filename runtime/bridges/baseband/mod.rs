@@ -10,6 +10,16 @@ pub mod call_audio;
 #[cfg(any(target_os = "android", target_os = "linux"))]
 pub mod euicc;
 
+/// Active native PDN netdev (`rmnet_data7` on Samsung S24/S25/S26 Ultra, `rmnet_data3` on Honor 90).
+#[cfg(any(target_os = "android", target_os = "linux"))]
+pub fn pdn_netdev() -> &'static str {
+    backend::pdn_netdev()
+}
+#[cfg(not(any(target_os = "android", target_os = "linux")))]
+pub fn pdn_netdev() -> &'static str {
+    "rmnet_data7"
+}
+
 use crate::proto::*;
 
 /// Only the exclusive native S25 Ultra backend provides this policy.

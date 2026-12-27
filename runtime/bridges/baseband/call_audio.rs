@@ -99,29 +99,111 @@ impl Route {
 /// Callers must gate this on the device/firmware and exclusive radio ownership.
 pub fn send_to_samsung(connection: &Connection, command: Command) -> Result<(), aidl::CallError> {
     let (service, code, request) = match command {
-        Command::Slot(slot @ 1..=2) => flinger(&format!("g_call_sim_slot=0x{slot:02x}")),
-        Command::State(state @ (1 | 2 | 514)) => flinger(&format!("g_call_state={state}")),
-        Command::Mode(mode @ (0 | 2)) => {
-            let mut p = Parcel::with_token("android.media.IAudioPolicyService");
-            p.put_i32(mode);
-            p.put_i32(0); // session audio owner, not an iOS application UID
-            ("media.audio_policy", 5, p)
-        }
+        Command::Slot(slot @ 1..=2) => flinger(18, &format!("g_call_sim_slot=0x{slot:02x}")),
+        Command::State(state @ (1 | 2 | 514)) => flinger(18, &format!("g_call_state={state}")),
+        Command::Mode(mode @ (0 | 2)) => phone_state(5, mode),
         _ => return Err((-libc::EINVAL).into()),
     };
+    transact(connection, service, code, &request)
+}
+
+/// Qualcomm `taro` PAL (`audio.primary.taro.so`, Honor 90 Android 15 / MagicOS 9.0):
+/// `AudioVoice::VoiceSetParameters` requires both `vsid` (Slot 1 = `0x11c05000`,
+/// Slot 2 = `0x11dc5000`) and `call_state` (`1` = inactive, `2` = active) in the same
+/// `IAudioFlingerService::setParameters` (Android 15 code `21`) string, paired with
+/// `IAudioPolicyService::setPhoneState` (Android 15 code `17`).
+const TARO_VSID_SLOT1: u32 = 0x11c0_5000; // VoiceMMode1 (297816064)
+const TARO_VSID_SLOT2: u32 = 0x11dc_5000; // VoiceMMode2 (299651072)
+const A15_FLINGER_SET_PARAMETERS: u32 = 21;
+const A15_POLICY_SET_PHONE_STATE: u32 = 17;
+
+pub fn is_qualcomm_taro_host() -> bool {
+    if !cfg!(target_os = "android") {
+        return false;
+    }
+    crate::hw::host_read("", "").is_ok_and(|facts| {
+        facts.model.as_bytes().get(..4).is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"REA-"))
+            && facts.device == "HNREA"
+            && facts.soc_model.eq_ignore_ascii_case("SM7450")
+    })
+}
+
+fn taro_vsid(slot: u8) -> u32 {
+    if slot == 2 { TARO_VSID_SLOT2 } else { TARO_VSID_SLOT1 }
+}
+
+fn taro_param(slot: u8, state: i32) -> Option<String> {
+    let call_state = match state {
+        1 => 1,
+        2 | 514 => 2,
+        _ => return None,
+    };
+    Some(format!("vsid={};call_state={call_state}", taro_vsid(slot)))
+}
+
+#[derive(Default)]
+pub struct TaroSender {
+    slot: u8,
+    last_param: Option<(u8, i32)>,
+}
+
+impl TaroSender {
+    pub fn reset(&mut self) {
+        self.last_param = None;
+    }
+
+    pub fn send(&mut self, connection: &Connection, command: Command) -> Result<(), aidl::CallError> {
+        match command {
+            Command::Slot(slot @ 1..=2) => {
+                self.slot = slot;
+                Ok(())
+            }
+            Command::State(state @ (1 | 2 | 514)) => {
+                let call_state = if state == 1 { 1 } else { 2 };
+                let key = (self.slot, call_state);
+                if self.last_param == Some(key) {
+                    return Ok(());
+                }
+                let param = taro_param(self.slot, state).ok_or_else(|| aidl::CallError::from(-libc::EINVAL))?;
+                let (service, code, request) = flinger(A15_FLINGER_SET_PARAMETERS, &param);
+                let res = transact(connection, service, code, &request);
+                if res.is_ok() {
+                    self.last_param = if call_state == 1 { None } else { Some(key) };
+                } else {
+                    self.last_param = None;
+                }
+                res
+            }
+            Command::Mode(mode @ (0 | 2)) => {
+                let (service, code, request) = phone_state(A15_POLICY_SET_PHONE_STATE, mode);
+                transact(connection, service, code, &request)
+            }
+            _ => Err((-libc::EINVAL).into()),
+        }
+    }
+}
+
+fn transact(connection: &Connection, service: &str, code: u32, request: &Parcel) -> Result<(), aidl::CallError> {
     let mut get = Parcel::with_token("android.os.IServiceManager");
     get.put_str(service);
     let handle = connection.call(0, 1, &get, |r| aidl::take_handle(connection, r))?;
-    let result = connection.call_void(handle, code, &request);
+    let result = connection.call_void(handle, code, request);
     connection.release(handle);
     result
 }
 
-fn flinger(value: &str) -> (&'static str, u32, Parcel) {
+fn phone_state(code: u32, mode: i32) -> (&'static str, u32, Parcel) {
+    let mut p = Parcel::with_token("android.media.IAudioPolicyService");
+    p.put_i32(mode);
+    p.put_i32(0); // session audio owner, not an iOS application UID
+    ("media.audio_policy", code, p)
+}
+
+fn flinger(code: u32, value: &str) -> (&'static str, u32, Parcel) {
     let mut p = Parcel::with_token("android.media.IAudioFlingerService");
     p.put_i32(0); // AUDIO_IO_HANDLE_NONE: global parameters
     p.put_str(value);
-    ("media.audio_flinger", 18, p)
+    ("media.audio_flinger", code, p)
 }
 
 #[cfg(test)]
@@ -195,5 +277,18 @@ mod tests {
             ]
         );
         assert_eq!(r.state, State::Off);
+    }
+
+    #[test]
+    fn qualcomm_taro_vsid_and_call_state_format() {
+        assert_eq!(taro_vsid(0), TARO_VSID_SLOT1);
+        assert_eq!(taro_vsid(1), TARO_VSID_SLOT1);
+        assert_eq!(taro_vsid(2), TARO_VSID_SLOT2);
+        assert_eq!(taro_param(1, 2).as_deref(), Some("vsid=297816064;call_state=2"));
+        assert_eq!(taro_param(1, 514).as_deref(), Some("vsid=297816064;call_state=2"));
+        assert_eq!(taro_param(1, 1).as_deref(), Some("vsid=297816064;call_state=1"));
+        assert_eq!(taro_param(2, 2).as_deref(), Some("vsid=299651072;call_state=2"));
+        assert_eq!(taro_param(2, 1).as_deref(), Some("vsid=299651072;call_state=1"));
+        assert_eq!(taro_param(1, 99), None);
     }
 }

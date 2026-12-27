@@ -3,6 +3,7 @@
 #define ONEIOS_PDN_NET_H
 
 #include "../qmi/qmi.h"
+#include "../qmi/qmux_proxy.h"
 
 #define PDN_NETDEV "rmnet_data7"
 

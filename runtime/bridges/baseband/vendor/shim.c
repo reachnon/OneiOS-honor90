@@ -12,6 +12,7 @@ struct oneios_qmux {
     qmux_proxy *proxy;
     oneios_calls_fn calls;
     void *ctx;
+    FILE *log;
 };
 
 static void calls(void *opaque, const qmux_calls *status)
@@ -37,10 +38,19 @@ void *oneios_qmux_new(unsigned interface, bool simulated, bool block_euicc_manag
     cfg.calls_ctx = q;
     cfg.nas_available = nas_available;
     cfg.block_euicc_management = block_euicc_management;
-    // No diagnostic traffic dump, no guest-supplied policy, and no disabling the default policy.
+    // No raw traffic hex dump, no guest-supplied policy, and no disabling the default policy.
+    // Opt-in privacy-safe per-proxy QMI metadata log (msg IDs and results only, never TLV payloads).
+    const char *qlog = getenv("ONEIOS_QMUX_LOG");
+    if (qlog && qlog[0]) {
+        char path[256];
+        snprintf(path, sizeof path, "%s.%u", qlog, interface);
+        q->log = fopen(path, "a");
+        cfg.log = q->log;
+        cfg.name = interface == 4 ? "qmux1" : "qmux2";
+    }
     cfg.max_clients_per_service = 64;
     q->proxy = qmux_proxy_create(&cfg, out, ctx);
-    if (!q->proxy) { free(q); return NULL; }
+    if (!q->proxy) { if (q->log) fclose(q->log); free(q); return NULL; }
     return q;
 }
 
@@ -61,18 +71,23 @@ void oneios_qmux_free(void *opaque)
     struct oneios_qmux *q = opaque;
     if (!q) return;
     qmux_proxy_destroy(q->proxy);
+    if (q->log) fclose(q->log);
     free(q);
 }
 
 #include "baseband/celldata.h"
+const char *oneios_pdn_netdev(void)
+{
+    return qmux_pdn_netdev();
+}
 void *oneios_data_new(br_cd_send_fn out, void *ctx)
 {
-    br_celldata_config cfg = { .first_netdev = QMUX_DATA_MUX_BASE };
+    br_celldata_config cfg = { .first_netdev = qmux_data_mux_base() };
     return br_celldata_create(&cfg, out, ctx);
 }
 void oneios_data_push(void *p, unsigned unit, const uint8_t *bytes, size_t len)
 {
-    if (unit > QMUX_DATA_MUX_LAST - QMUX_DATA_MUX_BASE) return;
+    if (unit > qmux_data_mux_last() - qmux_data_mux_base()) return;
     br_celldata_from_guest(p, unit, bytes, len);
 }
 void oneios_data_free(void *p)

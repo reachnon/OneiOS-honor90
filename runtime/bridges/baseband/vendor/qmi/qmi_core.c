@@ -193,6 +193,7 @@ int qrtr_lookup(qmi_transport *t, uint32_t service, qrtr_server *out, unsigned m
 #ifdef __linux__
 #include <poll.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <unistd.h>
 #ifndef AF_QIPCRTR
 #define AF_QIPCRTR 42
@@ -205,8 +206,12 @@ static int q_send(qmi_transport *t, uint32_t node, uint32_t port, const void *da
 {
   qrtr_sock *s = (qrtr_sock *)t;
   struct sockaddr_qrtr_ to = { AF_QIPCRTR, node, port };
-  ssize_t n = sendto(s->fd, data, length, 0, (struct sockaddr *)&to, sizeof to);
-  return n < 0 ? -errno : (int)n;
+  for (;;) {
+    ssize_t n = sendto(s->fd, data, length, 0, (struct sockaddr *)&to, sizeof to);
+    if (n >= 0) return (int)n;
+    if (errno == EINTR) continue;
+    return -errno;
+  }
 }
 static int q_recv(qmi_transport *t, void *buf, size_t cap, uint32_t *node, uint32_t *port, int timeout_ms)
 {
@@ -240,6 +245,8 @@ qmi_transport *qmi_qrtr_open(void)
 {
   int fd = socket(AF_QIPCRTR, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return NULL;
+  struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
+  (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
   qrtr_sock *s = calloc(1, sizeof *s);
   if (!s) { close(fd); errno = ENOMEM; return NULL; }
   s->fd = fd;

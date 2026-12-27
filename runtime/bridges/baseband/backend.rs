@@ -11,9 +11,8 @@ use std::ptr::NonNull;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-#[cfg(test)]
 use std::time::Duration;
 
 type RawFn = unsafe extern "C" fn(*mut c_void, *const u8, usize);
@@ -47,9 +46,16 @@ unsafe extern "C" {
     fn br_pdn_create(scratch: *const libc::c_char, radio: bool, enabled: bool, slot: u32) -> *mut c_void;
     fn br_pdn_configure(p: *mut c_void, radio: bool, enabled: bool, slot: u32);
     fn br_pdn_destroy(p: *mut c_void);
+    fn oneios_pdn_netdev() -> *const libc::c_char;
     fn oneios_data_new(out: DataFn, ctx: *mut c_void) -> *mut c_void;
     fn oneios_data_push(p: *mut c_void, unit: u32, data: *const u8, len: usize);
     fn oneios_data_free(p: *mut c_void);
+}
+
+/// Active native PDN netdev (`rmnet_data7` on Samsung S24/S25/S26 Ultra, `rmnet_data3` on Honor 90).
+pub fn pdn_netdev() -> &'static str {
+    // SAFETY: oneios_pdn_netdev returns a static NUL-terminated ASCII literal.
+    unsafe { std::ffi::CStr::from_ptr(oneios_pdn_netdev()) }.to_str().unwrap_or("rmnet_data7")
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -311,24 +317,122 @@ impl Backend {
             let mut bootstrap_due = false;
             let mut reported_up = false;
             let mut ip = None::<Pipe>;
-            let mut route = Route::default();
-            let mut connection = None;
-            let mut failed_audio = false;
-            let mut update_audio = |desired| {
-                if !simulated {
-                    let result = route.update(desired, |c| {
-                        if connection.is_none() {
-                            connection = Connection::open(Some("/dev/binder"), None, None).ok();
+            // Run call-audio binder RPCs on a dedicated thread so a slow Android audioserver
+            // (e.g. Android 15's 7 s `permission` service wait while zygote is stopped) never
+            // stalls the baseband QMUX worker or triggers CommCenter ResetModem watchdogs.
+            struct AudioGoal {
+                desired: Option<Call>,
+                version: u64,
+                stop: bool,
+            }
+            let audio_sync = Arc::new((
+                Mutex::new(AudioGoal { desired: None, version: 0, stop: false }),
+                Condvar::new(),
+            ));
+            let audio_worker = (!simulated).then(|| {
+                let sync = audio_sync.clone();
+                thread::Builder::new().name("call-audio".into()).spawn(move || {
+                    let mut route = Route::default();
+                    let mut taro_audio = call_audio::is_qualcomm_taro_host().then(call_audio::TaroSender::default);
+                    let mut connection: Option<Connection> = None;
+                    let mut seen_version = 0u64;
+                    let mut last_applied: Option<Option<Call>> = None;
+                    loop {
+                        let (desired, version, stop) = {
+                            let (lock, cvar) = &*sync;
+                            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            while g.version == seen_version && !g.stop {
+                                g = cvar.wait(g).unwrap_or_else(|e| e.into_inner());
+                            }
+                            (g.desired, g.version, g.stop)
+                        };
+                        seen_version = version;
+                        let target = if stop { None } else { desired };
+                        let mut attempts = 0u8;
+                        loop {
+                            attempts += 1;
+                            let changed = last_applied != Some(target);
+                            let result = route.update(target, |c| {
+                                if connection.is_none() {
+                                    connection = Connection::open(Some("/dev/binder"), None, None).ok();
+                                }
+                                let res = connection
+                                    .as_ref()
+                                    .ok_or_else(|| crate::hal::aidl::CallError::from(-libc::ENODEV))
+                                    .and_then(|binder| {
+                                        if let Some(taro) = taro_audio.as_mut() {
+                                            taro.send(binder, c)
+                                        } else {
+                                            call_audio::send_to_samsung(binder, c)
+                                        }
+                                    });
+                                if res.is_err() {
+                                    // Drop the binder fd on error so a late BR_REPLY after -ETIMEDOUT
+                                    // cannot desynchronize subsequent transactions.
+                                    connection = None;
+                                }
+                                res
+                            });
+                            match result {
+                                Ok(()) => {
+                                    if changed {
+                                        xh_core::logi!(
+                                            "cellular: call audio route {:?} applied (backend={}, attempt={})",
+                                            target,
+                                            if taro_audio.is_some() { "taro" } else { "samsung" },
+                                            attempts
+                                        );
+                                    }
+                                    last_applied = Some(target);
+                                    break;
+                                }
+                                Err(err) => {
+                                    if let Some(taro) = taro_audio.as_mut() {
+                                        taro.reset();
+                                    }
+                                    connection = None;
+                                    // Android 15 audioserver can hold AudioFlinger::mLock for ~7 s
+                                    // waiting on `permission` service while zygote is stopped; retry
+                                    // once on -ETIMEDOUT with a fresh binder fd unless goal changed.
+                                    if !stop && err.rc == -libc::ETIMEDOUT && attempts < 2 {
+                                        xh_core::logi!(
+                                            "cellular: call audio route {:?} timed out; retrying with fresh binder",
+                                            target
+                                        );
+                                        let (lock, cvar) = &*sync;
+                                        let g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                                        let (g, _) = cvar
+                                            .wait_timeout(g, Duration::from_millis(1500))
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if g.stop || g.version != seen_version {
+                                            break;
+                                        }
+                                        continue;
+                                    }
+                                    xh_core::loge!(
+                                        "cellular: call audio route {:?} failed ({err:?}); Android route cleanup requested",
+                                        target
+                                    );
+                                    last_applied = None;
+                                    break;
+                                }
+                            }
                         }
-                        connection
-                            .as_ref()
-                            .ok_or_else(|| crate::hal::aidl::CallError::from(-libc::ENODEV))
-                            .and_then(|binder| call_audio::send_to_samsung(binder, c))
-                    });
-                    if result.is_err() && !failed_audio {
-                        xh_core::loge!("cellular: call audio route failed; Android route cleanup requested");
+                        if stop {
+                            break;
+                        }
                     }
-                    failed_audio = result.is_err();
+                })
+            });
+            let mut last_audio_desired = None;
+            let mut update_audio = |desired: Option<Call>| {
+                if !simulated && desired != last_audio_desired {
+                    last_audio_desired = desired;
+                    let (lock, cvar) = &*audio_sync;
+                    let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    g.desired = desired;
+                    g.version = g.version.wrapping_add(1);
+                    cvar.notify_one();
                 }
             };
             while !state.stopping.load(Ordering::Acquire) {
@@ -461,7 +565,16 @@ impl Backend {
             }
             drop(slots);
             drop(ip);
-            update_audio(None);
+            if let Some(Ok(handle)) = audio_worker {
+                let (lock, cvar) = &*audio_sync;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                g.desired = None;
+                g.stop = true;
+                g.version = g.version.wrapping_add(1);
+                cvar.notify_one();
+                drop(g);
+                let _ = handle.join();
+            }
         })?;
         Ok(Self { native_guest, shared, queue, worker: Mutex::new(Some(worker)) })
     }
