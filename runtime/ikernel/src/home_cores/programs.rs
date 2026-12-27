@@ -261,7 +261,7 @@ mod tests {
     #[test]
     fn exec_retires_a_touch_placement_before_changing_the_image_affinity() {
         let Some((_restore, cpus, policy)) = fixture() else { return };
-        let mut state = Placements { home: None, image: None };
+        let mut state = Placements { home: None, image: None, launch: None };
         state.enter(0, false, true, Some(&policy), kSpringBoard);
         state.home.as_mut().unwrap().place(&policy.performance);
         assert!(same(&affinity(0).unwrap(), &set(&cpus[2..4])));

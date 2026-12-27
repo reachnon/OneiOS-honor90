@@ -12,12 +12,12 @@
 //!   `poll(2)`/`kevent` semantics.
 //! - **Structured binary node** (`/dev/gnss`): emits fixed 88-byte little-endian [`GnssFix`] records
 //!   carrying WGS-84 coordinates, altitude, speed, bearing, accuracies, UTC timestamp, and satellite counts
-//!   (also queryable via `GNSS_IOC_GET_FIX` on any open GNSS fd or [`latest_fix`]).
+//!   (also queryable via `GNSS_IOC_GET_FIX` for the lifetime of that open GNSS fd).
 
 use core::ffi::{c_char, c_int, c_void, CStr};
 use core::mem::{offset_of, size_of, zeroed, MaybeUninit};
 use core::ptr;
-use core::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::darwin as d;
 use crate::global::{cbuf, copy_cstr, Global};
@@ -57,6 +57,8 @@ pub const WIRE_KIND_FIX: u8 = 1;
 pub const WIRE_KIND_NMEA: u8 = 2;
 pub const WIRE_KIND_STATUS: u8 = 3;
 pub const WIRE_KIND_CTRL: u8 = 4;
+// A one-byte accuracy hint cannot be mistaken for a legacy four-byte interval.
+const CTRL_ACCURACY: u8 = 1;
 
 // `GnssFix::flags` bitmask matching `android.hardware.gnss.GnssLocation`.
 pub const HAS_LAT_LONG: u32 = 0x0001;
@@ -90,6 +92,8 @@ pub const GNSS_IOC_GET_FIX: u32 = 0x4058_4701;
 pub const GNSS_IOC_SET_INTERVAL: u32 = 0x8004_4702;
 /// Custom Darwin `_IOR('G', 3, int32_t)` ioctl to read the latest `IGnssCallback.GnssStatusValue`.
 pub const GNSS_IOC_GET_STATUS: u32 = 0x4004_4703;
+/// Darwin `_IOW('G', 4, uint32_t)`: 1 = balanced, 2 = best. Close releases demand.
+pub const GNSS_IOC_SET_ACCURACY: u32 = 0x8004_4704;
 
 // Darwin TIOCM_* bits (DTR | RTS | CTS | CD | DSR).
 const TIOCM_ONLINE: u32 = 0x0002 | 0x0004 | 0x0020 | 0x0040 | 0x0100;
@@ -433,26 +437,23 @@ pub fn stat_device(host_path: &CStr, st: &mut libc::stat) -> bool {
 #[derive(Clone, Copy)]
 struct GnssFdEntry {
     fd: c_int,
+    session: usize,
     mode: GnssMode,
     termios: DarwinGnssTermios,
+    fix: Option<GnssFix>,
+    status: i32,
 }
 
 static GNSS_FDS_LOCK: Lock = Lock::new();
 static GNSS_FDS: Global<Vec<GnssFdEntry>> = Global::new(Vec::new());
 static GNSS_FD_COUNT: AtomicUsize = AtomicUsize::new(0);
 
-static LATEST_FIX_LOCK: Lock = Lock::new();
-static LATEST_FIX: Global<Option<GnssFix>> = Global::new(None);
-/// The last fix is the process's: tests whose host sends one run one at a time.
-#[cfg(test)]
-pub static TEST_FIX_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-static LATEST_STATUS: AtomicI32 = AtomicI32::new(0);
+static NEXT_SESSION: AtomicUsize = AtomicUsize::new(1);
 
 /// These locks are process-private. A fork must copy them while its own thread holds them,
 /// after any in-flight path, descriptor or fix update has finished (iDroid #4162).
 pub(crate) struct ForkGuard {
     // Fields drop in reverse acquisition order.
-    _fix: Hold<'static>,
     _fds: Hold<'static>,
     _socket: Hold<'static>,
 }
@@ -461,8 +462,7 @@ pub(crate) fn before_fork() -> ForkGuard {
     // Normal operations take only one of these at a time, outside socket I/O and thread creation.
     let socket = Hold::new(&G_SOCKET_LOCK);
     let fds = Hold::new(&GNSS_FDS_LOCK);
-    let fix = Hold::new(&LATEST_FIX_LOCK);
-    ForkGuard { _fix: fix, _fds: fds, _socket: socket }
+    ForkGuard { _fds: fds, _socket: socket }
 }
 
 impl ForkGuard {
@@ -470,41 +470,45 @@ impl ForkGuard {
         if child {
             // The configured path and guest descriptors survive fork. The parent's proxy thread
             // does not, so its cached location and status cannot stand in for a current reading.
-            // SAFETY: the child is single-threaded and self still holds LATEST_FIX_LOCK.
-            unsafe { *LATEST_FIX.get() = None };
-            LATEST_STATUS.store(0, Ordering::Release);
+            // SAFETY: the child is single-threaded and self still holds GNSS_FDS_LOCK.
+            for entry in unsafe { &mut *GNSS_FDS.get() } {
+                entry.fix = None;
+                entry.status = 0;
+            }
         }
         // Dropping self releases this process's copy, including on a failed fork.
     }
 }
 
-fn record_latest_fix(fix: GnssFix) {
-    let _hold = Hold::new(&LATEST_FIX_LOCK);
-    // SAFETY: guarded by LATEST_FIX_LOCK.
-    unsafe { *LATEST_FIX.get() = Some(fix) };
+// A detached proxy can outlive close and numeric fd reuse. Only its own open
+// may receive updates, even if a late HAL event was already in the socket.
+fn update_reading(session: usize, update: impl FnOnce(&mut GnssFdEntry)) {
+    let _hold = Hold::new(&GNSS_FDS_LOCK);
+    // SAFETY: guarded by GNSS_FDS_LOCK.
+    let entries = unsafe { &mut *GNSS_FDS.get() };
+    if let Some(entry) = entries.iter_mut().find(|e| e.session == session) {
+        update(entry);
+    }
 }
 
-/// Returns the most recent structured [`GnssFix`] received from xnuhost's GNSS HAL, if any.
-pub fn latest_fix() -> Option<GnssFix> {
-    let _hold = Hold::new(&LATEST_FIX_LOCK);
-    // SAFETY: guarded by LATEST_FIX_LOCK.
-    unsafe { *LATEST_FIX.get() }
+fn reading(fd: c_int) -> (Option<GnssFix>, i32) {
+    let _hold = Hold::new(&GNSS_FDS_LOCK);
+    // SAFETY: guarded by GNSS_FDS_LOCK.
+    let entries = unsafe { &*GNSS_FDS.get() };
+    entries.iter().find(|e| e.fd == fd).map(|e| (e.fix, e.status)).unwrap_or_default()
 }
 
-/// Returns the most recent `IGnssCallback.GnssStatusValue` reported by xnuhost's GNSS HAL.
-pub fn latest_status() -> i32 {
-    LATEST_STATUS.load(Ordering::Acquire)
-}
-
-fn register_fd(fd: c_int, mode: GnssMode) {
+fn register_fd(fd: c_int, mode: GnssMode) -> usize {
+    let session = NEXT_SESSION.fetch_add(1, Ordering::Relaxed);
     let _hold = Hold::new(&GNSS_FDS_LOCK);
     // SAFETY: guarded by GNSS_FDS_LOCK.
     unsafe {
         let v = &mut *GNSS_FDS.get();
         v.retain(|e| e.fd != fd);
-        v.push(GnssFdEntry { fd, mode, termios: DarwinGnssTermios::default() });
+        v.push(GnssFdEntry { fd, session, mode, termios: DarwinGnssTermios::default(), fix: None, status: 0 });
         GNSS_FD_COUNT.store(v.len(), Ordering::Release);
     }
+    session
 }
 
 /// Fast check whether `fd` is an active guest GNSS descriptor.
@@ -671,20 +675,25 @@ pub fn ioctl(fd: c_int, req: u32, arg: u64) -> Option<Sys> {
             if !valid_guest_range(arg, size_of::<GnssFix>() as u64) {
                 return Some(Sys::fail(d::EFAULT_));
             }
-            let Some(fix) = latest_fix() else {
+            let Some(fix) = reading(fd).0 else {
                 return Some(Sys::fail(d::EAGAIN_));
             };
             // SAFETY: valid_guest_range verified 88 writable bytes above.
             unsafe { ptr::write_unaligned(arg as usize as *mut GnssFix, fix) };
             Some(Sys::ok(0))
         }
-        GNSS_IOC_SET_INTERVAL => {
-            if !valid_guest_range(arg, size_of::<i32>() as u64) {
+        GNSS_IOC_SET_INTERVAL | GNSS_IOC_SET_ACCURACY => {
+            let mut value = 0i32;
+            if !crate::trap::copy_in((&raw mut value).cast(), arg, size_of::<i32>()) {
                 return Some(Sys::fail(d::EFAULT_));
             }
-            // SAFETY: valid_guest_range verified 4 readable bytes above.
-            let interval_ms = unsafe { ptr::read_unaligned(arg as usize as *const i32) };
-            let frame = encode_interval_ctrl(interval_ms);
+            let frame = if req == GNSS_IOC_SET_INTERVAL {
+                encode_interval_ctrl(value)
+            } else if matches!(value, 1 | 2) {
+                encode_wire_frame(WIRE_KIND_CTRL, CTRL_ACCURACY, &[value as u8]).expect("one byte fits")
+            } else {
+                return Some(Sys::fail(d::EINVAL_));
+            };
             // SAFETY: send(MSG_NOSIGNAL) onto the guest socketpair fd forwards WIRE_KIND_CTRL to proxy_loop -> gnss.sock.
             let n = unsafe { libc::send(fd, frame.as_ptr().cast(), frame.len(), libc::MSG_NOSIGNAL) };
             if n < 0 {
@@ -699,7 +708,7 @@ pub fn ioctl(fd: c_int, req: u32, arg: u64) -> Option<Sys> {
             if !valid_guest_range(arg, size_of::<i32>() as u64) {
                 return Some(Sys::fail(d::EFAULT_));
             }
-            let status = latest_status();
+            let status = reading(fd).1;
             // SAFETY: valid_guest_range verified 4 writable bytes above.
             unsafe { ptr::write_unaligned(arg as usize as *mut i32, status) };
             Some(Sys::ok(0))
@@ -755,6 +764,7 @@ struct ProxyArgs {
     guest_side: c_int,
     host_side: c_int,
     mode: GnssMode,
+    session: usize,
 }
 
 fn write_all_fd(fd: c_int, mut data: &[u8]) -> bool {
@@ -775,7 +785,7 @@ fn write_all_fd(fd: c_int, mut data: &[u8]) -> bool {
     true
 }
 
-fn proxy_loop(guest_side: c_int, host_side: c_int, mode: GnssMode) {
+fn proxy_loop(guest_side: c_int, host_side: c_int, mode: GnssMode, session: usize) {
     let mut h2g = WireFramer::new();
     let mut g2h = WireFramer::new();
     let mut buf = [0u8; 4096];
@@ -831,7 +841,7 @@ fn proxy_loop(guest_side: c_int, host_side: c_int, mode: GnssMode) {
                 match kind {
                     WIRE_KIND_FIX => {
                         if let Some(fix) = GnssFix::decode_wire(&payload) {
-                            record_latest_fix(fix);
+                            update_reading(session, |entry| entry.fix = Some(fix));
                             if mode == GnssMode::Binary && !write_all_fd(guest_side, &payload) {
                                 break 'outer;
                             }
@@ -844,7 +854,7 @@ fn proxy_loop(guest_side: c_int, host_side: c_int, mode: GnssMode) {
                     }
                     WIRE_KIND_STATUS if payload.len() >= 4 => {
                         let code = i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]);
-                        LATEST_STATUS.store(code, Ordering::Release);
+                        update_reading(session, |entry| entry.status = code);
                     }
                     _ => {}
                 }
@@ -854,6 +864,11 @@ fn proxy_loop(guest_side: c_int, host_side: c_int, mode: GnssMode) {
         }
     }
 
+    // HAL failure can end the stream before the guest closes its descriptor.
+    update_reading(session, |entry| {
+        entry.fix = None;
+        entry.status = 0;
+    });
     // SAFETY: closes both proxy ends; closing host_side triggers xnuhost HAL stop() + close().
     unsafe {
         libc::close(guest_side);
@@ -864,12 +879,12 @@ fn proxy_loop(guest_side: c_int, host_side: c_int, mode: GnssMode) {
 extern "C" fn proxy_entry(arg: *mut c_void) -> *mut c_void {
     // SAFETY: arg was created by Box::into_raw(Box::new(ProxyArgs { .. })) in open_device_to.
     let args = unsafe { Box::from_raw(arg.cast::<ProxyArgs>()) };
-    proxy_loop(args.guest_side, args.host_side, args.mode);
+    proxy_loop(args.guest_side, args.host_side, args.mode, args.session);
     ptr::null_mut()
 }
 
-fn spawn_proxy(guest_side: c_int, host_side: c_int, mode: GnssMode) -> bool {
-    let raw = Box::into_raw(Box::new(ProxyArgs { guest_side, host_side, mode })).cast::<c_void>();
+fn spawn_proxy(guest_side: c_int, host_side: c_int, mode: GnssMode, session: usize) -> bool {
+    let raw = Box::into_raw(Box::new(ProxyArgs { guest_side, host_side, mode, session })).cast::<c_void>();
     // SAFETY: spawns a detached host thread (signals::create_host_thread masks guest SIGSYS).
     unsafe {
         let mut attr = MaybeUninit::<libc::pthread_attr_t>::uninit();
@@ -930,8 +945,8 @@ pub fn open_device_to(sock_path: &CStr, mode: GnssMode, lflags: c_int) -> Result
             libc::fcntl(pair[1], libc::F_SETFL, fl & !libc::O_NONBLOCK);
         }
 
-        register_fd(pair[0], mode);
-        if !spawn_proxy(pair[1], host_fd, mode) {
+        let session = register_fd(pair[0], mode);
+        if !spawn_proxy(pair[1], host_fd, mode, session) {
             close_fd(pair[0]);
             libc::close(pair[0]);
             libc::close(pair[1]);
@@ -949,6 +964,33 @@ mod tests {
     use std::io::{Read, Write};
     use std::os::unix::net::UnixListener;
     use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn retired_proxy_cannot_publish_to_another_client_or_reused_fd() {
+        use std::os::fd::AsRawFd;
+        use std::os::unix::net::UnixStream;
+
+        let (first, second) = UnixStream::pair().unwrap();
+        let (fd, other) = (first.as_raw_fd(), second.as_raw_fd());
+        let old = register_fd(fd, GnssMode::Binary);
+        register_fd(other, GnssMode::Nmea);
+        let fix = GnssFix { timestamp_ms: 42, ..GnssFix::default() };
+        let publish = |entry: &mut GnssFdEntry| {
+            entry.fix = Some(fix);
+            entry.status = 3;
+        };
+        update_reading(old, publish);
+        assert_eq!(reading(fd), (Some(fix), 3));
+        assert_eq!(reading(other), (None, 0));
+        close_fd(fd);
+        register_fd(fd, GnssMode::Binary);
+        update_reading(old, publish);
+        assert_eq!(reading(fd), (None, 0));
+        let mut out = GnssFix::default();
+        assert_eq!(ioctl(fd, GNSS_IOC_GET_FIX, (&raw mut out) as usize as u64).unwrap().err, d::EAGAIN_);
+        close_fd(fd);
+        close_fd(other);
+    }
 
     #[test]
     fn guest_fork_completes_gnss_updates_and_drops_only_the_childs_cached_reading() {
@@ -985,19 +1027,19 @@ mod tests {
         let updating = Barrier::new(2);
         let pid = std::thread::scope(|scope| {
             scope.spawn(|| {
-                // Hold all three locks at the rendezvous. Complete each synthetic update
+                // Hold both locks at the rendezvous. Complete each synthetic update
                 // before the fork thread can take its own copy of the state.
                 let _socket = Hold::new(&G_SOCKET_LOCK);
                 let _fds = Hold::new(&GNSS_FDS_LOCK);
-                let _fix = Hold::new(&LATEST_FIX_LOCK);
                 updating.wait();
-                // SAFETY: this thread holds all three locks and the fixture has exactly one fd.
+                // SAFETY: this thread holds both locks and the fixture has exactly one fd.
                 unsafe {
                     copy_cstr(&mut *G_SOCKET_PATH.get(), b"/synthetic/gnss.sock");
-                    (&mut *GNSS_FDS.get())[0].termios.ispeed = 38_400;
-                    *LATEST_FIX.get() = Some(fix);
+                    let entry = &mut (&mut *GNSS_FDS.get())[0];
+                    entry.termios.ispeed = 38_400;
+                    entry.fix = Some(fix);
+                    entry.status = 3;
                 }
-                LATEST_STATUS.store(3, Ordering::Release);
             });
             updating.wait();
             let pid = crate::proc::tests::fork_guest_for_test();
@@ -1008,7 +1050,7 @@ mod tests {
                     let mut out = GnssFix::default();
                     let empty = ioctl(fd, GNSS_IOC_GET_FIX, (&raw mut out) as usize as u64)
                         .is_some_and(|r| r.err == d::EAGAIN_);
-                    let valid = finished() && empty && latest_status() == 0;
+                    let valid = finished() && empty && reading(fd).1 == 0;
                     close_fd(fd);
                     libc::_exit(i32::from(!valid || is_gnss_fd(fd)));
                 }
@@ -1021,8 +1063,7 @@ mod tests {
         assert_eq!(unsafe { libc::waitpid(pid, &mut status, 0) }, pid);
         assert_eq!(status, 0);
         assert!(finished());
-        assert_eq!(latest_fix(), Some(fix));
-        assert_eq!(latest_status(), 3);
+        assert_eq!(reading(fd), (Some(fix), 3));
         close_fd(fd);
         // SAFETY: all guarded checks have finished.
         unsafe { libc::alarm(0) };
@@ -1099,7 +1140,6 @@ mod tests {
 
     #[test]
     fn nmea_device_open_poll_ioctl_read_write_and_clean_close() {
-        let _fix = TEST_FIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sock = temp_sock("nmea");
         let listener = UnixListener::bind(sock.to_str().unwrap()).unwrap();
         let fix = sample_fix();
@@ -1168,7 +1208,7 @@ mod tests {
         let mut got_fix = GnssFix::default();
         assert_eq!(ioctl(fd, GNSS_IOC_GET_FIX, (&raw mut got_fix) as usize as u64).unwrap().err, 0);
         assert_eq!(got_fix, fix);
-        assert_eq!(latest_fix(), Some(fix));
+        assert_eq!(reading(fd).0, Some(fix));
 
         // Write interval control frame to the guest fd -> proxy forwards to host socket.
         let ctrl = encode_interval_ctrl(250);
@@ -1188,7 +1228,6 @@ mod tests {
 
     #[test]
     fn binary_device_streams_88_byte_gnss_fix_structs() {
-        let _fix = TEST_FIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let sock = temp_sock("bin");
         let listener = UnixListener::bind(sock.to_str().unwrap()).unwrap();
         let fix = sample_fix();
@@ -1227,8 +1266,7 @@ mod tests {
     }
 
     #[test]
-    fn status_and_set_interval_ioctls_roundtrip() {
-        let _fix = TEST_FIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    fn status_interval_and_accuracy_ioctls_roundtrip() {
         let sock = temp_sock("status-ioctl");
         let listener = UnixListener::bind(sock.to_str().unwrap()).unwrap();
         let fix = sample_fix();
@@ -1242,19 +1280,15 @@ mod tests {
 
             let mut framer = WireFramer::new();
             let mut buf = [0u8; 256];
-            let mut got_interval = None;
+            let mut controls = Vec::new();
             loop {
                 let n = conn.read(&mut buf).unwrap();
                 if n == 0 {
                     break;
                 }
-                for (kind, _, payload) in framer.feed(&buf[..n]) {
-                    if kind == WIRE_KIND_CTRL && payload.len() >= 4 {
-                        got_interval = Some(i32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]));
-                    }
-                }
+                controls.extend(framer.feed(&buf[..n]));
             }
-            got_interval
+            controls
         });
 
         let fd = open_device_to(&sock, GnssMode::Binary, 0).expect("open /dev/gnss");
@@ -1270,15 +1304,36 @@ mod tests {
         let mut status: i32 = 0;
         assert_eq!(ioctl(fd, GNSS_IOC_GET_STATUS, (&raw mut status) as usize as u64).unwrap().err, 0);
         assert_eq!(status, 3);
-        assert_eq!(latest_status(), 3);
+        assert_eq!(reading(fd).1, 3);
 
-        let want_ms: i32 = 500;
-        assert_eq!(ioctl(fd, GNSS_IOC_SET_INTERVAL, (&raw const want_ms) as usize as u64).unwrap().err, 0);
+        let page = crate::vm::test_guest_page();
+        let control = |request, value: i32| {
+            assert!(crate::trap::copy_out(page + 1, (&raw const value).cast(), 4));
+            ioctl(fd, request, page + 1).unwrap().err
+        };
+        assert_eq!(control(GNSS_IOC_SET_INTERVAL, 500), 0);
+        assert_eq!(control(GNSS_IOC_SET_ACCURACY, 1), 0);
+        assert_eq!(control(GNSS_IOC_SET_ACCURACY, 0), d::EINVAL_);
+        assert_eq!(control(GNSS_IOC_SET_ACCURACY, 3), d::EINVAL_);
+        assert_eq!(control(GNSS_IOC_SET_ACCURACY, 2), 0);
+        // SAFETY: this test owns the entire mapping.
+        unsafe {
+            assert_eq!(libc::mprotect(page as *mut c_void, crate::vm::kPage as usize, libc::PROT_NONE), 0);
+            assert_eq!(ioctl(fd, GNSS_IOC_SET_ACCURACY, page).unwrap().err, d::EFAULT_);
+            assert_eq!(libc::munmap(page as *mut c_void, crate::vm::kPage as usize), 0);
+        }
 
         close_fd(fd);
         // SAFETY: fd is exclusively owned by this test.
         unsafe { libc::close(fd) };
-        assert_eq!(host_thread.join().unwrap(), Some(500));
+        assert_eq!(
+            host_thread.join().unwrap(),
+            vec![
+                (WIRE_KIND_CTRL, 0, 500i32.to_le_bytes().to_vec()),
+                (WIRE_KIND_CTRL, CTRL_ACCURACY, vec![1]),
+                (WIRE_KIND_CTRL, CTRL_ACCURACY, vec![2]),
+            ]
+        );
         let _ = std::fs::remove_file(sock.to_str().unwrap());
     }
 }

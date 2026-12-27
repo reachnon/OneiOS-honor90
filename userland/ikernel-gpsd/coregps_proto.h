@@ -51,6 +51,8 @@ _Static_assert(sizeof(OneiOSGnssFix) == 88, "OneiOSGnssFix ABI must be 88 bytes"
 #define ONEIOS_GNSS_IOC_GET_FIX      0x40584701UL
 #define ONEIOS_GNSS_IOC_SET_INTERVAL 0x80044702UL
 #define ONEIOS_GNSS_IOC_GET_STATUS   0x40044703UL
+/* Darwin _IOW('G', 4, uint32_t). Demand is released by closing the descriptor. */
+#define ONEIOS_GNSS_IOC_SET_ACCURACY 0x80044704UL
 
 /* `proto::gpsd::Request::Type` (24B156 CoreGPS-367.0.2) */
 typedef enum {
@@ -71,6 +73,22 @@ typedef enum {
     COREGPS_REQ_START_EMERGENCY_POSITION = 60,
     COREGPS_REQ_STOP_EMERGENCY_POSITION = 61,
 } CoreGpsRequestType;
+
+/* Independent subscriptions on one XPC connection. A failed START acquires none. */
+enum {
+    COREGPS_NORMAL = 1,
+    COREGPS_EMERGENCY_PREEMPTIVE = 2,
+    COREGPS_EMERGENCY_POSITION = 4,
+};
+uint8_t coregps_subscriptions(uint8_t current, int32_t request, bool start_ok);
+
+enum {
+    COREGPS_NO_HINT = 0,
+    COREGPS_BALANCED = 1,
+    COREGPS_HIGH = 2,
+};
+uint32_t coregps_client_accuracy(bool system, bool active, double started, double stopped, double meters);
+uint32_t coregps_session_accuracy(uint8_t subscriptions, uint32_t hint, uint64_t query, uint64_t current);
 
 /* `proto::gpsd::Indication::Type` (24B156 CoreGPS-367.0.2) */
 typedef enum {

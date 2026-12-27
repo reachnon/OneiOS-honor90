@@ -374,6 +374,14 @@ pub fn wake_all(w: &AtomicU32) {
 /// interrupted, when given, says a signal ended the wait (futex EINTR) rather than a
 /// wake: the caller decides whether to re-enter or report it, as XNU's abortable waits do.
 pub fn wait(w: &AtomicU32, expect: u32, timeout_ns: i64, interrupted: Option<&mut bool>) -> bool {
+    // Messages may arrive between releasing the queue lock and this call.
+    // The futex still compares atomically if the value changes after this load.
+    if w.load(Ordering::Acquire) != expect {
+        if let Some(i) = interrupted {
+            *i = false;
+        }
+        return true;
+    }
     let ts;
     let mut tp: *const libc::timespec = ptr::null();
     if timeout_ns >= 0 {

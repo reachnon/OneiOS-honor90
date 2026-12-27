@@ -70,7 +70,7 @@ pub struct RequestHeader {
 pub enum SessionAction {
     /// Open `/dev/gnss` (lazily starting Android `IGnss/default`) and emit `START_COMPLETED` + `STATUS`.
     StartGnss,
-    /// Close `/dev/gnss` (releasing Android `IGnss/default` for One UI) and emit `STOP_COMPLETED` + `STATUS`.
+    /// Release the matching subscription and emit `STOP_COMPLETED` + `STATUS`. Close on the last release.
     StopGnss,
     /// Emit `STATUS` (`is_device_initialized = true`) without opening `/dev/gnss`.
     ReplyStatus,
@@ -82,6 +82,7 @@ pub enum SessionAction {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct GpsdSessionState {
     pub active: bool,
+    subscriptions: u8,
     pub boot_time_ns: u64,
     pub device_start_ns: u64,
     pub fixes_sent: u64,
@@ -89,7 +90,7 @@ pub struct GpsdSessionState {
 
 impl GpsdSessionState {
     pub fn new(boot_time_ns: u64) -> Self {
-        Self { active: false, boot_time_ns, device_start_ns: boot_time_ns, fixes_sent: 0 }
+        Self { active: false, subscriptions: 0, boot_time_ns, device_start_ns: boot_time_ns, fixes_sent: 0 }
     }
 
     /// Maps an incoming `proto::gpsd::Request` to its on-demand session action.
@@ -119,24 +120,33 @@ impl GpsdSessionState {
             return (SessionAction::NoOp, Vec::new());
         }
         let action = Self::classify_request(req.req_type);
+        // Match coregps_subscriptions in the guest. Reset/exit release all
+        // subscriptions of this owner, ordinary and emergency stops only one.
+        let subscription = match req.req_type {
+            REQ_START | REQ_STOP => 1,
+            REQ_START_EMERGENCY_PREEMPTIVE | REQ_STOP_EMERGENCY_PREEMPTIVE => 2,
+            REQ_START_EMERGENCY_POSITION | REQ_STOP_EMERGENCY_POSITION => 4,
+            _ => u8::MAX,
+        };
         let mut out = Vec::new();
         match action {
             SessionAction::StartGnss => {
                 let rc = if gnss_available {
+                    self.subscriptions |= subscription;
                     if !self.active {
                         self.active = true;
                         self.device_start_ns = now_ns;
                     }
                     RESULT_SUCCESS
                 } else {
-                    self.active = false;
                     RESULT_UNAVAILABLE
                 };
                 out.push(encode_start_completed(req.req_type, now_ns, rc));
                 out.push(self.encode_status(req.req_type, now_ns));
             }
             SessionAction::StopGnss => {
-                self.active = false;
+                self.subscriptions &= !subscription;
+                self.active = self.subscriptions != 0;
                 out.push(encode_stop_completed(req.req_type, now_ns, RESULT_SUCCESS));
                 out.push(self.encode_status(req.req_type, now_ns));
             }
@@ -562,8 +572,25 @@ mod tests {
     }
 
     #[test]
+    fn subscriptions_are_idempotent_and_scoped_to_their_connection() {
+        let mut active = GpsdSessionState::new(0);
+        let mut idle = GpsdSessionState::new(0);
+        let request = |req_type| RequestHeader { req_type, has_type: true, ..Default::default() };
+        active.handle_request(request(REQ_START), 10, true);
+        active.handle_request(request(REQ_START), 11, true);
+        active.handle_request(request(REQ_START_EMERGENCY_POSITION), 12, true);
+        idle.handle_request(request(REQ_START), 13, false);
+        active.handle_request(request(REQ_STOP), 14, true);
+        let fix = GnssFix { flags: HAS_LAT_LONG, ..Default::default() };
+        assert!(active.encode_fix(&fix, 15, 1_700_000_000_000).is_some());
+        assert!(idle.encode_fix(&fix, 15, 1_700_000_000_000).is_none());
+        assert_eq!(active.device_start_ns, 10);
+        active.handle_request(request(REQ_STOP_EMERGENCY_POSITION), 16, true);
+        assert!(!active.active);
+    }
+
+    #[test]
     fn end_to_end_gnss_sock_to_dev_gnss_to_coregps_pvtm_indication() {
-        let _fix = crate::gnss::TEST_FIX_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         static SEQ: AtomicUsize = AtomicUsize::new(0);
         let sock_path = std::env::temp_dir().join(format!(
             "ikernel-gnss-locd-{}-{}.sock",

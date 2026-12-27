@@ -16,6 +16,7 @@ use crate::{darwin, gpu, identity, macho, pacga, path, trap, vm};
 pub(crate) mod airplay;
 pub(crate) mod preflight;
 pub(crate) mod radio;
+pub(crate) mod readahead;
 pub(crate) mod tsd;
 
 #[repr(C)]
@@ -256,7 +257,7 @@ fn to_host_prot(p: u32) -> c_int {
     r
 }
 
-fn map_cache_file(host_path: &CStr, first: bool) {
+fn map_cache_file(host_path: &CStr, first: bool, readable: &mut Vec<vm::Range>) {
     // SAFETY: host_path is a valid NUL-terminated path.
     let fd = unsafe { libc::open(host_path.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
     if fd < 0 {
@@ -308,6 +309,9 @@ fn map_cache_file(host_path: &CStr, first: bool) {
             fatal!("map %s @%#llx: %s", host_path.as_ptr(), cm.addr as c_ulonglong, errstr());
         }
         vm::mark(cm.addr, cm.size, true);
+        if cm.init_prot & 1 != 0 {
+            readable.push(vm::Range { lo: cm.addr, hi: cm.addr + cm.size });
+        }
         if (cm.init_prot & 6) == 4 {
             tsd::add_map(tsd::ExecMap {
                 lo: cm.addr,
@@ -787,36 +791,38 @@ fn patch_pages_words(patches: &mut [(u64, u32)]) {
     }
 }
 
-// An image of the shared cache: its Mach-O header's address and its path.
-fn cache_images() -> Vec<(u64, &'static [u8])> {
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct ImageInfo {
-        address: u64,
-        mod_time: u64,
-        inode: u64,
-        path_offset: u32,
-        pad: u32,
-    }
-
-    // SAFETY: g_cache.base is set by map_cache_file.
-    let base = unsafe { (*g_cache.get()).base };
-    if base == 0 {
+// Image names live in the cache. Bound the table and every string before either
+// instruction scanning or the inherited launch index consumes them.
+//
+// SAFETY: ranges describe readable cache mappings that must outlive the returned names.
+unsafe fn cache_images(base: u64, ranges: &[vm::Range]) -> Vec<(u64, &[u8])> {
+    let view = |addr, limit: usize| {
+        let r = ranges.iter().find(|r| r.lo <= addr && addr < r.hi)?;
+        let len = limit.min((r.hi - addr) as usize);
+        // SAFETY: the caller owns the readable mappings, and len stops at the mapping boundary.
+        Some(unsafe { core::slice::from_raw_parts(addr as *const u8, len) })
+    };
+    let Some(header) = view(base, 0x1c8).filter(|s| s.len() == 0x1c8) else { return Vec::new() };
+    let offset = rd_u32(&header[0x1c0..]);
+    let count = rd_u32(&header[0x1c4..]) as usize;
+    if offset == 0 || count == 0 || count > 20000 {
         return Vec::new();
     }
-    // SAFETY: base + 0x1c0 is inside the mapped dyld_cache_header.
-    let images: [u32; 2] = unsafe { ptr::read_unaligned((base + 0x1c0) as *const [u32; 2]) }; // imagesOffset, imagesCount
-    if images[1] > 20000 {
+    let bytes = count * 32; // sizeof(dyld_cache_image_info)
+    let Some(table) = view(base + u64::from(offset), bytes).filter(|s| s.len() == bytes) else {
         return Vec::new();
-    }
-    let table = base + u64::from(images[0]);
-    (0..u64::from(images[1]))
-        .map(|i| {
-            // SAFETY: reads image table entry and its path from the mapped shared cache.
-            unsafe {
-                let info = ptr::read_unaligned((table + i * size_of::<ImageInfo>() as u64) as *const ImageInfo);
-                (info.address, CStr::from_ptr((base + u64::from(info.path_offset)) as *const c_char).to_bytes())
+    };
+    table
+        .chunks_exact(32)
+        .filter_map(|info| {
+            let address = rd_u64(info);
+            let offset = rd_u32(&info[24..]);
+            if offset == 0 || view(address, 32)?.len() != 32 {
+                return None;
             }
+            let raw = view(base + u64::from(offset), path::kMax)?;
+            let name = CStr::from_bytes_until_nul(raw).ok()?.to_bytes();
+            (!name.is_empty()).then_some((address, name))
         })
         .collect()
 }
@@ -1148,7 +1154,8 @@ pub fn map_shared_cache(guest_dir: &CStr) {
     if !dir.resolve_file(kCacheFile, &mut main_path) {
         fatal!("cannot resolve %s/%s", guest_dir.as_ptr(), kCacheFile.as_ptr());
     }
-    map_cache_file(cbuf(&main_path), true);
+    let mut readable = Vec::new();
+    map_cache_file(cbuf(&main_path), true, &mut readable);
     // SAFETY: single-threaded read after map_cache_file.
     if unsafe { (*g_cache.get()).base } == 0 {
         fatal!("no shared cache at %s", main_path.as_ptr().cast::<c_char>());
@@ -1168,7 +1175,7 @@ pub fn map_shared_cache(guest_dir: &CStr) {
         if !dir.resolve_file(d_name, &mut p) {
             fatal!("cannot resolve %s/%s", guest_dir.as_ptr(), d_name.as_ptr());
         }
-        map_cache_file(cbuf(&p), false);
+        map_cache_file(cbuf(&p), false, &mut readable);
     }
     // SAFETY: closes DIR* owned by this function.
     unsafe { libc::closedir(d) };
@@ -1194,7 +1201,8 @@ pub fn map_shared_cache(guest_dir: &CStr) {
             restore_replaced_words(host);
         }
     }
-    let images = cache_images();
+    // SAFETY: all readable mappings are live and stable during single-threaded cache setup.
+    let images = unsafe { cache_images((*g_cache.get()).base, &readable) };
     patch_shared_cache_fast_svc(&images);
     patch_shared_cache_pacga(&images);
     tsd::patch_shared_cache(&images);
@@ -1249,6 +1257,7 @@ pub fn map_shared_cache(guest_dir: &CStr) {
         }
         (cache, *g_nro_ranges.get(), *g_nwr_maps.get(), *g_nwr_files.get())
     };
+    readahead::index_cache(&images);
     ilog!(
         kLoad,
         "shared cache base %#llx size %#llx dyld %#llx entry %#llx (ro %d ranges, wr %d maps/%d files)",
@@ -1267,6 +1276,7 @@ pub fn map_shared_cache(guest_dir: &CStr) {
 /// remaps the writable subcache data segments; otherwise performs a full vm::reset +
 /// map_shared_cache.
 pub fn reset_and_map_shared_cache(guest_dir: &CStr) {
+    readahead::reset_for_exec();
     // SAFETY: single-threaded exec path reads cache reuse metadata.
     let can_reuse = unsafe { *g_cache_ready.get() && !vm::ro_cache_dirty() && guest_dir == cbuf(&*g_cache_dir.get()) };
     if can_reuse {
@@ -1367,6 +1377,13 @@ struct LinkerIndex {
 }
 
 impl LinkerIndex {
+    fn eligible(filetype: u32, resolved_host: &CStr) -> bool {
+        // iOS loads the system linker directly. On macOS, a symlink into a writable
+        // volume must still take the full scan even when requested as /usr/lib/dyld.
+        filetype == 7
+            && (!darwin::g_macos_ssv.load(Ordering::Relaxed) || darwin::is_macos_sealed_host_path(resolved_host))
+    }
+
     fn candidates<'a>(cache: &'a std::sync::OnceLock<Self>, key: LinkerSegment, text: &[u32]) -> Option<&'a [u32]> {
         const LIMIT: usize = 16384;
         if key.len > u32::MAX as u64 || key.len / 4 != text.len() as u64 {
@@ -1410,7 +1427,8 @@ pub fn rewrite_tpidrro(addr: u64, len: u64) {
         return;
     }
     // SAFETY: caller supplies a writable code range [addr, addr + len) aligned for 32-bit ARM64 instructions.
-    rewrite_reads(unsafe { core::slice::from_raw_parts_mut(addr as *mut u32, (len / 4) as usize) });
+    let text = unsafe { core::slice::from_raw_parts_mut(addr as *mut u32, (len / 4) as usize) };
+    readahead::scan(addr, len, || rewrite_reads(text));
 }
 
 fn rewrite_reads(text: &mut [u32]) {
@@ -1578,6 +1596,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         dyld_tramp = slide + aligned_total;
     }
     let mut off: u32 = 0;
+    let mut prefetch_left = readahead::EXE_BUDGET;
     for _ in 0..ncmds {
         let mut cmd = 0u32;
         let size = macho::command_at(&cmds, sizeofcmds, off, &mut cmd);
@@ -1587,6 +1606,9 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         }
         let c = &cmds[off as usize..(off + size) as usize];
         image.read_metadata(cmd, c);
+        if filetype == 2 {
+            readahead::dependency(cmd, c);
+        }
         if filetype == 2 && cmd == 0x1d && size >= 16 {
             // LC_CODE_SIGNATURE: populate executable_cdhash for KernelArgs apple[].
             let dataoff = u64::from(rd_u32(&c[8..]));
@@ -1657,7 +1679,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         // SAFETY: mmap just returned a writable, page-aligned private
                         // mapping of this slice. Ignore any trailing partial instruction.
                         let text = unsafe { core::slice::from_raw_parts_mut(r.cast::<u32>(), (filesize / 4) as usize) };
-                        let candidates = if filetype == 7 && darwin::is_macos_sealed_host_path(cbuf(&host)) {
+                        let candidates = if LinkerIndex::eligible(filetype, cbuf(&host)) {
                             LinkerIndex::candidates(&DYLD, LinkerSegment::new(&st, base + fileoff, filesize), text)
                         } else {
                             None
@@ -1665,7 +1687,11 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         let mut sites = if let Some(index) = candidates {
                             rewrite_indexed(text, index, fast)
                         } else {
-                            rewrite_reads(text);
+                            if filetype == 2 {
+                                readahead::scan(vmaddr, mapped, || rewrite_reads(text));
+                            } else {
+                                rewrite_reads(text);
+                            }
                             Vec::new()
                         };
                         if fast {
@@ -1706,6 +1732,11 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                     }
                     // SAFETY: restores the segment's target protection.
                     unsafe { libc::mprotect(r, mapped as usize, prot) };
+                    if filetype == 2 && initprot & 5 == 1 && prefetch_left != 0 {
+                        let take = mapped.min(prefetch_left);
+                        readahead::willneed(vmaddr, take);
+                        prefetch_left -= take;
+                    }
                     if fileoff == 0 {
                         mh = vmaddr;
                     }
@@ -2079,6 +2110,29 @@ mod tests {
         assert!(is_safe_svc_next(0x54000043));
         assert!(is_safe_svc_next(0x54000042));
         assert!(!is_safe_svc_next(0xD503201F));
+    }
+
+    #[test]
+    fn linker_index_accepts_ios_and_only_the_resolved_sealed_tree_on_mac() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        path::set_root(c"/ikernel-test-root");
+        let system = c"/ikernel-test-root/usr/lib/dyld";
+        darwin::g_macos_ssv.store(false, Ordering::Relaxed);
+        assert!(LinkerIndex::eligible(7, system));
+        assert!(!LinkerIndex::eligible(2, system));
+        darwin::g_macos_ssv.store(true, Ordering::Relaxed);
+        assert!(LinkerIndex::eligible(7, system));
+        assert!(LinkerIndex::eligible(7, c"/ikernel-test-root/System/Library/dyld"));
+        for path in [
+            c"/ikernel-test-root/usr/local/dyld",
+            c"/ikernel-test-root/System/Volumes/Data/dyld",
+            c"/ikernel-test-root/System/Volumes/Hardware/dyld",
+            c"/ikernel-test-root2/usr/lib/dyld",
+        ] {
+            assert!(!LinkerIndex::eligible(7, path));
+        }
     }
 
     #[test]

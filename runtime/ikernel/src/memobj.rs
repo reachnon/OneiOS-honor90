@@ -1028,6 +1028,44 @@ fn reclaim_dead_remote() {
     }
 }
 
+// An arm64 cache operation faults untouched JIT pages in just like a load.
+// On a later executable fault the host synchronizes the new page itself.
+fn clear_code_cache(beg: u64, end: u64) {
+    #[cfg(target_arch = "aarch64")]
+    resident_runs(beg, end, vm::clear_cache);
+    #[cfg(not(target_arch = "aarch64"))]
+    vm::clear_cache(beg, end);
+}
+
+#[cfg(any(target_arch = "aarch64", test))]
+fn resident_runs(mut at: u64, end: u64, mut flush: impl FnMut(u64, u64)) {
+    let page = vm::host_page();
+    let mut bits = [0u8; 1024];
+    let mut run = at;
+    while at < end {
+        let n = (end - at).min(bits.len() as u64 * page);
+        // SAFETY: mincore validates the range and returns one byte per host page.
+        // If unavailable, include this entire batch in the next flush.
+        if at % page != 0 || unsafe { libc::mincore(at as *mut _, n as usize, bits.as_mut_ptr().cast()) } != 0 {
+            at += n;
+            continue;
+        }
+        for &bit in &bits[..n.div_ceil(page) as usize] {
+            let next = at + page.min(end - at);
+            if bit & 1 == 0 {
+                if run < at {
+                    flush(run, at);
+                }
+                run = next;
+            }
+            at = next;
+        }
+    }
+    if run < at {
+        flush(run, at);
+    }
+}
+
 fn realize_remote_map(eid: i32, addr: u64, len: u64, offset: u64, prot: c_int, use_private: bool) -> bool {
     let mut p: PathBuf = [0; path::kMax + 64];
     file_of(eid, &mut p);
@@ -1059,7 +1097,7 @@ fn realize_remote_map(eid: i32, addr: u64, len: u64, offset: u64, prot: c_int, u
         }
     }
     if prot & PROT_EXEC != 0 {
-        vm::clear_cache(addr, addr + len);
+        clear_code_cache(addr, addr + len);
     }
     vm::mark(addr, len, true);
     bump_maps_gen(addr, addr.saturating_add(len));
@@ -2358,6 +2396,22 @@ fn zero_refused_at(addr: u64) -> c_int {
     }
 }
 
+// Discard shared anonymous pages through all aliases. The GPU may retain
+// pages of a memfd or dma-buf, so never punch holes in those mappings.
+fn give_back_shared(lo: u64, hi: u64, path: &[u8]) -> bool {
+    let path = trim_spaces(path);
+    let path = &path[..crate::global::cstrlen(path)];
+    let page = vm::host_page();
+    if !matches!(path, b"/dev/zero" | b"/dev/zero (deleted)") || lo >= hi || lo % page != 0 || hi % page != 0 {
+        return false;
+    }
+    if !(lo..hi).step_by(page as usize).all(can_store) {
+        return false;
+    }
+    // SAFETY: the caller identified a shared anonymous, writable mapping.
+    unsafe { libc::madvise(lo as *mut c_void, (hi - lo) as usize, libc::MADV_REMOVE) == 0 }
+}
+
 static zeroes: [u8; vm::kPage as usize] = [0; vm::kPage as usize];
 
 // zero() for the writable pages [lo, hi) of whatever mappings are there, in order: each is
@@ -2368,6 +2422,9 @@ fn zero_mappings(lo: u64, hi: u64) -> c_int {
     visit_maps(lo, |map_lo, map_hi, _, prot, shared, path| {
         kr = if map_lo > at { kKernInvalidAddress } else { zero_refusal(at, prot, shared, path) };
         let end = map_hi.min(hi);
+        if kr == 0 && shared && give_back_shared(at, end, path) {
+            at = end;
+        }
         while kr == 0 && at < end {
             let n = (vm::round_down(at) + vm::kPage).min(end) - at;
             // All of the guest page or none of it: what it maps may end inside.
@@ -3304,7 +3361,7 @@ pub fn make_entry(size: &mut u64, offset: u64, permission: u32, parent: u32, nam
                     return kr;
                 }
                 if s.prot & PROT_EXEC != 0 {
-                    vm::clear_cache(s.lo, s.hi);
+                    clear_code_cache(s.lo, s.hi);
                 }
             }
             for s in &slices {
@@ -3570,7 +3627,7 @@ pub fn map_entry(
     // SAFETY: our fd.
     unsafe { libc::close(fd) };
     if prot & PROT_EXEC != 0 {
-        vm::clear_cache(addr, addr + len);
+        clear_code_cache(addr, addr + len);
     }
     if !tracked {
         let mut lg = LocalGuard::new();
@@ -3783,7 +3840,7 @@ pub fn remap(
             return kr;
         }
         if dst_prot & PROT_EXEC != 0 {
-            vm::clear_cache(addr, addr + len);
+            clear_code_cache(addr, addr + len);
         }
         *addr_io = addr + off_in_page;
         *cur = dst_prot;
@@ -3858,7 +3915,7 @@ pub fn remap(
         }
     }
     if dst_prot & PROT_EXEC != 0 {
-        vm::clear_cache(addr, addr + len);
+        clear_code_cache(addr, addr + len);
     }
     bump_maps_gen(addr, addr.saturating_add(len));
     *addr_io = addr + off_in_page;
@@ -4200,6 +4257,63 @@ mod tests {
 
     // Tests share the process-global LocalMap and CompletedRemote tables; serialize them under default `cargo test`.
     static TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn executable_runs_skip_holes_and_keep_partial_tail() {
+        let page = vm::host_page();
+        let len = 1027 * page;
+        // SAFETY: own the fresh mapping for the duration of the test.
+        unsafe {
+            let p = libc::mmap(
+                ptr::null_mut(),
+                len as usize,
+                PROT_READ | PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(p, libc::MAP_FAILED);
+            let lo = p as u64;
+            for i in [1023, 1024, 1026] {
+                ((lo + i * page) as *mut u8).write_volatile(1);
+            }
+            let mut runs = Vec::new();
+            resident_runs(lo, lo + len - 1, |a, b| runs.push((a - lo, b - lo)));
+            assert_eq!(runs, [(1023 * page, 1025 * page), (1026 * page, len - 1)]);
+            runs.clear();
+            resident_runs(lo + 1, lo + page, |a, b| runs.push((a, b)));
+            assert_eq!(runs, [(lo + 1, lo + page)]);
+            assert_eq!(libc::munmap(p, len as usize), 0);
+        }
+    }
+
+    #[test]
+    fn shared_anon_zero_releases_resident_pages_only_for_dev_zero() {
+        let _t = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let lo = vm::test_guest_page();
+        let hi = lo + vm::kPage;
+        // SAFETY: replace only the private guest page reserved above.
+        unsafe {
+            let p = libc::mmap(
+                lo as *mut _,
+                vm::kPage as usize,
+                PROT_READ | PROT_WRITE,
+                libc::MAP_SHARED | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            );
+            assert_eq!(p as u64, lo);
+            p.cast::<u8>().write_volatile(42);
+            assert!(!give_back_shared(lo, hi, b"/memfd:surface"));
+            assert!(!give_back_shared(lo, hi, b"/dev/zero-other"));
+            assert!(!give_back_shared(lo + 1, hi, b"/dev/zero"));
+            assert_eq!(p.cast::<u8>().read_volatile(), 42);
+            assert_eq!(zero_mappings(lo, hi), 0);
+            resident_runs(lo, hi, |_, _| panic!("shared pages remain resident"));
+            assert_eq!(p.cast::<u8>().read_volatile(), 0);
+            assert_eq!(libc::munmap(p, vm::kPage as usize), 0);
+        }
+    }
 
     #[test]
     fn staging_handles_overlap_faults_and_concurrent_copies() {

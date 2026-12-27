@@ -62,6 +62,8 @@ pub struct Settings {
     pub realtime: bool,
     /// ikernel-log=MASK: ikernel's own --log mask ("" none: it logs only its links and its faults)
     pub log: String,
+    /// ikernel-features=LIST: comma-separated iKernel feature switches (`-name` disables a default-on feature)
+    pub features: String,
     /// ikernel-vsync=1|0 (1): vsync pacing in `ikernel` (`0` sets `IKERNEL_VSYNC=0`)
     pub vsync: bool,
     /// ikernel-swap-release=1|0 (1): swap-release pacing in `ikernel` (`0` sets `IKERNEL_SWAP_RELEASE=0`)
@@ -100,6 +102,7 @@ const KEYS: &[&str] = &[
     "ikernel-display-scale",
     "ikernel-realtime",
     "ikernel-log",
+    "ikernel-features",
     "ikernel-vsync",
     "ikernel-swap-release",
     "ikernel-swap-pacing",
@@ -129,6 +132,7 @@ impl Default for Settings {
             display_scale: 0,
             realtime: true,
             log: String::new(),
+            features: String::new(),
             vsync: true,
             swap_release: true,
             swap_pacing: true,
@@ -207,6 +211,14 @@ impl Settings {
                 }
                 self.log = value.to_owned();
             }
+            "ikernel-features" => {
+                if !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b',' | b'-' | b' '))
+                    || value.len() > 256
+                {
+                    return Err(KeyError::Bad);
+                }
+                self.features = value.to_owned();
+            }
             "ikernel-vsync" => self.vsync = parse_bool(value)?,
             "ikernel-swap-release" => self.swap_release = parse_bool(value)?,
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
@@ -259,6 +271,7 @@ impl Settings {
                 "ikernel-display-scale" => self.display_scale = lower.display_scale,
                 "ikernel-realtime" => self.realtime = lower.realtime,
                 "ikernel-log" => self.log.clone_from(&lower.log),
+                "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-vsync" => self.vsync = lower.vsync,
                 "ikernel-swap-release" => self.swap_release = lower.swap_release,
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
@@ -317,6 +330,12 @@ impl Settings {
                 self.gpu_driver = "off".to_owned();
             }
         }
+    }
+
+    /// Whether `ikernel-features` leaves a feature on: the last word on it counts, and no word is on.
+    pub fn feature_on(&self, name: &str) -> bool {
+        let mut words = self.features.rsplit(',').map(str::trim);
+        words.find(|w| w.strip_prefix('-').unwrap_or(w) == name).is_none_or(|w| w == name)
     }
 
     pub fn gpu_host(&self) -> Option<&str> {

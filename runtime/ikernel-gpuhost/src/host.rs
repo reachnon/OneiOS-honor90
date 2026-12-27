@@ -2232,8 +2232,14 @@ impl Host {
                         // replace a dirty device image with the contents of the pages.
                         let mut surf = self.surface_lock.lock().unwrap_or_else(|e| e.into_inner());
                         if let Some(b) = surf.surfaces.get_mut(&(rq.input[0] as u32)) {
-                            if !b.making && !b.releasing && !b.syncing && !b.written && b.writes.is_empty() {
-                                b.cpu_gen += 1;
+                            if !b.making
+                                && !b.releasing
+                                && !b.quarantined
+                                && !b.syncing
+                                && !b.written
+                                && b.writes.is_empty()
+                            {
+                                b.cpu_gen = b.cpu_gen.wrapping_add(1);
                                 unsafe {
                                     store64(s.region().add((b.offset + K_SURFACE_GEN_AT) as usize), b.cpu_gen);
                                 }
@@ -2273,8 +2279,8 @@ impl Host {
                 }
                 gpulink::FRAME_THREAD => {
                     let tid = if rq.scalars_in > 0 { i32::try_from(rq.input[0]).unwrap_or(0) } else { 0 };
-                    let compositor = rq.scalars_in > 1 && rq.input[1] == 1;
-                    rp.result = self.frame_thread(fd, tid, compositor);
+                    let kind = if rq.scalars_in > 1 { rq.input[1] } else { 0 };
+                    rp.result = self.frame_thread(fd, tid, kind);
                 }
                 gpulink::EVENT_EXPORT | gpulink::EVENT_IMPORT | gpulink::METHOD => {
                     if let Some(ref c) = client {
@@ -2349,20 +2355,24 @@ impl Host {
 
     /// A thread of iOS's that carries the frame (`gpulink::FRAME_THREAD`), the caller's own, `compositor` where it
     /// gives the compositor's swaps: it joins the frame hint (`frame_hint.rs`).
-    fn frame_thread(&self, fd: RawFd, tid: i32, compositor: bool) -> i32 {
+    fn frame_thread(&self, fd: RawFd, tid: i32, kind: u64) -> i32 {
         let mut cred = libc::ucred { pid: 0, uid: 0, gid: 0 };
         let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
         let ok = unsafe {
             libc::getsockopt(fd, libc::SOL_SOCKET, libc::SO_PEERCRED, &mut cred as *mut _ as *mut c_void, &mut len) == 0
         };
-        if tid <= 0 || !ok || cred.pid <= 0 {
+        if tid <= 0 || !ok || cred.pid <= 0 || (kind == 2 && tid != cred.pid) {
             return K_IO_RETURN_BAD_ARGUMENT;
         }
         if !std::path::Path::new(&format!("/proc/{}/task/{tid}", cred.pid)).exists() {
             return K_IO_RETURN_BAD_ARGUMENT;
         }
         if self.config.frame_hint {
-            self.frame_hint.add_guest(tid, compositor);
+            if kind == 2 {
+                self.frame_hint.launch(tid);
+            } else {
+                self.frame_hint.add_guest(tid, kind == 1);
+            }
         }
         K_IO_RETURN_SUCCESS
     }
@@ -7695,11 +7705,17 @@ mod tests {
         assert_eq!(h.rpc(client.as_raw_fd(), &comp, &[]).0.result, K_IO_RETURN_SUCCESS);
         assert_eq!(h.host.frame_hint.pending_guests(), vec![(tid, false), (tid, true)]);
 
+        let mut launch = comp;
+        launch.input[1] = 2;
+        launch.input[0] = std::process::id() as u64;
+        assert_eq!(h.rpc(client.as_raw_fd(), &launch, &[]).0.result, K_IO_RETURN_SUCCESS);
+        assert_eq!(h.host.frame_hint.pending_guests().last(), Some(&(std::process::id() as i32, false)));
+
         // Closing frame hints blocks further additions and marks closing.
         h.host.close_frame_hint();
         assert!(h.host.frame_hint.is_closing());
         assert_eq!(h.rpc(client.as_raw_fd(), &app, &[]).0.result, K_IO_RETURN_SUCCESS);
-        assert_eq!(h.host.frame_hint.pending_guests().len(), 2);
+        assert_eq!(h.host.frame_hint.pending_guests().len(), 3);
 
         drop(client);
         server.join().unwrap();
@@ -7711,9 +7727,9 @@ mod tests {
             unsafe { libc::socketpair(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC, 0, sv.as_mut_ptr()) },
             0
         );
-        assert_eq!(disabled.frame_thread(sv[1], tid, true), K_IO_RETURN_SUCCESS);
+        assert_eq!(disabled.frame_thread(sv[1], tid, 1), K_IO_RETURN_SUCCESS);
         assert!(disabled.frame_hint.pending_guests().is_empty());
-        assert_eq!(disabled.frame_thread(sv[1], i32::MAX, true), K_IO_RETURN_BAD_ARGUMENT);
+        assert_eq!(disabled.frame_thread(sv[1], i32::MAX, 1), K_IO_RETURN_BAD_ARGUMENT);
         unsafe {
             libc::close(sv[0]);
             libc::close(sv[1]);

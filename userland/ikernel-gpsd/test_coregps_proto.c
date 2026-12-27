@@ -306,11 +306,56 @@ static void test_edge_cases_and_invalid_fixes(void) {
     assert(n > 0);
 }
 
+static void test_client_subscriptions(void) {
+    uint8_t a = coregps_subscriptions(0, COREGPS_REQ_START, false);
+    assert(a == 0);
+    a = coregps_subscriptions(a, COREGPS_REQ_START, true);
+    a = coregps_subscriptions(a, COREGPS_REQ_START, true);
+    assert(coregps_subscriptions(a, COREGPS_REQ_START_EMERGENCY_POSITION, false) == COREGPS_NORMAL);
+    uint8_t b = coregps_subscriptions(0, COREGPS_REQ_PING, true);
+    assert(a == COREGPS_NORMAL && b == 0);
+    b = coregps_subscriptions(b, COREGPS_REQ_START_EMERGENCY_POSITION, true);
+    b = coregps_subscriptions(b, COREGPS_REQ_START_EMERGENCY_PREEMPTIVE, true);
+    a = coregps_subscriptions(a, COREGPS_REQ_STOP, true);
+    assert(a == 0 && b == (COREGPS_EMERGENCY_POSITION | COREGPS_EMERGENCY_PREEMPTIVE));
+    assert(coregps_subscriptions(b, COREGPS_REQ_STOP, true) == b);
+    assert(coregps_subscriptions(b, COREGPS_REQ_RESET, true) == 0);
+    assert(coregps_subscriptions(b, COREGPS_REQ_EXIT, true) == 0);
+    assert(coregps_subscriptions(b, COREGPS_REQ_TERMINATION_IMMINENT, true) == 0);
+    b = coregps_subscriptions(b, COREGPS_REQ_STOP_EMERGENCY_POSITION, true);
+    assert(b == COREGPS_EMERGENCY_PREEMPTIVE);
+    b = coregps_subscriptions(b, COREGPS_REQ_STOP_EMERGENCY_PREEMPTIVE, true);
+    assert((a | b) == 0);
+}
+
+static void test_accuracy_requires_current_demand(void) {
+    assert(coregps_client_accuracy(true, true, 10, 0, 10) == COREGPS_NO_HINT);
+    assert(coregps_client_accuracy(false, false, 10, 0, 10) == COREGPS_NO_HINT);
+    assert(coregps_client_accuracy(false, true, 0, 0, 100) == COREGPS_NO_HINT);
+    assert(coregps_client_accuracy(false, true, 10, 11, 100) == COREGPS_NO_HINT);
+    assert(coregps_client_accuracy(false, true, 10, 10, 10) == COREGPS_NO_HINT);
+    assert(coregps_client_accuracy(false, true, NAN, 0, 10) == COREGPS_NO_HINT);
+    const double high[] = {-2, -1, 10, 99.9, NAN, INFINITY};
+    for (size_t i = 0; i < sizeof(high) / sizeof(*high); i++) {
+        assert(coregps_client_accuracy(false, true, 11, 10, high[i]) == COREGPS_HIGH);
+    }
+    assert(coregps_client_accuracy(false, true, 11, 10, 100) == COREGPS_BALANCED);
+    assert(coregps_client_accuracy(false, true, 11, 10, 5000) == COREGPS_BALANCED);
+    assert(coregps_session_accuracy(0, COREGPS_HIGH, 8, 8) == COREGPS_NO_HINT);
+    assert(coregps_session_accuracy(COREGPS_NORMAL, COREGPS_BALANCED, 7, 8) == COREGPS_NO_HINT);
+    assert(coregps_session_accuracy(COREGPS_NORMAL, COREGPS_NO_HINT, 8, 8) == COREGPS_HIGH);
+    assert(coregps_session_accuracy(COREGPS_NORMAL, COREGPS_BALANCED, 8, 8) == COREGPS_BALANCED);
+    assert(coregps_session_accuracy(COREGPS_NORMAL | COREGPS_EMERGENCY_POSITION, COREGPS_BALANCED, 8, 8) == COREGPS_HIGH);
+    assert(coregps_session_accuracy(COREGPS_EMERGENCY_PREEMPTIVE, COREGPS_BALANCED, 8, 8) == COREGPS_HIGH);
+}
+
 int main(void) {
+    test_accuracy_requires_current_demand();
+    test_client_subscriptions();
     test_decode_request_with_unknown_fields();
     test_encode_start_stop_status();
     test_encode_pvtm_fix_satisfies_locationd_invariants();
     test_edge_cases_and_invalid_fixes();
-    printf("PASS: test_coregps_proto (4/4 tests passed)\n");
+    printf("PASS: test_coregps_proto (6/6 tests passed)\n");
     return 0;
 }

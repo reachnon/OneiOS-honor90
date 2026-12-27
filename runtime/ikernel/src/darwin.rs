@@ -628,7 +628,7 @@ pub fn is_macos_sealed_guest_path(guest_path: &CStr) -> bool {
         g.starts_with(s) && (g.len() == len || g[len] == b'/')
     };
     (pfx(b"/System") && !pfx(b"/System/Volumes/Data") && !pfx(b"/System/Volumes/Hardware"))
-        || pfx(b"/usr")
+        || (pfx(b"/usr") && !pfx(b"/usr/local"))
         || pfx(b"/bin")
         || pfx(b"/sbin")
 }

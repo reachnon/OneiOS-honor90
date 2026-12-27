@@ -608,8 +608,9 @@ pub fn proc_info(_c: &mut Ctx, a: &[u64]) -> Sys {
             unsafe { core::ptr::write_bytes(buf as usize as *mut u8, 0, kSizes[flavor as usize] as usize) };
             Sys::ok(0)
         }
-        // SETCONTROL, DIRTYCONTROL, SET_DYLD_IMAGES, UDATA_INFO
-        5 | 8 | 0xf | 0xe => Sys::ok(0),
+        8 => proc::dirty_control(pid, flavor, a[3] as u32),
+        // SETCONTROL, SET_DYLD_IMAGES, UDATA_INFO
+        5 | 0xf | 0xe => Sys::ok(0),
         _ => {
             ilog!(kMissing, "proc_info call %d flavor %d", call, flavor);
             Sys::fail(d::ENOTSUP_)

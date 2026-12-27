@@ -55,6 +55,7 @@ use onehal::power::{HintSession, PowerHal};
 const K_SECOND_NS: i64 = 1_000_000_000;
 const K_THREAD_REFRESH_NS: i64 = 2 * K_SECOND_NS;
 const K_IDLE_GAP_NS: i64 = 250_000_000;
+const LAUNCH_NS: i64 = 100_000_000;
 /// How often the frames' times are logged, and the most of them the median is of.
 const K_NOTE_NS: i64 = 10 * K_SECOND_NS;
 const K_TIMES: usize = 2048;
@@ -515,6 +516,8 @@ struct Sessions {
     guest_asked: Vec<i32>,
     guest_target_ns: i64,
     guest_refused: bool,
+    last_launch: i64,
+    launch_tid: i32,
     last_report_at: i64,
     sparse_since: i64,
     since: i64,
@@ -551,6 +554,8 @@ impl Sessions {
             guest_asked: Vec::new(),
             guest_target_ns: 0,
             guest_refused: false,
+            last_launch: -1,
+            launch_tid: 0,
             last_report_at: -1,
             sparse_since: -1,
             since: 0,
@@ -575,6 +580,7 @@ impl Sessions {
         }
         self.tids.clear();
         self.guest_tids.clear();
+        self.guest_target_ns = 0;
     }
 
     /// A frame the window drew at `now`, `actual_ns` after the compositor's swap, against a refresh of `period_ns`.
@@ -600,7 +606,7 @@ impl Sessions {
             self.update_guests(now);
         }
         if !self.off && (self.session.is_some() || self.guest_session.is_some()) {
-            self.send(now, actual_ns, period_ns);
+            self.send(now, actual_ns, period_ns, copied);
             if copied {
                 self.note(now, actual_ns);
             }
@@ -613,7 +619,34 @@ impl Sessions {
         }
     }
 
-    fn send(&mut self, now: i64, actual_ns: i64, period_ns: i64) {
+    // Runs on the hint worker, including when the splash screen is static.
+    // Never create an initial session without an actual frame.
+    fn launch(&mut self, tid: i32, now: i64) {
+        if self.off
+            || self.threads_at < 0
+            || !self.guests.iter().any(|g| g.tid == tid && !g.compositor && !is_shell(&g.comm))
+        {
+            return;
+        }
+        self.update_guests(now);
+        let Some(s) = self.guest_session else { return };
+        if self.off || self.guest_tids.binary_search(&tid).is_err() {
+            return;
+        }
+        self.work.prioritize(tid, now + LAUNCH_NS);
+        if self.last_launch >= 0 && now - self.last_launch < LAUNCH_NS {
+            return;
+        }
+        self.last_launch = now;
+        self.launch_tid = tid;
+        self.service.notify_increase(s);
+        if let Some(host) = self.session {
+            self.service.notify_increase(host);
+        }
+        self.service.report(s, now, self.guest_target_ns * 2);
+    }
+
+    fn send(&mut self, now: i64, actual_ns: i64, period_ns: i64, copied: bool) {
         let target = period_ns * 3 / 4;
         if let Some(s) = self.session {
             if target != self.target_ns && self.service.update_target(s, target) {
@@ -651,7 +684,18 @@ impl Sessions {
             if resume {
                 self.service.notify_increase(s);
             }
-            self.service.report(s, now, if resume { reported } else { reported.max(cpu) });
+            let mut guest = if resume { reported } else { reported.max(cpu) };
+            if self.launch_tid != 0 {
+                if now - self.last_launch >= LAUNCH_NS
+                    || !self.guest_tids.contains(&self.launch_tid)
+                    || (copied && cpu > 0 && self.work.active() == self.launch_tid)
+                {
+                    self.launch_tid = 0;
+                } else {
+                    guest = guest.max(target * 2);
+                }
+            }
+            self.service.report(s, now, guest);
         }
     }
 
@@ -1035,6 +1079,7 @@ impl Sessions {
             }
             self.guest_asked.clear();
             self.guest_tids.clear();
+            self.guest_target_ns = 0;
             return None;
         }
         Some(self.ranked_guests())
@@ -1104,6 +1149,11 @@ impl Sessions {
 
 // ---- the thread that keeps them ---------------------------------------------------------------------------------
 
+enum HintEvent {
+    Frame(Frame),
+    Launch(i32),
+}
+
 struct Frame {
     copied: bool,
     reporter: i32,
@@ -1125,7 +1175,7 @@ struct Shared {
 type Opener = Box<dyn FnOnce() -> Result<Box<dyn Service>, String> + Send>;
 
 struct Worker {
-    frames: SyncSender<Option<Frame>>,
+    frames: SyncSender<Option<HintEvent>>,
 }
 
 /// What the host holds. Nothing here waits for the service but [`FrameHint::close`], for half a second at most.
@@ -1159,7 +1209,14 @@ impl FrameHint {
             return;
         }
         if let Some(w) = self.worker.get_or_init(|| self.start()) {
-            let _ = w.frames.try_send(Some(frame));
+            let _ = w.frames.try_send(Some(HintEvent::Frame(frame)));
+        }
+    }
+
+    pub fn launch(&self, tid: i32) {
+        self.add_guest(tid, false);
+        if let Some(Some(worker)) = self.worker.get() {
+            let _ = worker.frames.try_send(Some(HintEvent::Launch(tid)));
         }
     }
 
@@ -1216,7 +1273,7 @@ impl FrameHint {
     }
 }
 
-fn work(say: fn(&str), shared: &Shared, frames: &Receiver<Option<Frame>>, open: Opener) {
+fn work(say: fn(&str), shared: &Shared, frames: &Receiver<Option<HintEvent>>, open: Opener) {
     let mut sessions = match open() {
         Ok(service) => Sessions::new(say, service, Box::new(Proc)),
         Err(why) => {
@@ -1231,7 +1288,10 @@ fn work(say: fn(&str), shared: &Shared, frames: &Receiver<Option<Frame>>, open: 
         for (tid, compositor) in std::mem::take(&mut *shared.guests.lock().unwrap_or_else(PoisonError::into_inner)) {
             sessions.add_guest(tid, compositor);
         }
-        sessions.report(f.reporter, f.at_ns, f.actual_ns, f.period_ns, f.copied);
+        match f {
+            HintEvent::Frame(f) => sessions.report(f.reporter, f.at_ns, f.actual_ns, f.period_ns, f.copied),
+            HintEvent::Launch(tid) => sessions.launch(tid, crate::host::monotonic_ns() as i64),
+        }
         if sessions.off {
             return;
         }
@@ -1466,6 +1526,30 @@ mod tests {
         assert!(r.hint.times.is_empty());
         r.frame(REFRESH, 3_000_000);
         assert_eq!(r.hint.times, [3_000_000]);
+    }
+
+    #[test]
+    fn launch_hint_admits_live_apps_immediately_and_limits_the_floor() {
+        let mut r = Rig::hosts(1..=3, 1);
+        r.guest(51, "SpringBoard", false);
+        r.hint.launch(51, r.now);
+        assert!(r.w().reports.is_empty());
+        r.frame(0, 1_000_000);
+        r.hint.launch(51, r.now);
+        assert_eq!(r.w().increases, 0);
+        r.guest(52, "Maps", false);
+        r.hint.launch(52, r.now);
+        assert!(r.hint.guest_tids.contains(&52));
+        assert_eq!(r.w().increases, 2);
+        assert_eq!(r.w().reports.last(), Some(&12_000_000));
+        r.hint.launch(52, r.now + 1);
+        assert_eq!(r.w().increases, 2);
+        r.frame(REFRESH, 1_000_000);
+        assert_eq!(r.w().reports.last(), Some(&12_000_000));
+        r.frame(LAUNCH_NS, 1_000_000);
+        assert_eq!(r.w().reports.last(), Some(&1_000_000));
+        r.hint.launch(53, r.now);
+        assert_eq!(r.w().increases, 2);
     }
 
     #[test]
@@ -2043,6 +2127,7 @@ mod tests {
         r.scan();
         assert_eq!(r.w().closed, [old]);
         assert!(r.hint.guest_tids.is_empty() && r.hint.guest_asked.is_empty());
+        assert_eq!(r.hint.guest_target_ns, 0);
         assert_eq!(r.hint.session, Some(1));
         assert_eq!(logged("refused"), 0);
     }

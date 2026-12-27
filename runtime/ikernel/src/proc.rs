@@ -27,6 +27,10 @@ use crate::{
     trap, vm,
 };
 
+mod memory;
+mod retention;
+pub(crate) use memory::dirty_control;
+
 const kMaxProcs: usize = 512;
 
 /// --guest-env KEY=VALUE: added to the environment of every program spawned or exec'd
@@ -198,6 +202,7 @@ fn fork_guest() -> libc::pid_t {
     torch::before_fork();
     hostlink::torch_before_fork();
     trap::necp_before_fork();
+    crate::loader::readahead::before_fork();
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_fork();
     let gnss = crate::gnss::before_fork();
@@ -211,6 +216,7 @@ fn fork_guest() -> libc::pid_t {
         // host fork. Reset before any helper can take a shared lock.
         EXIT_OWNER.store(0, Ordering::Relaxed);
         shm::reset_after_fork();
+        crate::loader::readahead::after_fork_child();
     }
     trap::necp_after_fork();
     hostlink::torch_after_fork(child == 0);
@@ -324,6 +330,8 @@ struct Proc {
     kill_request: KillRequest, // pending until waitid confirms SIGKILL, cleared with the slot
     suspend_count: AtomicI32,  // > 0: held before entering guest code
     suspend_seq: AtomicU32,
+    held_since: AtomicI64, // RunningBoard pid_suspend is independent of START_SUSPENDED
+    hold_seq: AtomicU32,
     execs: u32, // EVFILT_PROC: images entered (NOTE_EXEC)
     forks: u32, // children created (NOTE_FORK)
     // Its process watcher sleeps on this word, but for slot 0's, which sleeps on the table's: see Wakes.
@@ -356,6 +364,7 @@ struct Proc {
     udp_tx_bytes: AtomicU64,
     udp_rx_packets: AtomicU64,
     udp_tx_packets: AtomicU64,
+    dirty: memory::Dirty,
     jetsam_band: i16,
     jetsam_assigned: bool,
     memorystatus_entitled: bool,
@@ -2270,6 +2279,10 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     wait_for_backboard(path_cstr);
     ilog!(kLoad, "exec %s: dyld %#llx sp %#llx", path_cstr.as_ptr(), dyld.entry, sp);
     let r = threads::GuestRegs { x: [0; 8], sp, pc: dyld.entry, x18: 0 };
+    wait_pid_hold();
+    // Suspension and backboard startup must not consume the launch budget.
+    crate::loader::readahead::begin_launch(path_cstr, crate::threads::current_process_is_app());
+    gpu::start_launch(path_cstr.to_bytes());
     enter_guest(&r);
 }
 
@@ -2475,6 +2488,7 @@ struct Victim {
     pid: i32,
     host: i32,
     tier: c_int,
+    busy: bool,
     band: i16,
     slot: usize,
     path: [u8; 512],
@@ -2532,7 +2546,7 @@ fn reclaim_band(p: &Proc) -> i16 {
 fn order_victims(victims: &mut [Victim]) {
     // The pressure path must not allocate a sort buffer. Preserve the old
     // table order on ties and keep WebKit and daemon eligibility unchanged.
-    victims.sort_unstable_by_key(|v| (v.tier, v.band, v.slot));
+    victims.sort_unstable_by_key(|v| (v.tier, v.busy, v.band, v.slot));
 }
 
 #[derive(Clone, Copy)]
@@ -2708,6 +2722,9 @@ fn shed_under_pressure() {
             };
         }
     }
+    if identity::ios() {
+        retention::shed(now, total_kb as i64, pct as i64);
+    }
     if pct >= 12 {
         return;
     }
@@ -2731,6 +2748,7 @@ fn shed_under_pressure() {
                     pid: (*p).pid,
                     host: (*p).host_pid,
                     tier,
+                    busy: (*p).dirty.busy(now),
                     band: reclaim_band(&*p),
                     slot: k,
                     path: [0; 512],
@@ -2766,7 +2784,8 @@ fn shed_under_pressure() {
                 // The task can have gained foreground priority or exec'd a new
                 // program since the snapshot. Recheck under the delivery lock.
                 if send_kill_if(v.pid, Some(v.host), KillRequest::jetsam(), |p| {
-                    reclaim_band(p) <= v.band
+                    (v.busy || !p.dirty.busy(now))
+                        && reclaim_band(p) <= v.band
                         && cbuf(&p.path) == cbuf(&v.path)
                         && pressure_tier(cbuf(&p.path).to_bytes(), severe, reserve_at_risk) == Some(v.tier)
                 })
@@ -4800,6 +4819,19 @@ pub fn terminate_with_payload(pid: i32, namespace: u32, code: u64, flags: u64, r
     send_kill(pid, None, request).map_or_else(Sys::fail, |_| Sys::ok(0))
 }
 
+fn may_signal(me: &Proc, from: &Cred, target: &Proc, sig: c_int) -> bool {
+    if me.pid == target.pid {
+        return true;
+    }
+    if target.pid == 1 {
+        return false;
+    }
+    let session = |p: &Proc| if p.sid == 0 { kProcessGroup } else { p.sid };
+    from.euid == 0
+        || (sig == libc::SIGCONT && session(me) == session(target))
+        || [from.ruid, from.euid].iter().any(|uid| *uid == target.cred.ruid || *uid == target.cred.svuid)
+}
+
 /// kill(pid, signum, posix)
 pub fn kill(_c: &mut Ctx, a: &[u64]) -> Sys {
     let t = table_ptr();
@@ -5084,6 +5116,69 @@ pub fn set_task_suppression_of_pid(pid: i32, sup: TaskSuppressionPolicy) -> bool
     }
 }
 
+/// Check on return to guest code after releasing all iKernel locks. Host helpers keep running.
+#[inline]
+pub(crate) fn pid_held() -> bool {
+    // SAFETY: the current process owns its table slot until exit.
+    !table_ptr().is_null() && unsafe { (*self_ptr()).held_since.load(Ordering::Acquire) != 0 }
+}
+
+pub(crate) fn interrupt_pid_hold() {
+    if pid_held() {
+        // SAFETY: only the futex sequence changes. A terminating thread must leave its wait.
+        unsafe {
+            shm::wake_all(&(*self_ptr()).hold_seq);
+        }
+    }
+}
+
+pub(crate) fn wait_pid_hold() {
+    if !pid_held() {
+        return;
+    }
+    // SAFETY: the sequence lives in shared memory. Read it before testing the held flag
+    // so a concurrent resume before FUTEX_WAIT cannot strand a guest thread.
+    let seq = unsafe { &(*self_ptr()).hold_seq };
+    loop {
+        let ticket = seq.load(Ordering::Acquire);
+        if !pid_held() || thread_ending() {
+            break;
+        }
+        shm::wait(seq, ticket, -1, None);
+    }
+}
+
+pub(crate) fn pid_suspend_resume(pid: i32, suspend: bool) -> Sys {
+    if pid <= 0 {
+        return Sys::fail(d::EPERM_);
+    }
+    let t = table_ptr();
+    // SAFETY: the table lock guards target lifetime and credentials.
+    unsafe {
+        let _hold = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if p.is_null() || (*p).exited {
+            return Sys::fail(d::ESRCH_);
+        }
+        let from = &*cred();
+        if ![from.ruid, from.euid].iter().any(|&id| id == 0 || id == (*p).cred.euid) {
+            return Sys::fail(d::EPERM_);
+        }
+        if suspend {
+            if (*p).held_since.load(Ordering::Acquire) != 0 {
+                return Sys::fail(d::EPERM_);
+            }
+            (*p).held_since.store(steady_now_ns().max(1), Ordering::Release);
+        } else if (*p).held_since.swap(0, Ordering::AcqRel) != 0 {
+            shm::wake_all(&(*p).hold_seq);
+        } else if (*p).suspend_count.load(Ordering::Acquire) > 0 {
+            (*p).suspend_count.fetch_sub(1, Ordering::Release);
+            shm::wake_all(&(*p).suspend_seq);
+        }
+    }
+    Sys::ok(0)
+}
+
 pub fn suspend_resume(pid: i32, suspend: bool) -> Sys {
     let t = table_ptr();
     // SAFETY: lock guards procs.
@@ -5152,11 +5247,13 @@ pub(crate) mod tests {
         // The S23 reports showed batches of eight in slot order, including
         // a live lock-screen poster. An active extension remains eligible
         // if there is nothing cheaper to shed. WebKit stays in the last tier.
-        let victim = |slot, tier, band| Victim { pid: slot as i32, host: 1, tier, band, slot, path: [0; 512] };
+        let victim =
+            |slot, tier, band| Victim { pid: slot as i32, host: 1, tier, busy: false, band, slot, path: [0; 512] };
         let mut victims = vec![victim(0, 0, 100), victim(1, 1, 0), victim(2, 0, 80)];
         victims.extend((3..11).rev().map(|slot| victim(slot, 0, 0)));
+        victims.push(Victim { busy: true, ..victim(11, 0, 0) });
         order_victims(&mut victims);
-        assert_eq!(victims.iter().map(|v| v.slot).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8, 9, 10, 2, 0, 1]);
+        assert_eq!(victims.iter().map(|v| v.slot).collect::<Vec<_>>(), [3, 4, 5, 6, 7, 8, 9, 10, 2, 0, 11, 1]);
     }
 
     #[test]

@@ -24,7 +24,6 @@ const kSysCacheMaxLen: usize = 256;
 
 #[repr(align(64))]
 struct SysCacheSlot {
-    busy: AtomicBool,
     valid: bool,
     kind: u8, // 1 = dir, 2 = symlink
     klen: u16,
@@ -37,7 +36,6 @@ struct SysCacheSlot {
 impl SysCacheSlot {
     const fn new() -> Self {
         Self {
-            busy: AtomicBool::new(false),
             valid: false,
             kind: 0,
             klen: 0,
@@ -47,6 +45,22 @@ impl SysCacheSlot {
             target: [0; kSysCacheMaxLen],
         }
     }
+}
+
+static CACHE_BUSY: [AtomicBool; kSysCacheSlots] = [const { AtomicBool::new(false) }; kSysCacheSlots];
+static LOCAL_EPOCH: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+static SHARED_EPOCH: core::sync::atomic::AtomicPtr<core::sync::atomic::AtomicU64> =
+    core::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+
+/// One epoch for all processes in the boot. A lookup racing a mutation
+/// can only insert an entry tagged with the earlier generation.
+pub fn init_cache_epoch() {
+    SHARED_EPOCH.store(crate::shm::make(1), Ordering::Release);
+}
+
+fn cache_epoch() -> &'static core::sync::atomic::AtomicU64 {
+    // SAFETY: initialized once in the shared arena before any fork.
+    unsafe { SHARED_EPOCH.load(Ordering::Acquire).as_ref() }.unwrap_or(&LOCAL_EPOCH)
 }
 
 static g_sys_cache: Global<[SysCacheSlot; kSysCacheSlots]> =
@@ -90,10 +104,11 @@ fn is_cacheable_system_prefix(guest: &[u8]) -> bool {
 fn sys_cache_lookup(key: &[u8], h: u64, target_out: &mut [u8; kMax]) -> Option<(u8, usize)> {
     // SAFETY: per-slot `busy` try-lock serializes all reads and writes of the slot's fields.
     unsafe {
-        let slot = &mut (*g_sys_cache.get())[(h as usize) & (kSysCacheSlots - 1)];
-        if slot.busy.swap(true, Ordering::Acquire) {
+        let index = (h as usize) & (kSysCacheSlots - 1);
+        if CACHE_BUSY[index].swap(true, Ordering::Acquire) {
             return None;
         }
+        let slot = &mut (*g_sys_cache.get())[index];
         let mut res = None;
         if slot.valid && slot.hash == h && slot.klen as usize == key.len() && &slot.key[..key.len()] == key {
             if slot.kind == 1 {
@@ -105,7 +120,7 @@ fn sys_cache_lookup(key: &[u8], h: u64, target_out: &mut [u8; kMax]) -> Option<(
                 res = Some((2, tlen));
             }
         }
-        slot.busy.store(false, Ordering::Release);
+        CACHE_BUSY[index].store(false, Ordering::Release);
         res
     }
 }
@@ -116,10 +131,11 @@ fn sys_cache_insert(key: &[u8], h: u64, kind: u8, target: &[u8]) {
     }
     // SAFETY: per-slot `busy` try-lock serializes all reads and writes of the slot's fields.
     unsafe {
-        let slot = &mut (*g_sys_cache.get())[(h as usize) & (kSysCacheSlots - 1)];
-        if slot.busy.swap(true, Ordering::Acquire) {
+        let index = (h as usize) & (kSysCacheSlots - 1);
+        if CACHE_BUSY[index].swap(true, Ordering::Acquire) {
             return;
         }
+        let slot = &mut (*g_sys_cache.get())[index];
         slot.valid = false;
         slot.hash = h;
         slot.klen = key.len() as u16;
@@ -134,31 +150,21 @@ fn sys_cache_insert(key: &[u8], h: u64, kind: u8, target: &[u8]) {
             slot.tlen = 0;
         }
         slot.valid = true;
-        slot.busy.store(false, Ordering::Release);
+        CACHE_BUSY[index].store(false, Ordering::Release);
     }
 }
 
 /// Invalidates all entries in the immutable system-prefix path cache.
 pub fn invalidate_sys_cache() {
-    // SAFETY: each slot is acquired via its busy try-lock (spinning briefly on rare concurrent
-    // invalidation) before clearing valid.
-    unsafe {
-        for slot in (*g_sys_cache.get()).iter_mut() {
-            while slot.busy.swap(true, Ordering::Acquire) {
-                core::hint::spin_loop();
-            }
-            slot.valid = false;
-            slot.busy.store(false, Ordering::Release);
-        }
-    }
+    cache_epoch().fetch_add(1, Ordering::AcqRel);
 }
 
 /// Clears any busy flags and entries in a single-threaded forked child.
 pub fn reset_sys_cache_after_fork() {
     // SAFETY: single-threaded in forked child.
     unsafe {
-        for slot in (*g_sys_cache.get()).iter_mut() {
-            slot.busy.store(false, Ordering::Relaxed);
+        for (index, slot) in (*g_sys_cache.get()).iter_mut().enumerate() {
+            CACHE_BUSY[index].store(false, Ordering::Relaxed);
             slot.valid = false;
         }
     }
@@ -605,7 +611,7 @@ fn resolve_impl(
         let mut ch = 0u64;
         let mut cached_link_len: Option<usize> = None;
         if cacheable {
-            ch = fnv1a(&out[..olen]);
+            ch = fnv1a(&out[..olen]) ^ cache_epoch().load(Ordering::Acquire);
             if let Some((ckind, clen)) = sys_cache_lookup(&out[..olen], ch, &mut link) {
                 if ckind == 1 && (!last || stat.is_none()) {
                     continue;
@@ -940,6 +946,12 @@ mod tests {
         page
     }
 
+    fn guest_name(name: &CStr) -> u64 {
+        let page = crate::vm::test_guest_page();
+        assert!(crate::trap::copy_out(page, name.as_ptr().cast(), name.to_bytes_with_nul().len()));
+        page
+    }
+
     /// One root for every test of this module (the root is process-wide, set once as at start-up).
     fn test_root() -> &'static std::path::Path {
         static ROOT: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
@@ -968,6 +980,53 @@ mod tests {
         let e = resolve(&CString::new(guest).unwrap(), follow, &mut h, Some(&mut g), None);
         let rel = cbuf(&h).to_str().unwrap().strip_prefix(root.to_str().unwrap()).unwrap_or("?").to_string();
         (e, rel, cbuf(&g).to_str().unwrap().to_string())
+    }
+
+    #[test]
+    fn shared_epoch_disables_old_prefixes_after_a_forked_writer() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        init_cache_epoch();
+        let key = b"/usr/lib/cache-test";
+        let hash = || fnv1a(key) ^ cache_epoch().load(Ordering::Acquire);
+        let mut buf = [0; kMax];
+        sys_cache_insert(key, hash(), 1, &[]);
+        assert_eq!(sys_cache_lookup(key, hash(), &mut buf), Some((1, 0)));
+        // SAFETY: isolated test process. The child touches only the shared atomic.
+        unsafe {
+            let pid = libc::fork();
+            assert!(pid >= 0);
+            if pid == 0 {
+                invalidate_sys_cache();
+                libc::_exit(0);
+            }
+            let mut status = 0;
+            assert_eq!(libc::waitpid(pid, &mut status, 0), pid);
+            assert_eq!(status, 0);
+        }
+        assert_eq!(sys_cache_lookup(key, hash(), &mut buf), None);
+    }
+
+    #[test]
+    fn successful_link_invalidates_cached_system_symlink() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        crate::shm::init();
+        crate::proc::init_first(1);
+        let dir = test_root().join("usr/lib");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("target"), b"data").unwrap();
+        symlink("target", dir.join("alias")).unwrap();
+        assert_eq!(host("/usr/lib/alias", true).1, "/usr/lib/target");
+        // A concurrent host removal leaves the old resolution cached until
+        // the guest successfully creates a new entry at that name.
+        std::fs::remove_file(dir.join("alias")).unwrap();
+        let args = [guest_name(c"/usr/lib/target"), guest_name(c"/usr/lib/alias")];
+        assert_eq!(syscall(crate::gen::B_link, &args), Sys::ok(0));
+        assert_eq!(host("/usr/lib/alias", true).1, "/usr/lib/alias");
     }
 
     #[test]

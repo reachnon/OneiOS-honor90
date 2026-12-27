@@ -13,6 +13,7 @@ pub(super) struct Work {
     apps: Vec<Counter>,
     cursor: usize,
     active: i32,
+    preferred_until: i64,
     fd: Option<File>,
     previous: Option<(i64, i64, u64)>,
 }
@@ -57,9 +58,23 @@ impl Work {
             c.load = 0;
         }
     }
+    pub(super) fn prioritize(&mut self, tid: i32, until: i64) {
+        if let Some(index) = self.apps.iter().position(|c| c.tid == tid) {
+            self.select(tid);
+            self.cursor = index;
+            self.preferred_until = until;
+            self.previous = None;
+        }
+    }
+
+    pub(super) fn active(&self) -> i32 {
+        self.active
+    }
+
     fn select(&mut self, id: i32) {
         if self.active != id {
             self.active = id;
+            self.preferred_until = 0;
             self.previous = None;
             self.fd = None;
         }
@@ -95,7 +110,9 @@ impl Work {
                 .filter(|a| a.load >= 128 && a.last.is_some_and(|(at, _)| now - at <= STALE))
                 .max_by_key(|a| a.load)
                 .map_or(0, |a| a.tid);
-            self.select(best);
+            if now >= self.preferred_until {
+                self.select(best);
+            }
         }
         if self.active == 0 {
             return 0;
@@ -112,6 +129,17 @@ impl Work {
         ns.checked_sub(old).filter(|&d| d <= gap as u64).unwrap_or(0) as i64
     }
 }
+#[test]
+fn launch_sampling_prioritizes_the_new_app_until_exit() {
+    let mut w = Work::default();
+    w.members(vec![1, 2]);
+    w.prioritize(2, 100_000_000);
+    assert_eq!(w.measure(1, 10_000_000, |_, _| Some(100)), 0);
+    assert_eq!(w.measure(10_000_001, 10_000_000, |id, _| Some(if id == 2 { 2_000_100 } else { 100 })), 2_000_000);
+    w.members(vec![1]);
+    assert_eq!(w.active(), 0);
+}
+
 #[test]
 fn only_a_busy_member_with_consecutive_frames_counts() {
     let mut w = Work::default();

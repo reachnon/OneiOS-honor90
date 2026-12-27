@@ -655,6 +655,8 @@ fn do_mmap(a: &[u64]) -> Sys {
                 loader::rewrite_tpidrro(addr, in_file.min(len) & !3);
             }
             mprotect(r, len as usize, prot);
+        } else if in_file != 0 && prot == PROT_READ {
+            loader::readahead::prefetch_file(addr, in_file.min(len));
         }
         // searchd reads its index files to the end of the page they end in.
         if let Some((lo, hi)) = vm::private_file_tail(in_file, len, vm::host_page()) {
@@ -825,8 +827,15 @@ pub(crate) fn is_pipe_or_socket(fd: c_int, st: &libc::stat) -> bool {
     }
 }
 
+fn is_internal_fd(fd: c_int) -> bool {
+    crate::gpu::is_host_pidfd(fd)
+}
+
 unsafe fn do_fcntl(a: &[u64]) -> Sys {
     let fd = a[0] as c_int;
+    if is_internal_fd(fd) {
+        return Sys::fail(d::EBADF_);
+    }
     let cmd = a[1] as c_int;
     let arg = a[2];
     unsafe {
@@ -887,8 +896,8 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 Sys::ok(0)
             }
             // F_NOCACHE, F_RDADVISE, F_RDAHEAD, F_FULLFSYNC, F_BARRIERFSYNC and
-            // F_SPECULATIVE_READ: hints about a file's own reading and writing, accepted and not
-            // acted on. XNU answers EBADF for a descriptor that is closed, a pipe or a socket,
+            // F_SPECULATIVE_READ. Forward read hints only on regular files.
+            // XNU answers EBADF for a descriptor that is closed, a pipe or a socket,
             // and EINVAL for the two read-ahead ranges of a directory.
             48 | 44 | 45 | 51 | 85 | 101 => {
                 let mut st = zeroed::<libc::stat>();
@@ -897,6 +906,9 @@ unsafe fn do_fcntl(a: &[u64]) -> Sys {
                 } else if matches!(cmd, 44 | 101) && st.st_mode & S_IFMT == S_IFDIR {
                     Sys::fail(d::EINVAL_)
                 } else {
+                    if matches!(cmd, 44 | 45 | 101) && st.st_mode & S_IFMT == S_IFREG {
+                        loader::readahead::fcntl_hint(fd, cmd, arg);
+                    }
                     Sys::ok(0)
                 }
             }
@@ -1984,20 +1996,42 @@ struct UlockWaiters {
     n: i32,
 }
 
-const kUlockSlots: usize = 512;
-static g_ulock_waiters: Global<[UlockWaiters; kUlockSlots]> =
-    Global::new([UlockWaiters { addr: 0, n: 0 }; kUlockSlots]);
-static g_ulock_waiters_lock: crate::lock::Lock = crate::lock::Lock::new();
+const EMPTY_WAITER: UlockWaiters = UlockWaiters { addr: 0, n: 0 };
+
+#[repr(align(64))]
+struct UlockStripe {
+    lock: crate::lock::Lock,
+    total: AtomicU32,
+    slots: Global<[UlockWaiters; 16]>,
+    overflow: Global<Vec<UlockWaiters>>,
+}
+
+static ULOCKS: [UlockStripe; 64] = [const {
+    UlockStripe {
+        lock: crate::lock::Lock::new(),
+        total: AtomicU32::new(0),
+        slots: Global::new([EMPTY_WAITER; 16]),
+        overflow: Global::new(Vec::new()),
+    }
+}; 64];
+
+fn ulock_stripe(addr: u64) -> &'static UlockStripe {
+    &ULOCKS[(((addr >> 2) ^ (addr >> 10) ^ (addr >> 18)) as usize) & (ULOCKS.len() - 1)]
+}
 
 pub fn reset_sync_after_fork() {
     memobj::reset_lock_after_fork();
     path::reset_sys_cache_after_fork();
-    unsafe {
-        for w in (*g_ulock_waiters.get()).iter_mut() {
-            *w = UlockWaiters { addr: 0, n: 0 };
+    for stripe in &ULOCKS {
+        stripe.lock.reset();
+        stripe.total.store(0, Ordering::Relaxed);
+        // SAFETY: single surviving thread. A vanished writer could have
+        // been reallocating the overflow list, so never inspect its copy.
+        unsafe {
+            stripe.slots.get().write([EMPTY_WAITER; 16]);
+            stripe.overflow.get().write(Vec::new());
         }
     }
-    g_ulock_waiters_lock.reset();
     for g in &g_mutex_grants {
         g.addr.store(0, Ordering::SeqCst);
         g.grants.store(0, Ordering::SeqCst);
@@ -2050,48 +2084,55 @@ fn psynch_mutexdrop(m: u64) -> Sys {
     Sys::ok(0)
 }
 
-fn ulock_waiters_lock() {
-    g_ulock_waiters_lock.lock();
+// Change an exact address count under its stripe lock. Look for an
+// existing overflow record even if a fixed slot has since become free.
+fn ulock_waiters(addr: u64, delta: i32) -> u64 {
+    let stripe = ulock_stripe(addr);
+    if delta == 0 && stripe.total.load(Ordering::Acquire) == 0 {
+        return 0;
+    }
+    let _guard = crate::lock::Hold::new(&stripe.lock);
+    // SAFETY: the stripe lock exclusively protects both collections.
+    let (slots, overflow) = unsafe { (&mut *stripe.slots.get(), &mut *stripe.overflow.get()) };
+    let left = if let Some(w) = slots.iter_mut().chain(overflow.iter_mut()).find(|w| w.n > 0 && w.addr == addr) {
+        w.n += delta;
+        w.n
+    } else if delta > 0 {
+        let entry = UlockWaiters { addr, n: 1 };
+        if let Some(w) = slots.iter_mut().chain(overflow.iter_mut()).find(|w| w.n == 0) {
+            *w = entry;
+        } else {
+            overflow.push(entry);
+        }
+        1
+    } else {
+        return 0;
+    };
+    if delta > 0 {
+        stripe.total.fetch_add(1, Ordering::SeqCst);
+    } else if delta < 0 {
+        stripe.total.fetch_sub(1, Ordering::SeqCst);
+    }
+    left as u64
 }
 
-fn ulock_waiters_unlock() {
-    g_ulock_waiters_lock.unlock();
-}
-
-fn ulock_waiter_enter(addr: u64) {
-    ulock_waiters_lock();
-    let waiters = unsafe { &mut *g_ulock_waiters.get() };
-    let mut free_slot = None;
-    for (i, w) in waiters.iter_mut().enumerate() {
-        if w.n > 0 && w.addr == addr {
-            w.n += 1;
-            ulock_waiters_unlock();
-            return;
+fn ulock_load(addr: u64, bytes: u32) -> Option<u64> {
+    let mut word = 0u64;
+    #[cfg(all(target_os = "android", target_arch = "aarch64"))]
+    {
+        extern "C" {
+            fn idroid_guest_load_acq(addr: *const u8, out: *mut u64, size: u32) -> i32;
         }
-        if free_slot.is_none() && w.n == 0 {
-            free_slot = Some(i);
-        }
+        // SAFETY: guest range checked by caller, with mapping fault recovery in entry.S.
+        let rc = unsafe { idroid_guest_load_acq(addr as *const u8, &mut word, bytes) };
+        (rc == 0).then_some(word)
     }
-    if let Some(i) = free_slot {
-        waiters[i] = UlockWaiters { addr, n: 1 };
+    #[cfg(not(all(target_os = "android", target_arch = "aarch64")))]
+    {
+        let ok = bsd_sysctl::copy_in(ptr::from_mut(&mut word).cast(), addr, bytes as usize);
+        core::sync::atomic::fence(Ordering::Acquire);
+        ok.then_some(word)
     }
-    ulock_waiters_unlock();
-}
-
-// Leaves and returns the waiters that remain.
-fn ulock_waiter_leave(addr: u64) -> c_int {
-    ulock_waiters_lock();
-    let waiters = unsafe { &mut *g_ulock_waiters.get() };
-    let mut left = 0;
-    for w in waiters.iter_mut() {
-        if w.n > 0 && w.addr == addr {
-            w.n -= 1;
-            left = w.n;
-            break;
-        }
-    }
-    ulock_waiters_unlock();
-    left
 }
 
 unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys {
@@ -2100,11 +2141,16 @@ unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys 
     if !vm::range_in_guest(addr, if ulock_64(kind) { 8 } else { 4 }) {
         return ulock_result(op, d::EFAULT_, 0);
     }
-    if ulock_64(kind) {
-        let cur = unsafe { ptr::read_unaligned(gp::<u64>(addr)) };
-        if cur != value {
-            return ulock_result(op, 0, 0);
-        }
+    if addr & 3 != 0 {
+        return ulock_result(op, d::EINVAL_, 0);
+    }
+    let wide = ulock_64(kind);
+    let Some(current) = ulock_load(addr, if wide { 8 } else { 4 }) else {
+        return ulock_result(op, d::EFAULT_, 0);
+    };
+    let expected = if wide { value } else { u64::from(value as u32) };
+    if current != expected {
+        return Sys::ok(if kind == 2 { ulock_waiters(addr, 0) } else { 0 });
     }
     let ts =
         timespec { tv_sec: (timeout_ns / 1_000_000_000) as time_t, tv_nsec: (timeout_ns % 1_000_000_000) as c_long };
@@ -2113,7 +2159,14 @@ unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys 
     // a shared one across processes reports one, which costs at most a needless wake).
     let unfair = kind == 2 || kind == 4;
     if kind == 2 {
-        ulock_waiter_enter(addr);
+        ulock_waiters(addr, 1);
+        // Publish before rereading. An unlock that observed zero waiters
+        // has already changed the word, so we must not sleep on its old value.
+        let current = ulock_load(addr, 4);
+        if current != Some(expected) {
+            let left = ulock_waiters(addr, -1);
+            return if current.is_some() { Sys::ok(left) } else { ulock_result(op, d::EFAULT_, 0) };
+        }
     }
     let r = unsafe {
         syscall(
@@ -2127,7 +2180,7 @@ unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys 
         )
     };
     let err = if r < 0 { errno() } else { 0 };
-    let left = if kind == 2 { ulock_waiter_leave(addr) as u64 } else { 1 };
+    let left = if kind == 2 { ulock_waiters(addr, -1) } else { 1 };
     if err == ETIMEDOUT {
         return ulock_result(op, d::ETIMEDOUT_, 0);
     }
@@ -2147,6 +2200,19 @@ unsafe fn do_ulock_wait(op: u32, addr: u64, value: u64, timeout_ns: u64) -> Sys 
 unsafe fn do_ulock_wake(op: u32, addr: u64) -> Sys {
     let kind = op & 0xff;
     let shared = ulock_shared(kind);
+    if kind == 2 {
+        if !vm::range_in_guest(addr, 4) {
+            return ulock_result(op, d::EFAULT_, 0);
+        }
+        if addr & 3 != 0 {
+            return ulock_result(op, d::EINVAL_, 0);
+        }
+        // Pair the guest unlock store with the registration/recheck above.
+        core::sync::atomic::fence(Ordering::SeqCst);
+        if ulock_stripe(addr).total.load(Ordering::SeqCst) == 0 {
+            return ulock_result(op, d::ENOENT_, 0);
+        }
+    }
     let all = op & 0x100 != 0; // ULF_WAKE_ALL
     let r = unsafe {
         syscall(
@@ -2447,7 +2513,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         },
         B_guarded_close_np | B_close | B_close_nocancel => unsafe {
             let fd = a[0] as c_int;
-            if fd == log::kLogFd {
+            if fd == log::kLogFd || is_internal_fd(fd) {
                 return Sys::fail(d::EBADF_);
             }
             if num == B_guarded_close_np && fd >= 0 {
@@ -2512,11 +2578,17 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_open_dprotected_np => unsafe { do_open(d::AT_FDCWD_.into(), a[0], a[1] as c_int, a[4] as c_int) },
         B_openat_dprotected_np => unsafe { do_open(a[0] as i64, a[1], a[2] as c_int, a[5] as c_int) },
         B_openat | B_openat_nocancel => unsafe { do_open(a[0] as i64, a[1], a[2] as c_int, a[3] as c_int) },
-        B_dup => unsafe { duplicated(a[0] as c_int, dup(a[0] as c_int), false) },
+        B_dup => unsafe {
+            let fd = a[0] as c_int;
+            if is_internal_fd(fd) {
+                return Sys::fail(d::EBADF_);
+            }
+            duplicated(fd, dup(fd), false)
+        },
         B_dup2 => unsafe {
             let (from, to) = (a[0] as c_int, a[1] as c_int);
             let mut lo = -1;
-            if to == log::kLogFd {
+            if to == log::kLogFd || is_internal_fd(from) || is_internal_fd(to) {
                 return Sys::fail(d::EBADF_);
             }
             let replacing = from != to && to >= 0 && fcntl(from, F_GETFD) >= 0;
@@ -2798,6 +2870,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             Sys::ok(0)
         }
         B_madvise => {
+            if a[2] <= 3 {
+                loader::readahead::guest_madvise(a[0], a[1], a[2]);
+                return Sys::ok(0);
+            }
             // MADV_ZERO (11): every guest page the range touches reads as zeroes afterwards, or the
             // call fails and malloc and WebKit clear the memory themselves. WebKit asks whether the
             // kernel knows this advice by giving it for a page it mapped PROT_NONE.
@@ -2842,8 +2918,8 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_fork => proc::fork(),
         B_wait4 | B_wait4_nocancel => proc::wait4(c, a),
         B_waitid | B_waitid_nocancel => proc::wait_id(c, a),
-        B_pid_suspend => proc::suspend_resume(a[0] as i32, true),
-        B_pid_resume => proc::suspend_resume(a[0] as i32, false),
+        B_pid_suspend => proc::pid_suspend_resume(a[0] as i32, true),
+        B_pid_resume => proc::pid_suspend_resume(a[0] as i32, false),
         B_getuid => Sys::ok(unsafe { (*proc::cred()).ruid } as u64),
         B_geteuid => Sys::ok(unsafe { (*proc::cred()).euid } as u64),
         B_getgid => Sys::ok(unsafe { (*proc::cred()).rgid } as u64),
@@ -3870,6 +3946,46 @@ mod tests {
         assert_eq!(rlimit_resource(8), Some(RLIMIT_NOFILE));
         assert_eq!(rlimit_resource(0x1008), Some(RLIMIT_NOFILE));
         assert_eq!(rlimit_resource(9), None);
+    }
+
+    #[test]
+    fn ulock_counts_colliding_waiters_and_rechecks_guest_memory() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let page = vm::test_guest_page();
+        let colliders: Vec<_> = (0..)
+            .map(|i| page + i * 4u64)
+            .filter(|&addr| ptr::eq(ulock_stripe(addr), ulock_stripe(page)))
+            .take(18)
+            .collect();
+        for &addr in &colliders {
+            assert_eq!(ulock_waiters(addr, 1), 1);
+        }
+        assert_eq!(ulock_waiters(colliders[1], -1), 0);
+        assert_eq!(ulock_waiters(colliders[17], 1), 2);
+        assert_eq!(ulock_waiters(colliders[17], -1), 1);
+        // SAFETY: isolated guest page, initial word zero. A mismatch
+        // returns the number still waiting at this exact address.
+        unsafe {
+            assert_eq!(do_ulock_wait(2, page, 1, 1000), Sys::ok(1));
+            assert_eq!(do_ulock_wait(1, page, 1, 1000), Sys::ok(0));
+            assert_eq!(do_ulock_wait(5, page, 1 << 32, 1000), Sys::ok(0));
+            assert_eq!(do_ulock_wait(2, page + 1, 0, 1000), Sys::fail(d::EINVAL_));
+            assert_eq!(do_ulock_wake(2, page + 2), Sys::fail(d::EINVAL_));
+            for (i, &addr) in colliders.iter().enumerate() {
+                if i != 1 {
+                    assert_eq!(ulock_waiters(addr, -1), 0);
+                }
+            }
+            assert_eq!(ulock_stripe(page).total.load(Ordering::SeqCst), 0);
+            assert_eq!(do_ulock_wake(0x0100_0002, page), Sys::ok((-(d::ENOENT_ as i64)) as u64));
+            assert_eq!(do_ulock_wait(2, page, 0, 1000), Sys::fail(d::ETIMEDOUT_));
+            assert_eq!(ulock_waiters(page, 0), 0);
+            assert_eq!(mprotect(gp(page), vm::kPage as usize, PROT_NONE), 0);
+            assert_eq!(do_ulock_wait(2, page, 0, 1000), Sys::fail(d::EFAULT_));
+            assert_eq!(do_ulock_wait(5, page, 0, 1000), Sys::fail(d::EFAULT_));
+        }
     }
 
     #[test]

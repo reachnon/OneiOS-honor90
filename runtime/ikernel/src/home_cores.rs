@@ -219,10 +219,11 @@ impl Placement {
 /// A process-local lock serializes image replacement, fork and the transient touch watcher.
 pub struct Placements {
     home: Option<Placement>,
+    launch: Option<Placement>,
     image: Option<programs::SavedAffinity>,
 }
 
-static PLACEMENT: Mutex<Placements> = Mutex::new(Placements { home: None, image: None });
+static PLACEMENT: Mutex<Placements> = Mutex::new(Placements { home: None, image: None, launch: None });
 /// The process the placement belongs to: a fork inherits the mutex's bytes, but not the watcher.
 static OWNER: AtomicU32 = AtomicU32::new(0);
 
@@ -230,24 +231,122 @@ fn placement() -> MutexGuard<'static, Placements> {
     PLACEMENT.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+// A launch owns only its main thread. One timed futex releases its placement
+// even if dyld makes no further calls. A new exec invalidates the old timer.
+const LAUNCH_MS: u32 = 1500;
+static LAUNCH_PID: AtomicU32 = AtomicU32::new(0);
+static LAUNCH_EPOCH: AtomicU32 = AtomicU32::new(0);
+static LAUNCH_END: AtomicU32 = AtomicU32::new(0);
+
+fn launch_left(end: u32, now: u32) -> u32 {
+    let n = end.wrapping_sub(now);
+    if n <= LAUNCH_MS {
+        n
+    } else {
+        0
+    }
+}
+
+fn finish_launch(p: &mut Placements) {
+    if let Some(mut l) = p.launch.take() {
+        l.restore();
+    }
+    LAUNCH_PID.store(0, Ordering::Release);
+    LAUNCH_EPOCH.fetch_add(1, Ordering::AcqRel);
+    shm::futex_wake_all(&LAUNCH_EPOCH);
+}
+
+extern "C" fn expire_launch(arg: *mut c_void) -> *mut c_void {
+    let epoch = arg as usize as u32;
+    let left = launch_left(LAUNCH_END.load(Ordering::Acquire), now_ms());
+    if left != 0 {
+        shm::wait(&LAUNCH_EPOCH, epoch, i64::from(left) * 1_000_000, None);
+    }
+    let mut p = placement();
+    if LAUNCH_EPOCH.load(Ordering::Acquire) == epoch {
+        finish_launch(&mut p);
+    }
+    core::ptr::null_mut()
+}
+
+pub(crate) fn begin_launch() {
+    let Some(Some(fast)) = FAST.get() else { return };
+    // Program-specific affinity always wins. A live SpringBoard watcher
+    // also keeps ownership across an exec in that process.
+    // SAFETY: getpid and gettid have no preconditions.
+    let (pid, tid) = unsafe { (libc::getpid(), libc::gettid()) };
+    if pid != tid
+        || POLICY.get().is_some()
+        || OWNER.load(Ordering::Acquire) == pid as u32
+        || LAUNCH_PID.load(Ordering::Acquire) != 0
+    {
+        return;
+    }
+    let Some(own) = affinity(tid) else { return };
+    if choose(fast, &own).is_none() {
+        return;
+    }
+    let mut p = placement();
+    let epoch = LAUNCH_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+    LAUNCH_END.store(now_ms().wrapping_add(LAUNCH_MS), Ordering::Release);
+    let mut thread = 0;
+    // No active placement yet. The timer inherits the full allowed mask.
+    if crate::signals::create_host_thread(&mut thread, core::ptr::null(), expire_launch, epoch as usize as *mut c_void)
+        != 0
+    {
+        return;
+    }
+    // SAFETY: pthread_create returned a joinable helper.
+    unsafe {
+        libc::pthread_detach(thread);
+    }
+    let mut launch = Placement { main: tid, own, placed: None, enabled: true };
+    launch.place(fast);
+    p.launch = Some(launch);
+    LAUNCH_PID.store(pid as u32, Ordering::Release);
+}
+
+pub struct CloneGuard {
+    held: MutexGuard<'static, Placements>,
+    pid: libc::pid_t,
+    main: bool,
+}
+impl Drop for CloneGuard {
+    fn drop(&mut self) {
+        // SAFETY: getpid has no preconditions. A forked child owns no timer.
+        if unsafe { libc::getpid() } != self.pid {
+            self.held.launch = None;
+            LAUNCH_PID.store(0, Ordering::Release);
+        } else if self.main
+            && self.held.launch.is_some()
+            && launch_left(LAUNCH_END.load(Ordering::Acquire), now_ms()) != 0
+        {
+            if let (Some(launch), Some(Some(fast))) = (self.held.launch.as_mut(), FAST.get()) {
+                launch.place(fast);
+            }
+        }
+    }
+}
+
 /// A thread or a process inherits its creator's affinity, so the placement ends before one is made, and the watcher
 /// stays out until it is.
-pub fn before_clone() -> Option<MutexGuard<'static, Placements>> {
+pub fn before_clone() -> Option<CloneGuard> {
     guard_clone(false)
 }
 
 /// Even a fork by a worker must copy the mutex while we hold it, so the child can release
 /// its copy. A watcher holding the parent's lock at fork would never release the child's.
-pub fn before_fork() -> Option<MutexGuard<'static, Placements>> {
+pub fn before_fork() -> Option<CloneGuard> {
     guard_clone(true)
 }
 
-fn guard_clone(fork: bool) -> Option<MutexGuard<'static, Placements>> {
+fn guard_clone(fork: bool) -> Option<CloneGuard> {
     // SAFETY: getpid and gettid have no preconditions.
     let (pid, tid) = unsafe { (libc::getpid(), libc::gettid()) };
     let owner = OWNER.load(Ordering::Acquire) == pid as u32;
-    let main = owner && pid == tid;
-    let guard_fork = fork && (owner || POLICY.get().is_some());
+    let launching = LAUNCH_PID.load(Ordering::Acquire) == pid as u32;
+    let main = (owner || launching) && pid == tid;
+    let guard_fork = fork && (owner || until().is_some() || POLICY.get().is_some());
     if !main && !guard_fork {
         return None;
     }
@@ -256,8 +355,11 @@ fn guard_clone(fork: bool) -> Option<MutexGuard<'static, Placements>> {
         if let Some(p) = &mut p.home {
             p.restore();
         }
+        if let Some(p) = &mut p.launch {
+            p.restore();
+        }
     }
-    Some(p)
+    Some(CloneGuard { held: p, pid, main })
 }
 
 impl Placements {
@@ -296,6 +398,9 @@ impl Placements {
 
 /// The process enters a program.
 pub fn on_exec(path: &[u8]) {
+    if LAUNCH_PID.load(Ordering::Acquire) != 0 {
+        finish_launch(&mut placement());
+    }
     let policy = POLICY.get();
     let home = until().is_some();
     if !home && policy.is_none() {
@@ -400,6 +505,45 @@ mod tests {
         assert!(choose(&fast, &set(&[0, 1, 2, 3])).is_some_and(|c| same(&c, &set(&[2, 3]))));
         assert!(choose(&fast, &set(&[0, 1, 2])).is_none(), "one left");
         assert!(choose(&fast, &set(&[2, 3])).is_none(), "nothing to take away");
+    }
+
+    #[test]
+    fn launch_placement_restores_on_clone_expiry_and_new_image() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        let own = affinity(0).unwrap();
+        // SAFETY: these operations inspect the mask returned by the host.
+        let cpus: Vec<_> = (0..libc::CPU_SETSIZE as usize).filter(|c| unsafe { libc::CPU_ISSET(*c, &own) }).collect();
+        if cpus.len() < 3 {
+            return;
+        }
+        let fast = set(&cpus[1..]);
+        assert!(FAST.set(Some(fast)).is_ok());
+        let mut p = placement();
+        p.launch = Some(Placement { main: 0, own, placed: None, enabled: true });
+        LAUNCH_PID.store(std::process::id(), Ordering::Release);
+        LAUNCH_END.store(now_ms().wrapping_add(LAUNCH_MS), Ordering::Release);
+        drop(CloneGuard { held: p, pid: std::process::id() as i32, main: true });
+        assert!(same(&affinity(0).unwrap(), &fast));
+        let mut p = placement();
+        p.launch.as_mut().unwrap().restore();
+        assert!(same(&affinity(0).unwrap(), &own));
+        LAUNCH_END.store(now_ms().wrapping_sub(1), Ordering::Release);
+        drop(CloneGuard { held: p, pid: std::process::id() as i32, main: true });
+        assert!(same(&affinity(0).unwrap(), &own));
+        placement().launch.as_mut().unwrap().place(&fast);
+        on_exec(b"/usr/bin/helper");
+        assert!(same(&affinity(0).unwrap(), &own));
+        assert!(placement().launch.is_none());
+    }
+
+    #[test]
+    fn launch_deadline_is_bounded_across_clock_wrap() {
+        assert_eq!(launch_left(1000, 1000u32.wrapping_sub(LAUNCH_MS)), LAUNCH_MS);
+        assert_eq!(launch_left(10, u32::MAX - 9), 20);
+        assert_eq!(launch_left(100, 100), 0);
+        assert_eq!(launch_left(100, 101), 0);
     }
 
     #[test]

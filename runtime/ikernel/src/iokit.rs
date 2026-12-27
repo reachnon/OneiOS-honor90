@@ -3058,6 +3058,39 @@ fn plane_bit(plane: &[u8]) -> c_int {
     }
 }
 
+// The registry outlives the GPU handshake. Recheck the peer at every
+// discovery route, including power-plane paths and recursive iterators.
+fn registry_present(n: &Node) -> bool {
+    car_touch::present(n) && (n.cls != b"AppleCamera" || n.name != b"iDroidCamera" || gpu::camera_preview_available())
+}
+
+#[cfg(test)]
+pub(crate) fn assert_camera_discovery(available: bool) {
+    // Called only in the isolated GPU peer-lifetime test.
+    let saved = std::mem::take(building_nodes());
+    *building_nodes() = vec![
+        Node { planes: 1, parent: -1, children: vec![1, 2], ..Node::default() },
+        Node {
+            name: b"iDroidCamera".to_vec(),
+            cls: b"AppleCamera".to_vec(),
+            planes: 1,
+            parent: 0,
+            children: vec![3],
+            ..Node::default()
+        },
+        Node { name: b"OtherCamera".to_vec(), cls: b"AppleCamera".to_vec(), planes: 1, parent: 0, ..Node::default() },
+        Node { planes: 1, parent: 1, ..Node::default() },
+    ];
+    assert_eq!(matches(1, &Value::default()), available);
+    assert!(matches(2, &Value::default()));
+    assert_eq!(from_path(b"IOService:/iDroidCamera"), if available { 1 } else { -1 });
+    assert_eq!(from_path(b"IOPower:/iDroidCamera"), if available { 1 } else { -1 });
+    assert_eq!(from_path(b"IOService:/OtherCamera"), 2);
+    assert_eq!(registry_walk(g_nodes(), 0, 1, 1).contains(&3), available);
+    assert_eq!(registry_walk(g_nodes(), 3, 1, 2).contains(&1), available);
+    *building_nodes() = saved;
+}
+
 fn children_in(i: c_int, bit: c_int) -> Vec<c_int> {
     g_nodes()[i as usize]
         .children
@@ -3065,7 +3098,7 @@ fn children_in(i: c_int, bit: c_int) -> Vec<c_int> {
         .copied()
         .filter(|&c| {
             let n = &g_nodes()[c as usize];
-            n.planes & bit != 0 && car_touch::present(n)
+            n.planes & bit != 0 && registry_present(n)
         })
         .collect()
 }
@@ -3083,7 +3116,7 @@ fn registry_walk(nodes: &[Node], start: c_int, bit: c_int, options: u32) -> Vec<
             let parent = node.parent;
             if parent == start
                 || entries.contains(&parent)
-                || !nodes.get(parent as usize).is_some_and(|p| p.planes & bit != 0)
+                || !nodes.get(parent as usize).is_some_and(|p| p.planes & bit != 0 && registry_present(p))
             {
                 break;
             }
@@ -3099,7 +3132,7 @@ fn registry_walk(nodes: &[Node], start: c_int, bit: c_int, options: u32) -> Vec<
     while let Some(current) = queue.pop_front() {
         let Some(node) = nodes.get(current as usize) else { continue };
         for &index in &node.children {
-            if nodes.get(index as usize).is_some_and(|entry| entry.planes & bit != 0 && car_touch::present(entry)) {
+            if nodes.get(index as usize).is_some_and(|entry| entry.planes & bit != 0 && registry_present(entry)) {
                 entries.push(index);
                 if recursive {
                     queue.push_back(index);
@@ -3159,7 +3192,7 @@ fn from_path(path: &[u8]) -> c_int {
             None => &rest[..],
         };
         for (k, n) in g_nodes().iter().enumerate() {
-            if n.planes & 1 != 0 && (n.name == last || n.cls == last) && car_touch::present(n) {
+            if n.planes & 1 != 0 && (n.name == last || n.cls == last) && registry_present(n) {
                 return k as c_int;
             }
         }
@@ -3229,7 +3262,7 @@ fn prop_match(props: &Value, want: &Value) -> bool {
 
 fn matches(i: c_int, m: &Value) -> bool {
     let n = &g_nodes()[i as usize];
-    if !car_touch::present(n) {
+    if !registry_present(n) {
         return false;
     }
     // A program kept from the GPU finds no accelerator, and Metal gives it no device.
@@ -3692,9 +3725,13 @@ fn ool_reply(out: &mut ReplySpec, bytes: Vec<u8>) {
 struct FrontBuffer {
     id: u32,
     picture: hostlink::Picture,
+    retired: bool,
+    missed_scan: bool,
 }
 // its fields under the lock
 static g_front: Mutex<FrontBuffer> = Mutex::new(FrontBuffer {
+    retired: false,
+    missed_scan: false,
     id: 0,
     picture: hostlink::Picture { pixels: core::ptr::null(), width: 0, height: 0, bytes_per_row: 0, rgba16f: false },
 });
@@ -3717,11 +3754,15 @@ thread_local! {
 fn front_lock(out: &mut hostlink::Picture) -> bool {
     let id;
     {
-        let f = front();
+        let mut f = front();
         id = f.id;
+        if id == 0 {
+            f.missed_scan |= f.retired;
+            return false;
+        }
         let mut lay = iosurface::Props::default();
         let mut base: *mut c_void = core::ptr::null_mut();
-        if id == 0 || !iosurface::hold(id, &mut lay, &mut base) {
+        if !iosurface::hold(id, &mut lay, &mut base) {
             return false;
         }
         *out = f.picture;
@@ -3733,6 +3774,20 @@ fn front_lock(out: &mut hostlink::Picture) -> bool {
         return false;
     }
     true
+}
+// A concurrent scan holds a separate reference. Stop new scans before
+// releasing the producer's fence and drop our hold outside the front lock.
+fn retire_front() {
+    let old = {
+        let mut f = front();
+        if f.id == 0 {
+            return;
+        }
+        f.retired = true;
+        f.picture.pixels = core::ptr::null();
+        std::mem::take(&mut f.id)
+    };
+    iosurface::unhold(old);
 }
 fn front_unlock() {
     let id = t_front_read.with(|t| t.replace(0));
@@ -3840,6 +3895,8 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
     }
     if let Some(picture) = cpu_picture(surface) {
         let mut f = front();
+        f.retired = false;
+        let missed_scan = std::mem::take(&mut f.missed_scan);
         if f.id != surface.id {
             let old = f.id;
             f.id = std::mem::take(&mut surface.id); // transfer the queued swap's hold to the CPU front
@@ -3853,8 +3910,8 @@ fn present(swap: &mut Swap, by_host: bool) -> SwapResult {
         }
         hostlink::set_scanout(front_lock, front_unlock);
         result.has_cpu_front = true;
-        if !result.on_host {
-            hostlink::changed(false);
+        if !result.on_host || missed_scan {
+            hostlink::changed(result.on_host);
         }
     }
     if result.on_host || result.has_cpu_front {
@@ -4275,6 +4332,49 @@ fn enqueue_blank_swap(queue: &mut VecDeque<Swap>) {
     queue.push_back(Swap { blank: true, signals: dropped_signals, ..Default::default() });
 }
 
+const HIDDEN_RETRY_NS: u64 = 100_000_000;
+
+fn fast_retire_hidden(last: u64, now: u64, on_host: bool, older: &[Swap], next: &Swap) -> bool {
+    let evented = |s: &Swap| {
+        !s.blank
+            && s.unresolved_waits == 0
+            && s.unresolved_signals == 0
+            && (!s.waits.is_empty() || !s.signals.is_empty())
+    };
+    !on_host
+        && last != 0
+        && now.saturating_sub(last) < HIDDEN_RETRY_NS
+        && !older.is_empty()
+        && evented(next)
+        && next.surface.as_ref().and_then(cpu_picture).is_some()
+        && older.iter().all(evented)
+}
+
+// The compositor may be waiting to reuse the current front to finish
+// rendering the first stale swap. Release that front before any waits.
+fn retire_hidden_chain(
+    shown: &mut Vec<SwapEvent>,
+    older: &mut Vec<Swap>,
+    mut release: impl FnMut(),
+    mut wait: impl FnMut(&SwapEvent),
+    mut signal: impl FnMut(&SwapEvent),
+) {
+    if !shown.is_empty() {
+        release();
+        for e in shown.drain(..) {
+            signal(&e);
+        }
+    }
+    for old in older.drain(..) {
+        for e in &old.waits {
+            wait(e);
+        }
+        for e in &old.signals {
+            signal(e);
+        }
+    }
+}
+
 extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
     // SwapEnd starts this worker once per process. Publish readiness outside the frame loop.
     if program_name() == b"backboardd\0" {
@@ -4285,6 +4385,7 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
     let mut settle = false;
     let mut shown_surface = None; // the GPU can keep the source when it gives no copy notice
     let mut superseded = Vec::new();
+    let mut last_attempt_ns = 0;
     loop {
         let (mut swap, taken_ns) = {
             let mut hold = swaps_lock();
@@ -4319,6 +4420,7 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
             (swap, taken_ns)
         };
         if swap.blank {
+            last_attempt_ns = 0;
             // The GPU's host shows the surface no longer, so the compositor may let go of it.
             if (shown_surface.is_some() || g_front_on_host.load(Ordering::SeqCst))
                 && gpu::present_surface(0, None, 0, 0)
@@ -4336,13 +4438,34 @@ extern "C" fn show_swaps(_: *mut c_void) -> *mut c_void {
             settle = false;
             continue;
         }
-        for old in &mut superseded {
-            old.surface = None;
+        if fast_retire_hidden(
+            last_attempt_ns,
+            taken_ns,
+            shown_surface.is_some() || g_front_on_host.load(Ordering::SeqCst),
+            &superseded,
+            &swap,
+        ) {
+            retire_hidden_chain(
+                &mut shown,
+                &mut superseded,
+                retire_front,
+                |e| {
+                    gpu::event_wait(e.name, e.value, kSwapWaitMs);
+                },
+                swap_event_signal,
+            );
+        } else {
+            for old in &mut superseded {
+                old.surface = None;
+            }
         }
         let by_host = gpu::present();
         let here = swap.waits_here(by_host && crate::features::on(crate::features::Feature::QueuedPresent));
         let ready = swap.waits[..here].iter().all(|e| gpu::event_wait(e.name, e.value, kSwapWaitMs));
         let result = show_swap(&mut swap, by_host, ready);
+        if ready {
+            last_attempt_ns = frames_now_ns();
+        }
         let ready = ready && !result.not_rendered;
         // Superseded swaps were submitted before `swap`; once `swap` has completed (or timed out),
         // release their retire events so the compositor can reuse their surfaces immediately.
@@ -5780,6 +5903,9 @@ fn stylus_from_host(
 // A button is a key of the consumer page (0x30 power: the side button, 0xE9 and 0xEA
 // volume), down or up.
 fn enqueue_key(d: &mut HidService, usage_page: u32, usage: u32, down: bool, timestamp: u64) {
+    if usage_page == kUsagePageConsumer && usage == 0x40 && !down {
+        crate::home_cores::begin();
+    }
     let ts = if timestamp != 0 { timestamp } else { mach_time_of(&mut d.input_time, 0) };
     let q = HidKeyboardEvent {
         h: HidEventHeader {
@@ -6338,10 +6464,10 @@ fn set_motion_interval(m: &MotionSensor, us: u32) -> u32 {
     }
 }
 
-// What a motion service's clients last asked for, if they did.
+// BackBoard restores the first advertised rate on disconnect. An unused service must start off.
 fn motion_interval_of(m: &MotionSensor) -> Option<u32> {
     if m.sensor != hostlink::kCompassMotion {
-        return hostlink::sensor_interval_of(m.sensor);
+        return Some(hostlink::sensor_interval_of(m.sensor).unwrap_or(0));
     }
     let i = kCompassUsages.iter().position(|&u| u == m.usage)?;
     // SAFETY: allocated in shared memory by init() before the first fork (null in a test that has not).
@@ -6351,7 +6477,7 @@ fn motion_interval_of(m: &MotionSensor) -> Option<u32> {
             return None;
         }
         let _hold = shm::Hold::new(&(*latest).lock);
-        (*latest).rate_set[i].then_some((*latest).rate_us[i])
+        Some(if (*latest).rate_set[i] { (*latest).rate_us[i] } else { 0 })
     }
 }
 
@@ -8957,7 +9083,7 @@ mod tests {
             let mut snapshot = Value::default();
             node_properties(node, &mut snapshot).get(key).map(|v| v.num)
         };
-        assert_eq!(prop(2, b"ReportInterval"), Some(8333), "nobody has set it");
+        assert_eq!(prop(2, b"ReportInterval"), Some(0), "nobody has set it");
         assert_eq!(prop(2, b"QueueSize"), Some(u64::from(kHidQueueSize)));
         let [first, second] = nodes.map(|n| motion_sensor_of_node(n).unwrap());
         assert_eq!(set_motion_interval(first, 50_000), 50_000);

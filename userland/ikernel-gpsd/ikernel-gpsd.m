@@ -13,16 +13,19 @@
  * - Streams every 88-byte `OneiOSGnssFix` from `/dev/gnss` (event-driven via GCD
  *   `DISPATCH_SOURCE_TYPE_READ`, zero polling / zero sleep) as a `proto::gpsd::Indication`
  *   (`PVTM` + `Fix { Time, Position, Velocity }`) over `NSXPCConnection` to `locationd`.
- * - Closes `/dev/gnss` immediately on `Request::STOP`, last client disconnect, or
+ * - Closes `/dev/gnss` immediately when the last subscription stops or disconnects, or on
  *   `SIGTERM`/`SIGINT` so `xnuhost` calls `IGnss::stop()` + `close()` and One UI regains GPS.
  */
 
 #import <Foundation/Foundation.h>
 #import <objc/message.h>
 #include <dispatch/dispatch.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <mach/mach_time.h>
+#include <math.h>
+#include <notify.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -41,6 +44,64 @@
 @protocol GPSXPCProtocol
 - (void)onData:(NSData *)data;
 @end
+
+/* Optional, read-only status selectors. locationd still owns authorization and
+ * START/STOP. Never create a location manager or request location updates. */
+@protocol OneiOSLocationStatus <NSObject>
++ (id)activeLocationClientsWithInfo;
++ (id)appsUsingLocationWithInfo;
++ (BOOL)isLocationActiveForLocationDictionary:(NSDictionary *)client;
+@end
+
+static uint32_t clients_accuracy(Class<OneiOSLocationStatus> manager, id clients) {
+    if ([clients isKindOfClass:[NSDictionary class]]) clients = [clients allValues];
+    if (![clients isKindOfClass:[NSArray class]]) return COREGPS_NO_HINT;
+    BOOL checkActive = [manager respondsToSelector:@selector(isLocationActiveForLocationDictionary:)];
+    uint32_t best = COREGPS_NO_HINT;
+    for (NSDictionary *client in clients) {
+        if (![client isKindOfClass:[NSDictionary class]]) continue;
+        NSNumber *started = client[@"LocationTimeStarted"];
+        NSNumber *stopped = client[@"LocationTimeStopped"];
+        NSNumber *accuracy = client[@"LocationDesiredAccuracy"];
+        if (![started isKindOfClass:[NSNumber class]] || (stopped && ![stopped isKindOfClass:[NSNumber class]])) {
+            continue;
+        }
+        BOOL active = !checkActive || [manager isLocationActiveForLocationDictionary:client];
+        double meters = [accuracy isKindOfClass:[NSNumber class]] ? accuracy.doubleValue : NAN;
+        uint32_t hint = coregps_client_accuracy([client[@"isSystemService"] boolValue], active,
+                                                started.doubleValue, stopped.doubleValue, meters);
+        if (hint > best) best = hint;
+        if (best == COREGPS_HIGH) break;
+    }
+    return best;
+}
+
+/* These calls can synchronously call back into locationd. Run off the XPC
+ * service queue and send only the aggregate hint back, never client details. */
+static uint32_t query_accuracy(void) {
+    static Class<OneiOSLocationStatus> manager;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        if (dlopen("/System/Library/Frameworks/CoreLocation.framework/CoreLocation", RTLD_LAZY | RTLD_LOCAL)) {
+            manager = (Class<OneiOSLocationStatus>)NSClassFromString(@"CLLocationManager");
+        }
+    });
+    @try {
+        uint32_t best = COREGPS_NO_HINT;
+        if ([manager respondsToSelector:@selector(activeLocationClientsWithInfo)]) {
+            best = clients_accuracy(manager, [manager activeLocationClientsWithInfo]);
+        }
+        if (best != COREGPS_HIGH && [manager respondsToSelector:@selector(appsUsingLocationWithInfo)]) {
+            uint32_t hint = clients_accuracy(manager, [manager appsUsingLocationWithInfo]);
+            if (hint > best) best = hint;
+        }
+        return best;
+    } @catch (NSException *error) {
+        /* Existing GPS daemon permissions may not grant access to status. */
+        (void)error;
+        return COREGPS_NO_HINT;
+    }
+}
 
 static uint64_t now_mach_continuous_ns(void) {
     static mach_timebase_info_data_t tb = {0, 0};
@@ -65,7 +126,7 @@ static int64_t now_utc_ms(void) {
 
 @interface OneiOSGpsdService : NSObject <NSXPCListenerDelegate, GPSXPCProtocol>
 @property (nonatomic, strong) dispatch_queue_t queue;
-@property (nonatomic, strong) NSMutableArray<NSXPCConnection *> *clients;
+@property (nonatomic, strong) NSMapTable<NSXPCConnection *, NSNumber *> *clients;
 @property (nonatomic, strong) dispatch_source_t gnssSource;
 @property (nonatomic, assign) int gnssFd;
 @property (nonatomic, assign) bool gnssActive;
@@ -77,14 +138,20 @@ static int64_t now_utc_ms(void) {
 @implementation OneiOSGpsdService {
     uint8_t _rxBuf[sizeof(OneiOSGnssFix)];
     size_t _rxLen;
+    int _statusToken;
+    int _statusBarToken;
+    uint64_t _accuracyRevision;
+    uint32_t _accuracy;
+    bool _queryPending;
 }
 
 - (instancetype)initWithQueue:(dispatch_queue_t)queue {
     self = [super init];
     if (self) {
         _queue = queue;
-        _clients = [NSMutableArray array];
+        _clients = [NSMapTable strongToStrongObjectsMapTable];
         _gnssFd = -1;
+        _statusToken = _statusBarToken = -1;
         _gnssActive = false;
         _bootTimeNs = now_mach_continuous_ns();
         _deviceStartNs = _bootTimeNs;
@@ -98,29 +165,73 @@ static int64_t now_utc_ms(void) {
     [self stopGnssStream];
 }
 
-- (void)broadcastIndication:(const uint8_t *)bytes length:(size_t)len {
-    if (!bytes || len == 0 || self.clients.count == 0) {
-        return;
-    }
-    NSData *payload = [NSData dataWithBytes:bytes length:len];
-    NSArray<NSXPCConnection *> *snapshot = [self.clients copy];
-    for (NSXPCConnection *conn in snapshot) {
-        id<GPSXPCProtocol> proxy = [conn remoteObjectProxyWithErrorHandler:^(NSError *err) {
-            fprintf(stderr, "ikernel-gpsd: remote onData error pid=%d: %s\n",
-                    conn.processIdentifier, err.localizedDescription.UTF8String);
-        }];
-        [proxy onData:payload];
-    }
+- (void)sendIndication:(NSData *)payload to:(NSXPCConnection *)conn {
+    pid_t pid = conn.processIdentifier;
+    id<GPSXPCProtocol> proxy = [conn remoteObjectProxyWithErrorHandler:^(NSError *err) {
+        fprintf(stderr, "ikernel-gpsd: remote onData error pid=%d: %s\n",
+                pid, err.localizedDescription.UTF8String);
+    }];
+    [proxy onData:payload];
 }
 
-- (void)sendStatusForRequest:(int32_t)reqType {
+- (uint8_t)activeSubscriptions {
+    uint8_t active = 0;
+    for (NSNumber *subscriptions in self.clients.objectEnumerator) {
+        active |= subscriptions.unsignedCharValue;
+    }
+    return active;
+}
+
+- (void)applyAccuracy:(uint32_t)hint revision:(uint64_t)revision {
+    if (!self.gnssActive) return;
+    uint32_t next = coregps_session_accuracy([self activeSubscriptions], hint, revision, _accuracyRevision);
+    if (next == COREGPS_NO_HINT || next == _accuracy) return;
+    if (ioctl(self.gnssFd, ONEIOS_GNSS_IOC_SET_ACCURACY, &next) == 0) _accuracy = next;
+}
+
+- (void)refreshAccuracy {
+    if (!self.gnssActive) return;
+    uint64_t revision = ++_accuracyRevision;
+    if ([self activeSubscriptions] != COREGPS_NORMAL || (_statusToken < 0 && _statusBarToken < 0)) {
+        [self applyAccuracy:COREGPS_HIGH revision:revision];
+        return;
+    }
+    /* Bound work to one outstanding query, coalescing concurrent status changes. */
+    if (_queryPending) return;
+    _queryPending = true;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        @autoreleasepool {
+            uint32_t hint = query_accuracy();
+            dispatch_async(self.queue, ^{
+                self->_queryPending = false;
+                if (self->_accuracyRevision != revision) {
+                    [self refreshAccuracy];
+                    return;
+                }
+                [self applyAccuracy:hint revision:revision];
+            });
+        }
+    });
+}
+
+- (void)subscriptionsChangedAddingClient:(BOOL)added {
+    if (![self activeSubscriptions]) {
+        [self stopGnssStream];
+        return;
+    }
+    /* A new owner must not inherit a prior owner's balanced preference. */
+    if (added) [self applyAccuracy:COREGPS_HIGH revision:_accuracyRevision];
+    [self refreshAccuracy];
+}
+
+- (void)sendStatusForRequest:(int32_t)reqType to:(NSXPCConnection *)conn {
     uint64_t nowNs = now_mach_continuous_ns();
     uint64_t gpsdUp = (nowNs >= self.bootTimeNs) ? (nowNs - self.bootTimeNs) : 0;
     uint64_t devUp = (self.gnssActive && nowNs >= self.deviceStartNs) ? (nowNs - self.deviceStartNs) : 0;
     uint8_t buf[128];
     size_t n = coregps_encode_status_indication(buf, sizeof(buf), reqType, nowNs, gpsdUp, devUp, true, self.gnssActive);
     if (n > 0) {
-        [self broadcastIndication:buf length:n];
+        [self sendIndication:[NSData dataWithBytes:buf length:n] to:conn];
     }
 }
 
@@ -137,7 +248,12 @@ static int64_t now_utc_ms(void) {
                 "ikernel-gpsd: first PVTM fix sent to locationd (h_acc=%.1fm v_acc=%.1fm sats=%u/%u bytes=%zu)\n",
                 fix->h_accuracy_m, fix->v_accuracy_m, fix->satellites_used, fix->satellites_in_view, n);
     }
-    [self broadcastIndication:buf length:n];
+    NSData *payload = [NSData dataWithBytes:buf length:n];
+    for (NSXPCConnection *conn in self.clients) {
+        if ([self.clients objectForKey:conn].unsignedCharValue) {
+            [self sendIndication:payload to:conn];
+        }
+    }
 }
 
 - (bool)startGnssStream {
@@ -149,26 +265,39 @@ static int64_t now_utc_ms(void) {
         fprintf(stderr, "ikernel-gpsd: open(%s) failed: %s\n", GNSS_DEV_PATH, strerror(errno));
         return false;
     }
+    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, self.queue);
+    if (!src) {
+        close(fd);
+        return false;
+    }
     self.gnssFd = fd;
     self.gnssActive = true;
+    _accuracy = COREGPS_HIGH;
     self.deviceStartNs = now_mach_continuous_ns();
     _rxLen = 0;
 
     fprintf(stderr, "ikernel-gpsd: GNSS started on demand (fd=%d, clients=%lu)\n",
             fd, (unsigned long)self.clients.count);
 
-    /* If ikernel already cached a fresh fix, push it immediately. */
-    OneiOSGnssFix cached;
-    memset(&cached, 0, sizeof(cached));
-    if (ioctl(fd, ONEIOS_GNSS_IOC_GET_FIX, &cached) == 0 && (cached.flags & ONEIOS_GNSS_HAS_LAT_LONG) != 0) {
-        [self emitFix:&cached];
-    }
-
-    dispatch_source_t src = dispatch_source_create(DISPATCH_SOURCE_TYPE_READ, (uintptr_t)fd, 0, self.queue);
+    /* xnuhost already streams any fresh replay. A second ioctl read could duplicate it. */
     __weak OneiOSGpsdService *weakSelf = self;
+    void (^statusChanged)(int) = ^(int token) {
+        OneiOSGpsdService *service = weakSelf;
+        if (service && service.gnssFd == fd && (token == service->_statusToken || token == service->_statusBarToken)) {
+            [service refreshAccuracy];
+        }
+    };
+    if (notify_register_dispatch("com.apple.locationd.status", &_statusToken,
+                                 self.queue, statusChanged) != NOTIFY_STATUS_OK) {
+        _statusToken = -1;
+    }
+    if (notify_register_dispatch("com.apple.locationd.statusbar", &_statusBarToken,
+                                 self.queue, statusChanged) != NOTIFY_STATUS_OK) {
+        _statusBarToken = -1;
+    }
     dispatch_source_set_event_handler(src, ^{
         OneiOSGpsdService *strongSelf = weakSelf;
-        if (!strongSelf || strongSelf.gnssFd < 0) return;
+        if (!strongSelf || strongSelf.gnssFd != fd) return;
 
         for (;;) {
             ssize_t r = read(strongSelf.gnssFd, strongSelf->_rxBuf + strongSelf->_rxLen,
@@ -207,6 +336,10 @@ static int64_t now_utc_ms(void) {
 - (void)stopGnssStream {
     bool wasActive = self.gnssActive;
     self.gnssActive = false;
+    ++_accuracyRevision;
+    if (_statusToken >= 0) notify_cancel(_statusToken);
+    if (_statusBarToken >= 0) notify_cancel(_statusBarToken);
+    _statusToken = _statusBarToken = -1;
     _rxLen = 0;
     if (self.gnssSource) {
         dispatch_source_t src = self.gnssSource;
@@ -218,6 +351,10 @@ static int64_t now_utc_ms(void) {
         self.gnssFd = -1;
     }
     if (wasActive) {
+        /* Read failure also ends this session. A later START cannot revive other owners. */
+        for (NSXPCConnection *conn in self.clients.keyEnumerator.allObjects) {
+            [self.clients setObject:@0 forKey:conn];
+        }
         fprintf(stderr, "ikernel-gpsd: GNSS stopped and /dev/gnss closed (fixes=%llu)\n",
                 (unsigned long long)self.fixesSent);
     }
@@ -225,8 +362,9 @@ static int64_t now_utc_ms(void) {
 
 /* ---- GPSXPCProtocol (client -> daemon) ---- */
 
-- (void)handleRequestData:(NSData *)data {
-    if (!data || data.length == 0) {
+- (void)handleRequestData:(NSData *)data from:(NSXPCConnection *)conn {
+    NSNumber *current = [self.clients objectForKey:conn];
+    if (!current || !data || data.length == 0) {
         return;
     }
     CoreGpsRequestHeader req;
@@ -244,12 +382,17 @@ static int64_t now_utc_ms(void) {
         case COREGPS_REQ_START_EMERGENCY_PREEMPTIVE:
         case COREGPS_REQ_START_EMERGENCY_POSITION: {
             bool ok = [self startGnssStream];
+            uint8_t next = coregps_subscriptions(current.unsignedCharValue, req.type, ok);
+            if (next != current.unsignedCharValue) {
+                [self.clients setObject:@(next) forKey:conn];
+                [self subscriptionsChangedAddingClient:YES];
+            }
             int32_t rc = ok ? COREGPS_RESULT_SUCCESS : COREGPS_RESULT_UNAVAILABLE;
             size_t n = coregps_encode_start_completed(reply, sizeof(reply), req.type, nowNs, rc);
             if (n > 0) {
-                [self broadcastIndication:reply length:n];
+                [self sendIndication:[NSData dataWithBytes:reply length:n] to:conn];
             }
-            [self sendStatusForRequest:req.type];
+            [self sendStatusForRequest:req.type to:conn];
             break;
         }
         case COREGPS_REQ_STOP:
@@ -258,19 +401,23 @@ static int64_t now_utc_ms(void) {
         case COREGPS_REQ_RESET:
         case COREGPS_REQ_TERMINATION_IMMINENT:
         case COREGPS_REQ_EXIT: {
-            [self stopGnssStream];
+            uint8_t next = coregps_subscriptions(current.unsignedCharValue, req.type, false);
+            if (next != current.unsignedCharValue) {
+                [self.clients setObject:@(next) forKey:conn];
+                [self subscriptionsChangedAddingClient:NO];
+            }
             size_t n = coregps_encode_stop_completed(reply, sizeof(reply), req.type, nowNs, COREGPS_RESULT_SUCCESS);
             if (n > 0) {
-                [self broadcastIndication:reply length:n];
+                [self sendIndication:[NSData dataWithBytes:reply length:n] to:conn];
             }
-            [self sendStatusForRequest:req.type];
+            [self sendStatusForRequest:req.type to:conn];
             break;
         }
         case COREGPS_REQ_PING:
         case COREGPS_REQ_BUILD_DEVICE:
         case COREGPS_REQ_SET_PVTM_REPORT:
         case COREGPS_REQ_SET_NMEA_HANDLER:
-            [self sendStatusForRequest:req.type];
+            [self sendStatusForRequest:req.type to:conn];
             break;
         default:
             /* Assistance / config requests: acknowledge cleanly without powering on GNSS prematurely. */
@@ -279,9 +426,12 @@ static int64_t now_utc_ms(void) {
 }
 
 - (void)onData:(NSData *)data {
+    /* Foundation only exposes the owner on the incoming XPC call stack. */
+    NSXPCConnection *conn = [NSXPCConnection currentConnection];
+    if (!conn) return;
     NSData *copy = [data copy];
     dispatch_async(self.queue, ^{
-        [self handleRequestData:copy];
+        [self handleRequestData:copy from:conn];
     });
 }
 
@@ -301,26 +451,25 @@ static int64_t now_utc_ms(void) {
         if (!strongSelf) return;
         dispatch_async(strongSelf.queue, ^{
             NSXPCConnection *strongConn = weakConn;
-            if (strongConn) {
-                [strongSelf.clients removeObjectIdenticalTo:strongConn];
-            }
+            if (!strongConn) return;
+            NSNumber *subscriptions = [strongSelf.clients objectForKey:strongConn];
+            if (!subscriptions) return;
+            [strongSelf.clients removeObjectForKey:strongConn];
             fprintf(stderr, "ikernel-gpsd: client disconnected (remaining=%lu)\n",
                     (unsigned long)strongSelf.clients.count);
-            if (strongSelf.clients.count == 0) {
-                [strongSelf stopGnssStream];
-            }
+            if (subscriptions.unsignedCharValue) [strongSelf subscriptionsChangedAddingClient:NO];
         });
     };
     conn.interruptionHandler = onDisconnect;
     conn.invalidationHandler = onDisconnect;
 
-    [conn resume];
     dispatch_async(self.queue, ^{
-        [self.clients addObject:conn];
+        [self.clients setObject:@0 forKey:conn];
+        [conn resume];
         fprintf(stderr, "ikernel-gpsd: accepted locationd/CoreGPS client pid=%d (clients=%lu)\n",
                 conn.processIdentifier, (unsigned long)self.clients.count);
         /* Announce device initialized & ready (idle until Request::START). */
-        [self sendStatusForRequest:COREGPS_REQ_BUILD_DEVICE];
+        [self sendStatusForRequest:COREGPS_REQ_BUILD_DEVICE to:conn];
     });
     return YES;
 }

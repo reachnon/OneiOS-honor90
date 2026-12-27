@@ -9,6 +9,43 @@
 #include <math.h>
 #include <string.h>
 
+uint8_t coregps_subscriptions(uint8_t current, int32_t request, bool start_ok) {
+    switch (request) {
+        case COREGPS_REQ_START:
+            return start_ok ? current | COREGPS_NORMAL : current;
+        case COREGPS_REQ_START_EMERGENCY_PREEMPTIVE:
+            return start_ok ? current | COREGPS_EMERGENCY_PREEMPTIVE : current;
+        case COREGPS_REQ_START_EMERGENCY_POSITION:
+            return start_ok ? current | COREGPS_EMERGENCY_POSITION : current;
+        case COREGPS_REQ_STOP:
+            return current & ~COREGPS_NORMAL;
+        case COREGPS_REQ_STOP_EMERGENCY_PREEMPTIVE:
+            return current & ~COREGPS_EMERGENCY_PREEMPTIVE;
+        case COREGPS_REQ_STOP_EMERGENCY_POSITION:
+            return current & ~COREGPS_EMERGENCY_POSITION;
+        case COREGPS_REQ_RESET:
+        case COREGPS_REQ_TERMINATION_IMMINENT:
+        case COREGPS_REQ_EXIT:
+            return 0;
+        default:
+            return current;
+    }
+}
+
+uint32_t coregps_client_accuracy(bool system, bool active, double started, double stopped, double meters) {
+    /* A privacy arrow can survive STOP. Only a newer START is evidence of current demand. */
+    if (system || !active || !isfinite(started) || !isfinite(stopped) || started <= 0 || started <= stopped) {
+        return COREGPS_NO_HINT;
+    }
+    return isfinite(meters) && meters >= 100.0 ? COREGPS_BALANCED : COREGPS_HIGH;
+}
+
+uint32_t coregps_session_accuracy(uint8_t subscriptions, uint32_t hint, uint64_t query, uint64_t current) {
+    if (!subscriptions || query != current) return COREGPS_NO_HINT;
+    /* Keep best accuracy if the status API is unavailable or any emergency request is live. */
+    return subscriptions == COREGPS_NORMAL && hint == COREGPS_BALANCED ? COREGPS_BALANCED : COREGPS_HIGH;
+}
+
 /* ---- Minimal Protobuf Wire Writer ---- */
 
 typedef struct {

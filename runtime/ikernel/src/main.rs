@@ -687,6 +687,7 @@ mod main_cpp {
             crate::commpage::init_session();
             crate::features::init();
             shm::init();
+            path::init_cache_epoch();
             bsd::sandbox::init();
             bsd_fs::init_volumes();
             if identity::mac() && scratch.is_null() && eq(program, c"/sbin/launchd") {

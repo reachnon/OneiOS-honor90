@@ -253,7 +253,7 @@ pub fn inherit_for_fork(child: c_int) -> Hold<'static> {
     if !locals().is_empty() {
         let t = table();
         let _h = shm::Hold::new(&t.lock);
-        for l in locals().values() {
+        for l in locals().values().filter(|l| l.refs > 0) {
             if let Some(slot) = find_slot(&t.data, l.id) {
                 t.clients.add(child, slot, l.refs);
                 t.data.s[slot].refs += l.refs;
@@ -279,9 +279,11 @@ struct Local {
     addr: u64,
     len: u64,
     refs: c_int,
+    // In-flight traps are independent of the references a client can release.
+    busy: u32,
+    writers: u32,
     in_ram: bool,
     ram_at: u64,
-    writers: u32,
 }
 
 /// `std::mutex g_local_lock`, which a fork's child constructs again.
@@ -514,22 +516,8 @@ fn ram_give(t: &mut TableData, start: u64, len: u64) {
 // This process's mapping of surface id, as it is now.
 fn local(id: u32, out: &mut Local) -> bool {
     let _hold = local_hold();
-    if let Some(&l) = locals().get(&id) {
+    if let Some(&l) = locals().get(&id).filter(|l| l.refs > 0) {
         *out = l;
-        return true;
-    }
-    false
-}
-
-fn local_write_lock(id: u32, lock: bool, out: &mut Local) -> bool {
-    let _hold = local_hold();
-    if let Some(l) = locals().get_mut(&id) {
-        if lock {
-            l.writers = l.writers.saturating_add(1);
-        } else {
-            l.writers = l.writers.saturating_sub(1);
-        }
-        *out = *l;
         return true;
     }
     false
@@ -930,7 +918,7 @@ fn attach(id: u32, alloc_size: u64, create: bool, out: &mut Local, in_ram: bool,
         }
         return false;
     }
-    let new_local = Local { id, addr, len, refs: 1, in_ram, ram_at, writers: 0 };
+    let new_local = Local { id, addr, len, refs: 1, in_ram, ram_at, ..Local::default() };
     let duplicate = {
         let _hold = local_hold();
         if let Some(existing) = locals().get_mut(&id) {
@@ -950,15 +938,61 @@ fn attach(id: u32, alloc_size: u64, create: bool, out: &mut Local, in_ram: bool,
     true
 }
 
+/// Keep both the VA and the backing RAM live while the GPU call runs with
+/// neither lock held. A client cannot consume this pin with another trap 5.
+struct LockPin(Local);
+
+impl LockPin {
+    fn new(id: u32) -> Option<Self> {
+        let _guard = local_hold();
+        let l = locals().get_mut(&id).filter(|l| l.refs > 0)?;
+        let t = table();
+        let _h = shm::Hold::new(&t.lock);
+        let slot = find_slot(&t.data, id)?;
+        t.clients.add(ipc::current_task(), slot, 1);
+        t.data.s[slot].refs += 1;
+        l.busy += 1;
+        Some(Self(*l))
+    }
+
+    fn finish_write(&self, lock: bool) {
+        let _guard = local_hold();
+        let l = locals().get_mut(&self.0.id).unwrap();
+        if l.refs > 0 {
+            l.writers = if lock { l.writers.saturating_add(1) } else { l.writers.saturating_sub(1) };
+        }
+    }
+}
+
+impl Drop for LockPin {
+    fn drop(&mut self) {
+        release_local(self.0.id, true);
+        drop_global(self.0.id);
+    }
+}
+
 fn detach(id: u32) -> bool {
+    release_local(id, false)
+}
+
+fn release_local(id: u32, pin: bool) -> bool {
     let release = {
         let _hold = local_hold();
         let map = locals();
         let Some(entry) = map.get_mut(&id) else {
             return false;
         };
-        entry.refs -= 1;
-        if entry.refs > 0 {
+        if pin {
+            entry.busy -= 1;
+        } else if entry.refs > 0 {
+            entry.refs -= 1;
+            if entry.refs == 0 {
+                entry.writers = 0;
+            }
+        } else {
+            return false;
+        }
+        if entry.refs > 0 || entry.busy != 0 {
             return true;
         }
         let l = map.remove(&id).unwrap();
@@ -1223,7 +1257,7 @@ fn apply_bulk_attachments(id: u32, src: Option<&[u8]>, size: usize, mask: u64) -
     // Same order as keyed_attachments. Hold the local mapping through all
     // writes, including the publication of the attachment dictionary size.
     let _local = local_hold();
-    let Some(l) = locals().get(&id) else { return kIOReturnNotFound };
+    let Some(l) = locals().get(&id).filter(|l| l.refs > 0) else { return kIOReturnNotFound };
     let base = l.addr;
     let t = table();
     let _h = shm::Hold::new(&t.lock);
@@ -1406,8 +1440,19 @@ pub fn reset_after_fork() {
     unsafe {
         g_local_lock.get().write(Lock::new());
     }
-    for l in locals().values_mut() {
+    // Only the calling thread survives. Parent GPU calls and open write
+    // locks cannot publish in the child, nor can they finish a pending detach.
+    let mut orphans = Vec::new();
+    locals().retain(|_, l| {
+        l.busy = 0;
         l.writers = 0;
+        if l.refs == 0 {
+            orphans.push((l.addr, l.len));
+        }
+        l.refs > 0
+    });
+    for (addr, len) in orphans {
+        vm::release(addr, len);
     }
     g_fails_logged.store(0, Ordering::Relaxed);
     g_fallbacks_logged.store(0, Ordering::Relaxed);
@@ -1655,7 +1700,7 @@ pub fn method(
                 return kIOReturnBadArgument;
             }
             let _hold = local_hold();
-            if !locals().contains_key(&id) {
+            if !locals().get(&id).is_some_and(|l| l.refs > 0) {
                 return kIOReturnNotFound;
             }
             out.fill(0);
@@ -1698,16 +1743,12 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
         }
         2 | 3 => {
             // lock / unlock (id, options, seed*): writers change the seed
-            let read_only = p[1] & 1 != 0;
-            let mut l = Local::default();
-            let found = if !read_only {
-                local_write_lock(id, index == 2, &mut l)
-            } else {
-                local(id, &mut l)
-            };
-            if !found {
-                return not_found;
+            if p[2] != 0 && !vm::range_in_guest(p[2], 4) {
+                return kIOReturnBadArgument as u32 as u64;
             }
+            let Some(pin) = LockPin::new(id) else { return not_found };
+            let l = pin.0;
+            let read_only = p[1] & 1 != 0;
             // A surface the GPU works on in place:
             // - on Lock (index == 2): wait for pending GPU writes and download into surface RAM so
             //   the CPU sees what the GPU drew;
@@ -1721,21 +1762,21 @@ pub fn trap(index: u32, p: &[u64]) -> u64 {
             if (index == 2 || !read_only) && word(&l, kStOnGpu).load(Ordering::SeqCst) != 0 {
                 let status = gpu::surface_lock(id, read_only);
                 if status != 0 {
-                    if index == 2 && !read_only {
-                        let _ = local_write_lock(id, false, &mut l);
-                    }
                     // A failed download or outstanding writer cannot publish a CPU generation.
                     return status as u32 as u64;
                 }
             }
             let seed = if index == 3 && !read_only {
-                word(&l, kStSeed).fetch_add(1, Ordering::SeqCst) + 1
+                pin.finish_write(false);
+                word(&l, kStSeed).fetch_add(1, Ordering::SeqCst).wrapping_add(1)
             } else {
                 word(&l, kStSeed).load(Ordering::SeqCst)
             };
-            if p[2] != 0 {
-                // SAFETY: the guest's seed pointer, as the C++ writes it (memcpy of 4 bytes).
-                unsafe { core::ptr::write_unaligned(p[2] as *mut u32, seed) };
+            if p[2] != 0 && !crate::bsd_sysctl::copy_out(p[2], core::ptr::from_ref(&seed).cast(), 4) {
+                return kIOReturnBadArgument as u32 as u64;
+            }
+            if index == 2 && !read_only {
+                pin.finish_write(true);
             }
             0
         }
@@ -2420,7 +2461,7 @@ mod tests {
     #[test]
     fn reply_layout() {
         let p = Props { width: 2, height: 3, plane_count: 0, alloc_size: 0x4000, ..Default::default() };
-        let l = Local { id: 7, addr: 0x500000000, len: 0x8000, refs: 1, in_ram: false, ram_at: 0, writers: 0 };
+        let l = Local { id: 7, addr: 0x500000000, len: 0x8000, refs: 1, ..Local::default() };
         let mut out = Vec::new();
         reply(&p, 7, &l, &mut out);
         assert_eq!(out.len(), 0x88 + 0x98);
@@ -2753,10 +2794,11 @@ mod tests {
         let mut page = vec![0u8; kStatePage as usize];
         let base = page.as_mut_ptr() as u64;
         let id = 0x7fff_ff01;
-        {
-            let _hold = local_hold();
-            locals().insert(id, Local { id, addr: base, len: kStatePage, refs: 1, in_ram: false, ram_at: 0, writers: 0 });
-        }
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        init();
+        fixture(id, 1, base);
         // Decrement at 0 must saturate at 0 and never underflow to u64::MAX.
         assert_eq!(trap(1, &[id as u64, 0, 0]), 0);
         let uc = unsafe { &*((base + kStUseCount) as *const AtomicU64) };
@@ -2770,16 +2812,34 @@ mod tests {
         assert_eq!(uc.load(Ordering::SeqCst), 0);
 
         // Writable unlock bumps seed; read-only unlock does not.
-        let mut seed_out = 0u32;
-        assert_eq!(trap(3, &[id as u64, 1 /* read_only */, &mut seed_out as *mut u32 as u64]), 0);
-        assert_eq!(seed_out, 0);
-        assert_eq!(trap(3, &[id as u64, 0 /* write */, &mut seed_out as *mut u32 as u64]), 0);
-        assert_eq!(seed_out, 1);
+        for op in [2, 3] {
+            for bad in [1, vm::kGuestHi - 3, u64::MAX] {
+                assert_eq!(trap(op, &[id as u64, 0, bad]), kIOReturnBadArgument as u32 as u64);
+            }
+        }
+        let seed_va = crate::vm::test_guest_page() + 1;
+        // SAFETY: fresh page owned by this test.
+        let seed = || unsafe { core::ptr::read_unaligned(seed_va as *const u32) };
+        assert_eq!(trap(3, &[id as u64, 1 /* read_only */, seed_va]), 0);
+        assert_eq!(seed(), 0);
+        assert_eq!(trap(3, &[id as u64, 0 /* write */, seed_va]), 0);
+        assert_eq!(seed(), 1);
+        let writers = || {
+            let _hold = local_hold();
+            locals()[&id].writers
+        };
+        for n in 1..=2 {
+            assert_eq!(trap(2, &[id as u64, 0, seed_va]), 0);
+            assert_eq!((writers(), seed()), (n, 1));
+        }
+        assert_eq!(trap(3, &[id as u64, 1, seed_va]), 0);
+        assert_eq!(writers(), 2);
 
         {
             let _hold = local_hold();
             locals().remove(&id);
         }
+        drop_global(id);
     }
 
     #[test]

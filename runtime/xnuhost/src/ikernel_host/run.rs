@@ -83,16 +83,19 @@ pub fn claim_all_cpus() -> Vec<usize> {
 
 /// The GPU host's command line: Vulkan for iOS on `GPU_SOCKET`, its frames to xnuhost's scanout link at the panel's
 /// mode (runtime/ikernel-gpuhost/PROTOCOL.md), plus `--driver DIR` when a custom Vulkan driver (Mesa Turnip) is
-/// staged or configured.
-pub fn gpu_host_argv(path: &str, panel: Panel, driver: Option<&str>) -> Vec<String> {
+/// staged or configured. Frame hints are on by default on every phone; `ikernel-features=-frame-hint` passes
+/// `--no-frame-hint`.
+pub fn gpu_host_argv(path: &str, panel: Panel, driver: Option<&str>, frame_hint: bool) -> Vec<String> {
     let mut argv = vec![
         path.to_owned(),
         "--scanout".into(),
         SCANOUT_SOCKET.into(),
         "--mode".into(),
         format!("{}x{}", panel.width, panel.height),
-        "--no-frame-hint".into(),
     ];
+    if !frame_hint {
+        argv.push("--no-frame-hint".into());
+    }
     if let Some(dir) = driver.filter(|d| !d.is_empty()) {
         argv.push("--driver".into());
         argv.push(dir.to_owned());
@@ -573,7 +576,7 @@ fn run_children(
     let mut gpu_pid: Option<libc::pid_t> = None;
     if let Some(path) = s.gpu_host() {
         let gpu_driver = s.gpu_driver();
-        let argv = gpu_host_argv(path, panel, gpu_driver);
+        let argv = gpu_host_argv(path, panel, gpu_driver, s.feature_on("frame-hint"));
         let mut gpu_env = gpu_host_env_for_settings(&env, &config.runtime, gpu_driver.is_some(), s, &|d| {
             std::path::Path::new(d).is_dir()
         });
@@ -630,6 +633,9 @@ fn run_children(
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
     swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra() || bridge.is_honor_90());
+    if !s.features.is_empty() {
+        set_env_var(&mut ik_env, "IKERNEL_FEATURES", &s.features);
+    }
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     // AppleAuthStore / Anisette / FairPlay compat switches (default on, off with =0 in boot_args or env).
@@ -895,16 +901,27 @@ mod tests {
     #[test]
     fn gpu_host_command_line() {
         let panel = Panel { width: 1440, height: 3120, hz: 120 };
-        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, None);
+        let a = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, None, true);
         assert_eq!(
             a.join(" "),
-            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint @oneios-ikernel-gpu"
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 @oneios-ikernel-gpu"
         );
-        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, Some("/rt/lib"));
+        let with_driver = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, Some("/rt/lib"), true);
         assert_eq!(
             with_driver.join(" "),
+            "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --driver /rt/lib @oneios-ikernel-gpu"
+        );
+        let no_hint = gpu_host_argv("/rt/bin/ikernel-gpuhost", panel, Some("/rt/lib"), false);
+        assert_eq!(
+            no_hint.join(" "),
             "/rt/bin/ikernel-gpuhost --scanout @oneios-scanout --mode 1440x3120 --no-frame-hint --driver /rt/lib @oneios-ikernel-gpu"
         );
+        let mut s = Settings::default();
+        assert!(s.feature_on("frame-hint"));
+        s.set("ikernel-features", "-frame-hint").unwrap();
+        assert!(!s.feature_on("frame-hint"));
+        s.set("ikernel-features", "-frame-hint,frame-hint").unwrap();
+        assert!(s.feature_on("frame-hint"));
     }
 
     #[test]

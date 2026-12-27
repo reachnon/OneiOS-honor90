@@ -170,6 +170,8 @@ impl Knote {
 struct Kq {
     used: bool,
     workq: bool,
+    fd_watched: bool, // poll, select, descriptor transfer or a nested queue has observed this eventfd
+    fd_signaled: bool,
     fd: c_int,        // the eventfd that stands for this kqueue in the fd table
     active_refs: u32, // calls that can still refer to this slot after dropping g_lock
     ready_count: u32, // enabled active knotes on fd-backed queues, under g_lock
@@ -192,6 +194,8 @@ impl Kq {
     const ZERO: Kq = Kq {
         used: false,
         workq: false,
+        fd_watched: false,
+        fd_signaled: false,
         fd: -1,
         active_refs: 0,
         ready_count: 0,
@@ -242,6 +246,30 @@ const NOTE_WL_DISCOVER_INTERMEDIATE: u32 = 0x200;
 
 const kSockBits: usize = 65536;
 
+// Ordinary (non-edge) epoll registrations under g_lock. An EPOLLONESHOT
+// delivery disables the kernel watch without removing the registration.
+struct FdSet([u64; kSockBits / 64]);
+
+impl FdSet {
+    const EMPTY: Self = Self([0; kSockBits / 64]);
+
+    fn contains(&self, fd: c_int) -> bool {
+        (fd as usize) < kSockBits && self.0[fd as usize >> 6] & (1 << (fd & 63)) != 0
+    }
+
+    fn set(&mut self, fd: c_int, value: bool) {
+        if (fd as usize) < kSockBits {
+            let word = &mut self.0[fd as usize >> 6];
+            let bit = 1 << (fd & 63);
+            if value {
+                *word |= bit;
+            } else {
+                *word &= !bit;
+            }
+        }
+    }
+}
+
 // A sparse set of unconnected streams. A dup shares the socket's serial even
 // after the original descriptor is closed, including above kSockBits.
 #[derive(Clone, Copy)]
@@ -279,6 +307,8 @@ struct State {
     workq_kq: c_int,
     epoll: c_int,
     epoll_thread: libc::pthread_t,
+    registered: FdSet,
+    disarmed: FdSet,
     sock_connecting: [u64; kSockBits / 64],
     waiting: [WaitingSocket; kMaxKnotes],
     nwaiting: usize,
@@ -312,6 +342,8 @@ static g_state: Global<State> = Global::new(State {
     workq_kq: -1,
     epoll: -1,
     epoll_thread: 0,
+    registered: FdSet::EMPTY,
+    disarmed: FdSet::EMPTY,
     sock_connecting: [0; kSockBits / 64],
     waiting: [WaitingSocket { key: 0, serial: 0 }; kMaxKnotes],
     nwaiting: 0,
@@ -534,6 +566,38 @@ fn arm_wl_watchdog() {
 static g_ever_tracked_fd: [core::sync::atomic::AtomicU64; 16] = [const { core::sync::atomic::AtomicU64::new(0) }; 16];
 static g_nwaiting_atomic: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
 
+// Polling ordinary descriptors should not take g_lock. The exact alias table
+// under the lock resolves races with close and reuse, including high fds.
+static g_kq_fds: [core::sync::atomic::AtomicU64; kSockBits / 64] =
+    [const { core::sync::atomic::AtomicU64::new(0) }; kSockBits / 64];
+static g_high_kq_fds: AtomicU32 = AtomicU32::new(0);
+
+fn track_queue_fd(fd: c_int, queue: c_int) {
+    st().queue_fds.push((fd, queue));
+    mark_tracked_fd(fd);
+    if (fd as usize) < kSockBits {
+        g_kq_fds[fd as usize >> 6].fetch_or(1 << (fd & 63), Ordering::Release);
+    } else {
+        g_high_kq_fds.fetch_add(1, Ordering::Release);
+    }
+}
+
+fn untrack_queue_fd(fd: c_int) {
+    if (fd as usize) < kSockBits {
+        g_kq_fds[fd as usize >> 6].fetch_and(!(1 << (fd & 63)), Ordering::Release);
+    } else {
+        g_high_kq_fds.fetch_sub(1, Ordering::Release);
+    }
+}
+
+fn maybe_queue_fd(fd: c_int) -> bool {
+    if (fd as usize) < kSockBits {
+        g_kq_fds[fd as usize >> 6].load(Ordering::Acquire) & (1 << (fd & 63)) != 0
+    } else {
+        fd >= 0 && g_high_kq_fds.load(Ordering::Acquire) != 0
+    }
+}
+
 #[inline]
 fn mark_tracked_fd(fd: c_int) {
     if (0..1024).contains(&fd) {
@@ -653,14 +717,16 @@ fn sync_readiness(k: &mut Knote) {
     k.counted = ready;
     if ready {
         q.ready_count += 1;
-        if q.ready_count != 1 {
-            return;
-        }
     } else {
         q.ready_count -= 1;
-        if q.ready_count != 0 {
-            return;
-        }
+    }
+    sync_eventfd(q);
+}
+
+fn sync_eventfd(q: &mut Kq) {
+    let ready = q.ready_count != 0;
+    if !q.fd_watched || q.fd_signaled == ready || q.fd < 0 {
+        return;
     }
     let mut value = 1u64;
     loop {
@@ -673,7 +739,11 @@ fn sync_readiness(k: &mut Knote) {
                 libc::read(q.fd, (&raw mut value).cast(), 8)
             }
         };
-        if rc >= 0 || errno() != libc::EINTR {
+        if rc >= 0 || errno() == libc::EAGAIN {
+            q.fd_signaled = ready;
+            break;
+        }
+        if errno() != libc::EINTR {
             break;
         }
     }
@@ -859,25 +929,42 @@ fn update_epoll(fd: c_int) {
     if s.epoll < 0 {
         return;
     }
-    let mut ev = libc::epoll_event { events: 0, u64: fd as u32 as u64 };
+    let mut events = 0;
     for i in 0..s.knote_end as usize {
         let k = &s.knotes[i];
         if !k.used || k.dying || !k.in_epoll || k.kev.ident != fd as u64 {
             continue;
         }
-        ev.events |= epoll_events(k);
+        events |= epoll_events(k);
     }
-    // SAFETY: plain epoll_ctl calls on this process's epoll.
-    unsafe {
-        if ev.events == 0 {
-            libc::epoll_ctl(s.epoll, libc::EPOLL_CTL_DEL, fd, ptr::null_mut());
-            return;
+    set_epoll_events(fd, events);
+}
+
+fn set_epoll_events(fd: c_int, events: u32) {
+    let s = st();
+    let registered = s.registered.contains(fd);
+    s.disarmed.set(fd, false);
+    if events == 0 {
+        if registered || (fd as usize) >= kSockBits {
+            // SAFETY: EPOLL_CTL_DEL ignores the event pointer.
+            unsafe { libc::epoll_ctl(s.epoll, libc::EPOLL_CTL_DEL, fd, ptr::null_mut()) };
+            s.registered.set(fd, false);
         }
-        ev.events |= libc::EPOLLONESHOT as u32;
-        if libc::epoll_ctl(s.epoll, libc::EPOLL_CTL_MOD, fd, &mut ev) != 0 {
-            libc::epoll_ctl(s.epoll, libc::EPOLL_CTL_ADD, fd, &mut ev);
-        }
+        return;
     }
+    let mut ev = libc::epoll_event { events: events | libc::EPOLLONESHOT as u32, u64: fd as u32 as u64 };
+    // A dup3 replacement may have removed the old file's registration.
+    // SAFETY: epoll_ctl copies ev before returning.
+    let installed = unsafe {
+        if registered {
+            libc::epoll_ctl(s.epoll, libc::EPOLL_CTL_MOD, fd, &mut ev) == 0
+                || libc::epoll_ctl(s.epoll, libc::EPOLL_CTL_ADD, fd, &mut ev) == 0
+        } else {
+            libc::epoll_ctl(s.epoll, libc::EPOLL_CTL_ADD, fd, &mut ev) == 0
+                || (errno() == libc::EEXIST && libc::epoll_ctl(s.epoll, libc::EPOLL_CTL_MOD, fd, &mut ev) == 0)
+        }
+    };
+    s.registered.set(fd, installed);
 }
 
 // EPOLL_CTL_MOD polls again, so sharing the one-shot registration with
@@ -979,6 +1066,7 @@ extern "C" fn epoll_main(_: *mut c_void) -> *mut c_void {
                 activate(j);
                 continue;
             }
+            let mut remaining = 0;
             for j in 0..st().knote_end {
                 let k = kn(j);
                 if !k.used || k.dying || !k.in_epoll || k.kev.ident != fd as u64 {
@@ -987,6 +1075,7 @@ extern "C" fn epoll_main(_: *mut c_void) -> *mut c_void {
                 let ready = epoll_events(k);
                 let errhup = (libc::EPOLLERR | libc::EPOLLHUP) as u32;
                 if events & (ready | errhup) == 0 {
+                    remaining |= ready;
                     continue;
                 }
                 k.in_epoll = false;
@@ -1003,7 +1092,9 @@ extern "C" fn epoll_main(_: *mut c_void) -> *mut c_void {
                         }
                     }
                     if k.sock_state & !previous & k.kev.fflags == 0 {
-                        k.in_epoll = epoll_events(k) != 0;
+                        let mask = epoll_events(k);
+                        k.in_epoll = mask != 0;
+                        remaining |= mask;
                         continue;
                     }
                 } else if if k.kev.filter == EVFILT_READ {
@@ -1015,7 +1106,13 @@ extern "C" fn epoll_main(_: *mut c_void) -> *mut c_void {
                 }
                 activate(j);
             }
-            update_epoll(fd);
+            // Keep the disarmed registration until rearm, delete, close or exec.
+            // High fds have no bitmap entry, so retire them immediately.
+            if remaining != 0 || (fd as usize) >= kSockBits {
+                set_epoll_events(fd, remaining);
+            } else if st().registered.contains(fd) {
+                st().disarmed.set(fd, true);
+            }
         }
     }
 }
@@ -1606,7 +1703,8 @@ fn find(kq: c_int, ident: u64, filter: i16, udata: u64, udata_specific: bool) ->
 }
 
 fn drop_knote(i: c_int) {
-    if kn(i).edge_fd >= 0 {
+    let edge = kn(i).edge_fd >= 0;
+    if edge {
         unwatch_edge(i);
     }
     let k = kn(i);
@@ -1623,9 +1721,13 @@ fn drop_knote(i: c_int) {
         g_lock.lock();
     }
     let k = kn(i);
+    let fd = k.kev.ident as c_int;
     if k.in_epoll {
         k.in_epoll = false;
-        update_epoll(k.kev.ident as c_int);
+        update_epoll(fd);
+    } else if !edge && matches!(k.kev.filter, EVFILT_READ | EVFILT_WRITE | EVFILT_SOCK) && st().disarmed.contains(fd) {
+        // No other knote was left armed for this fd.
+        set_epoll_events(fd, 0);
     }
     detach_knote(i);
 }
@@ -1836,6 +1938,9 @@ fn apply(kq: c_int, c: &Kev) -> c_int {
             EVFILT_TIMER => timer_set(i, timer),
             EVFILT_READ | EVFILT_WRITE => {
                 mark_tracked_fd(c.ident as c_int);
+                if maybe_queue_fd(c.ident as c_int) {
+                    watch_queue_fd(c.ident as c_int);
+                }
                 // SAFETY: plain system call.
                 if unsafe { libc::fcntl(c.ident as c_int, libc::F_GETFD) } < 0 {
                     detach_knote(i);
@@ -2386,8 +2491,30 @@ fn kq_from_fd(fd: c_int) -> c_int {
 }
 
 pub fn is_kqueue(fd: c_int) -> bool {
+    if !maybe_queue_fd(fd) {
+        return false;
+    }
     kev_hold!();
     kq_from_fd(fd) >= 0
+}
+
+fn watch_queue_fd(fd: c_int) {
+    let queue = kq_from_fd(fd);
+    if queue >= 0 {
+        let q = kqp(queue);
+        q.fd_watched = true;
+        // The first observer can arrive after one or more activations.
+        sync_eventfd(q);
+    }
+}
+
+/// Publish current and subsequent readiness on the shared eventfd before
+/// passing it to a host waiter or transferring a descriptor to another task.
+pub(crate) fn prepare_poll_fd(fd: c_int) {
+    if maybe_queue_fd(fd) {
+        kev_hold!();
+        watch_queue_fd(fd);
+    }
 }
 
 // Workqueues and workloops use -1. A closed queue can be reused only after every
@@ -2401,6 +2528,8 @@ fn put_queue(kq: c_int) {
         debug_assert_eq!(q.knote_head, 0);
         debug_assert_eq!(q.waiters, 0);
         q.used = false;
+        q.fd_watched = false;
+        q.fd_signaled = false;
     }
 }
 
@@ -2427,6 +2556,7 @@ fn release_queue_fd(fd: c_int) {
     let fds = &mut st().queue_fds;
     let Some(index) = fds.iter().position(|&(alias, _)| alias == fd) else { return };
     let (_, kq) = fds.swap_remove(index);
+    untrack_queue_fd(fd);
     if kqp(kq).fd != fd {
         return;
     }
@@ -2939,8 +3069,7 @@ pub fn socket_duplicated(from: c_int, to: c_int) {
     release_queue_fd(to);
     let queue = kq_from_fd(from);
     if queue >= 0 {
-        mark_tracked_fd(to);
-        st().queue_fds.push((to, queue));
+        track_queue_fd(to, queue);
     }
     forget_socket(to);
     // A nonblocking connect is already out of the waiting set before it has a peer.
@@ -3082,9 +3211,11 @@ pub fn fd_replaced(fd: c_int) {
     }
     kev_hold!();
     forget_socket(fd);
-    update_epoll(fd); // the old file's registration went with it: MOD fails, ADD takes the new one
-                      // Loopback conversion replaces every alias, including the edge duplicate.
-                      // Wait for that duplicate's own dup3 before registering the new socket.
+    st().registered.set(fd, false);
+    st().disarmed.set(fd, false);
+    update_epoll(fd);
+    // Loopback conversion replaces every alias, including the edge duplicate.
+    // Wait for that duplicate's own dup3 before registering the new socket.
     for i in 0..st().knote_end {
         let k = kn(i);
         if !k.used || k.edge_fd != fd {
@@ -3138,6 +3269,9 @@ pub fn fd_closed(fd: c_int) -> c_int {
         }
         retire_knote(i);
     }
+    if st().registered.contains(fd) {
+        set_epoll_events(fd, 0);
+    }
     0
 }
 
@@ -3168,11 +3302,16 @@ pub fn reset_after_exec() {
         if kn(i).edge_fd >= 0 {
             unwatch_edge(i);
         }
-        if kn(i).in_epoll {
-            // SAFETY: plain epoll_ctl on this process's epoll.
-            unsafe {
-                libc::epoll_ctl(st().epoll, libc::EPOLL_CTL_DEL, kn(i).kev.ident as c_int, ptr::null_mut());
-            }
+        if kn(i).in_epoll && kn(i).kev.ident >= kSockBits as u64 {
+            set_epoll_events(kn(i).kev.ident as c_int, 0);
+        }
+    }
+    // Include disarmed registrations, whose knotes no longer have in_epoll set.
+    for word in 0..kSockBits / 64 {
+        let mut bits = st().registered.0[word];
+        while bits != 0 {
+            set_epoll_events((word * 64 + bits.trailing_zeros() as usize) as c_int, 0);
+            bits &= bits - 1;
         }
     }
     reset_queues();
@@ -3183,7 +3322,7 @@ pub fn reset_after_exec() {
 fn reset_queues() {
     let s = st();
     s.busy_waiters = 0;
-    for bits in &mut s.sock_connecting {
+    for bits in s.sock_connecting.iter_mut().chain(&mut s.registered.0).chain(&mut s.disarmed.0) {
         if *bits != 0 {
             *bits = 0;
         }
@@ -3216,6 +3355,7 @@ fn reset_queues() {
     s.knote_end = 0;
     s.free_knote_hint = 0;
     for (fd, _) in s.queue_fds.drain(..) {
+        untrack_queue_fd(fd);
         // SAFETY: these are the inherited eventfds, including duplicates.
         unsafe { libc::close(fd) };
     }
@@ -3226,6 +3366,8 @@ fn reset_queues() {
         }
         q.active_refs = 0;
         q.ready_count = 0;
+        q.fd_watched = false;
+        q.fd_signaled = false;
         q.used = false;
         q.workq = false;
         q.fd = -1;
@@ -3281,12 +3423,13 @@ pub fn kqueue_create() -> Sys {
         q.used = true;
         q.workq = false;
         q.fd = fd;
+        q.fd_watched = false;
+        q.fd_signaled = false;
         q.ready_count = 0;
         q.knote_head = 0;
         q.active_head = 0;
         q.waiters = 0;
-        st().queue_fds.push((fd, i));
-        mark_tracked_fd(fd);
+        track_queue_fd(fd, i);
         if i >= st().kq_end {
             st().kq_end = i + 1;
         }
@@ -4152,7 +4295,10 @@ pub(crate) mod tests {
             |ident| Kev { ident, filter: EVFILT_USER, flags: EV_ADD | EV_CLEAR, fflags: NOTE_TRIGGER, ..Kev::ZERO };
         check(fd, false);
         assert_eq!(kevent_call(fd, &[user(1), user(2), user(1)], &mut [], 0), Sys::ok(0));
+        check(fd, false); // an unwatched eventfd stays idle despite the pending events
+        prepare_poll_fd(alias);
         check(alias, true);
+        prepare_poll_fd(fd); // observing both descriptors must not signal twice
         assert_eq!(kevent_call(fd, &[], &mut [Kev::ZERO], 0), Sys::ok(1));
         check(fd, true);
         assert_eq!(fd_closed(fd), 0);
@@ -4180,11 +4326,14 @@ pub(crate) mod tests {
         let inner = kqueue_create().v0 as c_int;
         let outer = kqueue_create().v0 as c_int;
         let watch = Kev { ident: inner as u64, filter: EVFILT_READ, flags: EV_ADD | EV_CLEAR, ..Kev::ZERO };
-        assert_eq!(kevent_call(outer, &[watch], &mut [], 0), Sys::ok(0));
         for (ident, expect) in [(1, 1), (2, 0), (3, 1)] {
             let change =
                 Kev { ident, filter: EVFILT_USER, flags: EV_ADD | EV_CLEAR, fflags: NOTE_TRIGGER, ..Kev::ZERO };
             assert_eq!(kevent_call(inner, &[change], &mut [], 0), Sys::ok(0));
+            if ident == 1 {
+                // The first event predates registration on the outer queue.
+                assert_eq!(kevent_call(outer, &[watch], &mut [], 0), Sys::ok(0));
+            }
             assert_eq!(kevent_call(outer, &[], &mut [Kev::ZERO], if expect == 0 { 30 } else { 1000 }), Sys::ok(expect));
             if ident == 2 {
                 assert_eq!(kevent_call(inner, &[], &mut [Kev::ZERO; 2], 0), Sys::ok(2));
@@ -4194,6 +4343,46 @@ pub(crate) mod tests {
             assert_eq!(fd_closed(fd), 0);
             unsafe { libc::close(fd) };
         }
+    }
+
+    #[test]
+    fn dispatch_rearms_the_existing_watch_and_exec_clears_disarmed_fds() {
+        use std::io::{Read, Write};
+        use std::os::fd::AsRawFd;
+
+        if !isolated_kevent_test() {
+            return;
+        }
+        test_ensure_epoll();
+        let q = kqueue_create().v0 as c_int;
+        let (mut rx, mut tx) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd = rx.as_raw_fd();
+        let change = |flags| Kev { ident: fd as u64, filter: EVFILT_READ, flags, ..Kev::ZERO };
+        let state = || {
+            kev_hold!();
+            (st().registered.contains(fd), st().disarmed.contains(fd))
+        };
+        for flags in [EV_ADD | EV_DISPATCH, EV_ENABLE, EV_ENABLE] {
+            assert_eq!(kevent_call(q, &[change(flags)], &mut [], 0), Sys::ok(0));
+            assert_eq!(state(), (true, false));
+            tx.write_all(b"x").unwrap();
+            let mut events = [Kev::ZERO];
+            assert_eq!(kevent_call(q, &[], &mut events, 1000), Sys::ok(1));
+            assert_eq!(events[0].ident, fd as u64);
+            rx.read_exact(&mut [0]).unwrap();
+            assert_eq!(state(), (true, true));
+        }
+        assert_eq!(kevent_call(q, &[change(EV_DELETE)], &mut [], 0), Sys::ok(0));
+        assert_eq!(state(), (false, false));
+        tx.write_all(b"y").unwrap();
+        assert_eq!(kevent_call(q, &[change(EV_ADD | EV_DISPATCH)], &mut [Kev::ZERO], 1000), Sys::ok(1));
+        assert_eq!(state(), (true, true));
+        reset_after_exec();
+        assert!(!is_kqueue(q));
+        assert_eq!(state(), (false, false));
+        // SAFETY: the guest socket is still live, but exec must have removed its watch.
+        assert_eq!(unsafe { libc::epoll_ctl(st().epoll, libc::EPOLL_CTL_DEL, fd, ptr::null_mut()) }, -1);
+        assert_eq!(errno(), libc::ENOENT);
     }
 
     #[test]
