@@ -51,8 +51,45 @@ pub struct MediaCodecParams {
     pub low_latency: bool,
     /// `max-bframes` (`Some(0)` in streaming mode for zero reordering latency).
     pub max_bframes: Option<i32>,
+    /// Signal limited-range BT.709 SDR colorimetry with `latency = 0` and `priority = 0`
+    /// (AirPlay HEVC screen and `airplayd` low-latency H.264 display mode).
+    pub bt709_sdr: bool,
+    /// Explicit `operating-rate` (`Some(fps)` for `airplayd` low-latency H.264 display mode).
+    pub operating_rate: Option<i32>,
 }
 
+#[cfg(any(target_os = "android", test))]
+impl MediaCodecParams {
+    /// A codec may decline CBR alone. Retain the real-time display/screen
+    /// settings on the first VBR retry. If optional keys fail too, fall back
+    /// cleanly to plain VBR + GOP + bitrate (and then without inline headers).
+    fn retries(self) -> impl Iterator<Item = Self> {
+        let screen = self.i_frame_interval_sec == -1;
+        let display = self.operating_rate.is_some();
+        let vbr = Self { bitrate_mode: BITRATE_MODE_VBR, ..self };
+        let simpler = Self {
+            bitrate_mode: if self.quality.is_some() { self.bitrate_mode } else { BITRATE_MODE_VBR },
+            i_frame_interval_sec: if screen { 2 } else { self.i_frame_interval_sec },
+            low_latency: false,
+            max_bframes: None,
+            bt709_sdr: false,
+            operating_rate: None,
+            ..self
+        };
+        let optional = self.low_latency
+            || self.max_bframes.is_some()
+            || self.bt709_sdr
+            || self.operating_rate.is_some()
+            || self.bitrate_mode != BITRATE_MODE_VBR;
+        [
+            ((screen || display) && vbr != self).then_some(vbr),
+            (optional && simpler != self).then_some(simpler),
+            (optional && simpler.prepend_headers).then_some(Self { prepend_headers: false, ..simpler }),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
 /// Resolution- and framerate-scaled default bitrate (bps) for streaming video when the guest has not set an explicit
 /// `V4L2_CID_MPEG_VIDEO_BITRATE`. Yields ~1.2 Mbps at 480p30, ~3.7 Mbps at 720p30, ~8.3 Mbps at 1080p30, ~16.6 Mbps at
 /// 1080p60, clamped to `[500 kbps, 25 Mbps]`; from 3840x2160 up (a 4K recording, 2026-12-10) to `[500 kbps, 100 Mbps]`:
@@ -74,6 +111,12 @@ pub fn camera_hevc_bitrate(width: u32, height: u32, fps: u32) -> i32 {
     bps.clamp(500_000, top) as i32
 }
 
+/// Resolution-scaled bitrate (bps) for iPhone `airplayd`'s low-latency H.264 display profile
+/// (`ftvc`, iDroid mode 11): `w * h * 4` clamped to `[2.5 Mbps, 5.5 Mbps]`.
+pub fn airplay_display_avc_bitrate(width: u32, height: u32) -> i32 {
+    (u64::from(width) * u64::from(height) * 4).clamp(2_500_000, 5_500_000) as i32
+}
+
 /// Maps V4L2 [`EncoderConfig`] into concrete MediaCodec parameters, preserving still-image HEVC defaults (CQ quality
 /// 90, `i-frame-interval = 0`) when no streaming controls are set while configuring VBR/CBR, inter-frame GOP, inline
 /// SPS/PPS on IDRs, and zero B-frames for video streaming (AirPlay Mirroring, screen recording, H.264).
@@ -84,9 +127,22 @@ pub fn resolve_codec_params(
     config: &EncoderConfig,
     cq_allowed: bool,
 ) -> MediaCodecParams {
+    let display_avc = config.is_airplay_display_avc(codec);
     let fps = if config.fps > 0 { config.fps.clamp(1, 240) as i32 } else { 30 };
     let streaming = config.is_streaming_at(codec, width, height);
+    let screen_hevc = streaming
+        && codec == crate::proto::MEDIA_PIXFMT_HEVC
+        && config.gop_frames == Some(crate::backend::AIRPLAY_SCREEN_GOP);
     let i_frame_interval_sec = match config.gop_frames {
+        Some(crate::backend::AIRPLAY_SCREEN_GOP) if screen_hevc => -1,
+        Some(crate::backend::AIRPLAY_DISPLAY_AVC_GOP) if display_avc => 5,
+        Some(crate::backend::AIRPLAY_SCREEN_GOP | crate::backend::AIRPLAY_DISPLAY_AVC_GOP) => {
+            if streaming {
+                2
+            } else {
+                0
+            }
+        }
         Some(0 | 1) => 0,
         Some(gop) => gop.div_ceil(fps as u32).max(1) as i32,
         None => {
@@ -108,14 +164,22 @@ pub fn resolve_codec_params(
         BitrateMode::Vbr => BITRATE_MODE_VBR,
         BitrateMode::Cbr => BITRATE_MODE_CBR,
         BitrateMode::Default => {
-            if streaming || !cq_allowed || config.bitrate_bps > 0 {
+            if display_avc {
+                BITRATE_MODE_CBR
+            } else if streaming || !cq_allowed || config.bitrate_bps > 0 {
                 BITRATE_MODE_VBR
             } else {
                 BITRATE_MODE_CQ
             }
         }
     };
-    let bitrate_bps = if config.bitrate_bps > 0 {
+    let bitrate_bps = if display_avc {
+        if config.bitrate_bps > 0 {
+            config.bitrate_bps.clamp(2_500_000, 5_500_000) as i32
+        } else {
+            airplay_display_avc_bitrate(width, height)
+        }
+    } else if config.bitrate_bps > 0 {
         config.bitrate_bps.clamp(64_000, 200_000_000) as i32
     } else if streaming && codec == crate::proto::MEDIA_PIXFMT_HEVC && crate::backend::video_size(width, height) {
         camera_hevc_bitrate(width, height, fps as u32)
@@ -135,6 +199,8 @@ pub fn resolve_codec_params(
         prepend_headers,
         low_latency: streaming,
         max_bframes: streaming.then_some(0),
+        bt709_sdr: screen_hevc || display_avc,
+        operating_rate: display_avc.then_some(fps),
     }
 }
 
@@ -984,8 +1050,20 @@ mod ffi {
                 if params.prepend_headers {
                     AMediaFormat_setInt32(f, c"prepend-sps-pps-to-idr-frames".as_ptr(), 1);
                 }
-                if params.low_latency {
+                if params.bt709_sdr && !ten {
+                    // Android MediaFormat constants for BT.709, limited range, SDR video
+                    // with zero latency / realtime priority (AirPlay HEVC screen and
+                    // airplayd low-latency H.264 display mode).
+                    AMediaFormat_setInt32(f, c"color-standard".as_ptr(), 1);
+                    AMediaFormat_setInt32(f, c"color-range".as_ptr(), 2);
+                    AMediaFormat_setInt32(f, c"color-transfer".as_ptr(), 3);
+                    AMediaFormat_setInt32(f, c"latency".as_ptr(), 0);
+                    AMediaFormat_setInt32(f, c"priority".as_ptr(), 0);
+                } else if params.low_latency {
                     AMediaFormat_setInt32(f, c"low-latency".as_ptr(), 1);
+                }
+                if let Some(operating_rate) = params.operating_rate {
+                    AMediaFormat_setInt32(f, c"operating-rate".as_ptr(), operating_rate);
                 }
                 if let Some(max_bframes) = params.max_bframes {
                     AMediaFormat_setInt32(f, c"max-bframes".as_ptr(), max_bframes);
@@ -1596,6 +1674,100 @@ mod tests {
     }
 
     #[test]
+    fn airplay_screen_uses_sender_timed_sync_and_retains_it_if_cbr_is_refused() {
+        use crate::proto::MEDIA_PIXFMT_HEVC;
+        let mut cfg = EncoderConfig {
+            bitrate_bps: 10_000_000,
+            gop_frames: Some(crate::backend::AIRPLAY_SCREEN_GOP),
+            fps: 60,
+            bitrate_mode: BitrateMode::Cbr,
+            prepend_headers: Some(true),
+        };
+        let params = resolve_codec_params(MEDIA_PIXFMT_HEVC, 1920, 886, &cfg, true);
+        assert_eq!(
+            (params.i_frame_interval_sec, params.bitrate_mode, params.max_bframes),
+            (-1, BITRATE_MODE_CBR, Some(0))
+        );
+        assert_eq!((params.bitrate_bps, params.fps), (10_000_000, 60));
+        assert!(params.low_latency && params.prepend_headers);
+        let retries: Vec<_> = params.retries().collect();
+        assert_eq!(retries.len(), 3);
+        assert_eq!(retries[0], MediaCodecParams { bitrate_mode: BITRATE_MODE_VBR, ..params });
+        assert_eq!((retries[1].i_frame_interval_sec, retries[1].max_bframes, retries[1].low_latency), (2, None, false));
+        assert_eq!(retries[2], MediaCodecParams { prepend_headers: false, ..retries[1] });
+        cfg.gop_frames = None;
+        let ordinary = resolve_codec_params(MEDIA_PIXFMT_HEVC, 1920, 886, &cfg, true);
+        assert_eq!(ordinary.i_frame_interval_sec, 2);
+        assert_eq!(ordinary.retries().collect::<Vec<_>>(), retries[1..]);
+    }
+
+    #[test]
+    fn airplay_display_avc_profile_and_cbr_fallback() {
+        use crate::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_HEVC};
+        // Exact upstream iDroid 0406b499 AvcProtocol.carPlayBitrate cases.
+        assert_eq!(airplay_display_avc_bitrate(800, 480), 2_500_000);
+        assert_eq!(airplay_display_avc_bitrate(1280, 720), 3_686_400);
+        assert_eq!(airplay_display_avc_bitrate(1440, 540), 3_110_400);
+        assert_eq!(airplay_display_avc_bitrate(1920, 720), 5_500_000);
+        assert_eq!(airplay_display_avc_bitrate(2560, 1440), 5_500_000);
+
+        let cfg = EncoderConfig {
+            bitrate_bps: 0,
+            gop_frames: Some(crate::backend::AIRPLAY_DISPLAY_AVC_GOP),
+            fps: 30,
+            bitrate_mode: BitrateMode::Cbr,
+            prepend_headers: Some(true),
+        };
+        let params = resolve_codec_params(MEDIA_PIXFMT_H264, 1920, 720, &cfg, true);
+        assert_eq!(
+            params,
+            MediaCodecParams {
+                fps: 30,
+                i_frame_interval_sec: 5,
+                bitrate_mode: BITRATE_MODE_CBR,
+                bitrate_bps: 5_500_000,
+                quality: None,
+                prepend_headers: true,
+                low_latency: true,
+                max_bframes: Some(0),
+                bt709_sdr: true,
+                operating_rate: Some(30),
+            }
+        );
+        // Default bitrate mode also selects CBR for the display profile, and explicit bitrates stay bounded.
+        let bounded = EncoderConfig { bitrate_bps: 12_000_000, bitrate_mode: BitrateMode::Default, ..cfg };
+        let bp = resolve_codec_params(MEDIA_PIXFMT_H264, 800, 480, &bounded, true);
+        assert_eq!((bp.bitrate_mode, bp.bitrate_bps), (BITRATE_MODE_CBR, 5_500_000));
+        let floor = EncoderConfig { bitrate_bps: 1_000_000, ..bounded };
+        assert_eq!(resolve_codec_params(MEDIA_PIXFMT_H264, 800, 480, &floor, true).bitrate_bps, 2_500_000);
+
+        // CBR fallback preserves 5 s IDR, BT.709, operating rate and zero B-frames before relaxing optional keys.
+        let retries: Vec<_> = params.retries().collect();
+        assert_eq!(retries.len(), 3);
+        assert_eq!(retries[0], MediaCodecParams { bitrate_mode: BITRATE_MODE_VBR, ..params });
+        assert_eq!(
+            retries[1],
+            MediaCodecParams {
+                bitrate_mode: BITRATE_MODE_VBR,
+                i_frame_interval_sec: 5,
+                low_latency: false,
+                max_bframes: None,
+                bt709_sdr: false,
+                operating_rate: None,
+                ..params
+            }
+        );
+        assert_eq!(retries[2], MediaCodecParams { prepend_headers: false, ..retries[1] });
+
+        // HEVC ignores the H.264 display profile hint and retains HEVC streaming defaults.
+        let hevc = resolve_codec_params(MEDIA_PIXFMT_HEVC, 1920, 1080, &cfg, true);
+        assert_eq!(
+            (hevc.i_frame_interval_sec, hevc.bt709_sdr, hevc.operating_rate, hevc.bitrate_bps),
+            (2, false, None, camera_hevc_bitrate(1920, 1080, 30))
+        );
+    }
+
+    #[test]
     fn resolve_codec_params_still_hevc_vs_streaming_video() {
         use crate::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_HEVC};
 
@@ -1612,6 +1784,8 @@ mod tests {
                 prepend_headers: false,
                 low_latency: false,
                 max_bframes: None,
+                bt709_sdr: false,
+                operating_rate: None,
             }
         );
         // Main10 bitrate fallback when CQ is refused keeps all-intra HEVC.
@@ -1633,6 +1807,8 @@ mod tests {
                 prepend_headers: true,
                 low_latency: true,
                 max_bframes: Some(0),
+                bt709_sdr: false,
+                operating_rate: None,
             }
         );
         assert_eq!(default_streaming_bitrate(256, 256, 30), 500_000);
@@ -1687,6 +1863,8 @@ mod tests {
                 prepend_headers: true,
                 low_latency: true,
                 max_bframes: Some(0),
+                bt709_sdr: false,
+                operating_rate: None,
             }
         );
 

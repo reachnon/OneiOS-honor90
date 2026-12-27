@@ -30,8 +30,22 @@ BOOL oneios_signin_replace_method(Class target, const char *selectorName, const 
                                   IMP *originalOut, BOOL *hookedFlag, NSString *label, NSError **error);
 /* YES when an on-device Anisette provider base URL is configured/reachable (loopback-only). */
 BOOL oneios_signin_anisette_available(void);
+/* The provider's whole Type-1 response, with the internal X-Redwood-* keys, or nil. Never forward it as headers. */
+NSDictionary *oneios_signin_provider_response(void);
+/* The store's device machine (X-Apple-AMD, X-Apple-AMD-M) from the provider, or nil. */
+NSDictionary<NSString *, NSString *> *oneios_signin_store_amd_headers(void);
+/* One request to the provider's loopback API; its JSON object, or nil. `status` is 0 when it did not answer. */
+NSDictionary *oneios_signin_provider_request(NSString *method, NSString *path, NSData *body, long *status);
 /* The current Type-1 GrandSlam Anisette headers from the provider, or nil. */
 NSDictionary *oneios_signin_anisette_headers(void);
+/* sapd's Absinthe/NAC signature of `body`, or nil. Blocks for a network handshake: never call it on the main thread. */
+NSData *oneios_signin_nac_signature(NSData *body);
+/* The provisioned machine as sapd's NAC engine signs it (GET /identity): "serial", and "store_guid" when there is
+ * one. nil before provisioning or without sapd. Bounded to 250 ms, so it may run on the main thread. */
+NSDictionary<NSString *, NSString *> *oneios_signin_machine(void);
+/* Write one line about a sign-in to iOS's log and, without waiting, to sapd's log (POST /note), which is still there
+ * after the session. Never pass account data. */
+void oneios_signin_note(NSString *line);
 /* Build an AKBAAAttestationData (with setClientOrHostExcludesBAA:YES) from Anisette headers, or nil. */
 id oneios_signin_build_baa(NSDictionary *hdrs);
 

@@ -159,6 +159,36 @@ fn cstr_at(b: &[u8], off: usize) -> &[u8] {
     &s[..cstrlen(s)]
 }
 
+// LC_CODE_SIGNATURE can include padding after the declared SuperBlob.
+// Its index and every child must be entirely within the declared extent.
+fn superblob(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 12 || be32(bytes) != 0xfade0cc0 {
+        return None;
+    }
+    let len = be32(&bytes[4..]) as usize;
+    let count = be32(&bytes[8..]) as usize;
+    if len < 12 || count > (len - 12) / 8 {
+        return None;
+    }
+    bytes.get(..len)
+}
+
+fn signature_records(blob: &[u8]) -> impl Iterator<Item = (u32, &[u8])> {
+    let end = 12 + 8 * be32(&blob[8..]) as usize;
+    blob[12..end].chunks_exact(8).filter_map(move |entry| {
+        let offset = be32(&entry[4..]) as usize;
+        let record = blob.get(offset..)?;
+        if offset < end || record.len() < 8 {
+            return None;
+        }
+        let len = be32(&record[4..]) as usize;
+        if len < 8 {
+            return None;
+        }
+        Some((be32(entry), record.get(..len)?))
+    })
+}
+
 /// Reads the signature of a (thin or fat) arm64e Mach-O.
 fn load(guest_path: &CStr, s: &mut Sig) -> bool {
     let mut hp = [0u8; path::kMax];
@@ -190,13 +220,19 @@ fn load(guest_path: &CStr, s: &mut Sig) -> bool {
             }
             i += 1;
         }
-        // SAFETY: h holds 32 bytes.
-        unsafe { libc::pread(fd, h.as_mut_ptr().cast(), 32, base as libc::off_t) };
+        if !pread_full(fd, &mut h, base) {
+            h.fill(0);
+        }
     }
     if le32(&h) == 0xFEEDFACF {
         s.slice_offset = base;
         let ncmds = le32(&h[16..]);
         let sz = le32(&h[20..]) as usize;
+        if sz > (16 << 20) || ncmds as usize > sz / 8 {
+            // SAFETY: this call owns the descriptor.
+            unsafe { libc::close(fd) };
+            return false;
+        }
         let mut cmds = vec![0u8; sz];
         if pread_full(fd, &mut cmds, base + 32) {
             let mut off = 0usize;
@@ -204,30 +240,26 @@ fn load(guest_path: &CStr, s: &mut Sig) -> bool {
             while i < ncmds && off + 8 <= sz {
                 let cmd = le32(&cmds[off..]);
                 let csz = le32(&cmds[off + 4..]) as usize;
-                if cmd == 0x1d && off + 16 <= sz {
+                if csz < 8 || csz > sz - off {
+                    break;
+                }
+                if cmd == 0x1d && csz >= 16 {
                     // LC_CODE_SIGNATURE
                     let dataoff = u64::from(le32(&cmds[off + 8..]));
                     let datasize = le32(&cmds[off + 12..]) as usize;
-                    let mut blob = vec![0u8; datasize];
-                    if pread_full(fd, &mut blob, base + dataoff) && datasize >= 12 && be32(&blob) == 0xfade0cc0 {
-                        let slen = be32(&blob[4..]) as usize;
-                        if slen >= 12 && slen <= datasize {
-                            s.superblob = blob[..slen].to_vec();
-                        }
-                        let count = be32(&blob[8..]);
+                    if !(12..=32 << 20).contains(&datasize) {
+                        break;
+                    }
+                    let mut bytes = vec![0u8; datasize];
+                    if !pread_full(fd, &mut bytes, base + dataoff) {
+                        break;
+                    }
+                    if let Some(blob) = superblob(&bytes) {
+                        s.superblob = blob.to_vec();
                         let mut best_sha256 = false;
-                        for k in 0..count as usize {
-                            let typ = be32_at(&blob, 12 + k * 8);
-                            let boff = be32_at(&blob, 16 + k * 8) as usize;
-                            if boff + 8 > datasize {
-                                continue;
-                            }
-                            let magic = be32(&blob[boff..]);
-                            let blen = be32(&blob[boff + 4..]) as usize;
-                            if boff + blen > datasize {
-                                continue;
-                            }
-                            let b = &blob[boff..boff + blen];
+                        for (typ, b) in signature_records(blob) {
+                            let magic = be32(b);
+                            let blen = b.len();
                             if magic == 0xfade0c02 && (typ == 0 || (0x1000..0x1005).contains(&typ)) {
                                 let htype = if blen > 37 { b[37] } else { 0 };
                                 if typ == 0 {
@@ -445,29 +477,20 @@ pub fn parse_cdhash_at(fd: c_int, offset: u64, size: u32) -> Option<[u8; 20]> {
         return None;
     }
     let mut blob = vec![0u8; datasize];
-    if !pread_full(fd, &mut blob, offset) || be32(&blob) != 0xfade0cc0 {
+    if !pread_full(fd, &mut blob, offset) {
         return None;
     }
-    let count = be32(&blob[8..]) as usize;
-    if count > 64 {
+    let blob = superblob(&blob)?;
+    if be32(&blob[8..]) > 64 {
         return None;
     }
     let mut cdhash = [0u8; 20];
     let mut has_cdhash = false;
     let mut best_sha256 = false;
-    for k in 0..count {
-        let typ = be32_at(&blob, 12 + k * 8);
-        let boff = be32_at(&blob, 16 + k * 8) as usize;
-        if boff + 8 > datasize {
-            continue;
-        }
-        let magic = be32(&blob[boff..]);
-        let blen = be32(&blob[boff + 4..]) as usize;
-        if blen < 8 || boff.checked_add(blen).is_none_or(|end| end > datasize) {
-            continue;
-        }
+    for (typ, b) in signature_records(blob) {
+        let magic = be32(b);
+        let blen = b.len();
         if magic == 0xfade0c02 && (typ == 0 || (0x1000..0x1005).contains(&typ)) {
-            let b = &blob[boff..boff + blen];
             let htype = if blen > 37 { b[37] } else { 0 };
             if htype == 2 && (!has_cdhash || !best_sha256) {
                 let mut digest = [0u8; 32];
@@ -606,6 +629,27 @@ pub fn csops(_c: &mut Ctx, a: &[u64], with_audit_token: bool) -> Sys {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn superblob_records_never_include_padding_or_index_bytes() {
+        let mut b = [0u8; 48];
+        b[..4].copy_from_slice(&0xfade0cc0u32.to_be_bytes());
+        b[4..8].copy_from_slice(&28u32.to_be_bytes());
+        b[8..12].copy_from_slice(&1u32.to_be_bytes());
+        b[16..20].copy_from_slice(&20u32.to_be_bytes());
+        b[24..28].copy_from_slice(&8u32.to_be_bytes());
+        let valid = superblob(&b).unwrap();
+        assert_eq!(valid.len(), 28);
+        assert_eq!(signature_records(valid).next().unwrap().1.len(), 8);
+        for (offset, len) in [(20u32, 9u32), (20, 0), (28, 8), (12, 8), (u32::MAX, 8)] {
+            b[16..20].copy_from_slice(&offset.to_be_bytes());
+            b[24..28].copy_from_slice(&len.to_be_bytes());
+            assert!(signature_records(superblob(&b).unwrap()).next().is_none());
+        }
+        assert!(superblob(&b[..27]).is_none());
+        b[8..12].copy_from_slice(&u32::MAX.to_be_bytes());
+        assert!(superblob(&b).is_none());
+    }
 
     #[test]
     fn list_values_stop_at_key_and_whole_string_boundaries() {

@@ -76,6 +76,12 @@ struct Sps {
 impl Sps {
     fn parse(nal: &[u8]) -> Option<Self> {
         let mut r = Bits::nal(nal, 7)?;
+        let sps = Self::read(&mut r)?;
+        r.bit()?; // VUI does not affect reference marking
+        Some(sps)
+    }
+
+    fn read(r: &mut Bits<'_>) -> Option<Self> {
         let profile = r.read(8)?;
         r.read(16)?; // constraints, level
         let id = r.bounded(31)?;
@@ -126,9 +132,92 @@ impl Sps {
                 r.ue()?;
             }
         }
-        r.bit()?; // VUI does not affect reference marking
         Some(Self { id, bits, poc, poc_bits, capacity })
     }
+}
+
+// guest/carplay/avc_timing.h. A stationary screen may produce only one
+// picture. Give the receiver a nominal clock instead of making it wait
+// for enough pictures to infer the cadence. Only rewrite the outbound
+// format at negotiation. Leave the DPB and the codec's original SPS alone.
+pub(super) fn display_sps(nal: &[u8], fps: u32) -> Option<Vec<u8>> {
+    if !(5..=256).contains(&nal.len())
+        || !(1..=240).contains(&fps)
+        || nal[0] & 0x60 == 0
+        || !matches!(nal[1], 66 | 77 | 100)
+        || nal.windows(3).any(|v| v[0] == 0 && v[1] == 0 && v[2] < 3)
+    {
+        return None;
+    }
+    let mut r = Bits::nal(nal, 7)?;
+    if Sps::read(&mut r)?.poc == 1 || !r.bit()? {
+        return None; // unsupported picture order or absent VUI
+    }
+    if r.bit()? && r.read(8)? == 255 {
+        r.read(32)?; // extended sample aspect ratio
+    }
+    if r.bit()? {
+        r.bit()?; // overscan
+    }
+    if r.bit()? {
+        r.read(4)?; // format and range
+        if r.bit()? {
+            r.read(24)?; // colour description
+        }
+    }
+    if r.bit()? {
+        r.ue()?;
+        r.ue()?; // chroma location
+    }
+    let flag = r.remaining_encoded_bits();
+    if r.bit()? || r.read(2)? != 0 {
+        return None; // keep existing timing or HRD parameters
+    }
+    r.bit()?; // pic_struct_present_flag
+    if r.bit()? {
+        r.bit()?;
+        for _ in 0..6 {
+            r.ue()?;
+        }
+    }
+    let stop = r.remaining_encoded_bits();
+    if !(1..=8).contains(&stop) || !r.bit()? || r.read((stop - 1) as u32)? != 0 {
+        return None;
+    }
+
+    let mut src = Bits::nal(nal, 7)?;
+    let mut out = vec![nal[0]];
+    let (mut byte, mut count) = (0u8, 0);
+    let mut put = |bit: bool| {
+        byte = byte << 1 | u8::from(bit);
+        count += 1;
+        if count == 8 {
+            if byte <= 3 && out.ends_with(&[0, 0]) {
+                out.push(3);
+            }
+            out.push(byte);
+            count = 0;
+        }
+    };
+    while src.remaining_encoded_bits() > flag {
+        put(src.bit()?);
+    }
+    src.bit()?;
+    put(true);
+    for value in [1, 2 * fps] {
+        // num_units_in_tick, time_scale
+        for shift in (0..32).rev() {
+            put(value & (1 << shift) != 0);
+        }
+    }
+    put(false); // variable frame rate
+    while src.remaining_encoded_bits() >= stop {
+        put(src.bit()?);
+    }
+    for _ in 0..7 {
+        put(false);
+    }
+    Some(out)
 }
 
 struct Pps {
@@ -734,6 +823,36 @@ pub extern "C" fn idroid_avc_mac_create_session_addr() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_sps_adds_only_a_missing_clock_and_preserves_the_vui() {
+        // iDroid ftvctimingtest.c, synthetic colour bars and the FFmpeg
+        // reference with tick_rate=60/1 and fixed_frame_rate_flag=0.
+        let sps = [
+            0x67, 0x64, 0, 0x2a, 0xac, 0xb4, 3, 0xc0, 0x11, 0x3f, 0x2c, 0xd4, 0x18, 0x18, 0x14, 0x1b, 0x42, 0x84, 0xd4,
+        ];
+        let timed = [
+            0x67, 0x64, 0, 0x2a, 0xac, 0xb4, 3, 0xc0, 0x11, 0x3f, 0x2c, 0xd4, 0x18, 0x18, 0x15, 0, 0, 3, 0, 1, 0, 0, 3,
+            0, 0x3c, 0x0d, 0xa1, 0x42, 0x6a,
+        ];
+        assert_eq!(display_sps(&sps, 30).unwrap(), timed);
+        assert_eq!(display_sps(&timed, 60), None);
+        assert_eq!(display_sps(&sps, 0), None);
+        for n in 0..sps.len() {
+            assert_eq!(display_sps(&sps[..n], 30), None);
+        }
+        let mut malformed = sps;
+        malformed[18] = 0;
+        assert_eq!(display_sps(&malformed, 30), None);
+        let no_signal = [0x67, 0x64, 0, 0x2a, 0xac, 0xb4, 3, 0xc0, 0x11, 0x3f, 0x2c, 3, 0x68, 0x50, 0x9a, 0x80];
+        assert_eq!(
+            display_sps(&no_signal, 60).unwrap(),
+            [
+                0x67, 0x64, 0, 0x2a, 0xac, 0xb4, 3, 0xc0, 0x11, 0x3f, 0x2c, 0x20, 0, 0, 3, 0, 0x20, 0, 0, 0x0f, 1,
+                0xb4, 0x28, 0x4d, 0x40
+            ]
+        );
+    }
 
     fn hex(s: &str) -> Vec<u8> {
         (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()

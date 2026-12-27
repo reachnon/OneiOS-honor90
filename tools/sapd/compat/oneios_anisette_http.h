@@ -15,6 +15,7 @@
 #ifndef ONEIOS_COMPAT_ANISETTE_HTTP_H
 #define ONEIOS_COMPAT_ANISETTE_HTTP_H
 
+#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -315,11 +316,23 @@ typedef struct {
     int64_t until_ms;
 } oneios_backoff_state_t;
 
-static inline bool oneios_backoff_is_open(const oneios_backoff_state_t *b, int64_t now_ms)
+/* The provider serves account and Store lookups independently. Either can return
+ * 503 while the other is healthy, even when both use the same listener. */
+typedef enum {
+    ONEIOS_PROVIDER_ACCOUNT,
+    ONEIOS_PROVIDER_STORE,
+    ONEIOS_PROVIDER_COUNT
+} oneios_provider_endpoint_t;
+
+typedef struct {
+    oneios_backoff_state_t endpoint[ONEIOS_PROVIDER_COUNT];
+} oneios_provider_backoffs_t;
+
+static inline bool oneios_backoff_is_open(const oneios_provider_backoffs_t *states, oneios_provider_endpoint_t endpoint,
+                                          int64_t now_ms)
 {
-    if (b == NULL || b->fail_streak == 0u || b->until_ms <= 0LL)
-        return false;
-    return now_ms < b->until_ms;
+    const oneios_backoff_state_t *b = &states->endpoint[endpoint];
+    return b->fail_streak != 0u && now_ms < b->until_ms;
 }
 
 static inline int64_t oneios_backoff_record_failure(oneios_backoff_state_t *b, int64_t now_ms, int64_t base_ms,
@@ -343,10 +356,14 @@ static inline int64_t oneios_backoff_record_failure(oneios_backoff_state_t *b, i
     return delay;
 }
 
-static inline void oneios_backoff_record_success(oneios_backoff_state_t *b)
+static inline void oneios_backoff_record_result(oneios_provider_backoffs_t *states, oneios_provider_endpoint_t endpoint,
+                                                long status, int64_t now_ms)
 {
-    if (b == NULL)
+    oneios_backoff_state_t *b = &states->endpoint[endpoint];
+    if (status == 0 || status == 503) {
+        (void)oneios_backoff_record_failure(b, now_ms, 2000LL, 16000LL);
         return;
+    }
     b->fail_streak = 0u;
     b->until_ms = 0LL;
 }
@@ -361,10 +378,14 @@ static inline int64_t oneios_sync_effective_timeout_sec(int64_t requested_sec, b
     return requested_sec;
 }
 
-/* One bounded retry for a loopback connect that returned status 0 (anisetted still warming up). */
-static inline bool oneios_anisette_should_retry_connect(bool is_loopback, long status, int attempt)
+/* A zero HTTP status also covers timeouts after sending. Only a failed connect
+ * can safely be retried, once, within the original background request budget. */
+enum { ONEIOS_CONNECT_RETRY_MS = 100 };
+static inline bool oneios_anisette_should_retry_connect(bool main_thread, int connect_error, int64_t remaining_ms)
 {
-    return is_loopback && status == 0L && attempt >= 0 && attempt < 1;
+    return !main_thread && remaining_ms > ONEIOS_CONNECT_RETRY_MS &&
+           (connect_error == ECONNREFUSED || connect_error == ETIMEDOUT || connect_error == EAGAIN ||
+            connect_error == EINPROGRESS);
 }
 
 #ifdef __cplusplus

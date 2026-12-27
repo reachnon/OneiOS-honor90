@@ -437,6 +437,9 @@ unsafe fn read_panel(client: *mut PanelClient, desktop: bool) -> *mut c_void {
                 libc::pthread_cond_broadcast(g_cond.get());
                 libc::pthread_mutex_unlock(g_lock.get());
                 continue;
+            } else if pkt[0] == b'I' && pkt[1..4].iter().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit()) {
+                // A newer panel may send additional 20-byte records.
+                continue;
             } else {
                 break;
             }
@@ -2157,15 +2160,18 @@ mod tests {
         let _hold = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         EVENTS.lock().unwrap().clear();
         let (mut panel, reader) = UnixStream::pair().unwrap();
-        let packets: [[u32; 5]; 4] = [
+        let packets: [[u32; 5]; 7] = [
             // Timestamp
             [kTimeMagic, 1234, 0, 0, 0],
             // 1-axis IDCR (legacy callers leave w[1] = 0)
             [kWheelMagic, (-2.5f32).to_bits(), 0, 0, 0],
             // 2-axis IDCR (vertical dy + horizontal dx)
             [kWheelMagic, 1.25f32.to_bits(), (-3.5f32).to_bits(), 0, 0],
+            [u32::from_ne_bytes(*b"IXZ0"), 9, 8, 7, 6],
             // USB HID keyboard key press (page 0x07, usage 0x04 = 'a', down = 1)
             [kKeyMagic, 0x07, 0x04, 1, 0],
+            [u32::from_ne_bytes(*b"IXz0"), 9, 8, 7, 6],
+            [kKeyMagic, 0x07, 0x04, 0, 0],
         ];
         for words in packets {
             for word in words {

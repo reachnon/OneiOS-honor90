@@ -2,10 +2,38 @@
 // Host unit tests for OneiOSCompatLogic.h and AbsintheBag.h (no Darwin SDK required).
 #include "../AbsintheBag.h"
 #include "../OneiOSCompatLogic.h"
+#include "../../../../userland/anisette/auth_native.h"
 
 #include <assert.h>
 #include <stdio.h>
 #include <string.h>
+
+static void test_native_store_signin(void)
+{
+    const char *host = "auth.itunes.apple.com";
+    const char *path = "/auth/v1/native";
+    const char *target = oneios_auth_native_path(true, true, "POST", "https", host, 443, path, false);
+    assert(target && !strcmp(target, "/auth/v1/native/fast"));
+    // The short AMS entry point can delegate to the signpost variant. Never route twice.
+    assert(!oneios_auth_native_path(true, true, "POST", "https", host, 443, target, false));
+    assert(oneios_auth_native_path(true, true, "POST", "HTTPS", "AUTH.ITUNES.APPLE.COM", 443, path, false));
+    assert(!oneios_auth_native_path(false, true, "POST", "https", host, 443, path, false));
+    assert(!oneios_auth_native_path(true, false, "POST", "https", host, 443, path, false));
+    assert(!oneios_auth_native_path(true, true, "GET", "https", host, 443, path, false));
+    assert(!oneios_auth_native_path(true, true, "post", "https", host, 443, path, false));
+    assert(!oneios_auth_native_path(true, true, NULL, "https", host, 443, path, false));
+    assert(!oneios_auth_native_path(true, true, "POST", "http", host, 443, path, false));
+    assert(!oneios_auth_native_path(true, true, "POST", "https", host, 8443, path, false));
+    assert(!oneios_auth_native_path(true, true, "POST", "https", host, 443, path, true));
+    const char *otherHosts[] = {NULL, "auth.itunes.apple.com.example", "buy.itunes.apple.com",
+                                "auth%2Eitunes.apple.com", "idmsa.apple.com"};
+    for (size_t i = 0; i < sizeof(otherHosts) / sizeof(*otherHosts); ++i)
+        assert(!oneios_auth_native_path(true, true, "POST", "https", otherHosts[i], 443, path, false));
+    const char *otherPaths[] = {NULL, "/auth/v1/native/", "/auth/v1/nativeExtra", "/auth/v1%2Fnative",
+                                "/auth/v1/%6eative", "/auth/v1/native/challenge", "/buyProduct"};
+    for (size_t i = 0; i < sizeof(otherPaths) / sizeof(*otherPaths); ++i)
+        assert(!oneios_auth_native_path(true, true, "POST", "https", host, 443, otherPaths[i], false));
+}
 
 static void test_appleid_roles(void)
 {
@@ -67,6 +95,118 @@ static void test_signin_compat_procs(void)
     assert(oneios_appleid_wants_signin_compat_c(NULL) == 0);
 }
 
+static void test_gsa_hosts(void)
+{
+    assert(oneios_is_gsa_host_c("gsa.apple.com"));
+    assert(oneios_is_gsa_host_c("GSAS.apple.com"));
+    assert(oneios_is_gsa_host_c("idmsa.apple.com"));
+    // The store and iCloud keep iOS's own headers, and a lookalike never gets the identity.
+    assert(!oneios_is_gsa_host_c("auth.itunes.apple.com"));
+    assert(!oneios_is_gsa_host_c("setup.icloud.com"));
+    assert(!oneios_is_gsa_host_c("gsa.apple.com.example.org"));
+    assert(!oneios_is_gsa_host_c(NULL));
+}
+
+static void test_icloud_setup_hosts(void)
+{
+    assert(oneios_is_icloud_setup_host_c("setup.icloud.com"));
+    assert(oneios_is_icloud_setup_host_c("p52-Setup.icloud.com"));
+    // Other iCloud services keep iOS's own headers, and a lookalike never gets the identity.
+    assert(!oneios_is_icloud_setup_host_c("gateway.icloud.com"));
+    assert(!oneios_is_icloud_setup_host_c("evilsetup.icloud.com"));
+    assert(!oneios_is_icloud_setup_host_c("setup.icloud.com.example.org"));
+    assert(!oneios_is_icloud_setup_host_c(NULL));
+}
+
+static void test_store_auth_native(void)
+{
+    assert(oneios_store_is_auth_native_c("POST", "auth.itunes.apple.com", "/auth/v1/native"));
+    // An already rewritten request is not rewritten again, and other hosts and methods stay as they are.
+    assert(!oneios_store_is_auth_native_c("POST", "auth.itunes.apple.com", "/auth/v1/native/fast"));
+    assert(!oneios_store_is_auth_native_c("GET", "auth.itunes.apple.com", "/auth/v1/native"));
+    assert(!oneios_store_is_auth_native_c("POST", "buy.itunes.apple.com", "/auth/v1/native"));
+    assert(!oneios_store_is_auth_native_c(NULL, NULL, NULL));
+}
+
+static void test_store_account_wizard(void)
+{
+    assert(oneios_store_is_account_wizard_c(
+        "/WebObjects/MZFinance.woa/wa/com.apple.jingle.app.finance.DirectAction/convertWizard"));
+    assert(oneios_store_is_account_wizard_c("/WebObjects/MZFinance.woa/wa/signupWizard"));
+    // Purchases go on as the Mac store client.
+    assert(!oneios_store_is_account_wizard_c("/WebObjects/MZBuy.woa/wa/buyProduct"));
+    assert(!oneios_store_is_account_wizard_c(NULL));
+}
+
+static void test_store_signin_repeat(void)
+{
+    assert(oneios_store_signin_repeat_delay_c(429, 0) >= 30);
+    assert(oneios_store_signin_repeat_delay_c(301, 0) == 30);
+    assert(oneios_store_signin_repeat_delay_c(403, 0) == 30);
+    assert(oneios_store_signin_repeat_delay_c(404, 0) == 30);
+    assert(oneios_store_signin_repeat_delay_c(503, 0) == 30);
+    // An answer about the account, or none at all, is never followed by another request: the account could be locked.
+    assert(oneios_store_signin_repeat_delay_c(200, 0) == -1);
+    assert(oneios_store_signin_repeat_delay_c(304, 0) == -1);
+    assert(oneios_store_signin_repeat_delay_c(400, 0) == -1);
+    assert(oneios_store_signin_repeat_delay_c(401, 0) == -1);
+    assert(oneios_store_signin_repeat_delay_c(409, 0) == -1);
+    assert(oneios_store_signin_repeat_delay_c(0, 0) == -1);
+    /* Empty and without an error is how Apple's front door most often drops it; the repeats stop. */
+    assert(oneios_store_signin_repeat_delay_c(204, 0) == 30);
+    assert(oneios_store_signin_repeat_delay_c(204, ONEIOS_STORE_SIGNIN_REPEATS) == -1);
+    assert(oneios_store_signin_repeat_delay_c(429, 1) == 50);
+}
+
+static void test_store_signin_budget(void)
+{
+    // The loop seen on the phone: a sign-in every 1 to 2 s. Only the first few go out, then none until the window ends.
+    oneios_store_signin_budget_t loop = {{0}, 0, 0};
+    int sent = 0;
+    for (long long at = 0; at < 80; at += 2) {
+        if (!oneios_store_signin_allowed_c(&loop, at))
+            continue;
+        ++sent;
+        oneios_store_signin_accepted_c(&loop, at);
+    }
+    assert(sent == ONEIOS_STORE_SIGNIN_BURST);
+    assert(oneios_store_signin_allowed_c(&loop, ONEIOS_STORE_SIGNIN_WINDOW));
+
+    // A person signing in now and then is never held back.
+    oneios_store_signin_budget_t person = {{0}, 0, 0};
+    for (long long at = 5; at < 2000; at += 45) {
+        assert(oneios_store_signin_allowed_c(&person, at));
+        oneios_store_signin_accepted_c(&person, at);
+    }
+}
+
+static void test_gzip_body(void)
+{
+    const unsigned char gzip[] = {0x1f, 0x8b, 0x08};
+    assert(oneios_data_is_gzip_c(gzip, sizeof(gzip)));
+    assert(!oneios_data_is_gzip_c("<?xml", 5));
+    assert(!oneios_data_is_gzip_c(gzip, 1));
+    assert(!oneios_data_is_gzip_c(NULL, 0));
+}
+
+static void test_signin_answer_privacy(void)
+{
+    assert(oneios_answer_code_is_loggable_c("ICLOUD_UNSUPPORTED_DEVICE"));
+    assert(oneios_answer_code_is_loggable_c("MZFinance.BadLogin.Configurator_message"));
+    assert(oneios_answer_code_is_loggable_c("-5000"));
+    // An address, an account number, a token, a sentence and nothing at all.
+    assert(!oneios_answer_code_is_loggable_c("someone@example.com"));
+    assert(!oneios_answer_code_is_loggable_c("12345678901"));
+    assert(!oneios_answer_code_is_loggable_c("AwIAAAECAAHYugAAAABl1234567890"));
+    assert(!oneios_answer_code_is_loggable_c("Your account is locked"));
+    assert(!oneios_answer_code_is_loggable_c(""));
+    assert(!oneios_answer_code_is_loggable_c(NULL));
+
+    assert(oneios_answer_key_is_code_c("failureType"));
+    assert(!oneios_answer_key_is_code_c("passwordToken"));
+    assert(!oneios_answer_key_is_code_c(NULL));
+}
+
 static void test_fairplay_agent_guard(void)
 {
     // Kernel 0118 FairPlayIOKit bridge present -> keep AMSUserAgent native by default.
@@ -119,6 +259,33 @@ static void test_location_target(void)
     assert(oneios_location_is_target_process_c(NULL) == 0);
 }
 
+static void test_icloud_signing(void)
+{
+    assert(oneios_icloud_signing_target_c("https", "icloud.com", 443, 0));
+    assert(oneios_icloud_signing_target_c("https", "setup.icloud.com.cn", 443, 0));
+    assert(oneios_icloud_signing_target_c("https", "p01-web.app.icloud.com", 443, 0));
+    const char *bad[] = {NULL, "", ".icloud.com", "-id.icloud.com", "a-.icloud.com", "a..icloud.com",
+                         "xicloud.com", "icloud.com.evil.test", "icloud.com.cn.evil.test", "icloud.com.",
+                         "a%2e.icloud.com", "x@a.icloud.com", "foo/icloud.com", "x:443.icloud.com",
+                         "0123456789012345678901234567890123456789012345678901234567890123.icloud.com"};
+    for (size_t i = 0; i < sizeof bad / sizeof bad[0]; ++i)
+        assert(!oneios_icloud_signing_target_c("https", bad[i], 443, 0));
+    assert(!oneios_icloud_signing_target_c("http", "icloud.com", 443, 0));
+    assert(!oneios_icloud_signing_target_c(NULL, "icloud.com", 443, 0));
+    assert(!oneios_icloud_signing_target_c("https", "icloud.com", 8443, 0));
+    assert(!oneios_icloud_signing_target_c("https", "icloud.com", 443, 1));
+    assert(oneios_icloud_field_c("<Client 1>", 10));
+    assert(!oneios_icloud_field_c(NULL, 0));
+    assert(!oneios_icloud_field_c("", 0));
+    assert(!oneios_icloud_field_c("a\0b", 3));
+    assert(!oneios_icloud_field_c("a\r\nb", 4));
+    assert(!oneios_icloud_field_c(" a", 2));
+    assert(!oneios_icloud_field_c("a ", 2));
+    assert(!oneios_icloud_field_c("a", 1025));
+    assert(oneios_type_matches_c("@?", "@?"));
+    assert(!oneios_type_matches_c("@?", "@"));
+}
+
 static void test_store_host_and_headers(void)
 {
     // Strict *.itunes.apple.com suffix, as in redfin's libmescal.
@@ -142,13 +309,15 @@ static void test_store_host_and_headers(void)
 
 static void test_storefront_normalization(void)
 {
-    // ,32 (macOS) -> ,29 normalization needed; ,29 and plain storefronts pass through.
-    assert(oneios_store_storefront_needs_normalization_c("143441,32") == 1);
-    assert(oneios_store_storefront_needs_normalization_c("143465,32,17") == 1);
-    assert(oneios_store_storefront_needs_normalization_c("143441,29") == 0);
-    assert(oneios_store_storefront_needs_normalization_c("143441") == 0);
-    assert(oneios_store_storefront_needs_normalization_c(NULL) == 0);
-    assert(oneios_store_storefront_needs_normalization_c("") == 0);
+    // A Mac platform (,13, ,32 or ,34) is found where it stands; iOS's own and plain storefronts pass through.
+    assert(!strcmp(oneios_store_mac_platform_c("143503-2,13"), ",13"));
+    assert(!strcmp(oneios_store_mac_platform_c("143465,32,17"), ",32,17"));
+    // What Apple Configurator's sign-in answered on the phone.
+    assert(!strcmp(oneios_store_mac_platform_c("143503-2,34"), ",34"));
+    assert(!oneios_store_mac_platform_c("143503-2,29"));
+    assert(!oneios_store_mac_platform_c("143441,130"));
+    assert(!oneios_store_mac_platform_c("143441"));
+    assert(!oneios_store_mac_platform_c(NULL));
 }
 
 static void test_os_version_helpers(void)
@@ -201,6 +370,16 @@ static void test_store_download_decisions(void)
     assert(oneios_store_should_rewrite_stdrdl_c("/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct", "STDRDL",
                                                 "517661419", "0F1B5EA4-6D9A") == 0);
     assert(oneios_store_should_rewrite_stdrdl_c(NULL, "STDRDL", "517661419", "0F1B5EA4-6D9A") == 0);
+
+    // iOS 27.3 asks for an owned app at confirmBuy, not at buyProduct.
+    assert(oneios_store_should_rewrite_stdrdl_c("/buy/v1/confirmBuy", "STDRDL", "517661419", "0F1B5EA4-6D9A") == 1);
+    assert(oneios_store_should_rewrite_stdrdl_c("/buy/v1/confirmBuy", "STDQ", "517661419", "0F1B5EA4-6D9A") == 0);
+
+    assert(oneios_store_pod_c("a=1; itspod=55; b=2") == 55);
+    assert(oneios_store_pod_c("itspod=7") == 7);
+    assert(oneios_store_pod_c("xitspod=9; b=2") == 0);
+    assert(oneios_store_pod_c("itspod=evil.example") == 0);
+    assert(oneios_store_pod_c(NULL) == 0);
 
     // One-tap STDQ auto-download: purchase answered status=0, no dialog, no failure, empty
     // songList, and the pricing parameters name the free app (empty or STDQ).
@@ -279,6 +458,8 @@ static void test_type_matching(void)
     /* An object argument: `@`, or a block `@?` (a completion handler, which the hooks pass through). */
     assert(oneios_type_matches_c("@", "@") == 1);
     assert(oneios_type_matches_c("@", "@?") == 1);
+    assert(oneios_type_matches_c("@?", "@?") == 1);
+    assert(oneios_type_matches_c("@?", "@") == 0);
     assert(oneios_type_matches_c("@", "^@") == 0);
     assert(oneios_type_matches_c("@", "v") == 0);
     assert(oneios_type_matches_c("@", NULL) == 0);
@@ -292,50 +473,18 @@ static void test_type_matching(void)
     assert(oneios_type_matches_c("INT", "Q") == 1);
     assert(oneios_type_matches_c("INT", "@") == 0);
 
-    /* Everything else is the encoding itself, byte for byte (with ObjC qualifiers stripped). */
+    /* Everything else is the encoding itself, byte for byte. */
     assert(oneios_type_matches_c(":", ":") == 1);
     assert(oneios_type_matches_c("^@", "^@") == 1);
     assert(oneios_type_matches_c("d", "d") == 1);
-    assert(oneios_type_matches_c("v", "Vv") == 1);
-    assert(oneios_type_matches_c("v", "v") == 1);
-    assert(oneios_type_matches_c("CFDICT", "@") == 1);
-    assert(oneios_type_matches_c("CFDICT", "^{__CFDictionary=}") == 1);
-    assert(oneios_type_matches_c("CFDICT", "i") == 0);
     assert(oneios_type_matches_c("q", "i") == 0);
     assert(oneios_type_matches_c("d", "f") == 0);
+    /* `oneway void`, as iOS 27.3 (24C69) declares it: the qualifier is ignored, the type is still checked. */
+    assert(oneios_type_matches_c("v", "Vv") == 1);
+    assert(oneios_type_matches_c("@", "Vv") == 0);
+    assert(oneios_type_matches_c("v", "V") == 0);
     assert(oneios_type_matches_c(NULL, "@") == 0);
     assert(oneios_type_matches_c("@", NULL) == 0);
-}
-
-static void test_gsa_and_icloud_classifiers(void)
-{
-    assert(oneios_url_is_gsa_host_c("https://gsa.apple.com/grandslam/GsService2") == 1);
-    assert(oneios_url_is_gsa_host_c("https://GSA.APPLE.COM:443/grandslam/GsService2") == 1);
-    assert(oneios_url_is_gsa_host_c("https://gsas.apple.com/auth") == 1);
-    assert(oneios_url_is_gsa_host_c("https://idmsa.apple.com/appleauth/auth") == 1);
-    assert(oneios_url_is_gsa_host_c("http://gsa.apple.com/grandslam/GsService2") == 0);
-    assert(oneios_url_is_gsa_host_c("https://p12-buy.itunes.apple.com/WebObjects/MZBuy.woa/wa/buyProduct") == 0);
-    assert(oneios_url_is_gsa_host_c(NULL) == 0);
-
-    assert(oneios_url_is_icloud_host_c("https://setup.icloud.com/setup/iosbuddy/loginDelegates") == 1);
-    assert(oneios_url_is_icloud_host_c("https://p158-quota.icloud.com/quotaservice") == 1);
-    assert(oneios_url_is_icloud_host_c("https://icloud.com.cn/foo") == 1);
-    assert(oneios_url_is_icloud_host_c("https://evil-icloud.com/foo") == 0);
-    assert(oneios_url_is_icloud_host_c("https://p12-buy.itunes.apple.com/") == 0);
-
-    assert(oneios_url_is_aa_token_exchange_c("https://setup.icloud.com/setup/iosbuddy/loginDelegates") == 1);
-    assert(oneios_url_is_aa_token_exchange_c("https://setup.icloud.com/setup/signin/v2/login") == 1);
-    assert(oneios_url_is_aa_token_exchange_c("https://setup.icloud.com.cn/setup/account/loginOrCreateAccount") == 1);
-    assert(oneios_url_is_aa_token_exchange_c("https://setup.icloud.com/setup/get_account_settings") == 0);
-    assert(oneios_url_is_aa_token_exchange_c("https://gsa.apple.com/setup/signin/v2/login") == 0);
-
-    assert(oneios_appleid_wants_icloud_align_c("akd") == 1);
-    assert(oneios_appleid_wants_icloud_align_c("accountsd") == 1);
-    assert(oneios_appleid_wants_icloud_align_c("appleaccountd") == 1);
-    assert(oneios_appleid_wants_icloud_align_c("Preferences") == 1);
-    assert(oneios_appleid_wants_icloud_align_c("AppStore") == 0);
-    assert(oneios_appleid_wants_icloud_align_c("appstored") == 0);
-    assert(oneios_appleid_wants_icloud_align_c("cloudd") == 0);
 }
 
 int main(void)
@@ -343,12 +492,21 @@ int main(void)
     test_appleid_roles();
     test_anisette_provider_procs();
     test_signin_compat_procs();
+    test_native_store_signin();
+    test_gsa_hosts();
+    test_icloud_setup_hosts();
+    test_store_auth_native();
+    test_store_account_wizard();
+    test_store_signin_repeat();
+    test_store_signin_budget();
+    test_gzip_body();
+    test_signin_answer_privacy();
     test_fairplay_agent_guard();
     test_keychain_downgrade_actions();
     test_type_matching();
-    test_gsa_and_icloud_classifiers();
     test_activation_mg_filter();
     test_location_target();
+    test_icloud_signing();
     test_store_host_and_headers();
     test_storefront_normalization();
     test_os_version_helpers();

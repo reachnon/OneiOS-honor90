@@ -14,6 +14,12 @@ impl<'a> Bits<'a> {
         Self { input: &input[..input.len().min(4096)], byte: 0, left: 0, zeroes: 0 }
     }
 
+    // Position marker for a second pass over the same NAL. Unread
+    // emulation-prevention bytes are included in both passes.
+    pub(super) fn remaining_encoded_bits(&self) -> usize {
+        self.input.len() * 8 + self.left as usize
+    }
+
     pub(super) fn bit(&mut self) -> Option<bool> {
         if self.left == 0 {
             let (&next, rest) = self.input.split_first()?;

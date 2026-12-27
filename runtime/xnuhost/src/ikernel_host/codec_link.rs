@@ -241,7 +241,9 @@ pub struct EncOpenMsg {
     pub width: u32,
     pub height: u32,
     pub bitrate_bps: u32,
-    /// `u32::MAX` = backend default; `0 | 1` = all-intra; `> 1` = GOP frames.
+    /// `u32::MAX` = backend default, `u32::MAX - 1` = sender-timed HEVC screen,
+    /// `u32::MAX - 2` = low-latency H.264 display profile (`ftvc`, iDroid mode 11),
+    /// `0 | 1` = all-intra, positive signed values above 1 = GOP frames.
     pub gop_frames: u32,
     pub fps: u32,
     /// `BitrateMode` (`0 = Default, 1 = Vbr, 2 = Cbr, 3 = Cq`).
@@ -647,8 +649,11 @@ struct EncSess {
     codec: usize,
     width: u32,
     height: u32,
+    started: Instant,
     fed: u32,
     coded: u32,
+    coded_bytes: u64,
+    idrs: u32,
     sync_requests: u32,
     bitrate_changes: u32,
     draining: bool,
@@ -1278,8 +1283,11 @@ impl Loop {
                 codec,
                 width: req.width,
                 height: req.height,
+                started: Instant::now(),
                 fed: 0,
                 coded: 0,
+                coded_bytes: 0,
+                idrs: 0,
                 sync_requests: 0,
                 bitrate_changes: 0,
                 draining: false,
@@ -1310,6 +1318,8 @@ impl Loop {
                             payload.extend_from_slice(&self.coded_buf[..p.bytes]);
                             out_msgs.push((s.conn, message(MSG_ENC_CODED, session, &payload)));
                             s.coded += 1;
+                            s.coded_bytes = s.coded_bytes.saturating_add(p.bytes as u64);
+                            s.idrs += u32::from(p.key);
                             saw_coded += 1;
                         }
                         if p.eos {
@@ -1409,14 +1419,22 @@ impl Loop {
         }
         let Some(s) = self.enc_sessions.remove(&session) else { return };
         drop(s.encoder);
+        let elapsed_ms = s.started.elapsed().as_millis().max(1) as u64;
+        let avg_fps_tenths = u64::from(s.coded).saturating_mul(10_000) / elapsed_ms;
+        let avg_kbps = s.coded_bytes.saturating_mul(8) / elapsed_ms;
         logi!(
-            "codec: session {} closed: encode {} {}x{}, fed {}, coded {}, sync requests {}, bitrate changes {}",
+            "codec: session {} closed: encode {} {}x{}, fed {}, coded {} ({}s avgFps={}.{} avgKbps={} idr={}), sync requests {}, bitrate changes {}",
             session,
             codec_name(ENCODER_CODECS[s.codec]),
             s.width,
             s.height,
             s.fed,
             s.coded,
+            elapsed_ms / 1000,
+            avg_fps_tenths / 10,
+            avg_fps_tenths % 10,
+            avg_kbps,
+            s.idrs,
             s.sync_requests,
             s.bitrate_changes
         );
@@ -1906,6 +1924,47 @@ mod tests {
         assert_eq!(cfg.bitrate_mode, BitrateMode::Vbr);
         assert_eq!(cfg.prepend_headers, Some(true));
 
+        let screen = EncOpenMsg {
+            input_fourcc: MEDIA_PIXFMT_NV12,
+            gop_frames: u32::MAX - 1,
+            bitrate_mode: BitrateMode::Cbr as u32,
+            ..eo
+        };
+        let config = EncOpenMsg::decode(&screen.encode()).unwrap().encoder_config();
+        assert_eq!(config.gop_frames, Some(oneencoder::backend::AIRPLAY_SCREEN_GOP));
+
+        let display_avc = EncOpenMsg {
+            codec: 0,
+            input_fourcc: MEDIA_PIXFMT_NV12,
+            width: 1280,
+            height: 720,
+            bitrate_bps: 3_686_400,
+            gop_frames: oneencoder::backend::AIRPLAY_DISPLAY_AVC_GOP,
+            fps: 30,
+            bitrate_mode: BitrateMode::Cbr as u32,
+            prepend_headers: 2,
+        };
+        let display_cfg = EncOpenMsg::decode(&display_avc.encode()).unwrap().encoder_config();
+        assert_eq!(display_cfg.gop_frames, Some(oneencoder::backend::AIRPLAY_DISPLAY_AVC_GOP));
+        assert!(display_cfg.is_airplay_display_avc(MEDIA_PIXFMT_H264));
+        let helper_wire = oneencoder::link::EncOpenPayload::new(MEDIA_PIXFMT_NV12, &display_cfg);
+        assert_eq!(
+            oneencoder::link::EncOpenPayload::decode(oneencoder::pod::Pod::as_bytes(&helper_wire)),
+            (MEDIA_PIXFMT_NV12, display_cfg)
+        );
+        let params = oneencoder::backend_ndk::resolve_codec_params(MEDIA_PIXFMT_H264, 1280, 720, &display_cfg, true);
+        assert_eq!(
+            (
+                params.fps,
+                params.i_frame_interval_sec,
+                params.bitrate_mode,
+                params.bitrate_bps,
+                params.bt709_sdr,
+                params.operating_rate,
+                params.max_bframes,
+            ),
+            (30, 5, oneencoder::backend_ndk::BITRATE_MODE_CBR, 3_686_400, true, Some(30), Some(0))
+        );
         let ch = EncCodedHead { pts_us: 123_456, flags: 3 };
         assert_eq!(EncCodedHead::decode(&ch.encode()), Some(ch));
     }
@@ -2263,6 +2322,117 @@ mod tests {
         assert_eq!(srv.counters.encode_sessions.load(Ordering::Relaxed), 2);
         assert_eq!(srv.counters.encode_fed.load(Ordering::Relaxed), 2);
         assert_eq!(srv.counters.encode_coded.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn airplay_display_avc_round_trips_through_codec_server() {
+        struct DisplayAvcBackend;
+        impl Backend for DisplayAvcBackend {
+            fn name(&self) -> &'static str {
+                "display-avc-test"
+            }
+            fn open(&self, _: u32, _: u32, _: u32, _: u32) -> Option<Box<dyn Session>> {
+                None
+            }
+            fn open_with_config(
+                &self,
+                codec: u32,
+                input: u32,
+                w: u32,
+                h: u32,
+                config: &EncoderConfig,
+            ) -> Option<Box<dyn Session>> {
+                assert_eq!((codec, input, w, h), (MEDIA_PIXFMT_H264, MEDIA_PIXFMT_NV12, 1280, 720));
+                assert_eq!(
+                    *config,
+                    EncoderConfig {
+                        bitrate_bps: 3_686_400,
+                        gop_frames: Some(oneencoder::backend::AIRPLAY_DISPLAY_AVC_GOP),
+                        fps: 30,
+                        bitrate_mode: BitrateMode::Cbr,
+                        prepend_headers: Some(true),
+                    }
+                );
+                let params = oneencoder::backend_ndk::resolve_codec_params(codec, w, h, config, true);
+                assert_eq!(
+                    (
+                        params.i_frame_interval_sec,
+                        params.bitrate_mode,
+                        params.bitrate_bps,
+                        params.bt709_sdr,
+                        params.operating_rate,
+                    ),
+                    (5, oneencoder::backend_ndk::BITRATE_MODE_CBR, 3_686_400, true, Some(30))
+                );
+                Some(Box::new(DisplayAvcSession { out: VecDeque::new() }))
+            }
+        }
+        struct DisplayAvcSession {
+            out: VecDeque<(i64, bool, Vec<u8>)>,
+        }
+        impl Session for DisplayAvcSession {
+            fn feed(&mut self, frame: &[u8], pts_us: i64, force_key: bool) -> Result<(), i32> {
+                assert_eq!(frame.len(), 1280 * 720 * 3 / 2);
+                let nal = if force_key { vec![0, 0, 0, 1, 0x65, 0x88, 0x84] } else { vec![0, 0, 0, 1, 0x41, 0x9a] };
+                self.out.push_back((pts_us, force_key, nal));
+                Ok(())
+            }
+            fn drain(&mut self) -> Result<(), i32> {
+                Ok(())
+            }
+            fn poll(&mut self, buf: &mut [u8]) -> Result<oneencoder::backend::Polled, i32> {
+                if let Some((pts_us, key, nal)) = self.out.pop_front() {
+                    buf[..nal.len()].copy_from_slice(&nal);
+                    Ok(oneencoder::backend::Polled { bytes: nal.len(), key, pts_us, eos: false })
+                } else {
+                    Ok(Default::default())
+                }
+            }
+        }
+        let log = xh_core::log::Capture::start();
+        let pool = Arc::new(Pool::create("oneios-codec-test-display-avc", 1 << 20).unwrap());
+        let mut server = CodecServer::start_with_backends(
+            CodecConfig { socket: path("display-avc"), codecs: 1, encode_codecs: 1, ..CodecConfig::default() },
+            pool,
+            Arc::new(ChangingFormat),
+            Some(Arc::new(DisplayAvcBackend)),
+            None,
+        )
+        .unwrap();
+        let mut p = Peer::connect(&server.path);
+        p.hello_with_backend("changing-format-test");
+        let req = EncOpenMsg {
+            codec: 0,
+            input_fourcc: MEDIA_PIXFMT_NV12,
+            width: 1280,
+            height: 720,
+            bitrate_bps: 3_686_400,
+            gop_frames: oneencoder::backend::AIRPLAY_DISPLAY_AVC_GOP,
+            fps: 30,
+            bitrate_mode: BitrateMode::Cbr as u32,
+            prepend_headers: 2,
+        };
+        let (sid, err, coding) = p.open_encode(req);
+        assert_eq!((err, coding), (0, 0));
+        assert_ne!(sid, 0);
+        let nv12 = vec![0x80u8; 1280 * 720 * 3 / 2];
+        for (pts, key) in [(33_333, true), (34_333, false), (284_333, true)] {
+            p.feed_encode(sid, pts, key, &nv12);
+            let (h, payload) = p.recv();
+            assert_eq!((h.kind, h.session), (MSG_ENC_CODED, sid));
+            let head = EncCodedHead::decode(&payload).unwrap();
+            assert_eq!((head.pts_us, head.flags & 1 != 0), (pts, key));
+        }
+        p.send(MSG_ENC_CLOSE, sid, &[]);
+        server.stop();
+        let closed = log.texts().into_iter().find(|l| l.contains("closed: encode H.264 1280x720")).unwrap();
+        assert!(
+            closed.contains("fed 3, coded 3")
+                && closed.contains("avgFps=")
+                && closed.contains("avgKbps=")
+                && closed.contains("idr=2"),
+            "{closed}"
+        );
     }
 
     #[test]

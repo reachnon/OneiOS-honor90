@@ -352,6 +352,7 @@ struct Proc {
     sandbox_bypass: AtomicBool,
     child_exited: AtomicU32, // nonzero when a child exited (for lock-free SIGCHLD autoreap)
     container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX],
+    container_from_env: bool, // HOME hint only, guarded by the process table lock
     pending_container: [u8; crate::bsd_fs::K_DARWIN_PATH_MAX], // targeted, never inherited
     coalition_id: [u64; 2],                                    // resource (0) and jetsam (1) coalition ids (inherited)
     task_role: i32,                          // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
@@ -1006,6 +1007,7 @@ fn mescal_client(path: &[u8], enabled: bool) -> bool {
         | b"/Applications/Weather.app/Extensions/WeatherWidget.appex/WeatherWidget"
         | b"/Applications/Weather.app/Extensions/WeatherFace.appex/WeatherFace"
         | b"/Applications/Music.app/Music"
+        // iOS 27.3 (24C69) has accountsd at the framework's root; App Store sign-in is signed inside it.
         | b"/System/Library/Frameworks/Accounts.framework/accountsd"
         | b"/System/Library/Frameworks/Accounts.framework/Support/accountsd"
         | b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored"
@@ -3167,6 +3169,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             model.unwrap_or(c"<unset>".as_ptr())
         );
     }
+    let mut container_from_env = false;
     if spawn_container[0] == 0 && !envp.is_null() {
         // Fallback when launchd/runningboardd passes the app's Data container via
         // CFFIXED_USER_HOME or HOME without sandbox_spawnattrs_setcontainer.
@@ -3199,6 +3202,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
         }
         if let Some(f) = found.filter(|f| f.len() < spawn_container.len()) {
             copy_cstr(&mut spawn_container, f);
+            container_from_env = true;
         }
     }
 
@@ -3227,6 +3231,8 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             }
             if spawn_container[0] != 0 {
                 let _h = shm::Hold::new(&(*t).lock);
+                (*s).container_from_env = container_from_env
+                    && ((*s).container_from_env || !same_container(cbuf(&(*s).container), cbuf(&spawn_container)));
                 copy_cstr(&mut (*s).container, cbuf(&spawn_container).to_bytes());
             }
         }
@@ -3288,9 +3294,12 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             };
             (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire) || spawn_sandbox, Ordering::Release);
             if spawn_container[0] != 0 {
+                (*p).container_from_env = container_from_env
+                    && ((*s).container_from_env || !same_container(cbuf(&(*s).container), cbuf(&spawn_container)));
                 copy_cstr(&mut (*p).container, cbuf(&spawn_container).to_bytes());
             } else {
                 (*p).container = (*s).container;
+                (*p).container_from_env = (*s).container_from_env;
             }
             if have_persona {
                 adopt_persona(p, &persona);
@@ -3606,6 +3615,7 @@ pub fn fork() -> Sys {
         (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire), Ordering::Release);
         (*p).sandbox_bypass.store((*s).sandbox_bypass.load(Ordering::Acquire), Ordering::Release);
         (*p).container = (*s).container;
+        (*p).container_from_env = (*s).container_from_env;
         (*p).task = slot;
         copy_cstr(&mut (*p).path, cbuf(&(*s).path).to_bytes());
         (*p).args = (*s).args;
@@ -3843,6 +3853,7 @@ pub fn set_container(pid: i32, path_in: &CStr) -> bool {
         if p.is_null() {
             return false;
         }
+        (*p).container_from_env = false;
         let b = path_in.to_bytes();
         if !b.is_empty() {
             copy_cstr(&mut (*p).container, b);
@@ -3910,6 +3921,24 @@ pub fn issue_container(pid: i32, path_in: &CStr) {
     }
 }
 
+fn same_container(a: &CStr, b: &CStr) -> bool {
+    use crate::bsd::sandbox::normalized;
+    normalized(a.to_bytes()).zip(normalized(b.to_bytes())).is_some_and(|(a, b)| a == b)
+}
+
+pub fn container_expected() -> bool {
+    let t = table_ptr();
+    if t.is_null() {
+        return false;
+    }
+    // SAFETY: the process table lock protects both fields.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = self_ptr();
+        !p.is_null() && (*p).container[0] != 0 && !(*p).container_from_env
+    }
+}
+
 /// Only a matching pending offer may become a new container. Return true
 /// for a consumed foreign container token that needs a separate, releasable handle.
 pub fn consume_container(path_in: &CStr) -> bool {
@@ -3918,13 +3947,23 @@ pub fn consume_container(path_in: &CStr) -> bool {
     unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = self_ptr();
-        if (*p).pending_container[0] != 0 && cbuf(&(*p).pending_container) == path_in {
-            if (*p).container[0] == 0 {
-                copy_cstr(&mut (*p).container, path_in.to_bytes());
-            }
-            (*p).pending_container[0] = 0;
+        if (*p).pending_container[0] == 0 || cbuf(&(*p).pending_container) != path_in {
+            return (*p).container[0] != 0 && !same_container(cbuf(&(*p).container), path_in);
         }
-        (*p).container[0] != 0 && cbuf(&(*p).container) != path_in
+        (*p).pending_container[0] = 0;
+        if (*p).container[0] == 0 {
+            if (*p).sandbox_bypass.load(Ordering::Acquire)
+                || !crate::bsd::sandbox::data_container_path(path_in.to_bytes())
+            {
+                return false;
+            }
+            copy_cstr(&mut (*p).container, path_in.to_bytes());
+        }
+        if same_container(cbuf(&(*p).container), path_in) {
+            (*p).container_from_env = false;
+            return false;
+        }
+        true
     }
 }
 
@@ -5653,10 +5692,22 @@ pub(crate) mod tests {
             kb_cache: false,
         };
         let mut slots: [&'static [u8]; 3] = [b"", b"", b""];
-        assert_eq!(classify_service_dylibs(b"/Applications/AppStore.app/AppStore", true, true, all, &mut slots), 2);
-        assert_eq!(slots[0], kMescalDylibPath.to_bytes());
-        assert_eq!(slots[1], kAppleIdDylibPath.to_bytes());
-        assert!(wants_store_download_env(b"/Applications/AppStore.app/AppStore", true, true, true));
+
+        // Store + Apple ID daemons get colon-joined Mescal + AppleID shims, and the opt-in store-download env.
+        for path in [
+            b"/Applications/AppStore.app/AppStore".as_slice(),
+            b"/System/Library/Frameworks/Accounts.framework/accountsd",
+            b"/System/Library/Frameworks/Accounts.framework/Support/accountsd",
+            b"/System/Library/PrivateFrameworks/AppStoreDaemon.framework/Support/appstored",
+            b"/System/Library/PrivateFrameworks/iTunesStore.framework/Support/itunesstored",
+            b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/amsaccountsd",
+        ] {
+            assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 2);
+            assert_eq!(slots[0], kMescalDylibPath.to_bytes());
+            assert_eq!(slots[1], kAppleIdDylibPath.to_bytes());
+            assert!(wants_store_download_env(path, true, true, true));
+            assert!(!wants_store_download_env(path, true, true, false));
+        }
 
         for path in [
             b"/System/Library/PrivateFrameworks/AuthKit.framework/akd".as_slice(),

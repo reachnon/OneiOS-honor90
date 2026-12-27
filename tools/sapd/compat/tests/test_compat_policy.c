@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // Vendored from UniXNU/AppleAuthStore@ceacc01 (tests/test_compat_policy.c; SPDX MIT within an
-// MPL-2.0 repo); adapted for OneiOS (include path only). Builds clean with
+// MPL-2.0 repo); adapted for OneiOS. Builds clean with
 // gcc -Wall -Wextra -Werror; wired into kernel/tests/host.sh next to test_compat_logic.
 // Host ASan+UBSan unit tests for compat/compat_policy.h:
 //   - launchd disabled.plist XML + Apple bplist00 parser (exact keys, last-wins,
@@ -8,6 +8,7 @@
 //   - rw_fp_daemons_effective_present() read-only APFS truth table
 //   - AppleAuthStoreCompat process role classifiers (fp_guard_only, icloud_kc_only,
 //     store_proc, needs_kc_compat)
+#define _POSIX_C_SOURCE 200809L
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -15,6 +16,7 @@
 #include <string.h>
 
 #include "../compat_policy.h"
+#include "../oneios_anisette_http.h"
 
 /* Minimal bplist00 encoder for deterministic host testing (ASCII or UTF-16BE keys -> bool) */
 static size_t
@@ -487,6 +489,49 @@ test_appstore_sandbox_token_and_main_thread_policies(void)
 	assert(rw_loopback_connect_timeout_sec(60000LL) == 30);
 }
 
+static void
+test_account_provider_transport(void)
+{
+	oneios_provider_backoffs_t states = {0};
+	const oneios_provider_endpoint_t account = ONEIOS_PROVIDER_ACCOUNT;
+	const oneios_provider_endpoint_t store = ONEIOS_PROVIDER_STORE;
+
+	/* A Store 503 must not suppress an account request in the same daemon.
+	 * Its successful response must not clear the Store cooldown either. */
+	oneios_backoff_record_result(&states, store, 503, 10000);
+	assert(oneios_backoff_is_open(&states, store, 10001));
+	assert(!oneios_backoff_is_open(&states, account, 10001));
+	oneios_backoff_record_result(&states, account, 200, 10002);
+	assert(oneios_backoff_is_open(&states, store, 11999));
+	assert(!oneios_backoff_is_open(&states, store, 12000));
+
+	/* A transport failure advances only that endpoint's streak. */
+	oneios_backoff_record_result(&states, store, 0, 12000);
+	oneios_backoff_record_result(&states, account, 0, 12001);
+	assert(oneios_backoff_is_open(&states, account, 14000));
+	assert(!oneios_backoff_is_open(&states, account, 14001));
+	assert(oneios_backoff_is_open(&states, store, 15999));
+	assert(!oneios_backoff_is_open(&states, store, 16000));
+	oneios_backoff_record_result(&states, account, 503, 16000);
+	assert(!oneios_backoff_is_open(&states, store, 16001));
+	oneios_backoff_record_result(&states, store, 200, 16002);
+	assert(oneios_backoff_is_open(&states, account, 19999));
+	assert(!oneios_backoff_is_open(&states, account, 20000));
+	oneios_backoff_record_result(&states, account, 200, 20001);
+	oneios_backoff_record_result(&states, account, 503, 20002);
+	assert(!oneios_backoff_is_open(&states, account, 22002));
+
+	/* A timed-out read has no connect error, even if no HTTP status arrived.
+	 * The warm-up retry is off the main thread and consumes the same budget. */
+	assert(!oneios_anisette_should_retry_connect(false, 0, 12000));
+	assert(!oneios_anisette_should_retry_connect(false, 0, 0));
+	assert(!oneios_anisette_should_retry_connect(true, ECONNREFUSED, 250));
+	assert(!oneios_anisette_should_retry_connect(false, EACCES, 12000));
+	assert(!oneios_anisette_should_retry_connect(false, ETIMEDOUT, 100));
+	assert(oneios_anisette_should_retry_connect(false, ECONNREFUSED, 101));
+	assert(oneios_anisette_should_retry_connect(false, ETIMEDOUT, 11000));
+}
+
 int
 main(void)
 {
@@ -496,6 +541,7 @@ main(void)
 	test_fp_hw_probe_and_availability();
 	test_role_classifiers();
 	test_appstore_sandbox_token_and_main_thread_policies();
+	test_account_provider_transport();
 	puts("PASS: test_compat_policy");
 	return 0;
 }

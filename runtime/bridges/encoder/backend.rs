@@ -13,6 +13,16 @@
 //! session says which ([`Coding`]).
 use crate::proto::{MEDIA_PIXFMT_H264, MEDIA_PIXFMT_HEVC, MEDIA_PIXFMT_NV12, MEDIA_PIXFMT_P010};
 
+/// OCDC and helper OPEN reserve this for the AVConference video-range
+/// screen stream. VideoToolbox and V4L2 numeric GOPs fit a signed int.
+pub const AIRPLAY_SCREEN_GOP: u32 = u32::MAX - 1;
+
+/// OCDC and helper OPEN reserve this for iPhone `airplayd`'s low-latency
+/// H.264 display stream (`ftvc`, iDroid mode 11: BT.709, CBR with VBR
+/// fallback, 2.5-5.5 Mbps, 30 fps operating rate, 5 s fallback IDR).
+/// VideoToolbox and V4L2 numeric GOPs fit a signed int.
+pub const AIRPLAY_DISPLAY_AVC_GOP: u32 = u32::MAX - 2;
+
 /// Rate control mode for an encoder session.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BitrateMode {
@@ -47,7 +57,8 @@ pub struct EncoderConfig {
     pub bitrate_bps: u32,
     /// Keyframe interval in frames (`V4L2_CID_MPEG_VIDEO_GOP_SIZE` / `V4L2_CID_MPEG_VIDEO_H264_I_PERIOD`).
     /// `None` = backend default; `Some(0)` or `Some(1)` = all-intra (`i-frame-interval = 0`); `Some(n)` = GOP of `n`
-    /// frames.
+    /// frames. [`AIRPLAY_SCREEN_GOP`] leaves keyframe timing to the sender; [`AIRPLAY_DISPLAY_AVC_GOP`] selects the
+    /// low-latency H.264 display profile (5 s fallback IDR).
     pub gop_frames: Option<u32>,
     /// Frames per second (`VIDIOC_S_PARM` `timeperframe`), 0 = backend default (30).
     pub fps: u32,
@@ -75,6 +86,14 @@ impl EncoderConfig {
             || self.gop_frames.is_some_and(|g| g > 1)
             || self.fps > 0
             || codec == MEDIA_PIXFMT_H264
+    }
+
+    /// Whether this session selects the dedicated low-latency H.264 display profile
+    /// (iDroid mode 11) for iPhone `airplayd` (`ftvc`).
+    pub fn is_airplay_display_avc(&self, codec: u32) -> bool {
+        codec == MEDIA_PIXFMT_H264
+            && self.gop_frames == Some(AIRPLAY_DISPLAY_AVC_GOP)
+            && self.bitrate_mode != BitrateMode::Cq
     }
 
     /// [`EncoderConfig::is_streaming`] for a session of `width` x `height`: also an HEVC session that set nothing (the
@@ -223,5 +242,21 @@ mod tests {
         assert_eq!(Coding::from_u32(Coding::Main10 as u32), Coding::Main10);
         assert_eq!(Coding::from_u32(Coding::TenAsEight as u32), Coding::TenAsEight);
         assert_eq!(Coding::from_u32(7), Coding::Eight);
+    }
+
+    #[test]
+    fn airplay_display_avc_hint_is_distinct_and_h264_only() {
+        assert_ne!(AIRPLAY_DISPLAY_AVC_GOP, AIRPLAY_SCREEN_GOP);
+        assert_ne!(AIRPLAY_DISPLAY_AVC_GOP, u32::MAX);
+        assert!(AIRPLAY_DISPLAY_AVC_GOP > i32::MAX as u32);
+        let cfg = EncoderConfig { gop_frames: Some(AIRPLAY_DISPLAY_AVC_GOP), ..Default::default() };
+        assert!(cfg.is_airplay_display_avc(MEDIA_PIXFMT_H264));
+        assert!(cfg.is_streaming(MEDIA_PIXFMT_H264));
+        assert!(!cfg.is_airplay_display_avc(MEDIA_PIXFMT_HEVC));
+        let cq = EncoderConfig { bitrate_mode: BitrateMode::Cq, ..cfg };
+        assert!(!cq.is_airplay_display_avc(MEDIA_PIXFMT_H264));
+        let screen = EncoderConfig { gop_frames: Some(AIRPLAY_SCREEN_GOP), ..Default::default() };
+        assert!(!screen.is_airplay_display_avc(MEDIA_PIXFMT_H264));
+        assert!(!screen.is_airplay_display_avc(MEDIA_PIXFMT_HEVC));
     }
 }

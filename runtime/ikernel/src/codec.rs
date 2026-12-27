@@ -38,6 +38,9 @@ use std::time::{Duration, Instant};
 
 mod avc;
 mod bits;
+mod display;
+
+use display::FTVC;
 
 // ---- Public IOKit Registry Metadata ------------------------------------------------------------------------
 
@@ -490,6 +493,9 @@ impl StripPool {
                 unsafe {
                     drop(Box::from_raw(arg));
                 }
+                // Slot numbers must be contiguous when dividing rows by
+                // the number of workers that actually started.
+                break;
             }
         }
         Self { state, threads }
@@ -504,6 +510,11 @@ impl StripPool {
             func(ctx, 0, total_rows);
             return;
         }
+        self.parallel_rows(total_rows, ctx, func);
+    }
+
+    fn parallel_rows(&self, total_rows: usize, ctx: usize, func: fn(usize, usize, usize)) {
+        let workers = self.threads.len() + 1;
         let (lock, cv) = &*self.state;
         {
             let mut g = lock.lock().unwrap_or_else(PoisonError::into_inner);
@@ -1166,6 +1177,8 @@ fn frame_options(msg: &[u8], codec: u32, properties: &EncoderProperties) -> Fram
     for (key, value) in entries {
         match key {
             "EncoderForceKeyframe" => options.force_key |= list.boolean(value) == Some(true),
+            "ForceKeyFrame" if codec == FTVC => options.force_key |= list.boolean(value) == Some(true),
+            "UserFrameType" if codec == FTVC => options.force_key |= list.number(value) == Some(3.0),
             // avconferenced reports the slices an AirPlay receiver kept. An empty
             // report means it lost the entire picture. MediaCodec cannot refresh
             // individual slices, so use the existing in-flight recovery request.
@@ -1175,11 +1188,16 @@ fn frame_options(msg: &[u8], codec: u32, properties: &EncoderProperties) -> Fram
             // A VideoProcessing discard rolls the guest back to an older set
             // of references. MediaCodec cannot import a guest DPB. Start a
             // clean prediction chain without draining or restarting the codec.
+            "SetDPB" if codec == FTVC => {
+                options.restore |= list.object(value).is_some_and(|(marker, _)| marker != 0);
+            }
             "SetDPB" if !is_hevc(codec) => {
                 options.restore |= list.collection(value, 13, 2 * list.ref_size).is_some();
             }
             "AverageBitRate"
-                if !is_hevc(codec) && properties.numbers.get("ConstantBitRate").copied().unwrap_or(0.0) < 1.0 =>
+                if !is_hevc(codec)
+                    && codec != FTVC
+                    && properties.numbers.get("ConstantBitRate").copied().unwrap_or(0.0) < 1.0 =>
             {
                 let requested = list.number(value).unwrap_or_default().round() as u32;
                 if requested > 0 {
@@ -1366,7 +1384,7 @@ struct MirrorRate {
 impl MirrorRate {
     fn open(controls: &mut EncoderControls, codec: u32, sender: &std::ffi::CStr) -> Option<Self> {
         if sender != c"/usr/libexec/airplayd"
-            || is_hevc(codec)
+            || codec != cc(b"avc1")
             || controls.mode != 1
             || controls.gop == 1
             || controls.bitrate == 0
@@ -3071,8 +3089,22 @@ struct EncodeWorkerArg {
     next_req: Arc<AtomicU64>,
 }
 
+impl EncodeWorkerArg {
+    // ftvc selects a display encoder. Its compressed samples still carry
+    // the ordinary H.264 format description in both Efds and fdsc.
+    fn sample_codec(&self) -> u32 {
+        if self.codec == FTVC {
+            cc(b"avc1")
+        } else {
+            self.codec
+        }
+    }
+}
+
 fn describe_encoded_to_guest(arg: &EncodeWorkerArg, vps: &[u8], sps: &[u8], pps: &[u8]) -> Result<Vec<u8>, i32> {
     let hevc = is_hevc(arg.codec);
+    let timed = if arg.codec == FTVC { avc::display_sps(sps, display::FPS) } else { None };
+    let sps = timed.as_deref().unwrap_or(sps);
     let record = build_config_record(hevc, vps, sps, pps).ok_or(VT_ENCODER_MALFUNCTION)?;
     let mut p = Plist::default();
     let k_atom = p.string(if hevc { "hvcC" } else { "avcC" });
@@ -3086,7 +3118,7 @@ fn describe_encoded_to_guest(arg: &EncodeWorkerArg, vps: &[u8], sps: &[u8], pps:
     let req = arg.next_req.fetch_add(1, Ordering::Relaxed);
     let msg_type = if arg.tiles { cc(b"TEcd") } else { cc(b"Efds") };
     let mut w = VtWriter::new(msg_type, FLAG_HOST_REQUEST, &arg.uuid, req);
-    w.s32(cc(b",cod"), arg.codec as i32);
+    w.s32(cc(b",cod"), arg.sample_codec() as i32);
     w.s32(cc(b",wdt"), arg.width as i32);
     w.s32(cc(b",hgt"), arg.height as i32);
     if !w.plist(cc(b",ext"), &p, ext) {
@@ -3140,7 +3172,7 @@ fn emit_encoded_frame(arg: &EncodeWorkerArg, frame: &EncodeFrameItem, sample: Re
             vdim[0..4].copy_from_slice(&(arg.width as i32).to_le_bytes());
             vdim[4..8].copy_from_slice(&(arg.height as i32).to_le_bytes());
             a.leaf(cc(b"vdim"), &vdim);
-            a.leaf(cc(b"codc"), &arg.codec.to_le_bytes());
+            a.leaf(cc(b"codc"), &arg.sample_codec().to_le_bytes());
             let extn = a.begin(cc(b"extn"));
             let dict = a.begin(cc(b"dict"));
             let entry = a.begin(cc(b"keyv"));
@@ -3240,6 +3272,7 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
         OcdcHeader { kind: MSG_ENC_FEED, flags: 0, session: arg.host_session, len: (12 + raw_size) as u32 }.encode();
     let mut packet = Arc::new(vec![0; OCDC_HEADER_LEN + 12 + raw_size]);
     let mut last_pts_us = None;
+    let mut last_frame_at: Option<Instant> = None;
     let mut bitrate = arg.controls.bitrate;
     let mut request_sync = true;
     let mut since_sync = 0u32;
@@ -3300,14 +3333,29 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
 
         match ev {
             SessionEvent::EncodeFrame(mut item) => {
-                if !arg.tiles {
-                    let Some(pts) = encoder_pts_us(last_pts_us, &item.pts, &item.duration, arg.controls.fps) else {
+                let frame_now = if arg.codec == FTVC {
+                    let now = Instant::now();
+                    let elapsed_us = last_frame_at.map_or(1_000_000 / i64::from(display::FPS), |prev| {
+                        i64::try_from(now.saturating_duration_since(prev).as_micros()).unwrap_or(i64::MAX)
+                    });
+                    let Some(pts) = display::next_pts_us(last_pts_us.unwrap_or(0), elapsed_us) else {
                         failed += 1;
                         emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR));
                         continue;
                     };
                     item.host_pts_us = pts;
-                }
+                    Some(now)
+                } else {
+                    if !arg.tiles {
+                        let Some(pts) = encoder_pts_us(last_pts_us, &item.pts, &item.duration, arg.controls.fps) else {
+                            failed += 1;
+                            emit_encoded_frame(&arg, &item, Err(VT_PARAMETER_ERR));
+                            continue;
+                        };
+                        item.host_pts_us = pts;
+                    }
+                    None
+                };
                 // Reuse the previous packet once the nonblocking writer has finished.
                 // If it is still in flight, allocate a fresh one without cloning its pixels.
                 if Arc::get_mut(&mut packet).is_none() {
@@ -3326,6 +3374,13 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                 let flags = u32::from(item.force_key || request_sync || restore || due);
                 pack_buf[8..12].copy_from_slice(&flags.to_le_bytes());
                 let copied = host_bridge::with_surface(item.surface_id, true, |layout, base| {
+                    if arg.codec == FTVC {
+                        // SAFETY: with_surface holds the existing, read-locked
+                        // IOSurface until all strips have finished packing it.
+                        return unsafe {
+                            display::pack_surface(&mut pack_buf[12..], arg.width, arg.height, layout, base)
+                        };
+                    }
                     copy_surface_to_encoder(
                         &mut pack_buf[12..],
                         arg.output_sample_bytes,
@@ -3364,6 +3419,9 @@ extern "C" fn encode_worker_entry(raw: *mut c_void) -> *mut c_void {
                         restores += 1;
                     }
                     last_pts_us = Some(item.host_pts_us);
+                    if let Some(now) = frame_now {
+                        last_frame_at = Some(now);
+                    }
                     request_sync = false;
                     // This worker consumes the reply event only after recording the frame.
                     lock.lock().unwrap_or_else(PoisonError::into_inner).enc_frames.push_back(item);
@@ -3554,6 +3612,7 @@ struct Client {
     decode_codecs: u32,
     encode_codecs: u32,
     avconferenced: bool,
+    display_avc: bool,
     backend_name: String,
     pool: Arc<ReadonlyPool>,
     io: Arc<LinkIo>,
@@ -3621,6 +3680,7 @@ impl Client {
             decode_codecs,
             encode_codecs,
             avconferenced: sender == c"/usr/libexec/avconferenced",
+            display_avc: display::allowed(sender, crate::identity::phone(), encode_codecs),
             backend_name,
             pool,
             io,
@@ -3912,29 +3972,34 @@ impl Client {
     }
 
     fn handle_encs(&self, h: &VtHeader) {
-        const CODECS: [(u32, &str, &str, &str); 2] = [
+        const CODECS: [(u32, &str, &str, &str); 3] = [
             (cc(b"avc1"), "H.264", "com.oneios.videoencoder.ikernel.avc", "OneiOS Video Encoder - AVC (ikernel)"),
             (cc(b"hvc1"), "HEVC", "com.oneios.videoencoder.ikernel.hevc", "OneiOS Video Encoder - HEVC (ikernel)"),
+            (FTVC, "H.264", "com.oneios.videoencoder.ikernel.ftvc", "OneiOS Display Encoder - AVC (ikernel)"),
         ];
         let mut p = Plist::default();
-        let mut entries = Vec::with_capacity(2);
-        for (i, (fourcc, short, id, desc)) in CODECS.iter().enumerate() {
-            if self.encode_codecs & (1u32 << i) == 0 {
+        let mut entries = Vec::with_capacity(CODECS.len());
+        for (fourcc, short, id, desc) in CODECS {
+            if !self.encoder_available(fourcc) {
                 continue;
             }
             let k0 = p.string("VTCodecType");
-            let v0 = p.integer(i64::from(*fourcc));
+            let v0 = p.integer(i64::from(fourcc));
             let k1 = p.string("VTCodecName");
             let v1 = p.string(short);
             let k2 = p.string("CMClassImplementationName");
             let v2 = p.string(desc);
             let k3 = p.string("VTRating");
-            let v3 = p.integer(400);
+            let v3 = p.integer(if fourcc == FTVC { 1_000_000 } else { 400 });
             let k4 = p.string("CMClassImplementationID");
             // AVConference asks for this exact HEVC implementation by name.
             // The codec mask above still requires a working host encoder.
-            let v4 = p.string(if self.avconferenced && is_hevc(*fourcc) { AIRPLAY_HEVC_ID } else { id });
-            entries.push(p.dict(&[(k0, v0), (k1, v1), (k2, v2), (k3, v3), (k4, v4)]));
+            let v4 = p.string(if self.avconferenced && is_hevc(fourcc) { AIRPLAY_HEVC_ID } else { id });
+            let mut fields = vec![(k0, v0), (k1, v1), (k2, v2), (k3, v3), (k4, v4)];
+            if fourcc == FTVC {
+                fields.push((p.string("VTIsHardwareAccelerated"), p.boolean(true)));
+            }
+            entries.push(p.dict(&fields));
         }
         let list = p.array(&entries);
         let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
@@ -4024,8 +4089,21 @@ impl Client {
         true
     }
 
+    fn encoder_available(&self, codec: u32) -> bool {
+        (codec != FTVC || self.display_avc) && self.encode_codecs & (1 << u32::from(is_hevc(codec))) != 0
+    }
+
     fn handle_create(&mut self, h: &VtHeader, msg: &[u8], encoder: bool) {
         let codec = param_s32(msg, cc(b",cod")).unwrap_or(0) as u32;
+        // A caller can send +enc directly without ever asking for encs.
+        if codec == FTVC && (!encoder || !self.encoder_available(codec)) {
+            self.reply_status(h, if encoder { VT_NO_ENCODER } else { VT_NO_DECODER });
+            return;
+        }
+        if self.sessions.get(&h.uuid).is_some_and(|s| s.codec != codec && (s.codec == FTVC || codec == FTVC)) {
+            self.reply_status(h, VT_INVALID_SESSION);
+            return;
+        }
         let s = self.sessions.entry(h.uuid).or_insert_with(|| Session::new(codec, encoder));
         s.codec = codec;
         s.encoder = encoder;
@@ -4113,7 +4191,12 @@ impl Client {
         let plane_align = row_align.max(256);
         let mut p = Plist::default();
         let fmt = p.integer(i64::from(cc(b"420v")));
-        let fmts = p.array(&[fmt]);
+        let fmts = if self.sessions.get(uuid).is_some_and(|s| s.codec == FTVC) {
+            let full = p.integer(i64::from(cc(b"420f")));
+            p.array(&[full, fmt])
+        } else {
+            p.array(&[fmt])
+        };
         let empty = p.dict(&[]);
         let attrs = if tiles {
             let k0 = p.string("PixelFormatType");
@@ -4293,6 +4376,9 @@ impl Client {
 
         Self::teardown_session(&self.io, s);
         let mut controls = if tiles { EncoderControls::TILE } else { s.properties.controls() };
+        if codec == FTVC {
+            controls = display::controls(w, h);
+        }
         // The screen helper describes video-range BT.709. Leave full-range,
         // 10-bit, and SD BGRA (converted with BT.601) on their original path.
         if s.properties.airplay_flags.is_some()
@@ -4353,7 +4439,13 @@ impl Client {
         host_bridge::log_line(&format!(
             "encode session {} open: {} {}x{} (coded {}x{}, {})",
             host_session,
-            if is_hevc(codec) { "hvc1" } else { "avc1" },
+            if codec == FTVC {
+                "ftvc"
+            } else if is_hevc(codec) {
+                "hvc1"
+            } else {
+                "avc1"
+            },
             w,
             h,
             coded_w,
@@ -4363,8 +4455,8 @@ impl Client {
         0
     }
 
-    // VideoToolbox sets the frame rate and GOP after esta. Announce source buffers now,
-    // then open MediaCodec once, with the first surface's actual depth and all properties.
+    // Ordinary sessions open on their first surface after the guest sets its
+    // controls. ftvc always takes 8-bit NV12 and can decline at startup.
     fn start_encoder(&mut self, uuid: &[u8; 16], msg: &[u8], tiles: bool) -> i32 {
         let Some(size) = find_param(msg, if tiles { cc(b",twh") } else { cc(b",vdi") }) else {
             return VT_PARAMETER_ERR;
@@ -4384,12 +4476,17 @@ impl Client {
         {
             return VT_PARAMETER_ERR;
         }
-        let Some(s) = self.sessions.get_mut(uuid).filter(|s| s.encoder) else {
+        let Some(s) = self.sessions.get(uuid).filter(|s| s.encoder) else {
             return VT_INVALID_SESSION;
         };
-        if self.encode_codecs & (1 << u32::from(is_hevc(s.codec))) == 0 {
+        if !self.encoder_available(s.codec) {
             return VT_NO_ENCODER;
         }
+        let display = s.codec == FTVC;
+        if display && (tiles || w > 4096 || h > 4096) {
+            return VT_PARAMETER_ERR;
+        }
+        let s = self.sessions.get_mut(uuid).unwrap();
         Self::teardown_session(&self.io, s);
         s.width = w;
         s.height = h;
@@ -4398,6 +4495,11 @@ impl Client {
         s.output_sample_bytes = 1;
         s.encode_open_error = 0;
         let req = s.alloc_host_req();
+        if display && self.ensure_encoder(uuid, cc(b"420v")) != 0 {
+            // Let VideoToolbox select its software encoder before issuing
+            // any pixel buffer callbacks for a refused hardware session.
+            return VT_NO_ENCODER;
+        }
         self.send_pixel_buffer_attrs(
             uuid,
             if tiles { cc(b"TEsa") } else { cc(b"Epba") },
@@ -4445,6 +4547,9 @@ impl Client {
                 return VT_INVALID_SESSION;
             }
             let fmt = host_bridge::surface_format(surfaces[0]);
+            if s.codec == FTVC && fmt != cc(b"420v") && fmt != cc(b"420f") {
+                return VT_PARAMETER_ERR;
+            }
             let sample_bytes = surface_sample_bytes(fmt);
             if sample_bytes == 0 && (fmt != PIXEL_FORMAT_BGRA || s.output_sample_bytes != 1) {
                 return VT_PARAMETER_ERR;
@@ -5200,6 +5305,23 @@ mod tests {
 
     const TEST_BGRA_FRAME_ID: i64 = 501;
 
+    fn mock_hello(fd: RawFd, pool_fd: RawFd, pool_size: usize, encoders: u16) {
+        let (h, p) = recv_ocdc(fd).unwrap();
+        assert_eq!(h.kind, MSG_HELLO);
+        assert_eq!(p, OCDC_VERSION.to_le_bytes());
+        let mut reply = Vec::new();
+        reply.extend_from_slice(&OCDC_VERSION.to_le_bytes());
+        reply.extend_from_slice(&0x0fu32.to_le_bytes()); // H264|HEVC|VP9|AV1
+        reply.extend_from_slice(&(pool_size as u64).to_le_bytes());
+        reply.extend_from_slice(b"mock-mediacodec");
+        let mut msg = Vec::new();
+        msg.extend_from_slice(
+            &OcdcHeader { kind: MSG_HELLO_REPLY, flags: encoders, session: 0, len: reply.len() as u32 }.encode(),
+        );
+        msg.extend_from_slice(&reply);
+        send_with_fd(fd, &msg, pool_fd);
+    }
+
     /// Starts a mock `codec_link` server answering HELLO (4 decoders + 2 encoders), OPEN, FEED -> FRAME,
     /// DRAIN -> EOS, ENC_OPEN, ENC_FEED -> ENC_CODED, ENC_DRAIN -> ENC_EOS.
     fn spawn_mock_host(path: &str) -> std::thread::JoinHandle<()> {
@@ -5231,21 +5353,7 @@ mod tests {
             } as *mut u8;
             assert!(!pool_ptr.is_null() && pool_ptr != libc::MAP_FAILED.cast());
 
-            let (h, p) = recv_ocdc(fd).unwrap();
-            assert_eq!(h.kind, MSG_HELLO);
-            assert_eq!(p, OCDC_VERSION.to_le_bytes());
-
-            let mut reply = Vec::new();
-            reply.extend_from_slice(&OCDC_VERSION.to_le_bytes());
-            reply.extend_from_slice(&0x0fu32.to_le_bytes()); // H264|HEVC|VP9|AV1
-            reply.extend_from_slice(&(pool_size as u64).to_le_bytes());
-            reply.extend_from_slice(b"mock-mediacodec");
-            let mut msg = Vec::new();
-            msg.extend_from_slice(
-                &OcdcHeader { kind: MSG_HELLO_REPLY, flags: 0x03, session: 0, len: reply.len() as u32 }.encode(),
-            );
-            msg.extend_from_slice(&reply);
-            send_with_fd(fd, &msg, pool_fd.as_raw_fd());
+            mock_hello(fd, pool_fd.as_raw_fd(), pool_size, 3);
 
             let mut enc_feeds = 0;
             let mut changed = false;
@@ -5760,6 +5868,172 @@ mod tests {
                 unlocks: 0,
             },
         );
+    }
+
+    #[test]
+    fn display_avc_requires_the_sender_and_host_then_declines_refused_opens() {
+        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        for (sender, mask, allowed) in [
+            (c"/usr/libexec/replayd", 3, false),
+            (c"/usr/libexec/airplayd", 2, false),
+            (c"/usr/libexec/airplayd", 1, true),
+        ] {
+            let path = temp_sock_path("ftvc-gate");
+            let listener = UnixListener::bind(&path).unwrap();
+            let server = std::thread::spawn(move || {
+                let (socket, _) = listener.accept().unwrap();
+                let fd = socket.as_raw_fd();
+                mock_hello(fd, make_memfd(4096).as_raw_fd(), 4096, mask);
+                if allowed {
+                    let (h, _) = recv_ocdc(fd).unwrap();
+                    assert_eq!(h.kind, MSG_ENC_OPEN);
+                    let mut reply = [0u8; 12];
+                    reply[..4].copy_from_slice(&h.session.to_le_bytes());
+                    reply[4..8].copy_from_slice(&VT_ENCODER_MALFUNCTION.to_le_bytes());
+                    assert!(send_all_blocking(fd, &ocdc_message(MSG_ENC_OPENED, 0, &reply)));
+                }
+                assert!(recv_ocdc(fd).is_none());
+            });
+            let (handle, send, queue) = open_streaming_test_client(&path, sender);
+            let uuid = [0x46; 16];
+            send_guest_msg(handle, send, &VtWriter::new(cc(b"encs"), FLAG_REQUEST, &uuid, 1).into_bytes(), &[]);
+            let encs = dequeue_guest(queue);
+            let list = find_param(&encs, cc(b",enc")).unwrap().value;
+            assert_eq!(list.windows(4).any(|word| word == b"ftvc"), allowed);
+            assert_eq!(list.windows(4).any(|word| word == b"avc1"), mask & 1 != 0);
+            for (kind, status) in [(cc(b"+dec"), VT_NO_DECODER), (cc(b"+enc"), if allowed { 0 } else { VT_NO_ENCODER })]
+            {
+                let mut add = VtWriter::new(kind, FLAG_REQUEST, &uuid, 2);
+                add.s32(cc(b",cod"), FTVC as i32);
+                send_guest_msg(handle, send, &add.into_bytes(), &[]);
+                assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(status));
+            }
+            if allowed {
+                for (kind, dims, status) in
+                    [(cc(b"ests"), cc(b",twh"), VT_PARAMETER_ERR), (cc(b"esta"), cc(b",vdi"), VT_NO_ENCODER)]
+                {
+                    let mut start = VtWriter::new(kind, FLAG_REQUEST, &uuid, 3);
+                    start.size32(dims, 128, 128);
+                    send_guest_msg(handle, send, &start.into_bytes(), &[]);
+                    assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(status));
+                }
+            }
+            assert_eq!(close_user_client(handle), kIOReturnSuccess);
+            server.join().unwrap();
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn airplayd_ftvc_uses_avc_and_keeps_source_timing_through_the_codec_socket() {
+        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = temp_sock_path("ftvc");
+        let listener = UnixListener::bind(&path).unwrap();
+        let server = std::thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            let fd = socket.as_raw_fd();
+            mock_hello(fd, make_memfd(4096).as_raw_fd(), 4096, 1);
+            let (h, open) = recv_ocdc(fd).unwrap();
+            assert_eq!(h.kind, MSG_ENC_OPEN);
+            let fields: Vec<_> = open.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).collect();
+            assert_eq!(fields, [0, MEDIA_PIXFMT_NV12, 128, 128, 2_500_000, display::GOP_HINT, 30, 2, 2]);
+            let mut reply = [0u8; 12];
+            reply[..4].copy_from_slice(&h.session.to_le_bytes());
+            assert!(send_all_blocking(fd, &ocdc_message(MSG_ENC_OPENED, 37, &reply)));
+            let mut prev_pts = 0i64;
+            for id in 1..=3 {
+                let (h, frame) = recv_ocdc(fd).unwrap();
+                assert_eq!((h.kind, h.session), (MSG_ENC_FEED, 37));
+                let host_pts = i64::from_le_bytes(frame[..8].try_into().unwrap());
+                if id == 1 {
+                    assert_eq!(host_pts, 33_333);
+                } else {
+                    let delta = host_pts - prev_pts;
+                    assert!((1_000..=250_000).contains(&delta), "delta={delta}");
+                }
+                prev_pts = host_pts;
+                assert_eq!(&frame[8..12], &u32::from(id != 2).to_le_bytes());
+                let (y, uv) = frame[12..].split_at(128 * 128);
+                let (luma, chroma) = if id == 1 { (82, [90, 240]) } else { (86, [95, 227]) };
+                assert!(y.iter().all(|&v| v == luma));
+                assert!(uv.chunks_exact(2).all(|pair| pair == chroma));
+                let mut coded = frame[..8].to_vec();
+                coded.extend_from_slice(&0u32.to_le_bytes());
+                if id == 1 {
+                    coded.extend_from_slice(&[0, 0, 1, 0x67, 0x64, 0, 0x28, 0xac, 0, 0, 1, 0x68, 0xee, 0x3c, 0x80]);
+                }
+                coded.extend_from_slice(&[0, 0, 1, if id == 2 { 0x41 } else { 0x65 }, 0x88, 0x84, 0x21]);
+                assert!(send_all_blocking(fd, &ocdc_message(MSG_ENC_CODED, h.session, &coded)));
+            }
+            if let Some((h, _)) = recv_ocdc(fd) {
+                assert_eq!(h.kind, MSG_ENC_CLOSE);
+            }
+        });
+        let (handle, send, queue) = open_streaming_test_client(&path, c"/usr/libexec/airplayd");
+        let uuid = [0x47; 16];
+        let mut add = VtWriter::new(cc(b"+enc"), FLAG_REQUEST, &uuid, 1);
+        add.s32(cc(b",cod"), FTVC as i32);
+        send_guest_msg(handle, send, &add.into_bytes(), &[]);
+        assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+        let mut start = VtWriter::new(cc(b"esta"), FLAG_REQUEST, &uuid, 2);
+        start.size32(cc(b",vdi"), 128, 128);
+        send_guest_msg(handle, send, &start.into_bytes(), &[]);
+        let attrs = dequeue_guest(queue);
+        let formats = find_param(&attrs, cc(b",pba")).unwrap().value;
+        for format in [b"420f", b"420v"] {
+            assert!(formats.windows(4).any(|v| v == format));
+        }
+        assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+        let surface = 9007;
+        install_streaming_test_surface(surface);
+        let acknowledge = |msg: &[u8], kind| {
+            let h = parse_vt_header(msg).unwrap();
+            assert_eq!(h.msg_type, kind);
+            let mut reply = VtWriter::new(kind, FLAG_GUEST_REPLY, &uuid, h.request);
+            reply.s32(cc(b",err"), 0);
+            send_guest_msg(handle, send, &reply.into_bytes(), &[]);
+        };
+        for id in 1..=3 {
+            let pts = test_time(900 + id, 60, 1);
+            let mut frame = VtWriter::new(cc(b"efrm"), FLAG_REQUEST, &uuid, 10 + id as u64);
+            frame.s64(cc(b",frm"), id);
+            frame.para(cc(b",pts"), cc(b"=tim"), &pts);
+            frame.uuid(cc(b",uui"), &[0x48; 16]);
+            if id == 2 {
+                host_bridge::test_surfaces().lock().unwrap().get_mut(&surface).unwrap().layout.pixel_format =
+                    cc(b"420f");
+            }
+            if id == 3 {
+                let mut p = Plist::default();
+                let key = p.string("UserFrameType");
+                let value = p.integer(3);
+                let rate_key = p.string("AverageBitRate");
+                let rate_val = p.integer(12_000_000);
+                let hints = p.dict(&[(key, value), (rate_key, rate_val)]);
+                assert!(frame.plist(cc(b",fpr"), &p, hints));
+            }
+            send_guest_msg(handle, send, &frame.into_bytes(), &[surface]);
+            assert_eq!(param_s32(&dequeue_guest(queue), cc(b",err")), Some(0));
+            if id == 1 {
+                let description = dequeue_guest(queue);
+                assert_eq!(param_s32(&description, cc(b",cod")), Some(cc(b"avc1") as i32));
+                acknowledge(&description, cc(b"Efds"));
+            }
+            let msg = dequeue_guest(queue);
+            assert_eq!(param_s64(&msg, cc(b",frm")), Some(id));
+            let sample = sample_body(&msg);
+            assert_eq!(sample_flag(sample, "DependsOnOthers"), Some(id == 2));
+            assert_eq!(find_atom(sample, cc(b"opts")).unwrap().body, cm_time_little(&pts));
+            if id == 1 {
+                let desc = find_atom(sample, cc(b"fdsc")).unwrap();
+                assert_eq!(find_atom(desc.body, cc(b"codc")).unwrap().body, cc(b"avc1").to_le_bytes());
+            }
+            acknowledge(&msg, cc(b"Eemt"));
+        }
+        assert_eq!(close_user_client(handle), kIOReturnSuccess);
+        server.join().unwrap();
+        host_bridge::test_surfaces().lock().unwrap().remove(&surface);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
