@@ -93,6 +93,12 @@ static FloatGetter origMetricsMinRadius;
 static SizeGetter origMetricsMinMinimalSize;
 static RectGetter origMetricsInterSensor;
 static LayoutMethod controllerUpdatePreferences;
+static LayoutMethod origCurtainVCLayout;
+static IslandGetter curtainVCViewGetter;
+static NSUInteger honor90BlankingHookCount;
+static NSUInteger honor90BlankingHits;
+static RectSetter origRecGainMapSetFrame;
+static LayoutMethod origRecGainMapDidMoveToWindow;
 static NSUInteger honor90InertGetHits;
 static NSUInteger honor90InertSetHits;
 static NSUInteger honor90FillHits;
@@ -194,8 +200,8 @@ static void writeHonor90Status(const char *tag, UIViewController *controller)
     char buf[768];
     int n = snprintf(buf, sizeof(buf),
         "tag=%s native=%d mode=%s offset=%.2f scale=%.2f hideActive=%d\n"
-        "hooks=inertGet:%d inertSet:%d mutSet:%d defFill:%d ctxFill:%d ctxFillSet:%d mutFillSet:%d sensor:%d radius:%d minimal:%d inter:%d upd:%d\n"
-        "hits=inertGet:%lu inertSet:%lu fill:%lu\n"
+        "hooks=inertGet:%d inertSet:%d mutSet:%d defFill:%d ctxFill:%d ctxFillSet:%d mutFillSet:%d sensor:%d radius:%d minimal:%d inter:%d upd:%d blanking:%lu\n"
+        "hits=inertGet:%lu inertSet:%lu fill:%lu blanking:%lu\n"
         "target=(%.2f,%.2f %.2fx%.2f) origInert=(%.2f,%.2f %.2fx%.2f) refitInert=(%.2f,%.2f %.2fx%.2f)\n"
         "primary=(%.2f,%.2f %.2fx%.2f a=%.2f h=%d) curtain=(%.2f,%.2f %.2fx%.2f a=%.2f h=%d)\n",
         tag ? tag : "?", honor90NativeMetrics ? 1 : 0,
@@ -207,8 +213,9 @@ static void writeHonor90Status(const char *tag, UIViewController *controller)
         origCtxDefaultsSetAlwaysFill != NULL, origMutDefaultsSetAlwaysFill != NULL,
         origMetricsSensorSize != NULL, origMetricsMinRadius != NULL,
         origMetricsMinMinimalSize != NULL, origMetricsInterSensor != NULL,
-        controllerUpdatePreferences != NULL,
-        (unsigned long)honor90InertGetHits, (unsigned long)honor90InertSetHits, (unsigned long)honor90FillHits,
+        controllerUpdatePreferences != NULL, (unsigned long)honor90BlankingHookCount,
+        (unsigned long)honor90InertGetHits, (unsigned long)honor90InertSetHits,
+        (unsigned long)honor90FillHits, (unsigned long)honor90BlankingHits,
         target.origin.x, target.origin.y, target.size.width, target.size.height,
         honor90LastOrigInert.origin.x, honor90LastOrigInert.origin.y,
         honor90LastOrigInert.size.width, honor90LastOrigInert.size.height,
@@ -365,6 +372,153 @@ static CGRect hookMetricsInterSensor(id self, SEL cmd)
     return orig;
 }
 
+static BOOL hookReturnNoForBlanking(id self, SEL cmd)
+{
+    (void)self;
+    (void)cmd;
+    honor90BlankingHits++;
+    return NO;
+}
+
+static void maskBlankingView(UIView *view)
+{
+    if (!view || !isHonor90Model || !honor90NativeMetrics)
+        return;
+    honor90BlankingHits++;
+    OneiOSIslandState *state = stateFor(view);
+    if (!state) {
+        state = [OneiOSIslandState new];
+        state.stockFrame = view.frame;
+        state.curtain = YES;
+        objc_setAssociatedObject(view, &stateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    state.offMask = islandUpdateOffMask(view, state.offMask, YES);
+    if ([view isKindOfClass:UIWindow.class] && !view.hidden)
+        view.hidden = YES;
+}
+
+static BOOL isBlankingWindow(UIWindow *window)
+{
+    if (!window)
+        return NO;
+    NSString *name = NSStringFromClass(window.class);
+    return [name containsString:@"Blanking"];
+}
+
+static void maskRecGainMapViewsInTree(UIView *view, Class gainMapCls)
+{
+    if (!view || !gainMapCls)
+        return;
+    if ([view isKindOfClass:gainMapCls]) {
+        maskBlankingView(view);
+        view.hidden = YES;
+        view.layer.opacity = 0.0f;
+        return;
+    }
+    for (UIView *sub in view.subviews)
+        maskRecGainMapViewsInTree(sub, gainMapCls);
+}
+
+static void hideHonor90BlankingWindows(void)
+{
+    if (!isHonor90Model || !honor90NativeMetrics)
+        return;
+    Class gainMapCls = objc_getClass("_SBRecordingIndicatorGainMapView");
+    NSMutableArray<UIWindow *> *allWins = [NSMutableArray array];
+    SEL allWinSel = sel_registerName("allWindowsIncludingInternalWindows:onlyVisibleWindows:");
+    Method mAll = class_getClassMethod(UIWindow.class, allWinSel);
+    if (mAll) {
+        typedef NSArray *(*AllWinFn)(id, SEL, BOOL, BOOL);
+        NSArray *arr = ((AllWinFn)method_getImplementation(mAll))(UIWindow.class, allWinSel, YES, NO);
+        if ([arr isKindOfClass:NSArray.class])
+            [allWins addObjectsFromArray:arr];
+    }
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:UIWindowScene.class])
+            continue;
+        for (UIWindow *window in ((UIWindowScene *)scene).windows) {
+            if (![allWins containsObject:window])
+                [allWins addObject:window];
+        }
+    }
+    for (UIWindow *window in allWins) {
+        if (!isBlankingWindow(window))
+            continue;
+        NSString *name = NSStringFromClass(window.class);
+        if ([name isEqualToString:@"SBRecordingIndicatorAboveBlankingWindow"]) {
+            /* Only hide the hardcoded 125.3x36.7 _SBRecordingIndicatorGainMapView pill
+             * so any live recording indicator dot remains intact. */
+            maskRecGainMapViewsInTree(window, gainMapCls);
+            for (CALayer *sub in window.layer.sublayers) {
+                if ([NSStringFromClass(sub.class) isEqualToString:@"CAGainMapLayer"] ||
+                    sub.bounds.size.width > 80.0) {
+                    sub.hidden = YES;
+                    sub.opacity = 0.0f;
+                    honor90BlankingHits++;
+                }
+            }
+        } else {
+            maskBlankingView(window);
+        }
+    }
+}
+
+static void hookRecGainMapSetFrame(UIView *view, SEL cmd, CGRect frame)
+{
+    origRecGainMapSetFrame(view, cmd, frame);
+    if (isHonor90Model && honor90NativeMetrics) {
+        maskBlankingView(view);
+        view.hidden = YES;
+        view.layer.opacity = 0.0f;
+    }
+}
+
+static void hookRecGainMapDidMoveToWindow(id view, SEL cmd)
+{
+    origRecGainMapDidMoveToWindow(view, cmd);
+    if (isHonor90Model && honor90NativeMetrics && [view isKindOfClass:UIView.class]) {
+        UIView *v = (UIView *)view;
+        maskBlankingView(v);
+        v.hidden = YES;
+        v.layer.opacity = 0.0f;
+    }
+}
+
+static LayoutMethod origBlankingVCLayout;
+static LayoutMethod origBlankingElemVCLayout;
+
+static void hookBlankingVCLayout(id vc, SEL cmd)
+{
+    origBlankingVCLayout(vc, cmd);
+    if ([vc isKindOfClass:UIViewController.class])
+        maskBlankingView(((UIViewController *)vc).viewIfLoaded);
+}
+
+static void hookBlankingElemVCLayout(id vc, SEL cmd)
+{
+    origBlankingElemVCLayout(vc, cmd);
+    if ([vc isKindOfClass:UIViewController.class])
+        maskBlankingView(((UIViewController *)vc).viewIfLoaded);
+}
+
+static void hookCurtainVCLayout(id vc, SEL cmd)
+{
+    origCurtainVCLayout(vc, cmd);
+    if (!isHonor90Model || !honor90NativeMetrics || !curtainVCViewGetter)
+        return;
+    UIView *cv = curtainVCViewGetter(vc, sel_registerName("curtainView"));
+    if ([cv isKindOfClass:UIView.class]) {
+        OneiOSIslandState *state = stateFor(cv);
+        if (!state) {
+            state = [OneiOSIslandState new];
+            state.stockFrame = cv.frame;
+            state.curtain = YES;
+            objc_setAssociatedObject(cv, &stateKey, state, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        state.offMask = islandUpdateOffMask(cv, state.offMask, YES);
+    }
+}
+
 static void triggerHonor90PreferencesUpdate(UIViewController *controller)
 {
     if (!isHonor90Model || !honor90NativeMetrics || !controller)
@@ -382,12 +536,19 @@ static ultra_island_layout layoutFor(UIView *view, OneiOSIslandState *state)
     // alpha, including a transition that starts at zero while the pill is idle.
     ultra_island_layout stockLayout = {local, 1.0};
     UIViewController *controller = state.controller;
-    if (!controller || preferences.mode == ULTRA_ISLAND_STANDARD)
+    if (!controller)
         return stockLayout;
-    /* When Honor 90 native Jindo metrics are active, SpringBoard itself computes
-     * the exact camera-fitted frame, hit-test region, GPU fill, and spring animations.
-     * Never double-clamp view frames in punch_dot mode; only keep Off-mode masking. */
-    if (honor90NativeMetrics && preferences.mode != ULTRA_ISLAND_OFF)
+    /* When Honor 90 native Jindo metrics + alwaysRenderSystemApertureFillOnGPU are active,
+     * SBSystemApertureContainerView (primary) natively draws, hit-tests, and animates the
+     * refitted pill. Mask the redundant static magician's curtain covers (which sit at y=14)
+     * in all modes so no second black pill peeks out behind/in front during resize or motion. */
+    if (honor90NativeMetrics) {
+        if (state.curtain)
+            return (ultra_island_layout){local, 0.0};
+        if (preferences.mode != ULTRA_ISLAND_OFF)
+            return stockLayout;
+    }
+    if (preferences.mode == ULTRA_ISLAND_STANDARD)
         return stockLayout;
 
     OneiOSIslandAperture *aperture = apertureFor(controller);
@@ -498,7 +659,7 @@ static void setCurtainFrame(UIView *view, SEL cmd, CGRect frame)
     // Neither is a container, and the high-level curtain can live in a second window.
     OneiOSIslandState *state = layoutController ? track(view, layoutController, YES) : stateFor(view);
     adjustFrame(view, cmd, frame, originalCurtainFrame, state);
-    if (state && (preferences.mode == ULTRA_ISLAND_OFF || state.offMask))
+    if (state && (honor90NativeMetrics || preferences.mode == ULTRA_ISLAND_OFF || state.offMask))
         apply(view, state);
 }
 
@@ -687,6 +848,7 @@ static NSUInteger syncAperture(UIViewController *controller)
         ++count;
         if (pendingStamp) {
             if (preferences.mode == ULTRA_ISLAND_OFF ||
+                (honor90NativeMetrics && state.curtain) ||
                 (!honor90NativeMetrics && preferences.mode == ULTRA_ISLAND_PUNCH_DOT &&
                     islandCoverOwnsIdleShape(aperture.content, state.curtain, aperture.compactCover)))
                 applied &= state.offMask && view.maskView == state.offMask;
@@ -718,7 +880,10 @@ static void updateCurtains(UIViewController *controller, SEL cmd, id sbPreferenc
     originalCurtainUpdate(controller, cmd, sbPreferences);
     // SpringBoard also runs this stack from its before-CA observer, with no
     // viewWillLayoutSubviews or setFrame: call when the window size is stable.
-    apertureFor(controller).content = islandContent(targets, sbPreferences);
+    OneiOSIslandContent content = islandContent(targets, sbPreferences);
+    apertureFor(controller).content = content;
+    if (content == IslandIndicator)
+        hideHonor90BlankingWindows();
     if (controller != layoutController)
         syncAperture(controller);
 }
@@ -1079,6 +1244,86 @@ static void installHonor90NativeMetrics(Class controller)
         installMethod(layoutMetrics, interSensorSel, mInterSensor, (IMP)hookMetricsInterSensor);
     }
 
+    Class curtainVC = objc_getClass("SBSystemApertureCurtainViewController");
+    Method mCurtainVCLayout = checkedMethod(curtainVC, @selector(viewWillLayoutSubviews), @encode(void), NULL);
+    Method mCurtainVCView = checkedMethod(curtainVC, sel_registerName("curtainView"), @encode(id), NULL);
+    if (mCurtainVCLayout && mCurtainVCView) {
+        origCurtainVCLayout = (LayoutMethod)method_getImplementation(mCurtainVCLayout);
+        curtainVCViewGetter = (IslandGetter)method_getImplementation(mCurtainVCView);
+        installMethod(curtainVC, @selector(viewWillLayoutSubviews), mCurtainVCLayout, (IMP)hookCurtainVCLayout);
+    }
+
+    /* Disable iOS 27 Display Region Blanking on Honor 90: when Camera opens,
+     * SDUDisplayRegionBlanking / SBDisplayRegionBlankingManager otherwise draws
+     * a fixed 126x37 pt OLED anti-flare blanking pill above SBSystemApertureWindow
+     * (designed for iPhone's under-display Face ID array), overriding Honor 90's
+     * camera-fitted Dynamic Island. */
+    const char *blankingClasses[] = {
+        "SBDisplayRegionBlankingManager",
+        "SDUDisplayRegionBlankingCoordinator",
+        "SDUDisplayRegionBlankingController",
+        "SDUDisplayRegionBlankingService",
+        "SDUDisplayRegionBlankingServiceServer",
+        "SDUDisplayRegionBlankingViewController",
+        "SAUIBlankingRegionElementViewController",
+        "SBSystemApertureViewController",
+        "SBSystemApertureDefaults",
+        "SBUISystemApertureLayoutMetrics",
+        "SBRecordingIndicatorManager",
+    };
+    const char *blankingSels[] = {
+        "supportsDisplayRegionBlanking",
+        "hasBlankingRegionBehavior",
+    };
+    for (unsigned i = 0; i < sizeof blankingClasses / sizeof blankingClasses[0]; ++i) {
+        Class cls = objc_getClass(blankingClasses[i]);
+        if (!cls)
+            continue;
+        for (unsigned j = 0; j < sizeof blankingSels / sizeof blankingSels[0]; ++j) {
+            SEL sel = sel_registerName(blankingSels[j]);
+            Method m = checkedMethod(cls, sel, @encode(BOOL), NULL);
+            if (m) {
+                installMethod(cls, sel, m, (IMP)hookReturnNoForBlanking);
+                honor90BlankingHookCount++;
+            }
+            Method cm = checkedMethod(object_getClass(cls), sel, @encode(BOOL), NULL);
+            if (cm) {
+                installMethod(object_getClass(cls), sel, cm, (IMP)hookReturnNoForBlanking);
+                honor90BlankingHookCount++;
+            }
+        }
+    }
+    Class blankVC = objc_getClass("SDUDisplayRegionBlankingViewController");
+    Method mBlankVCLayout = checkedMethod(blankVC, @selector(viewWillLayoutSubviews), @encode(void), NULL);
+    if (mBlankVCLayout) {
+        origBlankingVCLayout = (LayoutMethod)method_getImplementation(mBlankVCLayout);
+        installMethod(blankVC, @selector(viewWillLayoutSubviews), mBlankVCLayout, (IMP)hookBlankingVCLayout);
+        honor90BlankingHookCount++;
+    }
+    Class blankElemVC = objc_getClass("SAUIBlankingRegionElementViewController");
+    Method mBlankElemVCLayout = checkedMethod(blankElemVC, @selector(viewWillLayoutSubviews), @encode(void), NULL);
+    if (mBlankElemVCLayout) {
+        origBlankingElemVCLayout = (LayoutMethod)method_getImplementation(mBlankElemVCLayout);
+        installMethod(blankElemVC, @selector(viewWillLayoutSubviews), mBlankElemVCLayout, (IMP)hookBlankingElemVCLayout);
+        honor90BlankingHookCount++;
+    }
+    /* Hide the hardcoded 125.3x36.7 _SBRecordingIndicatorGainMapView pill inside
+     * SBRecordingIndicatorAboveBlankingWindow (lvl=1000) that otherwise overrides
+     * Honor 90's refitted Dynamic Island whenever Camera opens. */
+    Class recGainMap = objc_getClass("_SBRecordingIndicatorGainMapView");
+    Method mRecGMFrame = checkedMethod(recGainMap, @selector(setFrame:), @encode(void), @encode(CGRect));
+    if (mRecGMFrame) {
+        origRecGainMapSetFrame = (RectSetter)method_getImplementation(mRecGMFrame);
+        installMethod(recGainMap, @selector(setFrame:), mRecGMFrame, (IMP)hookRecGainMapSetFrame);
+        honor90BlankingHookCount++;
+    }
+    Method mRecGMMove = checkedMethod(recGainMap, @selector(didMoveToWindow), @encode(void), NULL);
+    if (mRecGMMove) {
+        origRecGainMapDidMoveToWindow = (LayoutMethod)method_getImplementation(mRecGMMove);
+        installMethod(recGainMap, @selector(didMoveToWindow), mRecGMMove, (IMP)hookRecGainMapDidMoveToWindow);
+        honor90BlankingHookCount++;
+    }
+
     BOOL haveInert = (origContextInertFrame != NULL) &&
         (origContextSetInertFrame != NULL || origMutatorSetInertFrame != NULL);
     BOOL haveFill = (origCtxDefaultsAlwaysFill != NULL || origDefaultsAlwaysFill != NULL);
@@ -1151,6 +1396,10 @@ static void installHooks(void)
     notify_register_check(kOneiOSIslandAppliedName, &appliedToken);
     [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeVisibleNotification
         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
+            if ([note.object isKindOfClass:UIWindow.class] && isBlankingWindow(note.object)) {
+                hideHonor90BlankingWindows();
+                return;
+            }
             UIViewController *owner = islandControllerInWindow(targets, note.object);
             if (owner) {
                 triggerHonor90PreferencesUpdate(owner);
@@ -1159,12 +1408,14 @@ static void installHooks(void)
         }];
     installWakeSocket();
     reloadPreferences(@"init");
+    hideHonor90BlankingWindows();
     if (isHonor90Model && honor90NativeMetrics) {
         /* Second pass after SpringBoard finishes initial Jindo window setup so
          * even an early pre-hook context gets replaced with our refitted inertContainerFrame. */
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
             dispatch_get_main_queue(), ^{
                 discoverControllers();
+                hideHonor90BlankingWindows();
                 UIViewController *first = nil;
                 for (UIViewController *c in controllers.allObjects) {
                     if (!first) first = c;
