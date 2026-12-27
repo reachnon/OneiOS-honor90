@@ -57,6 +57,8 @@ static NSString *const kOneiOSTelemetryUpdatedNotification = @"org.oneios.Teleme
 
 static const double kUltraDefaultTopOffset = -5.5;
 static const double kUltraDefaultCompactScale = 0.50;
+static const double kHonor90DefaultTopOffset = 4.0;
+static const double kHonor90DefaultCompactScale = 0.45;
 static const NSUInteger kSparklineMaxSamples = 120;
 
 /* -------------------------------------------------------------------------- */
@@ -1983,19 +1985,43 @@ typedef struct {
     BOOL visible;
 } OneiOSIslandPreviewMetrics;
 
+static BOOL oneios_is_honor90_island_device(void) {
+    NSDictionary *snap = [OneiOSTelemetryStore sharedStore].snapshot;
+    NSString *dev = as_string(snap[@"device"]);
+    if (dev.length) {
+        NSString *upper = dev.uppercaseString;
+        if ([upper containsString:@"HONOR"] || [upper containsString:@"REA-"] || [upper containsString:@"HNREA"]) {
+            return YES;
+        }
+    }
+    for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+        if (![scene isKindOfClass:[UIWindowScene class]]) continue;
+        CGSize sz = ((UIWindowScene *)scene).screen.bounds.size;
+        double shortSide = fmin(sz.width, sz.height);
+        double longSide = fmax(sz.width, sz.height);
+        if (fabs(shortSide - 400.0) <= 2.0 && fabs(longSide - 888.0) <= 2.0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
                                                                 double topOffsetPt,
                                                                 double compactScale,
                                                                 BOOL hideActive,
-                                                                BOOL previewActive) {
-    /* Exact S24 Ultra 480x1040 pt geometry matching userland/ultra-island/ultra_island_geometry.c */
+                                                                BOOL previewActive,
+                                                                BOOL honor90) {
+    /* Exact S24 Ultra 480x1040 pt or Honor 90 400x888 pt geometry matching userland/ultra-island/ultra_island_geometry.c */
+    const double screenW = honor90 ? 400.0 : 480.0;
     const double stockW = 126.0;
     const double stockH = 37.0;
     const double stockY = 11.0;
     const double activeW = 248.0;
     const double activeH = 52.0;
-    const double lensY = 6.7;
-    const double lensD = 23.0;
+    const double lensY = honor90 ? 17.0 : 6.7;
+    const double lensH = honor90 ? (76.0 / 3.0) : 23.0;
+    const double minScale = honor90 ? 0.22 : 0.30;
 
     if ([mode isEqualToString:@"standard"]) {
         return (OneiOSIslandPreviewMetrics){
@@ -2018,10 +2044,11 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     if (previewActive && !hideActive) {
         return (OneiOSIslandPreviewMetrics){ activeW, activeH, stockY, YES };
     }
-    double scale = fmin(fmax(compactScale, 0.30), 1.0);
+    double scale = fmin(fmax(compactScale, minScale), 1.0);
     double top = fmin(fmax(stockY + topOffsetPt, 0.0), lensY);
-    double h = fmax((previewActive ? activeH : stockH) * scale, fmax(24.0, lensY + lensD - top));
-    double w = fmin(fmax((previewActive ? activeW : stockW) * scale, h), 480.0);
+    double bottomBezel = honor90 ? fmin(lensY - top, 2.5) : 0.0;
+    double h = fmax((previewActive ? activeH : stockH) * scale, fmax(24.0, lensY + lensH + bottomBezel - top));
+    double w = fmin(fmax((previewActive ? activeW : stockW) * scale, h), screenW);
     return (OneiOSIslandPreviewMetrics){ w, h, top, YES };
 }
 
@@ -2031,6 +2058,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 @property(nonatomic, assign) double compactScale;
 @property(nonatomic, assign) BOOL hideActive;
 @property(nonatomic, assign) BOOL previewActive;
+@property(nonatomic, assign) BOOL honor90;
 @end
 
 @implementation OneiOSIslandPreviewView
@@ -2046,6 +2074,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         _compactScale = kUltraDefaultCompactScale;
         _hideActive = NO;
         _previewActive = NO;
+        _honor90 = NO;
     }
     return self;
 }
@@ -2054,7 +2083,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     CGContextRef ctx = UIGraphicsGetCurrentContext();
     if (!ctx) return;
 
-    /* Draw realistic Galaxy S24 Ultra top screen bezel */
+    /* Draw realistic device top screen bezel */
     CGRect bezel = CGRectInset(rect, 6.0, 4.0);
     if (bezel.size.width < 120.0 || bezel.size.height < 64.0) return;
 
@@ -2066,7 +2095,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     CGContextSaveGState(ctx);
     [bezelPath addClip];
 
-    /* Soft wallpaper gradient inside simulated S24 Ultra top screen */
+    /* Soft wallpaper gradient inside simulated top screen */
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     CGFloat locs[3] = { 0.0, 0.55, 1.0 };
     NSArray *colors = @[
@@ -2080,8 +2109,9 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     CGGradientRelease(grad);
     CGColorSpaceRelease(cs);
 
-    /* Scale S24 Ultra 480 pt width cleanly into bezel width */
-    CGFloat screenScale = bezel.size.width / 480.0;
+    /* Scale logical width (400 pt on Honor 90, 480 pt on S24 Ultra) cleanly into bezel width */
+    const double logicalW = self.honor90 ? 400.0 : 480.0;
+    CGFloat screenScale = bezel.size.width / (CGFloat)logicalW;
     CGFloat cx = CGRectGetMidX(bezel);
     CGFloat topOrigin = CGRectGetMinY(bezel);
 
@@ -2098,7 +2128,8 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
                                                                  self.topOffsetPt,
                                                                  self.compactScale,
                                                                  self.hideActive,
-                                                                 self.previewActive);
+                                                                 self.previewActive,
+                                                                 self.honor90);
 
     /* Draw Dynamic Island pill */
     if (m.visible) {
@@ -2127,10 +2158,11 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         }
     }
 
-    /* Reference S24 Ultra physical camera punch-hole lens ring (23 pt @ y = 6.7 pt) */
-    CGFloat holeDia = (CGFloat)(23.0 * screenScale);
-    CGFloat holeTop = topOrigin + (CGFloat)(6.7 * screenScale);
-    CGRect holeRect = CGRectMake(cx - holeDia * 0.5, holeTop, holeDia, holeDia);
+    /* Reference physical camera punch-hole lens ring */
+    CGFloat holeW = (CGFloat)((self.honor90 ? 24.0 : 23.0) * screenScale);
+    CGFloat holeH = (CGFloat)((self.honor90 ? (76.0 / 3.0) : 23.0) * screenScale);
+    CGFloat holeTop = topOrigin + (CGFloat)((self.honor90 ? 17.0 : 6.7) * screenScale);
+    CGRect holeRect = CGRectMake(cx - holeW * 0.5, holeTop, holeW, holeH);
 
     /* Subtle dark optical lens center */
     [[UIColor colorWithWhite:0.06 alpha:0.65] setFill];
@@ -2145,7 +2177,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     [holeRing stroke];
 
     /* Small lens reflection highlight */
-    CGRect glint = CGRectMake(cx - 2.5, holeTop + holeDia * 0.30, 3.0, 3.0);
+    CGRect glint = CGRectMake(cx - 2.5, holeTop + holeH * 0.30, 3.0, 3.0);
     [[UIColor colorWithRed:0.45 green:0.72 blue:1.0 alpha:0.55] setFill];
     [[UIBezierPath bezierPathWithOvalInRect:glint] fill];
 
@@ -2234,6 +2266,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     OneiOSSliderCell *_offsetCell;
     OneiOSSliderCell *_scaleCell;
     NSTimer *_previewSaveTimer;
+    BOOL _isHonor90;
     double _topOffset;
     double _compactScale;
     NSDictionary *_loadedPreferences;
@@ -2326,11 +2359,12 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     _previewActiveSwitch.on = NO;
     [_previewActiveSwitch addTarget:self action:@selector(onPreviewToggleChanged) forControlEvents:UIControlEventValueChanged];
 
+    _isHonor90 = oneios_is_honor90_island_device();
     _offsetCell = [[OneiOSSliderCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     _offsetCell.titleLabel.text = @"Top Offset";
     _offsetCell.slider.minimumValue = -11.0f;
-    _offsetCell.slider.maximumValue = -4.3f;
-    _offsetCell.slider.value = (float)kUltraDefaultTopOffset;
+    _offsetCell.slider.maximumValue = _isHonor90 ? 6.0f : -4.3f;
+    _offsetCell.slider.value = (float)(_isHonor90 ? kHonor90DefaultTopOffset : kUltraDefaultTopOffset);
     [_offsetCell.slider addTarget:self action:@selector(onOffsetChanged:) forControlEvents:UIControlEventValueChanged];
     [_offsetCell.slider addTarget:self
                            action:@selector(onSliderTouchEnded)
@@ -2338,9 +2372,9 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
     _scaleCell = [[OneiOSSliderCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
     _scaleCell.titleLabel.text = @"Compact Scale";
-    _scaleCell.slider.minimumValue = 0.30f;
+    _scaleCell.slider.minimumValue = _isHonor90 ? 0.22f : 0.30f;
     _scaleCell.slider.maximumValue = 1.00f;
-    _scaleCell.slider.value = (float)kUltraDefaultCompactScale;
+    _scaleCell.slider.value = (float)(_isHonor90 ? kHonor90DefaultCompactScale : kUltraDefaultCompactScale);
     [_scaleCell.slider addTarget:self action:@selector(onScaleChanged:) forControlEvents:UIControlEventValueChanged];
     [_scaleCell.slider addTarget:self
                           action:@selector(onSliderTouchEnded)
@@ -2393,7 +2427,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     BOOL hideActive = !_expandSwitch.on;
     BOOL previewActive = _previewActiveSwitch.on;
 
-    OneiOSIslandPreviewMetrics m = oneios_compute_island_preview(mode, offset, scale, hideActive, previewActive);
+    OneiOSIslandPreviewMetrics m = oneios_compute_island_preview(mode, offset, scale, hideActive, previewActive, _isHonor90);
 
     _offsetCell.valueLabel.text = [NSString stringWithFormat:@"%+.1f pt", offset];
     _scaleCell.valueLabel.text = [NSString stringWithFormat:@"%.2fx · %.0f×%.0f pt", scale, m.width, m.height];
@@ -2410,6 +2444,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     _preview.compactScale = scale;
     _preview.hideActive = hideActive;
     _preview.previewActive = previewActive;
+    _preview.honor90 = _isHonor90;
     [_preview setNeedsDisplay];
 
     if (!m.visible) {
@@ -2439,11 +2474,14 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     } else {
         _modeControl.selectedSegmentIndex = 0;
     }
-    double offset = kUltraDefaultTopOffset;
-    double scale = kUltraDefaultCompactScale;
+    double offset = _isHonor90 ? kHonor90DefaultTopOffset : kUltraDefaultTopOffset;
+    double scale = _isHonor90 ? kHonor90DefaultCompactScale : kUltraDefaultCompactScale;
     BOOL hideActive = NO;
-    get_double(plist, @"topOffsetPt", &offset);
-    get_double(plist, @"compactScale", &scale);
+    BOOL legacySamsungProfile = _isHonor90 && [as_string(plist[@"deviceProfile"]) isEqualToString:@"samsung_ultra"];
+    if (!legacySamsungProfile) {
+        get_double(plist, @"topOffsetPt", &offset);
+        get_double(plist, @"compactScale", &scale);
+    }
     BOOL expand;
     if (!get_bool(plist, @"hideActive", &hideActive) && get_bool(plist, @"expandOnLiveActivity", &expand))
         hideActive = !expand;
@@ -2456,9 +2494,11 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     _expandSwitch.on = !hideActive;
     [self syncPreviewAndLabels];
 
-    _statusText = plist
+    _statusText = (plist && !legacySamsungProfile)
         ? @"Loaded your saved Island settings."
-        : @"Using Galaxy S24 Ultra defaults (plist created on first change).";
+        : (_isHonor90
+            ? @"Using Honor 90 defaults (plist created on first change)."
+            : @"Using Galaxy S24 Ultra defaults (plist created on first change).");
 }
 
 - (void)onPreviewToggleChanged {
@@ -2512,10 +2552,10 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 
 - (void)resetS24UltraPreset {
     _modeControl.selectedSegmentIndex = 0;
-    _topOffset = kUltraDefaultTopOffset;
-    _offsetCell.slider.value = (float)kUltraDefaultTopOffset;
-    _compactScale = kUltraDefaultCompactScale;
-    _scaleCell.slider.value = (float)kUltraDefaultCompactScale;
+    _topOffset = _isHonor90 ? kHonor90DefaultTopOffset : kUltraDefaultTopOffset;
+    _offsetCell.slider.value = (float)_topOffset;
+    _compactScale = _isHonor90 ? kHonor90DefaultCompactScale : kUltraDefaultCompactScale;
+    _scaleCell.slider.value = (float)_compactScale;
     _expandSwitch.on = YES;
     _previewActiveSwitch.on = NO;
     [self onPrefsChangedImmediate];
@@ -2542,7 +2582,9 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         @"compactScale" : @(scale),
         @"hideActive" : @(!expand),
         @"expandOnLiveActivity" : @(expand),
-        @"deviceProfile" : [mode isEqualToString:@"standard"] ? @"iphone18_2" : @"samsung_ultra",
+        @"deviceProfile" : [mode isEqualToString:@"standard"]
+            ? @"iphone18_2"
+            : (_isHonor90 ? @"honor_90" : @"samsung_ultra"),
         @"updatedAtMs" : @(_lastSaveStamp),
     }];
 
@@ -2626,7 +2668,9 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 - (NSString *)tableView:(UITableView *)tableView titleForFooterInSection:(NSInteger)section {
     (void)tableView;
     if (section == 1) {
-        return @"Vertical offset stays bounded so the compact pill always covers the S24 Ultra front camera lens.";
+        return _isHonor90
+            ? @"Vertical offset stays bounded so the compact pill always covers the Honor 90 front camera lens."
+            : @"Vertical offset stays bounded so the compact pill always covers the S24 Ultra front camera lens.";
     }
     if (section == 2) {
         return _statusText;
@@ -2686,7 +2730,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
         cell.textLabel.adjustsFontForContentSizeCategory = YES;
     }
     if (indexPath.row == 0) {
-        cell.textLabel.text = @"Reset to S24 Ultra Default";
+        cell.textLabel.text = _isHonor90 ? @"Reset to Honor 90 Default" : @"Reset to S24 Ultra Default";
         cell.textLabel.textColor = UIColor.systemBlueColor;
         cell.imageView.image = oneios_symbol(@"arrow.counterclockwise", UIImageSymbolScaleMedium);
         cell.imageView.tintColor = UIColor.systemBlueColor;

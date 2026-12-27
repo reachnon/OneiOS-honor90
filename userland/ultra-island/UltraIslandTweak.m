@@ -32,6 +32,7 @@ typedef void (*LayoutMethod)(id, SEL);
 @property(nonatomic, weak) UIView *primary;
 @property(nonatomic) OneiOSIslandContent content;
 @property(nonatomic) BOOL compactCover;
+@property(nonatomic, strong) UIView *backingPill;
 @end
 
 @implementation OneiOSIslandAperture
@@ -62,6 +63,8 @@ static NSHashTable<UIViewController *> *controllers;
 static UIViewController *layoutController;
 static OneiOSIslandTargets targets;
 static BOOL reportedCompact;
+static BOOL reportedBacking;
+static BOOL isHonor90Model;
 static ultra_island_preferences preferences;
 static char stateKey, apertureKey;
 static int notifyToken = NOTIFY_TOKEN_INVALID;
@@ -296,9 +299,80 @@ static void setElement(UIView *view, SEL cmd, id element)
         [state.controller.viewIfLoaded setNeedsLayout];
 }
 
+static void syncHonor90BackingPill(UIViewController *controller, OneiOSIslandAperture *aperture)
+{
+    if (!isHonor90Model || !controller)
+        return;
+    UIWindow *window = controller.viewIfLoaded.window;
+    if (!window) {
+        if (aperture.backingPill)
+            aperture.backingPill.hidden = YES;
+        return;
+    }
+    UIWindowScene *scene = window.windowScene;
+    id<UICoordinateSpace> space = scene.screen.coordinateSpace;
+    if (!space)
+        return;
+
+    CGRect viewport = space.bounds;
+    ultra_island_rect lens = ultra_island_cutout(viewport.size.width, viewport.size.height);
+    BOOL show = (lens.width > 0.0) && (preferences.mode != ULTRA_ISLAND_OFF);
+    if (!show) {
+        if (aperture.backingPill)
+            aperture.backingPill.hidden = YES;
+        return;
+    }
+
+    /* Stock iPhone 18,2 resting Dynamic Island pill (126x37 pt at y=11 pt, center y=29.5 pt).
+     * On Honor 90 (lens center y=29.67 pt) this wraps the front camera almost dead-center.
+     * In punch_dot mode, ultra_island_compute shrinks it to the exact camera-aligned compact pill. */
+    const ultra_island_rect stockPill = {
+        (viewport.size.width - 126.0) * 0.5, 11.0, 126.0, 37.0,
+    };
+    ultra_island_layout layout = ultra_island_compute(
+        viewport.size.width, viewport.size.height, stockPill, 1.0, false, preferences);
+    CGRect screenRect = CGRectMake(
+        CGRectGetMinX(viewport) + layout.frame.x,
+        CGRectGetMinY(viewport) + layout.frame.y,
+        layout.frame.width,
+        layout.frame.height);
+    CGRect inWindow = [window convertRect:screenRect fromCoordinateSpace:space];
+
+    UIView *pill = aperture.backingPill;
+    if (!pill) {
+        pill = [UIView new];
+        pill.backgroundColor = UIColor.blackColor;
+        pill.opaque = YES;
+        pill.userInteractionEnabled = NO;
+        pill.layer.cornerCurve = kCACornerCurveContinuous;
+        pill.layer.masksToBounds = YES;
+        aperture.backingPill = pill;
+    }
+    if (pill.superview != window) {
+        [pill removeFromSuperview];
+        /* Insert strictly behind SBSystemApertureViewController's subviews so active
+         * Live Activities, music, calls, timers and privacy lights render cleanly on top,
+         * while SpringBoard's idle alpha=0 fade never makes the pill disappear. */
+        [window insertSubview:pill atIndex:0];
+    }
+    pill.hidden = NO;
+    if (!CGRectEqualToRect(pill.frame, inWindow))
+        pill.frame = inWindow;
+    CGFloat radius = inWindow.size.height * 0.5;
+    if (fabs(pill.layer.cornerRadius - radius) > 0.05)
+        pill.layer.cornerRadius = radius;
+    if (!reportedBacking) {
+        reportedBacking = YES;
+        NSLog(@"oneios-island: honor90 backing pill %.1fx%.1f pt at (%.1f, %.1f) on %.0fx%.0f pt",
+            layout.frame.width, layout.frame.height, layout.frame.x, layout.frame.y,
+            viewport.size.width, viewport.size.height);
+    }
+}
+
 static NSUInteger syncAperture(UIViewController *controller)
 {
     OneiOSIslandAperture *aperture = apertureFor(controller);
+    syncHonor90BackingPill(controller, aperture);
     UIView *primary = islandPrimary(targets, controller);
     UIView *old = aperture.primary;
     if (old != primary) {
@@ -413,20 +487,26 @@ static void reloadPreferences(NSString *source)
     NSURL *url = [NSURL fileURLWithPath:kOneiOSIslandPrefsPath];
     NSError *readErr = nil;
     NSDictionary *plist = [NSDictionary dictionaryWithContentsOfURL:url error:&readErr];
+    const double defaultOffset = isHonor90Model ? ULTRA_ISLAND_HONOR90_DEFAULT_OFFSET : ULTRA_ISLAND_DEFAULT_OFFSET;
+    const double defaultScale = isHonor90Model ? ULTRA_ISLAND_HONOR90_DEFAULT_SCALE : ULTRA_ISLAND_DEFAULT_SCALE;
     preferences = (ultra_island_preferences){
-        ULTRA_ISLAND_PUNCH_DOT, ULTRA_ISLAND_DEFAULT_OFFSET, ULTRA_ISLAND_DEFAULT_SCALE, false,
+        ULTRA_ISLAND_PUNCH_DOT, defaultOffset, defaultScale, false,
     };
     id mode = plist[@"mode"];
     if ([mode isEqual:@"off"])
         preferences.mode = ULTRA_ISLAND_OFF;
     else if ([mode isEqual:@"standard"])
         preferences.mode = ULTRA_ISLAND_STANDARD;
+    /* Ignore legacy Samsung Ultra (-5.5 pt) offsets staged in shared rootfs plists on Honor 90. */
+    id profile = plist[@"deviceProfile"];
+    BOOL legacySamsungProfile = isHonor90Model && [profile isKindOfClass:[NSString class]] &&
+        [(NSString *)profile isEqualToString:@"samsung_ultra"];
     NSNumber *offset = plist[@"topOffsetPt"];
     NSNumber *scale = plist[@"compactScale"];
     NSNumber *hideActive = plist[@"hideActive"];
-    if ([offset isKindOfClass:[NSNumber class]])
+    if (!legacySamsungProfile && [offset isKindOfClass:[NSNumber class]])
         preferences.top_offset_pt = offset.doubleValue;
-    if ([scale isKindOfClass:[NSNumber class]])
+    if (!legacySamsungProfile && [scale isKindOfClass:[NSNumber class]])
         preferences.compact_scale = scale.doubleValue;
     if ([hideActive isKindOfClass:[NSNumber class]])
         preferences.hide_active = hideActive.boolValue;
@@ -434,6 +514,7 @@ static void reloadPreferences(NSString *source)
         preferences.hide_active = ![plist[@"expandOnLiveActivity"] boolValue];
 
     reportedCompact = NO;
+    reportedBacking = NO;
     NSNumber *stamp = plist[@"updatedAtMs"];
     pendingStamp = [stamp isKindOfClass:NSNumber.class] ? stamp.unsignedLongLongValue : 0;
     if (!controllers.count)
@@ -682,6 +763,7 @@ static void initialize(void)
                 bundleId, model ? model : "(unset)");
             return;
         }
+        isHonor90Model = ultra_island_is_honor90_model(model);
         if (ultra_home_grid_enabled(model, getenv("ONEIOS_HOME_GRID")))
             installHomeGrid();
         const char *gridOnly = getenv("ONEIOS_HOME_GRID_ONLY");

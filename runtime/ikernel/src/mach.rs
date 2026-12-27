@@ -377,7 +377,7 @@ fn host_create_mach_voucher(a: &[u64]) -> u64 {
     // this kernel keeps one, the bank attribute's persona: how a thread acts as another
     // persona (libdispatch asks the adopted voucher for it). A voucher without a bank
     // attribute is the null voucher, which every client takes for "nothing to carry".
-    // Vouchers do not travel in messages here (msgh_voucher_port is not carried).
+    // Mach messages deliver msgh_voucher_port when the receiver asks for MACH_RCV_VOUCHER.
     // Recipes: {u32 key, command, previous_voucher, content_size; content}.
     const kKeyAll: u32 = !0u32;
     const kKeyBank: u32 = 3;

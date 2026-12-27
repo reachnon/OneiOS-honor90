@@ -225,7 +225,7 @@ public final class RootSwitchClient {
         if (err != null) {
             return new ExecResult(-1, "", err);
         }
-        String safeHz = (hz == 120) ? "120" : "60";
+        String safeHz = (hz == 120) ? "120" : ((hz == 90) ? "90" : "60");
         String safeScale = (scale == 3) ? "3" : "2";
         String safePrim = "off".equals(fbPrim) ? "off" : "overlap";
         return runRoot(

@@ -995,6 +995,10 @@ fn restart(c: &mut Ctx, r: &GuestRegs) {
     }
 }
 
+pub(crate) fn clear_worker_voucher(port: ipc::ThreadPort) {
+    ipc::thread_set_voucher_by_key(port.key, 0);
+}
+
 // WQOPS_THREAD_RETURN / THREAD_KEVENT_RETURN: apply returned changes, deliver more
 // events at once if there are some, else park until a request arrives and restart
 // _pthread_wqthread with REUSE by rewriting the saved context.
@@ -1004,6 +1008,9 @@ fn park_worker(c: &mut Ctx, changes: u64, nchanges: c_int, kevent_thread: bool, 
         return false;
     }
     sync_worker_port(c.th, w);
+    // Clear this work item's identity before any early restart or park.
+    // SAFETY: only the running worker owns its port and this request.
+    clear_worker_voucher(unsafe { (*w).port });
     let mut r = GuestRegs::default();
     // SAFETY: w is this thread's worker (only it reads req outside the lock while running).
     let flags = |w: *mut Worker| unsafe { (*w).req.upcall_flags };

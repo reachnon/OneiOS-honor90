@@ -74,6 +74,9 @@ pub struct ThreadHost {
     /// What the thread asked the scheduler for (qos.rs), and the nice it has without that (threads.rs).
     pub(crate) sched_state: AtomicU32,
     pub(crate) base_nice: AtomicI32,
+    // Published with a suspended pthread's port. Its final resume clears
+    // eligibility under the same guard used to hand vouchers to a peer.
+    unstarted: AtomicBool,
 }
 
 impl ThreadHost {
@@ -428,6 +431,33 @@ pub(crate) fn with_thread(port: u32, f: impl FnOnce(&ThreadHost)) -> bool {
     // SAFETY: a listed block, under the lock its owner takes to leave the list.
     f(unsafe { &*th });
     true
+}
+
+pub(crate) fn caller_thread_key(caller: *mut ThreadHost) -> u64 {
+    let th = if caller.is_null() { current_thread() } else { caller };
+    if th.is_null() {
+        return 0;
+    }
+    // SAFETY: the syscall context or TLS names this caller's live block.
+    unsafe { (*th).thread_port_key.load(Ordering::Acquire) }
+}
+
+/// The retirement lock also serializes a peer voucher change with the
+/// final startup resume, which closes the window before it wakes the thread.
+pub(crate) fn with_thread_voucher_target(
+    port: u32,
+    caller: *mut ThreadHost,
+    f: impl FnOnce(u64, bool) -> c_int,
+) -> Option<c_int> {
+    let caller = if caller.is_null() { current_thread() } else { caller };
+    let _guard = RetiredHold::new();
+    let th = live_find(port);
+    if th.is_null() {
+        return None;
+    }
+    // SAFETY: the block cannot be retired while the callback runs.
+    let target = unsafe { &*th };
+    Some(f(target.thread_port_key.load(Ordering::Acquire), th == caller || target.unstarted.load(Ordering::Acquire)))
 }
 
 fn futex(w: &AtomicI32, op: c_int, val: i32, ts: *const libc::timespec) -> libc::c_long {
@@ -1042,6 +1072,43 @@ fn deliver_pending_guest_signal(th: *mut ThreadHost, uc: *mut ucontext_t) {
     }
 }
 
+/// A worker may park before its first upcall. Publish a complete, immutable
+/// frame before anyone can resolve the thread port, even for that first wait.
+pub(crate) fn startup_enter(th: *mut ThreadHost, regs: &crate::threads::GuestRegs, suspended: bool) {
+    // SAFETY: this thread exclusively initializes its block before publishing its port.
+    unsafe {
+        let uc = &raw mut (*th).fast_uc;
+        uc.write(core::mem::zeroed());
+        (*th).fast_q = [0; 64];
+        let m = &mut (*uc).uc_mcontext;
+        m.regs[..8].copy_from_slice(&regs.x);
+        m.regs[18] = regs.x18;
+        m.sp = regs.sp;
+        m.pc = regs.pc;
+        (*th).tsd = regs.x18;
+        if suspended && live_has(th) {
+            (*th).unstarted.store(true, Ordering::Release);
+            word(&raw mut (*th).suspend_count).fetch_add(1, Ordering::SeqCst);
+        }
+        call_enter(th, uc);
+    }
+}
+
+pub(crate) fn startup_leave(th: *mut ThreadHost) {
+    // SAFETY: the startup frame belongs to this thread until guest entry.
+    unsafe {
+        let was = word(&raw mut (*th).call_state).swap(0, Ordering::SeqCst);
+        if was == 2
+            || word(&raw mut (*th).suspend_count).load(Ordering::SeqCst) > 0
+            || (*th).terminating.load(Ordering::SeqCst) != 0
+            || proc::pid_held()
+        {
+            park(th, &raw mut (*th).fast_uc);
+        }
+        AtomicPtr::from_ptr(&raw mut (*th).in_call).store(null_mut(), Ordering::Release);
+    }
+}
+
 /// The system call a thread is in: entered, and left (where it stops if suspended meanwhile).
 /// call_state is 1 in a call, 2 once a suspender has taken the call's registers as the
 /// thread's (the thread is then stopped without a signal, which would interrupt the call).
@@ -1342,6 +1409,8 @@ pub fn thread_resume_port(port: u32) -> c_int {
         match count.compare_exchange(c, c - 1, Ordering::SeqCst, Ordering::SeqCst) {
             Ok(_) => {
                 if c == 1 {
+                    // SAFETY: the live block is pinned by RetiredHold through the wake.
+                    unsafe { (*th).unstarted.store(false, Ordering::Release) };
                     futex(count, FUTEX_WAKE_PRIVATE, i32::MAX, null());
                 }
                 return 0;
@@ -1564,6 +1633,7 @@ pub fn thread_prepare() -> *mut ThreadHost {
     unsafe {
         core::ptr::write_bytes(th.cast::<u8>(), 0, offset_of!(ThreadHost, fast_q));
         (*th).thread_port_key.store(0, Ordering::Relaxed);
+        (*th).unstarted.store(false, Ordering::Relaxed);
         (*th).fast_uc.uc_mcontext.fault_address = 0;
         (*th).magic = ThreadHost::kMagic;
         (*th).host_x18 = x18;
@@ -2717,6 +2787,7 @@ pub fn guest_signals_on_fork(th: *mut ThreadHost) {
             (*th).pending_sigs = 0;
             (*th).has_sigsuspend_restore = 0;
             (*th).can_restart = 0;
+            (*th).unstarted.store(false, Ordering::Relaxed);
             // The thread that forked may have been suspended, or asked to end: not its copy.
             (*th).suspend_count = 0;
             (*th).stopped = 0;
@@ -3219,6 +3290,73 @@ mod tests {
             libc::munmap(sp, 4 * vm::kPage as usize);
         }
         vm::mark(at, 4 * vm::kPage, false);
+    }
+
+    #[test]
+    fn peer_reads_initial_frame_before_worker_or_suspended_pthread_entry() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        crate::ipc::init(1);
+        proc::init_first(1);
+        for suspended in [false, true] {
+            // SAFETY: the test owns this synthetic unentered peer through live_remove.
+            let mut th: Box<ThreadHost> = Box::new(unsafe { core::mem::zeroed() });
+            let raw = &raw mut *th;
+            let port = ThreadPort::create();
+            let regs = crate::threads::GuestRegs { pc: 0x1000, sp: 0x3000, x18: 0x4010, x: [7; 8] };
+            live_add(raw);
+            startup_enter(raw, &regs, suspended);
+            th.set_thread_port(port);
+            let eligible = |caller| {
+                with_thread_voucher_target(port.name, caller, |key, allowed| {
+                    assert_eq!(key, port.key);
+                    c_int::from(allowed)
+                })
+            };
+            assert_eq!(eligible(raw), Some(1));
+            assert_eq!(eligible(null_mut()), Some(c_int::from(suspended)));
+            if suspended {
+                assert_eq!(thread_suspend_port(port.name), 0);
+                assert_eq!(thread_resume_port(port.name), 0);
+                assert_eq!(eligible(null_mut()), Some(1));
+            } else {
+                assert_eq!(thread_suspend_port(port.name), 0);
+            }
+            let mut out = [0u64; 34];
+            assert_eq!(thread_get_state_port(port.name, 6, out.as_mut_ptr().cast(), &mut 68), 0);
+            assert_eq!((&out[..8], out[18], out[31], out[32]), (&regs.x[..], regs.x18, regs.sp, regs.pc));
+            assert_eq!(thread_resume_port(port.name), 0);
+            assert_eq!(eligible(null_mut()), Some(0));
+            startup_leave(raw);
+            assert_eq!(th.call_state, 0);
+            assert!(th.in_call.is_null());
+            live_remove(raw);
+            port.terminate(port.name);
+        }
+    }
+
+    #[test]
+    fn retired_slot_cannot_suspend_or_inspect_its_replacement() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        crate::ipc::init(1);
+        // SAFETY: this test owns the block until it is removed from the live set.
+        let mut th: Box<ThreadHost> = Box::new(unsafe { core::mem::zeroed() });
+        let raw = &raw mut *th;
+        let stale = ThreadPort::create();
+        let new = ThreadPort::create();
+        th.set_thread_port(stale);
+        live_add(raw);
+        live_remove(raw);
+        th.set_thread_port(new);
+        live_add(raw);
+        assert_eq!(thread_suspend_port(stale.name), 4);
+        assert_eq!(thread_resume_port(stale.name), 4);
+        assert_eq!(thread_get_state_port(stale.name, 15, [0; 130].as_mut_ptr(), &mut 130), 4);
+        assert_eq!(th.suspend_count, 0);
+        live_remove(raw);
+        new.terminate(new.name);
+        stale.terminate(stale.name);
     }
 
     #[test]

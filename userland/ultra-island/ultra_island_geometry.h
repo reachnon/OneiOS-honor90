@@ -6,6 +6,8 @@
 
 #define ULTRA_ISLAND_DEFAULT_OFFSET (-5.5)
 #define ULTRA_ISLAND_DEFAULT_SCALE 0.50
+#define ULTRA_ISLAND_HONOR90_DEFAULT_OFFSET 4.0
+#define ULTRA_ISLAND_HONOR90_DEFAULT_SCALE 0.45
 
 typedef enum {
     ULTRA_ISLAND_STANDARD,
@@ -27,6 +29,7 @@ typedef struct {
     double alpha;
 } ultra_island_layout;
 
+bool ultra_island_is_honor90_model(const char *model);
 bool ultra_island_supported_model(const char *model);
 bool ultra_home_grid_enabled(const char *model, const char *enabled);
 

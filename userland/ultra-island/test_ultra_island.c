@@ -36,9 +36,15 @@ static void test_models(void)
     assert(ultra_island_supported_model("SM-S928B"));
     assert(ultra_island_supported_model("SM-S938U"));
     assert(ultra_island_supported_model("SM-S948B"));
+    assert(ultra_island_supported_model("REA-NX9"));
+    assert(ultra_island_supported_model("HNREA"));
+    assert(ultra_island_is_honor90_model("REA-NX9"));
+    assert(ultra_island_is_honor90_model("HNREA"));
+    assert(!ultra_island_is_honor90_model("SM-S928B"));
     assert(!ultra_island_supported_model("SM-S942U1"));
     assert(!ultra_island_supported_model("iPhone18,2"));
     assert(!ultra_island_supported_model(NULL));
+    assert(!ultra_home_grid_enabled("REA-NX9", "1"));
 }
 
 static void test_home_grid(void)
@@ -166,6 +172,41 @@ static void test_slider_travel_and_curtains(void)
         (ultra_island_rect){178, 5.5, 124, 26}, 1);
 }
 
+static void test_honor90_geometry(void)
+{
+    const ultra_island_rect stock = {137, 11, 126, 37};
+    ultra_island_rect lens = ultra_island_cutout(400, 888);
+    same(lens.x, 188.0);
+    same(lens.y, 17.0);
+    same(lens.width, 24.0);
+    same(lens.height, 76.0 / 3.0);
+
+    ultra_island_preferences h90 = {
+        ULTRA_ISLAND_PUNCH_DOT, ULTRA_ISLAND_HONOR90_DEFAULT_OFFSET, ULTRA_ISLAND_HONOR90_DEFAULT_SCALE, false,
+    };
+    ultra_island_layout def = ultra_island_compute(400, 888, stock, 1.0, false, h90);
+    same(def.frame.y, 15.0);
+    same(def.frame.height, 88.0 / 3.0);
+    same(def.frame.width, 126.0 * 0.45);
+    /* Centered both horizontally and vertically on the physical lens. */
+    same(def.frame.y + def.frame.height / 2.0, lens.y + lens.height / 2.0);
+    covers(def.frame, lens, 400);
+
+    /* Min scale produces a circular pill tightly framing the lens. */
+    ultra_island_preferences dot = {ULTRA_ISLAND_PUNCH_DOT, 4.0, 0.22, false};
+    ultra_island_layout circ = ultra_island_compute(400, 888, stock, 1.0, false, dot);
+    same(circ.frame.width, circ.frame.height);
+    same(circ.frame.y, 15.0);
+    covers(circ.frame, lens, 400);
+
+    /* Non-finite prefs fall back to Honor 90 defaults. */
+    ultra_island_preferences nan_prefs = {ULTRA_ISLAND_PUNCH_DOT, NAN, INFINITY, false};
+    stock_frame(ultra_island_compute(400, 888, stock, 1.0, false, nan_prefs), def.frame, 1.0);
+
+    /* Landscape returns stock unchanged. */
+    stock_frame(ultra_island_compute(888, 400, stock, 1.0, false, h90), stock, 1.0);
+}
+
 int main(void)
 {
     test_models();
@@ -175,6 +216,7 @@ int main(void)
     test_modes_and_activity();
     test_nonfinite_preferences();
     test_slider_travel_and_curtains();
-    puts("ultra-island geometry: 7 tests passed");
+    test_honor90_geometry();
+    puts("ultra-island geometry: 8 tests passed");
     return 0;
 }

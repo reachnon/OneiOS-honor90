@@ -518,7 +518,7 @@ do_start() {
     # Stop MagicOS userspace, SurfaceFlinger, and QTI display composer so xnuhost acquires DRM master.
     stopped=""
     extra_stop="mediaextractor media.tuner"
-    if [ "${HONOR90_BASEBAND:-0}" = "1" ]; then
+    if [ "${HONOR90_BASEBAND:-1}" = "1" ]; then
         # Pause vendor IMS daemons during iOS cellular takeover so incoming and outgoing
         # voice calls fall back to CSFB (QMI_SVC_VOICE -> iOS CallKit) instead of silently
         # landing in Android's VoLTE stack while zygote is stopped. Both are restarted
@@ -814,6 +814,9 @@ do_start() {
             if [ "${HONOR90_BOOT_SPLASH:-1}" != "0" ]; then
                 export ONEIOS_BOOT_STATUS_DIR="$STAGE/session/boot-status"
             fi
+            if [ "${HONOR90_ULTRA_MODEL:-REA-NX9}" != "off" ]; then
+                export ONEIOS_ULTRA_MODEL="${HONOR90_ULTRA_MODEL:-REA-NX9}"
+            fi
             if [ "${HONOR90_APPLEID_COMPAT:-1}" = "0" ]; then
                 export ONEIOS_IKERNEL_APPLEID_COMPAT=0
             fi
@@ -823,7 +826,7 @@ do_start() {
             if [ "${HONOR90_STORE_DOWNLOAD:-1}" = "0" ]; then
                 export ONEIOS_IKERNEL_STORE_DOWNLOAD=0
             fi
-            if [ "${HONOR90_BASEBAND:-0}" = "1" ]; then
+            if [ "${HONOR90_BASEBAND:-1}" = "1" ]; then
                 export ONEIOS_IKERNEL_BASEBAND=1
                 # Seed missing SMS notification migration marker (#580) without clobbering existing guest prefs.
                 # A freshly created empty bplist00 dictionary is 42 bytes (zero keys).

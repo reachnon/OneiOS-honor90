@@ -3329,18 +3329,31 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_bsdthread_ctl => {
             // BSDTHREAD_CTL_SET_SELF (0x100) / BSDTHREAD_CTL_SET_QOS (0x10): sync Linux nice tier to Darwin QoS.
             let cmd = a[0];
-            if features::on(Feature::QosPolicy) {
-                // SET_SELF (priority, voucher, flags); the override commands and the retired ones do nothing.
-                if cmd == 0x100 {
+            if cmd == 0x100 {
+                let qos_error = if features::on(Feature::QosPolicy) {
                     match qos::decode_set_self(a[1], a[3]) {
-                        Ok(Some(change)) => threads::change_own_state(change),
-                        Ok(None) => {}
-                        Err(()) => return Sys::fail(d::EINVAL_),
+                        Ok(Some(change)) => {
+                            threads::change_own_state(change);
+                            false
+                        }
+                        Ok(None) => false,
+                        Err(()) => true,
                     }
-                }
-            } else if cmd == 0x100 {
-                threads::apply_qos_nice_for_priority(a[1]);
-            } else if cmd == 0x10 {
+                } else {
+                    if a[3] & 1 != 0 || a[3] & 2 == 0 {
+                        threads::apply_qos_nice_for_priority(a[1]);
+                    }
+                    false
+                };
+                let voucher_error =
+                    a[3] & 2 != 0 && ipc::thread_set_voucher_by_key(signals::caller_thread_key(c.th), a[2] as u32) != 0;
+                return match (qos_error, voucher_error) {
+                    (true, true) => Sys::fail(d::err(libc::EBADMSG)),
+                    (true, false) => Sys::fail(d::EINVAL_),
+                    (false, true) => Sys::fail(d::ENOENT_),
+                    _ => Sys::ok(0),
+                };
+            } else if cmd == 0x10 && !features::on(Feature::QosPolicy) {
                 threads::apply_qos_nice_for_priority(a[2]);
             }
             Sys::ok(0)
