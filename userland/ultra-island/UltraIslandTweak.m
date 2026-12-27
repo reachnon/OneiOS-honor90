@@ -16,6 +16,7 @@
 #include "ultra_island_targets.h"
 
 static NSString *const kOneiOSIslandPrefsPath = @"/private/var/mobile/Library/Preferences/com.oneios.island.plist";
+static const char *const kOneiOSIslandStatusPath = "/private/var/mobile/Library/Preferences/oneios-island-status.txt";
 static const struct sockaddr_un kIslandWake = {
     .sun_len = sizeof(struct sockaddr_un), .sun_family = AF_UNIX,
     .sun_path = "/private/var/mobile/Library/Preferences/.oneios-island.sock",
@@ -27,6 +28,12 @@ typedef void (*RectSetter)(UIView *, SEL, CGRect);
 typedef void (*CenterSetter)(UIView *, SEL, CGPoint);
 typedef void (*ObjectSetter)(id, SEL, id);
 typedef void (*LayoutMethod)(id, SEL);
+typedef CGRect (*RectGetter)(id, SEL);
+typedef void (*AnyRectSetter)(id, SEL, CGRect);
+typedef CGSize (*SizeGetter)(id, SEL);
+typedef CGFloat (*FloatGetter)(id, SEL);
+typedef BOOL (*BoolGetter)(id, SEL);
+typedef void (*BoolSetter)(id, SEL, BOOL);
 
 @interface OneiOSIslandAperture : NSObject
 @property(nonatomic, weak) UIView *primary;
@@ -65,7 +72,32 @@ static OneiOSIslandTargets targets;
 static BOOL reportedCompact;
 static BOOL reportedBacking;
 static BOOL isHonor90Model;
+static BOOL honor90NativeMetrics;
 static ultra_island_preferences preferences;
+/* Native Jindo (SystemAperture) hooks used on Honor 90 so SpringBoard itself
+ * owns the camera-fitted width, height, y-position, hit-test region, GPU fill,
+ * and spring animations instead of stretching/popping in from 126x37 pt. */
+static RectGetter origContextInertFrame;
+static AnyRectSetter origContextSetInertFrame;
+static AnyRectSetter origMutatorSetInertFrame;
+static BoolGetter origDefaultsAlwaysFill;
+static BoolGetter origDefaultsSuppress;
+static BoolGetter origCtxDefaultsAlwaysFill;
+static BoolSetter origCtxDefaultsSetAlwaysFill;
+static BoolSetter origMutDefaultsSetAlwaysFill;
+static BoolGetter origCtxDefaultsSuppress;
+static BoolSetter origCtxDefaultsSetSuppress;
+static BoolSetter origMutDefaultsSetSuppress;
+static SizeGetter origMetricsSensorSize;
+static FloatGetter origMetricsMinRadius;
+static SizeGetter origMetricsMinMinimalSize;
+static RectGetter origMetricsInterSensor;
+static LayoutMethod controllerUpdatePreferences;
+static NSUInteger honor90InertGetHits;
+static NSUInteger honor90InertSetHits;
+static NSUInteger honor90FillHits;
+static CGRect honor90LastOrigInert;
+static CGRect honor90LastRefitInert;
 static char stateKey, apertureKey;
 static int notifyToken = NOTIFY_TOKEN_INVALID;
 static int appliedToken = NOTIFY_TOKEN_INVALID;
@@ -108,6 +140,240 @@ static OneiOSIslandState *track(UIView *view, UIViewController *controller, BOOL
     return state;
 }
 
+static CGRect honor90TargetInertRect(void)
+{
+    /* Honor 90 portrait logical display is 400x888 pt (both @2x and @3x).
+     * Stock iPhone 18,2 inert pill is 126x37 pt at y=11 pt (center y=29.5 pt). */
+    const ultra_island_rect stock = {(400.0 - 126.0) * 0.5, 11.0, 126.0, 37.0};
+    if (preferences.mode == ULTRA_ISLAND_STANDARD)
+        return CGRectMake(stock.x, stock.y, stock.width, stock.height);
+    /* In punch_dot and off modes, refit the real inert container to the camera-aligned
+     * dimensions so active transitions expand from and collapse back to the camera hole. */
+    ultra_island_preferences p = preferences;
+    p.mode = ULTRA_ISLAND_PUNCH_DOT;
+    ultra_island_layout layout = ultra_island_compute(400.0, 888.0, stock, 1.0, false, p);
+    return CGRectMake(layout.frame.x, layout.frame.y, layout.frame.width, layout.frame.height);
+}
+
+static BOOL honor90ShouldRefitRect(CGRect r)
+{
+    /* Refit only portrait top-center Jindo inert frames; leave landscape edges untouched. */
+    return r.size.width > 0.0 && r.size.height > 0.0 &&
+        r.size.width >= r.size.height &&
+        r.origin.y >= 0.0 && r.origin.y < 80.0 &&
+        fabs(CGRectGetMidX(r) - 200.0) <= 25.0;
+}
+
+static BOOL honor90IsStockRect(CGRect r)
+{
+    return fabs(r.size.width - 126.0) <= 2.0 &&
+        fabs(r.size.height - 37.0) <= 2.0 &&
+        fabs(r.origin.y - 11.0) <= 2.0 &&
+        fabs(CGRectGetMidX(r) - 200.0) <= 5.0;
+}
+
+static BOOL honor90AlwaysFill(void)
+{
+    return preferences.mode != ULTRA_ISLAND_OFF;
+}
+
+static BOOL honor90SuppressCompletely(void)
+{
+    return preferences.mode == ULTRA_ISLAND_OFF && preferences.hide_active;
+}
+
+static void writeHonor90Status(const char *tag, UIViewController *controller)
+{
+    if (!isHonor90Model)
+        return;
+    CGRect target = honor90TargetInertRect();
+    UIView *primary = controller ? islandPrimary(targets, controller) : nil;
+    UIView *curtain = (controller && originalCurtainFrame) ? islandCover(targets, controller, targets.regular) : nil;
+    CGRect pf = primary ? primary.frame : CGRectZero;
+    CGRect cf = curtain ? curtain.frame : CGRectZero;
+    char buf[768];
+    int n = snprintf(buf, sizeof(buf),
+        "tag=%s native=%d mode=%s offset=%.2f scale=%.2f hideActive=%d\n"
+        "hooks=inertGet:%d inertSet:%d mutSet:%d defFill:%d ctxFill:%d ctxFillSet:%d mutFillSet:%d sensor:%d radius:%d minimal:%d inter:%d upd:%d\n"
+        "hits=inertGet:%lu inertSet:%lu fill:%lu\n"
+        "target=(%.2f,%.2f %.2fx%.2f) origInert=(%.2f,%.2f %.2fx%.2f) refitInert=(%.2f,%.2f %.2fx%.2f)\n"
+        "primary=(%.2f,%.2f %.2fx%.2f a=%.2f h=%d) curtain=(%.2f,%.2f %.2fx%.2f a=%.2f h=%d)\n",
+        tag ? tag : "?", honor90NativeMetrics ? 1 : 0,
+        preferences.mode == ULTRA_ISLAND_STANDARD ? "standard" :
+            (preferences.mode == ULTRA_ISLAND_OFF ? "off" : "punch_dot"),
+        preferences.top_offset_pt, preferences.compact_scale, preferences.hide_active ? 1 : 0,
+        origContextInertFrame != NULL, origContextSetInertFrame != NULL, origMutatorSetInertFrame != NULL,
+        origDefaultsAlwaysFill != NULL, origCtxDefaultsAlwaysFill != NULL,
+        origCtxDefaultsSetAlwaysFill != NULL, origMutDefaultsSetAlwaysFill != NULL,
+        origMetricsSensorSize != NULL, origMetricsMinRadius != NULL,
+        origMetricsMinMinimalSize != NULL, origMetricsInterSensor != NULL,
+        controllerUpdatePreferences != NULL,
+        (unsigned long)honor90InertGetHits, (unsigned long)honor90InertSetHits, (unsigned long)honor90FillHits,
+        target.origin.x, target.origin.y, target.size.width, target.size.height,
+        honor90LastOrigInert.origin.x, honor90LastOrigInert.origin.y,
+        honor90LastOrigInert.size.width, honor90LastOrigInert.size.height,
+        honor90LastRefitInert.origin.x, honor90LastRefitInert.origin.y,
+        honor90LastRefitInert.size.width, honor90LastRefitInert.size.height,
+        pf.origin.x, pf.origin.y, pf.size.width, pf.size.height,
+        primary ? primary.alpha : -1.0, primary ? (int)primary.hidden : -1,
+        cf.origin.x, cf.origin.y, cf.size.width, cf.size.height,
+        curtain ? curtain.alpha : -1.0, curtain ? (int)curtain.hidden : -1);
+    if (n <= 0)
+        return;
+    int fd = open(kOneiOSIslandStatusPath, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0644);
+    if (fd >= 0) {
+        (void)write(fd, buf, (size_t)(n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1));
+        close(fd);
+    }
+}
+
+static CGRect hookContextInertFrame(id self, SEL cmd)
+{
+    CGRect orig = origContextInertFrame(self, cmd);
+    if (isHonor90Model && honor90ShouldRefitRect(orig)) {
+        honor90InertGetHits++;
+        if (preferences.mode != ULTRA_ISLAND_STANDARD && honor90IsStockRect(orig)) {
+            CGRect refit = honor90TargetInertRect();
+            honor90LastOrigInert = orig;
+            honor90LastRefitInert = refit;
+            return refit;
+        }
+    }
+    return orig;
+}
+
+static void hookContextSetInertFrame(id self, SEL cmd, CGRect rect)
+{
+    if (isHonor90Model && honor90ShouldRefitRect(rect)) {
+        honor90InertSetHits++;
+        honor90LastOrigInert = rect;
+        rect = honor90TargetInertRect();
+        honor90LastRefitInert = rect;
+    }
+    origContextSetInertFrame(self, cmd, rect);
+}
+
+static void hookMutatorSetInertFrame(id self, SEL cmd, CGRect rect)
+{
+    if (isHonor90Model && honor90ShouldRefitRect(rect)) {
+        honor90InertSetHits++;
+        honor90LastOrigInert = rect;
+        rect = honor90TargetInertRect();
+        honor90LastRefitInert = rect;
+    }
+    origMutatorSetInertFrame(self, cmd, rect);
+}
+
+static BOOL hookDefaultsAlwaysFill(id self, SEL cmd)
+{
+    if (isHonor90Model) {
+        honor90FillHits++;
+        return honor90AlwaysFill();
+    }
+    return origDefaultsAlwaysFill(self, cmd);
+}
+
+static BOOL hookDefaultsSuppress(id self, SEL cmd)
+{
+    if (isHonor90Model)
+        return honor90SuppressCompletely();
+    return origDefaultsSuppress(self, cmd);
+}
+
+static BOOL hookCtxDefaultsAlwaysFill(id self, SEL cmd)
+{
+    if (isHonor90Model) {
+        honor90FillHits++;
+        return honor90AlwaysFill();
+    }
+    return origCtxDefaultsAlwaysFill(self, cmd);
+}
+
+static void hookCtxDefaultsSetAlwaysFill(id self, SEL cmd, BOOL value)
+{
+    if (isHonor90Model) {
+        honor90FillHits++;
+        value = honor90AlwaysFill();
+    }
+    origCtxDefaultsSetAlwaysFill(self, cmd, value);
+}
+
+static void hookMutDefaultsSetAlwaysFill(id self, SEL cmd, BOOL value)
+{
+    if (isHonor90Model) {
+        honor90FillHits++;
+        value = honor90AlwaysFill();
+    }
+    origMutDefaultsSetAlwaysFill(self, cmd, value);
+}
+
+static BOOL hookCtxDefaultsSuppress(id self, SEL cmd)
+{
+    if (isHonor90Model)
+        return honor90SuppressCompletely();
+    return origCtxDefaultsSuppress(self, cmd);
+}
+
+static void hookCtxDefaultsSetSuppress(id self, SEL cmd, BOOL value)
+{
+    if (isHonor90Model)
+        value = honor90SuppressCompletely();
+    origCtxDefaultsSetSuppress(self, cmd, value);
+}
+
+static void hookMutDefaultsSetSuppress(id self, SEL cmd, BOOL value)
+{
+    if (isHonor90Model)
+        value = honor90SuppressCompletely();
+    origMutDefaultsSetSuppress(self, cmd, value);
+}
+
+static CGSize hookMetricsSensorSize(id self, SEL cmd)
+{
+    CGSize orig = origMetricsSensorSize(self, cmd);
+    if (isHonor90Model && preferences.mode != ULTRA_ISLAND_STANDARD && orig.width > 0.0 && orig.height > 0.0)
+        return honor90TargetInertRect().size;
+    return orig;
+}
+
+static CGFloat hookMetricsMinRadius(id self, SEL cmd)
+{
+    CGFloat orig = origMetricsMinRadius(self, cmd);
+    if (isHonor90Model && preferences.mode != ULTRA_ISLAND_STANDARD)
+        return honor90TargetInertRect().size.height * 0.5;
+    return orig;
+}
+
+static CGSize hookMetricsMinMinimalSize(id self, SEL cmd)
+{
+    CGSize orig = origMetricsMinMinimalSize(self, cmd);
+    if (isHonor90Model && preferences.mode != ULTRA_ISLAND_STANDARD && orig.width > 0.0 && orig.height > 0.0) {
+        CGFloat h = honor90TargetInertRect().size.height;
+        return CGSizeMake(fmin(orig.width, h), fmin(orig.height, h));
+    }
+    return orig;
+}
+
+static CGRect hookMetricsInterSensor(id self, SEL cmd)
+{
+    CGRect orig = origMetricsInterSensor(self, cmd);
+    if (isHonor90Model && preferences.mode != ULTRA_ISLAND_STANDARD && honor90ShouldRefitRect(orig)) {
+        ultra_island_rect lens = ultra_island_cutout(400.0, 888.0);
+        if (lens.width > 0.0)
+            return CGRectMake(lens.x, lens.y, lens.width, lens.height);
+    }
+    return orig;
+}
+
+static void triggerHonor90PreferencesUpdate(UIViewController *controller)
+{
+    if (!isHonor90Model || !honor90NativeMetrics || !controller)
+        return;
+    if (controllerUpdatePreferences)
+        controllerUpdatePreferences(controller, sel_registerName("_updatePreferences"));
+    [controller.viewIfLoaded setNeedsLayout];
+}
+
 static ultra_island_layout layoutFor(UIView *view, OneiOSIslandState *state)
 {
     CGRect stock = state.stockFrame;
@@ -117,6 +383,11 @@ static ultra_island_layout layoutFor(UIView *view, OneiOSIslandState *state)
     ultra_island_layout stockLayout = {local, 1.0};
     UIViewController *controller = state.controller;
     if (!controller || preferences.mode == ULTRA_ISLAND_STANDARD)
+        return stockLayout;
+    /* When Honor 90 native Jindo metrics are active, SpringBoard itself computes
+     * the exact camera-fitted frame, hit-test region, GPU fill, and spring animations.
+     * Never double-clamp view frames in punch_dot mode; only keep Off-mode masking. */
+    if (honor90NativeMetrics && preferences.mode != ULTRA_ISLAND_OFF)
         return stockLayout;
 
     OneiOSIslandAperture *aperture = apertureFor(controller);
@@ -303,6 +574,15 @@ static void syncHonor90BackingPill(UIViewController *controller, OneiOSIslandApe
 {
     if (!isHonor90Model || !controller)
         return;
+    /* When native Jindo metrics + alwaysRenderSystemApertureFillOnGPU are active,
+     * SpringBoard renders its own real Dynamic Island pill natively—no separate backing view. */
+    if (honor90NativeMetrics) {
+        if (aperture.backingPill) {
+            [aperture.backingPill removeFromSuperview];
+            aperture.backingPill = nil;
+        }
+        return;
+    }
     UIWindow *window = controller.viewIfLoaded.window;
     if (!window) {
         if (aperture.backingPill)
@@ -407,13 +687,20 @@ static NSUInteger syncAperture(UIViewController *controller)
         ++count;
         if (pendingStamp) {
             if (preferences.mode == ULTRA_ISLAND_OFF ||
-                (preferences.mode == ULTRA_ISLAND_PUNCH_DOT &&
+                (!honor90NativeMetrics && preferences.mode == ULTRA_ISLAND_PUNCH_DOT &&
                     islandCoverOwnsIdleShape(aperture.content, state.curtain, aperture.compactCover)))
                 applied &= state.offMask && view.maskView == state.offMask;
-            else if (preferences.mode == ULTRA_ISLAND_PUNCH_DOT)
+            else if (preferences.mode == ULTRA_ISLAND_PUNCH_DOT && !honor90NativeMetrics)
                 applied &= state.compactFrame && !CGRectEqualToRect(view.frame, state.stockFrame);
             else
                 applied &= !state.compactFrame && !state.offMask;
+        }
+    }
+    if (isHonor90Model && count) {
+        static BOOL loggedFirstSync;
+        if (!loggedFirstSync) {
+            loggedFirstSync = YES;
+            writeHonor90Status("first_sync", controller);
         }
     }
     // A successful send only means the datagram was queued. Acknowledge this
@@ -520,15 +807,21 @@ static void reloadPreferences(NSString *source)
     if (!controllers.count)
         discoverControllers();
     NSUInteger views = 0;
-    for (UIViewController *controller in controllers.allObjects)
+    UIViewController *firstController = nil;
+    for (UIViewController *controller in controllers.allObjects) {
+        if (!firstController)
+            firstController = controller;
+        triggerHonor90PreferencesUpdate(controller);
         views += syncAperture(controller);
+    }
+    writeHonor90Status(source ? source.UTF8String : "reload", firstController);
 
-    NSLog(@"oneios-island: preferences reloaded (%@) mode=%@ offset=%.2f scale=%.2f hideActive=%d views=%lu plist=%@",
+    NSLog(@"oneios-island: preferences reloaded (%@) mode=%@ offset=%.2f scale=%.2f hideActive=%d views=%lu native=%d plist=%@",
         source ?: @"unknown",
         preferences.mode == ULTRA_ISLAND_STANDARD ? @"standard" :
             (preferences.mode == ULTRA_ISLAND_OFF ? @"off" : @"punch_dot"),
         preferences.top_offset_pt, preferences.compact_scale, preferences.hide_active,
-        (unsigned long)views,
+        (unsigned long)views, honor90NativeMetrics ? 1 : 0,
         plist ? @"ok" : (readErr ? readErr.localizedDescription : @"defaults"));
 }
 
@@ -677,6 +970,124 @@ static void installHomeGrid(void)
     NSLog(@"oneios-home: SpringBoard root layout adapter installed");
 }
 
+static void installHonor90NativeMetrics(Class controller)
+{
+    if (!isHonor90Model)
+        return;
+
+    Class saContext = objc_getClass("SBSAContext");
+    Class saContextMut = objc_getClass("SBSAContextMutator");
+    Class saDefaults = objc_getClass("SBSystemApertureDefaults");
+    Class saDefaultsCtx = objc_getClass("SBSADefaultsContext");
+    Class saDefaultsMut = objc_getClass("SBSADefaultsContextMutator");
+    Class layoutMetrics = objc_getClass("SBUISystemApertureLayoutMetrics");
+
+    SEL inertGetSel = sel_registerName("inertContainerFrame");
+    SEL inertSetPrivSel = sel_registerName("_setInertContainerFrame:");
+    SEL inertSetSel = sel_registerName("setInertContainerFrame:");
+    SEL fillGetSel = sel_registerName("alwaysRenderSystemApertureFillOnGPU");
+    SEL fillSetPrivSel = sel_registerName("_setAlwaysRenderSystemApertureFillOnGPU:");
+    SEL fillSetSel = sel_registerName("setAlwaysRenderSystemApertureFillOnGPU:");
+    SEL supGetSel = sel_registerName("suppressDynamicIslandCompletely");
+    SEL supSetPrivSel = sel_registerName("_setSuppressDynamicIslandCompletely:");
+    SEL supSetSel = sel_registerName("setSuppressDynamicIslandCompletely:");
+    SEL sensorSizeSel = sel_registerName("sensorRegionSize");
+    SEL minRadiusSel = sel_registerName("minimumContinuousCornerRadius");
+    SEL minMinimalSel = sel_registerName("minimumMinimalSize");
+    SEL interSensorSel = sel_registerName("interSensorRegionInWindowSpace");
+
+    Method mInertGet = checkedMethod(saContext, inertGetSel, @encode(CGRect), NULL);
+    Method mInertSet = checkedMethod(saContext, inertSetPrivSel, @encode(void), @encode(CGRect));
+    Method mMutInertSet = checkedMethod(saContextMut, inertSetSel, @encode(void), @encode(CGRect));
+    Method mDefFill = checkedMethod(saDefaults, fillGetSel, @encode(BOOL), NULL);
+    Method mDefSup = checkedMethod(saDefaults, supGetSel, @encode(BOOL), NULL);
+    Method mCtxFill = checkedMethod(saDefaultsCtx, fillGetSel, @encode(BOOL), NULL);
+    Method mCtxFillSet = checkedMethod(saDefaultsCtx, fillSetPrivSel, @encode(void), @encode(BOOL));
+    Method mMutFillSet = checkedMethod(saDefaultsMut, fillSetSel, @encode(void), @encode(BOOL));
+    Method mCtxSup = checkedMethod(saDefaultsCtx, supGetSel, @encode(BOOL), NULL);
+    Method mCtxSupSet = checkedMethod(saDefaultsCtx, supSetPrivSel, @encode(void), @encode(BOOL));
+    Method mMutSupSet = checkedMethod(saDefaultsMut, supSetSel, @encode(void), @encode(BOOL));
+    Method mSensorSize = checkedMethod(layoutMetrics, sensorSizeSel, @encode(CGSize), NULL);
+    Method mMinRadius = checkedMethod(layoutMetrics, minRadiusSel, @encode(CGFloat), NULL);
+    Method mMinMinimal = checkedMethod(layoutMetrics, minMinimalSel, @encode(CGSize), NULL);
+    Method mInterSensor = checkedMethod(layoutMetrics, interSensorSel, @encode(CGRect), NULL);
+
+    Method mUpd = checkedMethod(controller, sel_registerName("_updatePreferences"), @encode(void), NULL);
+    if (!mUpd)
+        mUpd = checkedMethod(controller, sel_registerName("_updatePreferencesIfNecessary"), @encode(void), NULL);
+    if (mUpd)
+        controllerUpdatePreferences = (LayoutMethod)method_getImplementation(mUpd);
+
+    if (mInertGet) {
+        origContextInertFrame = (RectGetter)method_getImplementation(mInertGet);
+        installMethod(saContext, inertGetSel, mInertGet, (IMP)hookContextInertFrame);
+    }
+    if (mInertSet) {
+        origContextSetInertFrame = (AnyRectSetter)method_getImplementation(mInertSet);
+        installMethod(saContext, inertSetPrivSel, mInertSet, (IMP)hookContextSetInertFrame);
+    }
+    if (mMutInertSet) {
+        origMutatorSetInertFrame = (AnyRectSetter)method_getImplementation(mMutInertSet);
+        installMethod(saContextMut, inertSetSel, mMutInertSet, (IMP)hookMutatorSetInertFrame);
+    }
+    if (mDefFill) {
+        origDefaultsAlwaysFill = (BoolGetter)method_getImplementation(mDefFill);
+        installMethod(saDefaults, fillGetSel, mDefFill, (IMP)hookDefaultsAlwaysFill);
+    }
+    if (mDefSup) {
+        origDefaultsSuppress = (BoolGetter)method_getImplementation(mDefSup);
+        installMethod(saDefaults, supGetSel, mDefSup, (IMP)hookDefaultsSuppress);
+    }
+    if (mCtxFill) {
+        origCtxDefaultsAlwaysFill = (BoolGetter)method_getImplementation(mCtxFill);
+        installMethod(saDefaultsCtx, fillGetSel, mCtxFill, (IMP)hookCtxDefaultsAlwaysFill);
+    }
+    if (mCtxFillSet) {
+        origCtxDefaultsSetAlwaysFill = (BoolSetter)method_getImplementation(mCtxFillSet);
+        installMethod(saDefaultsCtx, fillSetPrivSel, mCtxFillSet, (IMP)hookCtxDefaultsSetAlwaysFill);
+    }
+    if (mMutFillSet) {
+        origMutDefaultsSetAlwaysFill = (BoolSetter)method_getImplementation(mMutFillSet);
+        installMethod(saDefaultsMut, fillSetSel, mMutFillSet, (IMP)hookMutDefaultsSetAlwaysFill);
+    }
+    if (mCtxSup) {
+        origCtxDefaultsSuppress = (BoolGetter)method_getImplementation(mCtxSup);
+        installMethod(saDefaultsCtx, supGetSel, mCtxSup, (IMP)hookCtxDefaultsSuppress);
+    }
+    if (mCtxSupSet) {
+        origCtxDefaultsSetSuppress = (BoolSetter)method_getImplementation(mCtxSupSet);
+        installMethod(saDefaultsCtx, supSetPrivSel, mCtxSupSet, (IMP)hookCtxDefaultsSetSuppress);
+    }
+    if (mMutSupSet) {
+        origMutDefaultsSetSuppress = (BoolSetter)method_getImplementation(mMutSupSet);
+        installMethod(saDefaultsMut, supSetSel, mMutSupSet, (IMP)hookMutDefaultsSetSuppress);
+    }
+    if (mSensorSize) {
+        origMetricsSensorSize = (SizeGetter)method_getImplementation(mSensorSize);
+        installMethod(layoutMetrics, sensorSizeSel, mSensorSize, (IMP)hookMetricsSensorSize);
+    }
+    if (mMinRadius) {
+        origMetricsMinRadius = (FloatGetter)method_getImplementation(mMinRadius);
+        installMethod(layoutMetrics, minRadiusSel, mMinRadius, (IMP)hookMetricsMinRadius);
+    }
+    if (mMinMinimal) {
+        origMetricsMinMinimalSize = (SizeGetter)method_getImplementation(mMinMinimal);
+        installMethod(layoutMetrics, minMinimalSel, mMinMinimal, (IMP)hookMetricsMinMinimalSize);
+    }
+    if (mInterSensor) {
+        origMetricsInterSensor = (RectGetter)method_getImplementation(mInterSensor);
+        installMethod(layoutMetrics, interSensorSel, mInterSensor, (IMP)hookMetricsInterSensor);
+    }
+
+    BOOL haveInert = (origContextInertFrame != NULL) &&
+        (origContextSetInertFrame != NULL || origMutatorSetInertFrame != NULL);
+    BOOL haveFill = (origCtxDefaultsAlwaysFill != NULL || origDefaultsAlwaysFill != NULL);
+    honor90NativeMetrics = haveInert && haveFill;
+    NSLog(@"oneios-island: honor90 native Jindo metrics active=%d (inert=%d fill=%d sensor=%d upd=%d)",
+        honor90NativeMetrics ? 1 : 0, haveInert ? 1 : 0, haveFill ? 1 : 0,
+        origMetricsSensorSize != NULL, controllerUpdatePreferences != NULL);
+}
+
 static void installHooks(void)
 {
     targets = islandTargets();
@@ -730,6 +1141,7 @@ static void installHooks(void)
     installMethod(container, boundsSelector, bounds, (IMP)setBounds);
     if (!originalCurtainUpdate)
         installMethod(container, elementSelector, element, (IMP)setElement);
+    installHonor90NativeMetrics(controller);
 
     uint32_t status = notify_register_dispatch(kOneiOSIslandNotifyName, &notifyToken,
         dispatch_get_main_queue(), ^(int unused) {
@@ -740,11 +1152,28 @@ static void installHooks(void)
     [NSNotificationCenter.defaultCenter addObserverForName:UIWindowDidBecomeVisibleNotification
         object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *note) {
             UIViewController *owner = islandControllerInWindow(targets, note.object);
-            if (owner)
+            if (owner) {
+                triggerHonor90PreferencesUpdate(owner);
                 syncAperture(owner);
+            }
         }];
     installWakeSocket();
     reloadPreferences(@"init");
+    if (isHonor90Model && honor90NativeMetrics) {
+        /* Second pass after SpringBoard finishes initial Jindo window setup so
+         * even an early pre-hook context gets replaced with our refitted inertContainerFrame. */
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2 * NSEC_PER_SEC)),
+            dispatch_get_main_queue(), ^{
+                discoverControllers();
+                UIViewController *first = nil;
+                for (UIViewController *c in controllers.allObjects) {
+                    if (!first) first = c;
+                    triggerHonor90PreferencesUpdate(c);
+                    syncAperture(c);
+                }
+                writeHonor90Status("post_init_2s", first);
+            });
+    }
     NSLog(@"oneios-island: SpringBoard aperture installed (curtain=%d notify=%u socket=%d stack=%d covers=%d)",
         originalCurtainFrame != NULL, status, wakeSource != nil, update != NULL,
         targets.regular != NULL && targets.highLevel != NULL);
