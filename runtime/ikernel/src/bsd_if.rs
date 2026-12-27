@@ -203,6 +203,7 @@ struct NetInterfaces {
 
 #[derive(Clone, Copy, Default)]
 struct UplinkHint {
+    wifi_ifname: [u8; 16],
     wifi_ip: u32,
     wifi_mask: u32,
     wifi_gateway: u32,
@@ -213,6 +214,18 @@ struct UplinkHint {
     cell_gateway: u32,
     cell_mtu: u32,
     primary_cell: bool,
+}
+
+impl UplinkHint {
+    // An active Wi-Fi lease can coexist with a cellular default. AirPlay and
+    // Bonjour must agree on which live station backs en0, independent of
+    // getifaddrs order. A hint never creates a link or overrides a real
+    // Wi-Fi default, even if the old address lingers during a handover.
+    fn prefer_wifi(&self, current: &NetIfInfo, name: &[u8], addr: u32, primary: u32) -> bool {
+        let station = crate::global::cbuf(&self.wifi_ifname).to_bytes();
+        let rank = |device: &[u8], ip| (ip == primary, ip == self.wifi_ip && device == station);
+        current.addr == 0 || rank(name, addr) > rank(crate::global::cbuf(&current.linux_name).to_bytes(), current.addr)
+    }
 }
 
 pub(crate) fn is_wifi_linux_name(name: &[u8]) -> bool {
@@ -247,6 +260,19 @@ fn parse_mac_bytes(text: &[u8]) -> Option<[u8; 6]> {
     (count == 6).then_some(out)
 }
 
+/// Only the fallback text file needs this encoding. The control socket carries raw SSIDs.
+fn parse_ssid_hex(text: &[u8]) -> Option<([u8; 32], u8)> {
+    let (pairs, remainder) = text.as_chunks::<2>();
+    if !remainder.is_empty() || !(1..=32).contains(&pairs.len()) || !text.iter().all(u8::is_ascii_hexdigit) {
+        return None;
+    }
+    let mut ssid = [0; 32];
+    for (byte, pair) in ssid.iter_mut().zip(pairs) {
+        *byte = u8::from_str_radix(core::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some((ssid, pairs.len() as u8))
+}
+
 fn parse_uplink_state(text: &[u8]) -> UplinkHint {
     let mut h = UplinkHint::default();
     for line in text.split(|&b| b == b'\n') {
@@ -257,6 +283,9 @@ fn parse_uplink_state(text: &[u8]) -> UplinkHint {
             val = s;
         }
         match key {
+            b"wifi_ifname" if is_wifi_linux_name(val) && val.len() < h.wifi_ifname.len() && !val.contains(&0) => {
+                copy_linux_name(&mut h.wifi_ifname, val);
+            }
             b"wifi_ip" => h.wifi_ip = parse_ipv4_be(val).unwrap_or(h.wifi_ip),
             b"wifi_mask" => h.wifi_mask = parse_ipv4_be(val).unwrap_or(h.wifi_mask),
             b"wifi_gateway" => h.wifi_gateway = parse_ipv4_be(val).unwrap_or(h.wifi_gateway),
@@ -270,6 +299,12 @@ fn parse_uplink_state(text: &[u8]) -> UplinkHint {
                 h.wifi_meta.ssid.fill(0);
                 h.wifi_meta.ssid[..n].copy_from_slice(&val[..n]);
                 h.wifi_meta.ssid_len = n as u8;
+            }
+            b"wifi_ssid_hex" => {
+                if let Some((ssid, len)) = parse_ssid_hex(val) {
+                    h.wifi_meta.ssid = ssid;
+                    h.wifi_meta.ssid_len = len;
+                }
             }
             b"wifi_bssid" => {
                 if let Some(mac) = parse_mac_bytes(val) {
@@ -719,7 +754,7 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
                 let mask = (*(ia.ifa_netmask as *const libc::sockaddr_in)).sin_addr.s_addr;
 
                 if is_wifi_linux_name(name) && up {
-                    if !wifi_found || addr == primary_ip {
+                    if hint.prefer_wifi(&out.wifi, name, addr, primary_ip) {
                         let mut info = NetIfInfo {
                             addr,
                             mask,
@@ -796,7 +831,8 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
         } else {
             out.wifi.gateway = gateway_to(dest, out.wifi.addr, &mut out.wifi.has_default);
         }
-        if hint.wifi_ip == out.wifi.addr {
+        let matches_station = hint.wifi_ifname[0] == 0 || hint.wifi_ifname == out.wifi.linux_name;
+        if matches_station && hint.wifi_ip == out.wifi.addr {
             if out.wifi.gateway == 0 && hint.wifi_gateway != 0 {
                 out.wifi.gateway = hint.wifi_gateway;
             }
@@ -814,7 +850,9 @@ fn interface_snapshot(include_aliases: bool) -> NetInterfaces {
         for (name, addr6, mask) in aliases {
             out.add_wifi_v6(crate::global::cbuf(&name).to_bytes(), addr6, mask);
         }
-        out.wifi_meta = hint.wifi_meta;
+        if matches_station && (hint.wifi_ip == 0 || hint.wifi_ip == out.wifi.addr) {
+            out.wifi_meta = hint.wifi_meta;
+        }
     }
 
     // network-v4 and uplink.state describe host-owned addresses only.
@@ -1836,6 +1874,16 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
         return true;
     }
     let name = crate::global::cbuf(&name).to_bytes();
+    // en0 is always present. Avoid a route lookup and getifaddrs for each
+    // scan record. Only the fallback without a live control needs them.
+    if let Some(is_set) = apple80211_ioctl_is_set(cmd) {
+        *out = if name == b"en0" || (name == b"awdl0" && net_interfaces().awdl.is_some()) {
+            wifi::ioctl(is_set, arg, fallback_wifi_state_now)
+        } else {
+            Sys::fail(d::ENXIO_)
+        };
+        return true;
+    }
     let mut ifaces = interface_snapshot(name == b"en0" && matches!(cmd, SIOCGIFADDR_IN6 | SIOCGIFNETMASK_IN6));
     let (lo, cell, awdl) = match name {
         b"lo0" => (true, false, None),
@@ -2096,15 +2144,6 @@ pub fn net_ioctl(fd: c_int, cmd: u32, arg: u64, out: &mut Sys) -> bool {
             };
             true
         }
-        SIOCGA80211 | SIOCGA80211_44 | SIOCSA80211 | SIOCSA80211_44 => {
-            if lo || cell {
-                *out = Sys::fail(d::ENXIO_);
-                return true;
-            }
-            let is_set = apple80211_ioctl_is_set(cmd).unwrap_or(false);
-            *out = wifi::ioctl(is_set, arg, || fallback_wifi_state(&ifaces));
-            true
-        }
         0xc0206921 /* SIOCGIFADDR */ | 0xc0206923 /* SIOCGIFBRDADDR */ | 0xc0206925 /* SIOCGIFNETMASK */ => {
             let info = if lo {
                 NetIfInfo { addr: htonl(0x7f000001), mask: htonl(0xff000000), ..NetIfInfo::default() }
@@ -2250,6 +2289,43 @@ mod tests {
         samples.clear();
         assert_eq!(samples.lookup(wifi, tick + tick / 250, || None), None);
         assert_eq!(samples.lookup(0, 0, || None), None);
+    }
+
+    #[test]
+    fn airplay_en0_uses_the_live_wifi_lease_beside_a_cellular_default() {
+        let hint = parse_uplink_state(b"primary=rmnet_data0\nwifi_ifname=wlan1\nwifi_ip=192.168.10.2\n");
+        let cell = htonl(0x0a000002);
+        let old = htonl(0xc0a80a03);
+        let station = |name: &[u8], addr| {
+            let mut info = NetIfInfo { addr, mask: htonl(0xffffff00), ..Default::default() };
+            copy_linux_name(&mut info.linux_name, name);
+            info
+        };
+        let first = station(b"wlan0", old);
+        let live = station(b"wlan1", hint.wifi_ip);
+        assert!(hint.prefer_wifi(&first, b"wlan1", hint.wifi_ip, cell));
+        assert!(!hint.prefer_wifi(&live, b"wlan0", old, cell));
+        assert!(!hint.prefer_wifi(&first, b"wlan1", old, cell));
+        assert!(!hint.prefer_wifi(&first, b"swlan0", hint.wifi_ip, cell));
+        assert!(!hint.prefer_wifi(&first, b"wlan1", hint.wifi_ip, old));
+        assert!(hint.prefer_wifi(&live, b"wlan0", old, old));
+        assert!(!UplinkHint::default().prefer_wifi(&first, b"wlan1", hint.wifi_ip, cell));
+
+        let ifaces = NetInterfaces {
+            wifi: live,
+            cell: NetIfInfo { addr: cell, has_default: true, ..Default::default() },
+            primary_index: IFINDEX_CELL,
+            ..Default::default()
+        };
+        for op in [3, 6] {
+            let en0 = fixture_rt_iflist(&ifaces, true, 2, op, IFINDEX_WIFI as c_int);
+            assert!(en0.windows(4).any(|b| b == hint.wifi_ip.to_ne_bytes()));
+            assert!(!en0.windows(4).any(|b| b == cell.to_ne_bytes()));
+            let pdp = fixture_rt_iflist(&ifaces, true, 2, op, IFINDEX_CELL as c_int);
+            assert!(pdp.windows(4).any(|b| b == cell.to_ne_bytes()));
+        }
+        let routes = encode_rt_dump_v4(&ifaces, 2, 1, 0);
+        assert_eq!(&routes[4..6], &(IFINDEX_CELL as u16).to_ne_bytes());
     }
 
     #[test]
@@ -2432,6 +2508,43 @@ mod tests {
     }
 
     #[test]
+    fn batch_scan_ioctl_ends_an_empty_list_only_on_wifi() {
+        use crate::vm;
+        use std::os::fd::AsRawFd;
+
+        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        // SAFETY: the request and output buffer fit in our private page, freed below.
+        unsafe {
+            let page = libc::mmap(
+                (vm::kGuestLo + 0xa60000) as *mut _,
+                vm::kPage as usize,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            let arg = page as u64;
+            assert!(vm::range_in_guest(arg, vm::kPage));
+            for (name, error) in [(b"en0", d::EIO_), (b"lo0", d::ENXIO_)] {
+                let mut rq = wifi::Apple80211Req {
+                    req_type: wifi::IOC_BATCH_SCAN_RESULT,
+                    req_len: wifi::SCAN_RECORD27 as u32,
+                    req_data: arg + 64,
+                    ..Default::default()
+                };
+                rq.req_if_name[..3].copy_from_slice(name);
+                page.cast::<wifi::Apple80211Req>().write(rq);
+                for cmd in [SIOCGA80211, SIOCGA80211_44] {
+                    let mut out = Sys::default();
+                    assert!(net_ioctl(socket.as_raw_fd(), cmd, arg, &mut out));
+                    assert_eq!(out, Sys::fail(error));
+                }
+            }
+            libc::munmap(page, vm::kPage as usize);
+        }
+    }
+
+    #[test]
     fn interface_ioctls_report_link_addresses() {
         use crate::vm;
         use std::os::fd::AsRawFd;
@@ -2499,6 +2612,17 @@ mod tests {
         assert!(!net_ioctl(-1, 0x4004667f, 0, &mut out)); // FIONREAD: not an interface ioctl
         assert!(net_ioctl(-1, 0xc0206933, 0, &mut out)); // SIOCGIFMTU on a bad descriptor
         assert_eq!(out, Sys::fail(d::err(libc::EBADF)));
+    }
+
+    #[test]
+    fn wifi_binary_ssid_in_uplink_state_stays_one_field() {
+        let hint = parse_uplink_state(b"wifi_ssid_hex=fe000a7072696d6172793d780d\nwifi_mtu=1500\n");
+        assert_eq!(&hint.wifi_meta.ssid[..hint.wifi_meta.ssid_len as usize], b"\xfe\0\nprimary=x\r");
+        assert_eq!(hint.wifi_mtu, 1500);
+        assert_eq!(parse_ssid_hex(&[b'F'; 64]), Some(([0xff; 32], 32)));
+        for malformed in [b"".as_slice(), b"a", b"00q1", b"+1", &[b'0'; 66]] {
+            assert_eq!(parse_ssid_hex(malformed), None);
+        }
     }
 
     #[test]
@@ -2613,7 +2737,7 @@ mod tests {
         );
         assert_eq!(wifi::answer_get(wifi::IOC_STATE, &st), wifi::Answer::Value(4));
         assert_eq!(wifi::answer_get(wifi::IOC_RATE, &st), wifi::Answer::Value(1200));
-        let rec = wifi::current_network_record(&st, None, 123_456_789);
+        let rec = wifi::current_network_record(&st, None, 123_456_789, wifi::SCAN_RECORD27);
         assert_eq!((rec.len(), rec[0x60], &rec[0x61..0x69], &rec[28..34]), (2280, 8, &b"MyHome6E"[..], &st.bssid[..]));
         assert_eq!(u64::from_ne_bytes(rec[0x8d0..0x8d8].try_into().unwrap()), 123_456_789);
     }

@@ -427,9 +427,163 @@ impl AudioBackend for AudioHelper {
 }
 // Dropping the helper closes its socket: the helper exits when its socket closes.
 
+/// Exponential backoff for retrying a failed audio helper open (0.5 s -> 30 s max).
+#[derive(Default)]
+pub struct OpenRetry {
+    /// Failed opens so far.
+    pub failures: u32,
+    /// When the next try is due (CLOCK_MONOTONIC, s).
+    pub next_at: f64,
+}
+
+impl OpenRetry {
+    pub const FIRST_S: f64 = 0.5;
+    pub const MAX_S: f64 = 30.0;
+
+    /// An open failed at `now`: the delay until the next try (s).
+    pub fn failed(&mut self, now: f64) -> f64 {
+        let delay = (Self::FIRST_S * f64::from(1u32 << self.failures.min(16))).min(Self::MAX_S);
+        self.failures += 1;
+        self.next_at = now + delay;
+        delay
+    }
+}
+
+/// The iKernel speaker has its own helper, independent of the microphone. The IDAU
+/// connection can outlive a failed helper, so each socket needs its own START.
+pub struct NativeSpeaker {
+    path: String,
+    helper: Option<AudioHelper>,
+    started: bool,
+    retry: OpenRetry,
+}
+
+impl NativeSpeaker {
+    pub fn new(path: String) -> Self {
+        Self { path, helper: None, started: false, retry: OpenRetry::default() }
+    }
+
+    /// Prewarm the process on format negotiation. Only a whole PCM packet opens AAudio.
+    pub fn prepare(&mut self) {
+        if self.helper.is_none() && self.retry.failures == 0 {
+            self.helper = AudioHelper::spawn(&self.path);
+        }
+    }
+
+    pub fn write(&mut self, rate: u32, passthrough: bool, pcm: &[i16], gain: Option<f32>) -> Result<(), i32> {
+        self.write_with(rate, passthrough, pcm, gain, xh_core::time::monotonic_s, AudioHelper::spawn)
+    }
+
+    fn write_with(
+        &mut self,
+        rate: u32,
+        passthrough: bool,
+        pcm: &[i16],
+        gain: Option<f32>,
+        now: impl FnOnce() -> f64,
+        spawn: impl FnOnce(&str) -> Option<AudioHelper>,
+    ) -> Result<(), i32> {
+        let send = |a: &AudioHelper, started: &mut bool| {
+            if !*started {
+                if passthrough {
+                    a.start_native_stereo()?;
+                } else {
+                    a.start(true, rate, 2)?;
+                }
+                *started = true;
+            }
+            a.write_native_with_gain(pcm, gain)
+        };
+        if let Some(a) = &self.helper {
+            match send(a, &mut self.started) {
+                Err(libc::EPIPE | libc::ECONNRESET | libc::ENOTCONN) => {
+                    crate::br_error!("ikernel: audio: speaker helper disconnected, replacing it on PCM");
+                    self.helper = None;
+                    self.started = false;
+                }
+                // Backpressure and bad packets do not mean the helper has exited.
+                result => return result,
+            }
+        }
+        // Retry this same packet once. Even a process which accepts a START and exits
+        // immediately must not trigger a fork per packet. Only incoming PCM drives retries.
+        let now = now();
+        if now < self.retry.next_at {
+            return Err(libc::EPIPE);
+        }
+        if now - self.retry.next_at >= OpenRetry::MAX_S {
+            self.retry = OpenRetry::default();
+        }
+        self.retry.failed(now);
+        self.helper = spawn(&self.path);
+        let a = self.helper.as_ref().ok_or(libc::ENODEV)?;
+        send(a, &mut self.started)?;
+        crate::br_info!("ikernel: audio: replacement speaker helper accepted {} frames", pcm.len() / 2);
+        Ok(())
+    }
+
+    pub fn stop(&mut self) {
+        if std::mem::take(&mut self.started) {
+            if let Some(a) = &self.helper {
+                let _ = a.stop(true);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_speaker_replaces_a_broken_pipe_and_replays_the_rejected_packet_once() {
+        fn pair() -> (AudioHelper, AudioHelper) {
+            let (a, b) = xh_core::fd::socket_pair(libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC).unwrap();
+            (AudioHelper::from_fd(a), AudioHelper::from_fd(b))
+        }
+        fn disconnect(peer: &AudioHelper) {
+            // SAFETY: the test owns the receiving socket. Shutdown also covers concurrent forks.
+            assert_eq!(unsafe { libc::shutdown(peer.fd.as_raw_fd(), libc::SHUT_RDWR) }, 0);
+        }
+        let (old, first) = pair();
+        let mut speaker = NativeSpeaker::new("oneios-audio".into());
+        speaker.helper = Some(old);
+        let pcm = [i16::MIN, i16::MAX, -1001, 101];
+        let mut buf = [0; RECV_BUF];
+        speaker.write(48_000, true, &pcm, None).unwrap();
+        assert_eq!(first.recv(&mut buf).unwrap().unwrap().0.kind, AU_START);
+        assert_eq!(first.recv(&mut buf).unwrap().unwrap().0.kind, AU_PCM);
+        disconnect(&first);
+
+        let (fresh, second) = pair();
+        speaker.write_with(48_000, true, &pcm, Some(0.5), || 100.0, |_| Some(fresh)).unwrap();
+        let (start, _) = second.recv(&mut buf).unwrap().unwrap();
+        assert_eq!(
+            (start.kind, start.output, start.channels, start.value, start.reserved),
+            (AU_START, 1, 2, 48_000, AU_START_PASSTHROUGH)
+        );
+        let (data, len) = second.recv(&mut buf).unwrap().unwrap();
+        assert_eq!((data.kind, data.value), (super::super::proto::AU_NATIVE_LEVEL_PCM, 0.5f32.to_bits()));
+        assert!(samples(&buf[AU_HEADER..AU_HEADER + len]).eq(pcm));
+        assert!(second.recv(&mut buf).unwrap().is_none());
+        speaker.write(48_000, true, &pcm, Some(0.0)).unwrap();
+        assert_eq!(second.recv(&mut buf).unwrap().unwrap().0.value, 0.0f32.to_bits());
+        assert_eq!(speaker.write(48_000, true, &pcm[..1], None), Err(libc::EINVAL));
+        assert!(speaker.started);
+
+        disconnect(&second);
+        let before_due = speaker.write_with(48_000, true, &pcm, None, || 100.1, |_| panic!("restart storm"));
+        assert_eq!(before_due, Err(libc::EPIPE));
+        assert_eq!(speaker.write_with(48_000, true, &pcm, None, || 100.5, |_| None), Err(libc::ENODEV));
+        assert_eq!(speaker.retry.next_at, 101.5);
+        let (fresh, last) = pair();
+        speaker.write_with(48_000, true, &pcm, None, || 101.5, |_| Some(fresh)).unwrap();
+        speaker.stop();
+        for kind in [AU_START, AU_PCM, AU_STOP] {
+            assert_eq!(last.recv(&mut buf).unwrap().unwrap().0.kind, kind);
+        }
+        assert!(last.recv(&mut buf).unwrap().is_none());
+    }
 
     #[test]
     fn native_start_and_pcm_preserve_exact_samples_without_changing_hosted_output() {

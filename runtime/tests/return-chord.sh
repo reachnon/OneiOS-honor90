@@ -21,6 +21,15 @@ export TEST_STAGE="$S"
 cat > "$T/bin/getevent" <<'SH'
 #!/bin/sh
 set -eu
+if [ "$1" = "-lq" ]; then
+    [ "$2" = /dev/input/event2 ]
+    echo "$$" > "$TEST_STAGE/getevent.pid"
+    case "$SCENARIO" in
+        key-healthy) printf '0001 KEY_VOLUMEUP DOWN\n'; exit 0 ;;
+        key-removed) while :; do :; done ;;
+        *) exit 2 ;;
+    esac
+fi
 [ "$1" = "-pl" ]
 n=$(cat "$TEST_STAGE/count")
 if [ "$#" -eq 1 ]; then
@@ -57,6 +66,20 @@ SH
 cat > "$T/bin/sleep" <<'SH'
 #!/bin/sh
 set -eu
+if [ "$1" = 1 ] && [ "$SCENARIO" = key-removed ]; then
+    n=$(($(cat "$TEST_STAGE/remove-count" 2>/dev/null || echo 0) + 1))
+    echo "$n" > "$TEST_STAGE/remove-count"
+    if [ "$n" -ge 2 ]; then
+        # The reader may start before getevent has written its pid; bound the wait.
+        n=0
+        while [ ! -s "$TEST_STAGE/getevent.pid" ] && [ "$n" -lt 20 ]; do
+            command sleep 0.05
+            n=$((n + 1))
+        done
+        rm -f "$ONEIOS_TEST_ROOT/dev/input/event2"
+    fi
+    exit 0
+fi
 [ "$1" = 0.5 ] || exit 0  # ask_return's wait; state is deliberately never running
 n=$(($(cat "$TEST_STAGE/count") + 1))
 echo "$n" > "$TEST_STAGE/count"
@@ -77,6 +100,25 @@ run() {
     esac || { echo "return-chord fixture failed: $SCENARIO (expected request=$2)" >&2; exit 1; }
     echo "return-chord: $SCENARIO OK"
 }
+run_key_reader() {
+    SCENARIO=$1; export SCENARIO
+    mkdir -p "$T/dev/input"
+    : > "$T/dev/input/event2"
+    echo test > "$S/control/keys/session"
+    rm -f "$S/control/keys/up" "$S/session/return.request" "$S/getevent.pid" "$S/remove-count"
+    sh "$SW" --keys /dev/input/event2 test
+    case "$SCENARIO" in
+        key-healthy) [ "$(cat "$S/control/keys/up")" = DOWN ] ;;
+        key-removed)
+            ge=$(cat "$S/getevent.pid")
+            [ ! -e "$S/session/return.request" ] && [ -n "$ge" ] && ! kill -0 "$ge" 2>/dev/null
+            ;;
+    esac || { echo "return-chord fixture failed: $SCENARIO" >&2; exit 1; }
+    echo "return-chord: $SCENARIO OK"
+}
+run_key_reader key-healthy
+run_key_reader key-removed
+
 run released no
 run one-sided no
 run failed no

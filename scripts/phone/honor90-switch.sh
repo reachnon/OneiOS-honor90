@@ -299,8 +299,26 @@ do_stop() {
     fi
 
     # Restore display composer + SurfaceFlinger first, then MagicOS zygote.
+    # Wait directly for the composer HAL registration instead of a blind sleep (and avoid
+    # full `lshal list` scans that can stall on unrelated vendor HALs).
     setprop ctl.start vendor.qti.hardware.display.composer 2>/dev/null || true
-    sleep 1
+    for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
+        [ "$(getprop init.svc.vendor.qti.hardware.display.composer 2>/dev/null || true)" = "running" ] && break
+        sleep 0.5 2>/dev/null || sleep 1
+    done
+    if grep -rqs 'android.hardware.graphics.composer3' /vendor/etc/vintf/ 2>/dev/null; then
+        for _ in 1 2 3 4 5 6 7 8 9 10; do
+            service check android.hardware.graphics.composer3.IComposer/default 2>/dev/null | grep -q "found" \
+                && ! service check android.hardware.graphics.composer3.IComposer/default 2>/dev/null | grep -q "not found" \
+                && break
+            sleep 0.5 2>/dev/null || sleep 1
+        done
+    else
+        timeout 10 lshal wait android.hardware.graphics.composer@2.1::IComposer/default >/dev/null 2>&1 \
+            || timeout 5 lshal list -i -S --types=b --neat 2>/dev/null \
+                | grep -Eq '^[[:space:]]*android\.hardware\.graphics\.composer@2\.[0-9]+::IComposer/default[[:space:]]+alive[[:space:]]*$' \
+            || true
+    fi
     setprop ctl.start surfaceflinger 2>/dev/null || true
     sleep 1
     if [ -f "$STAGE/session/takeover.stopped" ]; then
@@ -786,6 +804,26 @@ do_start() {
             fi
             if [ "${HONOR90_BASEBAND:-0}" = "1" ]; then
                 export ONEIOS_IKERNEL_BASEBAND=1
+                # Seed missing SMS notification migration marker (#580) without clobbering existing guest prefs.
+                # A freshly created empty bplist00 dictionary is 42 bytes (zero keys).
+                sms_plist="$STAGE/ikernel-root/private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist"
+                sms_size=0
+                [ -f "$sms_plist" ] && sms_size=$(wc -c < "$sms_plist" 2>/dev/null || echo 999)
+                if [ ! -L "$sms_plist" ] && { [ ! -e "$sms_plist" ] || [ "$sms_size" -le 42 ]; }; then
+                    mkdir -p "$(dirname "$sms_plist")" 2>/dev/null || true
+                    cat > "$sms_plist.tmp" <<'SMSPLIST'
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>kIMDPersistenceLastBuild</key>
+	<string>24B156</string>
+</dict>
+</plist>
+SMSPLIST
+                    chmod 600 "$sms_plist.tmp" 2>/dev/null || true
+                    mv -f "$sms_plist.tmp" "$sms_plist" 2>/dev/null || rm -f "$sms_plist.tmp"
+                fi
             fi
             if [ -x /data/adb/ksu/bin/busybox ]; then
                 exec /data/adb/ksu/bin/busybox setsid "$STAGE/runtime/bin/xnuhost" "$@"

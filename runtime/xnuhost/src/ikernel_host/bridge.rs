@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use onebridges::audio::{AudioBackend, AudioHelper};
+use onebridges::audio::{AudioBackend, AudioHelper, NativeSpeaker};
 use onebridges::brightness::{self as bright, Bright};
 use onebridges::sensors::{self as ssc, Kind as SensorKind};
 use onecamera::backend_hal::{
@@ -203,7 +203,7 @@ pub struct Bridge {
     thermal_als: Mutex<Option<ThermalAlsLink>>,
     battery: Arc<Mutex<Battery>>,
     volume: Arc<Volume>,
-    audio: Arc<Mutex<Option<AudioHelper>>>,
+    audio: Arc<Mutex<Option<NativeSpeaker>>>,
     mic: Mutex<Option<MicLink>>,
     haptic: Mutex<Option<HapticServer>>,
     camera: Mutex<Option<CameraServer>>,
@@ -292,6 +292,7 @@ impl Bridge {
             }),
         );
         let environment = Arc::new(Environment::new(panel.clone()));
+        let speaker = NativeSpeaker::new(format!("{}/oneios-audio", paths.bin));
         Arc::new(Bridge {
             panel,
             paths,
@@ -315,7 +316,7 @@ impl Bridge {
             thermal_als: Mutex::new(None),
             battery: Arc::new(Mutex::new(Battery::open())),
             volume: Arc::new(Volume::default()),
-            audio: Arc::new(Mutex::new(None)),
+            audio: Arc::new(Mutex::new(Some(speaker))),
             mic: Mutex::new(None),
             haptic: Mutex::new(None),
             camera: Mutex::new(None),
@@ -670,15 +671,10 @@ impl Bridge {
                 self.environment.replay();
             }
             Event::Audio(addr) => {
-                let (helper, volume, audio, control) = (
-                    format!("{}/oneios-audio", self.paths.bin),
-                    self.volume.clone(),
-                    self.audio.clone(),
-                    self.control.clone(),
-                );
+                let (volume, audio, control) = (self.volume.clone(), self.audio.clone(), self.control.clone());
                 let t = std::thread::Builder::new()
                     .name("xh-ik-audio".into())
-                    .spawn(move || devices::audio_main(addr, helper, volume, audio, control));
+                    .spawn(move || devices::audio_main(addr, volume, audio, control));
                 if let Err(e) = t {
                     loge!("ikernel: audio thread: {}", e);
                 }
@@ -699,6 +695,11 @@ impl Bridge {
     /// The readers stopped and the links closed (the end, before the children are killed). Twice is harmless.
     pub fn stop(&self) {
         self.stopped.store(true, Ordering::Release);
+        // Retire the slot before stopping other links. A late PCM packet cannot start a
+        // replacement during return, and the current helper can restore the live index.
+        if let Some(mut speaker) = self.audio.lock().unwrap_or_else(|e| e.into_inner()).take() {
+            speaker.stop();
+        }
         if let Some(mut mic) = self.mic.lock().unwrap_or_else(|e| e.into_inner()).take() {
             mic.stop();
         }
@@ -752,9 +753,6 @@ impl Bridge {
         }
         if let Some(mut h) = self.haptic.lock().unwrap_or_else(|e| e.into_inner()).take() {
             h.stop();
-        }
-        if let Some(a) = self.audio.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            let _ = a.stop(true);
         }
         if let Some(k) = self.kgsl.lock().unwrap_or_else(|e| e.into_inner()).take() {
             k.stop();
@@ -1530,5 +1528,23 @@ mod tests {
         assert_eq!(std::fs::read_to_string(torch_dir.join("brightness")).unwrap().trim(), "10");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stop_retires_the_speaker_before_a_late_audio_header() {
+        let bridge = Bridge::new(2, Paths::default());
+        let audio = bridge.audio.clone();
+        assert!(audio.lock().unwrap().is_some());
+        bridge.stop();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let link = audio.clone();
+        let worker = std::thread::spawn(move || devices::audio_main(addr, Arc::new(Volume::default()), link, None));
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        peer.write_all(&wire::AudioFormat { rate: 48_000, channels: 2, bits: 16 }.encode()).unwrap();
+        assert_eq!(peer.read(&mut [0]).unwrap(), 0, "retired speaker must close before PCM");
+        worker.join().unwrap();
+        assert!(audio.lock().unwrap().is_none());
     }
 }

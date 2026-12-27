@@ -1071,15 +1071,22 @@ while [ $n -lt 20 ]; do
     sleep 0.5; n=$((n + 1))
 done
 [ $n -lt 20 ] || failsafe "the display composer $COMPOSER_SVC did not restart (pid still '$C_OLD', $(getprop "init.svc.$COMPOSER_SVC"))"
+# SurfaceFlinger asks for the 2.1 base interface even on HIDL 2.4. Wait for
+# that instance directly. A full lshal list also calls unrelated HALs. On
+# the S23 and S23 Ultra (#625, #628) 20 timed scans took 72-73 s of Gate B.
+# Some vendor tools lack wait. Allow one bounded binderized list there, with
+# an explicit live status. A declared or unresponsive entry cannot pass.
+wait_hidl_composer() {
+    timeout 10 lshal wait android.hardware.graphics.composer@2.1::IComposer/default >/dev/null 2>&1 && return 0
+    timeout 5 lshal list -i -S --types=b --neat 2>/dev/null |
+        grep -Eq '^[[:space:]]*android\.hardware\.graphics\.composer@2\.[0-9]+::IComposer/default[[:space:]]+alive[[:space:]]*$'
+}
 # The vendor manifest says which composer interface this phone serves.
 if grep -rqs 'android.hardware.graphics.composer3' "$T/vendor/etc/vintf/"; then
     wait_found android.hardware.graphics.composer3.IComposer/default 10 || failsafe "the display composer did not come back"
 else
-    n=0
-    while [ $n -lt 20 ] && ! timeout 3 lshal list -i 2>/dev/null | grep -q 'android\.hardware\.graphics\.composer@[0-9.]*::IComposer/default'; do
-        sleep 0.5; n=$((n + 1))
-    done
-    [ $n -lt 20 ] || failsafe "the display composer (HIDL) did not come back"
+    wait_hidl_composer && [ "$(getprop "init.svc.$COMPOSER_SVC")" = running ] ||
+        failsafe "the display composer (HIDL) did not come back"
 fi
 # surfaceflinger was the old composer's client: it ends with it and init
 # starts it again. One that is still the old process after 5 s is restarted by

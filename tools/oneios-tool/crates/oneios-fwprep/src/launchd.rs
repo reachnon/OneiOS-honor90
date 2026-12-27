@@ -115,7 +115,11 @@ fn native_on_demand_services() -> Vec<&'static str> {
 const COMMCENTER: &str = "com.apple.CommCenter";
 const COMMCENTER_MOBILE_HELPER: &str = "com.apple.CommCenterMobileHelper";
 const CALLSERVICESD: &str = "com.apple.telephonyutilities.callservicesd";
-const CELLULAR_DISABLED_LABELS: &[&str] = &[COMMCENTER, COMMCENTER_MOBILE_HELPER, CALLSERVICESD];
+const IMAGENT: &str = "com.apple.imagent";
+const STATUSKIT: &str = "com.apple.StatusKitAgent";
+const CMFSYNC: &str = "com.apple.cmfsyncagent";
+const CELLULAR_DISABLED_LABELS: &[&str] =
+    &[COMMCENTER, COMMCENTER_MOBILE_HELPER, CALLSERVICESD, IMAGENT, STATUSKIT, CMFSYNC];
 
 pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     // Absent IOWatchdog, NVMe panic dump, CoreDevice TCP pairing, Neural Engine, SEP PRNG reseed.
@@ -225,10 +229,10 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     CALLSERVICESD,
     "com.apple.callverificationd",
     "com.apple.voicemail.vmd",
-    "com.apple.imagent",
-    "com.apple.StatusKitAgent",
+    IMAGENT,
+    STATUSKIT,
     "com.apple.sociallayerd",
-    "com.apple.cmfsyncagent",
+    CMFSYNC,
     // iCloud / Push / Apple ID / Store / TV / Books / GameCenter / Wallet / Finance.
     "com.apple.backupd",
     "com.apple.ind",

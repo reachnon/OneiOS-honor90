@@ -3411,8 +3411,15 @@ static NSDictionary *oneios_fetch_store_amd_headers(void)
     return @{@"X-Apple-AMD": otp, @"X-Apple-AMD-M": mid};
 }
 
-typedef id (*oneios_msg_id_t)(id, SEL);
-typedef id (*oneios_msg_id1_t)(id, SEL, id);
+/*
+ * ARC-safe objc_msgSend wrappers for dynamically looked-up AuthKit classes (+alloc / -init /
+ * -initWithDictionary:). Plain `id (*)(id, SEL)` casts lie to ARC: alloc/init return a +1 retained
+ * object and init consumes its receiver, so omitting NS_RETURNS_RETAINED / ns_consumed leaks or
+ * over-releases under -fobjc-arc.
+ */
+typedef NS_RETURNS_RETAINED id (*oneios_msg_alloc_t)(id, SEL);
+typedef NS_RETURNS_RETAINED id (*oneios_msg_init_t)(__attribute__((ns_consumed)) id, SEL);
+typedef NS_RETURNS_RETAINED id (*oneios_msg_init1_t)(__attribute__((ns_consumed)) id, SEL, id);
 
 static id oneios_build_ak_anisette_data(NSDictionary *hdrs)
 {
@@ -3421,8 +3428,8 @@ static id oneios_build_ak_anisette_data(NSDictionary *hdrs)
     Class cls = objc_getClass("AKAnisetteData");
     if (cls == Nil)
         return nil;
-    id allocObj = ((oneios_msg_id_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
-    id data = allocObj != nil ? ((oneios_msg_id_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+    id allocObj = ((oneios_msg_alloc_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+    id data = allocObj != nil ? ((oneios_msg_init_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
     if (data == nil)
         return nil;
     NSString *mid = hdrs[@"X-Apple-I-MD-M"];
@@ -3452,9 +3459,9 @@ static id oneios_build_ak_attestation_data(NSDictionary *hdrs)
     }
     if (attDict[@"X-Apple-I-MD"] == nil || attDict[@"X-Apple-I-MD-M"] == nil)
         return nil;
-    id allocObj = ((oneios_msg_id_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+    id allocObj = ((oneios_msg_alloc_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
     return allocObj != nil
-               ? ((oneios_msg_id1_t)objc_msgSend)(allocObj, sel_registerName("initWithDictionary:"), attDict)
+               ? ((oneios_msg_init1_t)objc_msgSend)(allocObj, sel_registerName("initWithDictionary:"), attDict)
                : nil;
 }
 
@@ -3466,8 +3473,8 @@ static id oneios_build_ak_baa_attestation_data(NSDictionary *hdrs)
     Class cls = objc_getClass("AKBAAAttestationData");
     if (cls == Nil)
         return nil;
-    id allocObj = ((oneios_msg_id_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
-    id baa = allocObj != nil ? ((oneios_msg_id_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
+    id allocObj = ((oneios_msg_alloc_t)objc_msgSend)((id)cls, sel_registerName("alloc"));
+    id baa = allocObj != nil ? ((oneios_msg_init_t)objc_msgSend)(allocObj, sel_registerName("init")) : nil;
     if (baa == nil)
         return nil;
     SEL updSel = sel_registerName("updateFromAnisetteData:");

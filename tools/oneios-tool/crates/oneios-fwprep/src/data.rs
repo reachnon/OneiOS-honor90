@@ -11,7 +11,10 @@ use plist::{Dictionary, Value};
 
 use crate::flags::FlagSet;
 use crate::launchd::{disabled_labels, ensure_own_jobs, is_watch, prune_launchd_cache, LAUNCHD_REENABLED_LABELS};
-use crate::plistx::{b, dict, int, marshal_xml_indent, s, str_field, strs, unmarshal, write_plist, write_xml_plist};
+use crate::plistx::{
+    b, dict, int, marshal_binary, marshal_xml, marshal_xml_indent, s, str_field, strs, unmarshal, write_plist,
+    write_xml_plist,
+};
 use crate::util::{
     chmod, errno_text, errorf, last_lines, mkdir_all, path_err, read_file, remove, remove_all, rename, symlink, touch,
     write_file_atomic, Error, Result,
@@ -216,6 +219,63 @@ pub fn clear_dont_lock_ever(v: &Path) -> Result<()> {
         return Ok(());
     }
     write_plist(path, &Value::Dictionary(map))
+}
+
+pub const NATIVE_CELLULAR_MIGRATION_PREFS: &str =
+    "private/var/mobile/Library/Preferences/com.apple.imdsmsrecordstore.plist";
+pub const NATIVE_CELLULAR_MIGRATION_KEY: &str = "kIMDPersistenceLastBuild";
+
+/// Insert a default key into an XML or binary plist dictionary without overwriting
+/// an existing key or changing the file's serialization format.
+pub fn preference_default(existing: Option<&[u8]>, key: &str, value: Value) -> Result<Option<Vec<u8>>> {
+    let mut values = match existing {
+        Some(raw) => {
+            unmarshal(raw)?.into_dictionary().ok_or_else(|| errorf!("{key} preferences require a dictionary"))?
+        }
+        None => Dictionary::new(),
+    };
+    if values.contains_key(key) {
+        return Ok(None);
+    }
+    values.insert(key.into(), value);
+    let plist = Value::Dictionary(values);
+    if existing.is_some_and(|raw| !raw.starts_with(b"bplist")) {
+        marshal_xml(&plist).map(Some)
+    } else {
+        marshal_binary(&plist).map(Some)
+    }
+}
+
+/// Seed the native-cellular SMS notification migration marker without replacing guest data.
+pub fn seed_native_cellular_migration(root: &Path, build: &str) -> Result<()> {
+    let mut dir = root.to_path_buf();
+    for name in Path::new(NATIVE_CELLULAR_MIGRATION_PREFS).parent().unwrap().components() {
+        dir.push(name);
+        match fs::symlink_metadata(&dir) {
+            Ok(info) if info.is_dir() => (),
+            Ok(_) => return Err(errorf!("expected a directory at {}", dir.display())),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&dir).map_err(path_err("mkdir", &dir))?;
+                chmod(&dir, 0o755)?;
+            }
+            Err(err) => return Err(path_err("lstat", &dir)(err)),
+        }
+    }
+    let path = root.join(NATIVE_CELLULAR_MIGRATION_PREFS);
+    let (existing, mode) = match fs::symlink_metadata(&path) {
+        Ok(info) if info.file_type().is_file() => {
+            use std::os::unix::fs::PermissionsExt;
+            (Some(fs::read(&path).map_err(path_err("read", &path))?), info.permissions().mode() & 0o777)
+        }
+        Ok(_) => return Err(errorf!("expected a regular file at {}", path.display())),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (None, 0o600),
+        Err(err) => return Err(path_err("lstat", &path)(err)),
+    };
+    if let Some(bytes) = preference_default(existing.as_deref(), NATIVE_CELLULAR_MIGRATION_KEY, s(build))? {
+        write_file_atomic(&path, &bytes)?;
+        chmod(&path, mode)?;
+    }
+    Ok(())
 }
 
 /// Ported hosted OneiOS `userland/config/prefs.toml` preferences for iPhone18,2 (24B156):
@@ -1187,5 +1247,54 @@ mod tests {
                 "{rel}"
             );
         }
+    }
+
+    #[test]
+    fn native_cellular_migration_preserves_format_and_explicit_values_and_rejects_bad_paths() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = TempDir::new();
+        let path = root.join(NATIVE_CELLULAR_MIGRATION_PREFS);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let xml = marshal_xml(&dict([("Other", s("keep"))])).unwrap();
+        fs::write(&path, &xml).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o640)).unwrap();
+        seed_native_cellular_migration(root.path(), "24C69").unwrap();
+        let raw = fs::read(&path).unwrap();
+        assert!(!raw.starts_with(b"bplist"));
+        let values = unmarshal(&raw).unwrap();
+        let values = values.as_dictionary().unwrap();
+        assert_eq!(values.get("Other"), Some(&s("keep")));
+        assert_eq!(values.get(NATIVE_CELLULAR_MIGRATION_KEY), Some(&s("24C69")));
+        assert_eq!(fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o640);
+
+        for input in [dict([]), dict([("Other", s("keep"))])] {
+            let binary = marshal_binary(&input).unwrap();
+            fs::write(&path, binary).unwrap();
+            seed_native_cellular_migration(root.path(), "24C69").unwrap();
+            let raw = fs::read(&path).unwrap();
+            assert!(raw.starts_with(b"bplist"));
+            let values = unmarshal(&raw).unwrap();
+            let values = values.as_dictionary().unwrap();
+            assert_eq!(values.get(NATIVE_CELLULAR_MIGRATION_KEY), Some(&s("24C69")));
+            assert_eq!(values.get("Other"), input.as_dictionary().unwrap().get("Other"));
+        }
+
+        let explicit = marshal_binary(&dict([(NATIVE_CELLULAR_MIGRATION_KEY, s("24B156"))])).unwrap();
+        fs::write(&path, &explicit).unwrap();
+        seed_native_cellular_migration(root.path(), "24C69").unwrap();
+        assert_eq!(fs::read(&path).unwrap(), explicit);
+
+        let malformed = b"not a plist";
+        fs::write(&path, malformed).unwrap();
+        assert!(seed_native_cellular_migration(root.path(), "24C69").is_err());
+        assert_eq!(fs::read(&path).unwrap(), malformed);
+
+        let outside_root = TempDir::new();
+        let outside = outside_root.join("outside.plist");
+        fs::write(&outside, &explicit).unwrap();
+        fs::remove_file(&path).unwrap();
+        symlink(&outside, &path).unwrap();
+        assert!(seed_native_cellular_migration(root.path(), "24C69").is_err());
+        assert_eq!(fs::read(&outside).unwrap(), explicit);
     }
 }

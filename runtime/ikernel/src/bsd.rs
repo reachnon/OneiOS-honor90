@@ -3071,11 +3071,10 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                 let cls = if args[0] != 0 { cbuf(&class) } else { c"com.apple.app-sandbox.read-write" };
                 let subj = cbuf(&subject);
                 let target_pid = args[5] as i32;
-                let mut tok = match sandbox::issue_extension(cls, args[1] as u32, subj, args[3], target_pid) {
+                let tok = match sandbox::issue_extension(cls, args[1] as u32, subj, args[3], target_pid) {
                     Ok(t) => t,
                     Err(e) => return Sys::fail(e),
                 };
-                tok.push(0);
                 if !bsd_sysctl::copy_out(args[4], tok.as_ptr().cast(), tok.len()) {
                     return Sys::fail(d::EFAULT_);
                 }

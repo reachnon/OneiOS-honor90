@@ -2096,7 +2096,23 @@ case "$MODE" in
         kd=$2 tok=$3
         KS="$CTL/keys"
         reader_start
-        getevent -lq "$kd" 2>/dev/null | while read -r typ code val rest; do
+        # A removed evdev fd can keep getevent alive in a tight error loop.
+        # Watch the path identity separately so only this device's reader dies.
+        key_stream() {
+            node="$T$kd"
+            identity=$(stat -c '%d:%i' "$node" 2>/dev/null) || return 0
+            getevent -lq "$kd" 2>/dev/null &
+            ge=$!
+            while command kill -0 "$ge" 2>/dev/null; do
+                current=$(stat -c '%d:%i' "$node" 2>/dev/null) || current=
+                [ "$current" = "$identity" ] || { command kill -TERM "$ge" 2>/dev/null; break; }
+                cur=""; IFS= read -r cur 2>/dev/null < "$KS/session" || :
+                [ "$cur" = "$tok" ] || { command kill -TERM "$ge" 2>/dev/null; break; }
+                sleep 1
+            done
+            wait "$ge" 2>/dev/null
+        }
+        key_stream | while read -r typ code val rest; do
             [ "$(cat "$KS/session" 2>/dev/null)" = "$tok" ] || reader_end
             case "$code" in KEY_VOLUMEUP) k=up ;; KEY_VOLUMEDOWN) k=down ;; *) continue ;; esac
             # DOWN and UP only (getevent -l's names, or the bare values). The

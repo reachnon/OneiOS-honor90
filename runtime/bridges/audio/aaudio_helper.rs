@@ -617,6 +617,29 @@ impl Ring {
         (self.ring.len() / 2) as u32
     }
 
+    fn rewind_native(
+        &mut self,
+        pending: &VecDeque<std::ops::Range<i64>>,
+        mut read: i64,
+        written: i64,
+        buffer_capacity: i32,
+    ) {
+        // After a pause the MMAP position can lag writes by more than the entire
+        // endpoint buffer (#623). Older accepted frames cannot still be in that
+        // buffer. Keep a partial write's unsent suffix beyond 'written' as well.
+        if self.continuous && buffer_capacity > 0 {
+            read = read.max(written.saturating_sub(i64::from(buffer_capacity)));
+        }
+        let left: u32 = pending.iter().map(|s| (s.end - s.start.max(read)).max(0) as u32).sum();
+        // A real overflow may have overwritten the oldest pending samples. Never rewind into new data.
+        let capacity = self.capacity_frames();
+        let restore = if self.discontinuity { 0 } else { left.min(capacity - self.count) };
+        self.stats.played = self.stats.played.saturating_sub(u64::from(left));
+        self.stats.dropped += u64::from(left - restore);
+        self.head = (self.head + capacity - restore) % capacity;
+        self.count += restore;
+    }
+
     /// The old writer has joined and rewound unread guest PCM. Make room for packets queued
     /// during close/open without letting that tail consume the new stream's burst budget.
     fn reserve_native_carry(&mut self) {
@@ -2309,16 +2332,10 @@ impl Helper {
             }
         }
         if !pending.is_empty() && self.ring().reopen != Reopen::None {
-            let read = d.stream.frames_read().min(d.stream.frames_written()).max(read_seen);
-            let left: u32 = pending.iter().map(|s| (s.end - s.start.max(read)).max(0) as u32).sum();
-            let mut r = self.ring();
-            // A real overflow may have overwritten the oldest pending samples. Never rewind into new data.
-            let capacity = r.capacity_frames();
-            let restore = if r.discontinuity { 0 } else { left.min(capacity - r.count) };
-            r.stats.played = r.stats.played.saturating_sub(u64::from(left));
-            r.stats.dropped += u64::from(left - restore);
-            r.head = (r.head + capacity - restore) % capacity;
-            r.count += restore;
+            let written = d.stream.frames_written();
+            let read = d.stream.frames_read().min(written).max(read_seen);
+            let capacity = d.stream.buffer_capacity();
+            self.ring().rewind_native(&pending, read, written, capacity);
         }
     }
 
@@ -3078,6 +3095,23 @@ mod raise_tests {
             assert!(r.guest_on);
             assert_eq!(r.count, 512);
         }
+    }
+
+    #[test]
+    fn native_mmap_stale_read_cannot_replay_a_full_ring_on_mixer_fallback() {
+        let mut r = Ring::new();
+        r.ring.resize(2 * NATIVE_RING_FRAMES as usize, 0);
+        r.continuous = true;
+        r.count = 6_144;
+        r.stats.played = 425_984;
+        // Report 143 had 75,776 frames outstanding at fallback with a 6,144-frame MMAP.
+        // Model a stale read, a full endpoint and 128 frames still waiting to be written.
+        let pending = VecDeque::from_iter(std::iter::once(356_352..425_984));
+        r.rewind_native(&pending, 356_352, 425_856, 6_144);
+        assert_eq!(r.count, 6_144 + 6_144 + 128);
+        assert_eq!(r.head, NATIVE_RING_FRAMES - 6_144 - 128);
+        assert_eq!(r.stats.played + u64::from(r.count), 432_128);
+        assert_eq!(r.stats.dropped, 0);
     }
 
     #[test]

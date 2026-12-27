@@ -18,7 +18,7 @@ use std::os::unix::net::UnixStream;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-use onebridges::audio::{proto::AU_MAX_FRAMES, AudioBackend, AudioHelper};
+use onebridges::audio::{proto::AU_MAX_FRAMES, NativeSpeaker};
 use onebridges::battery::{self as bat, Sample};
 use onecamera::link::Camera;
 use xh_core::{loge, logi};
@@ -322,9 +322,8 @@ fn pump_pcm(
 /// watchdog demote the stream before a single sample arrived on Boot 36.
 pub fn audio_main(
     addr: SocketAddr,
-    helper_path: String,
     volume: Arc<Volume>,
-    helper: Arc<Mutex<Option<AudioHelper>>>,
+    speaker: Arc<Mutex<Option<NativeSpeaker>>>,
     control: Option<ControlReporter>,
 ) {
     let mut s = match TcpStream::connect(addr) {
@@ -348,10 +347,9 @@ pub fn audio_main(
     logi!("ikernel: audio link: {} Hz, {} channels, {} bits", f.rate, f.channels, f.bits);
     let playable = f.bits == 16 && (1..=2).contains(&f.channels);
     if playable {
-        let mut hp = helper.lock().unwrap_or_else(|e| e.into_inner());
-        if hp.is_none() {
-            *hp = AudioHelper::spawn(&helper_path);
-        }
+        let mut slot = speaker.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(output) = slot.as_mut() else { return };
+        output.prepare();
     } else {
         loge!(
             "ikernel: audio link: {} bits x {} channels is not played (16-bit mono or stereo only)",
@@ -360,27 +358,17 @@ pub fn audio_main(
         );
     }
     let passthrough = f.rate == 48_000 && f.channels == 2 && f.bits == 16;
-    let mut started = false;
     let mut failed_frames = 0u64;
     let mut queued_frames = 0u64;
     let handoff = passthrough
         && std::env::var("ONEIOS_AUDIO_HOST_VOLUME").as_deref() == Ok("ios")
         && std::env::var_os("ONEIOS_IKERNEL_SPEAKER").is_some();
     pump_pcm(s, f, playable, &volume, handoff, |out, gain| {
-        let hp = helper.lock().unwrap_or_else(|e| e.into_inner());
-        let Some(a) = hp.as_ref() else { return };
-        let result = if started {
-            Ok(())
-        } else if passthrough {
-            a.start_native_stereo()
-        } else {
-            a.start(true, f.rate, 2)
+        let result = {
+            let mut slot = speaker.lock().unwrap_or_else(|e| e.into_inner());
+            let Some(output) = slot.as_mut() else { return };
+            output.write(f.rate, passthrough, out, gain)
         };
-        let result = result.and_then(|()| {
-            started = true;
-            a.write_native_with_gain(out, gain)
-        });
-        drop(hp);
         let frames = (out.len() / 2) as u64;
         match result {
             Ok(()) => {
@@ -400,9 +388,9 @@ pub fn audio_main(
             }
         }
     });
-    if started {
-        if let Some(a) = helper.lock().unwrap_or_else(|e| e.into_inner()).as_ref() {
-            let _ = a.stop(true);
+    if playable {
+        if let Some(output) = speaker.lock().unwrap_or_else(|e| e.into_inner()).as_mut() {
+            output.stop();
         }
     }
     if let Some(c) = &control {

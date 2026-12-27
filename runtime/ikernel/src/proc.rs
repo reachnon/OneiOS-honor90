@@ -3892,21 +3892,20 @@ pub fn issue_container(pid: i32, path_in: &CStr) {
 }
 
 /// Only a matching pending offer may become a new container. Return true
-/// for a consumed foreign offer that needs a separate, releasable handle.
+/// for a consumed foreign container token that needs a separate, releasable handle.
 pub fn consume_container(path_in: &CStr) -> bool {
     let t = table_ptr();
     // SAFETY: lock guards procs.
     unsafe {
         let _h = shm::Hold::new(&(*t).lock);
         let p = self_ptr();
-        if (*p).pending_container[0] == 0 || cbuf(&(*p).pending_container) != path_in {
-            return false;
+        if (*p).pending_container[0] != 0 && cbuf(&(*p).pending_container) == path_in {
+            if (*p).container[0] == 0 {
+                copy_cstr(&mut (*p).container, path_in.to_bytes());
+            }
+            (*p).pending_container[0] = 0;
         }
-        (*p).pending_container[0] = 0;
-        if (*p).container[0] == 0 {
-            copy_cstr(&mut (*p).container, path_in.to_bytes());
-        }
-        cbuf(&(*p).container) != path_in
+        (*p).container[0] != 0 && cbuf(&(*p).container) != path_in
     }
 }
 
@@ -6381,6 +6380,11 @@ pub(crate) mod tests {
         consume_container(c"/Users/test/Library/Containers/Other/Data");
         assert!(!container_of_pid(1, &mut cbuf_out));
         consume_container(c"/Users/test/Library/Containers/App/Data");
+        assert!(container_of_pid(1, &mut cbuf_out));
+        assert_eq!(cbuf(&cbuf_out), c"/Users/test/Library/Containers/App/Data");
+        // Foreign container tokens without a matching pending_container still grant an extension handle.
+        assert!(consume_container(c"/Users/test/Library/Containers/Other/Data"));
+        assert!(!consume_container(c"/Users/test/Library/Containers/App/Data"));
         assert!(container_of_pid(1, &mut cbuf_out));
         assert_eq!(cbuf(&cbuf_out), c"/Users/test/Library/Containers/App/Data");
         set_container(1, c"");

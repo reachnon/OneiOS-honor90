@@ -102,6 +102,15 @@ if grep -nE 'CLOCK_(THREAD|PROCESS)_CPUTIME_ID|thread_self(usage|counts)|proc_pi
   fail "the Metal stage edits and userland/metal must not read a CPU clock by syscall (backboardd's sandbox denies it)"
 fi
 
+# M-4: Under -fobjc-arc + OS_OBJECT_USE_OBJC=1, interposing xpc_connection_create_mach_service without
+# XPC_RETURNS_RETAINED emits objc_autoreleaseReturnValue and over-releases every XPC connection in every
+# injected process (AppStore, akd, Preferences: SIGSEGV / libdispatch API MISUSE over-release, #550/#608).
+grep -qF 'static XPC_RETURNS_RETAINED xpc_connection_t oneios_xpc_connection_create_mach_service(' \
+  tools/sapd/compat/OneiOSAppleID.mm \
+  || fail "OneiOSAppleID.mm must mark oneios_xpc_connection_create_mach_service XPC_RETURNS_RETAINED under ARC"
+grep -qF 'typedef NS_RETURNS_RETAINED id (*oneios_msg_alloc_t)(' tools/sapd/compat/OneiOSAppleID.mm \
+  || fail "OneiOSAppleID.mm must annotate dynamic alloc/init objc_msgSend casts with NS_RETURNS_RETAINED / ns_consumed"
+
 if [ "$bad" = 0 ]; then
   echo "invariants: ok"
 fi

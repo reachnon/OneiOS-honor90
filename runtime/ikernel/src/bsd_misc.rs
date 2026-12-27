@@ -151,7 +151,10 @@ fn personas() -> *mut PersonaTable {
         unsafe {
             let _hold = Hold::new(&(*t).lock);
             if (*t).n == 0 {
-                persona_fill(&mut (*t).info[0], 1000, 5, 501, b"mobile");
+                // usermanagerd derives UID 501's personal persona unique string as this UUID and skips
+                // kpersona_palloc when id 1000 already exists; containermanagerd validates queries by it
+                // and rejects mismatches with INVALID_PERSONA (76) during _container_init().
+                persona_fill(&mut (*t).info[0], 1000, 5, 501, b"FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5");
                 persona_fill(&mut (*t).info[1], 1001, 6, 0, b"systemproxy");
                 (*t).n = 2;
                 (*t).next_id = 2;
@@ -1033,6 +1036,25 @@ mod tests {
         let identity_results = [submit(1), submit(32768)];
         assert_eq!(proc::assume_identity(proc::kAuthIdNone, 0), 0);
         assert_eq!(identity_results, [Sys::fail(d::EPERM_); 2]);
+    }
+
+    #[test]
+    fn personal_persona_matches_usermanagerd_uid501_uuid() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        PERSONAS.store(ptr::null_mut(), Ordering::Release);
+        proc::init_first(27);
+        let p = crate::vm::test_guest_page();
+        const UID501_UUID: &[u8] = b"FEEDEEEE-DDDD-CCCC-BBBB-0000000001F5";
+        // SAFETY: guest page is private to this test.
+        unsafe {
+            write_guest(p + 704, 1000u32);
+            assert_eq!(persona_call(&[5, 0, p + 768, p + 704, 0, 0]), Sys::ok(0));
+            let info: [u8; 348] = read_guest(p + 768);
+            assert_eq!(u32::from_ne_bytes(info[344..348].try_into().unwrap()), 501);
+            assert_eq!(info[88..344].split(|&b| b == 0).next(), Some(UID501_UUID));
+            libc::munmap(p as *mut _, crate::vm::kPage as usize);
+        }
     }
 
     #[test]

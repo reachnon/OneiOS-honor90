@@ -8,11 +8,13 @@
 //! - [`stub`][]: the stub's region, trap pages and service page (C: stub_abi.h, gone with the C stub; the kernel never
 //!   included it, so this mirror and runtime/xnuhost/stub are its only copies)
 //! - [`free_report`][]: runtime/xnuhost/include/xnuhost/free_report.h and free_report_runs.h (kernel 0058, 0066)
+//! - [`wifi`][]: native scan records exchanged by xnuhost and iKernel over wifi.sock
 #![no_std]
 
 pub mod free_report;
 pub mod hostcall;
 pub mod stub;
+pub mod wifi;
 
 pub use hostcall::*;
 pub use stub::*;
