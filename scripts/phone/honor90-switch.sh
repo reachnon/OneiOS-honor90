@@ -327,8 +327,29 @@ do_stop() {
         done
         rm -f "$STAGE/session/takeover.stopped"
     fi
-    setprop ctl.start zygote 2>/dev/null || true
-    setprop ctl.start zygote_secondary 2>/dev/null || true
+    # Android init only runs zygote's `onrestart` list on ctl.restart, not ctl.stop+ctl.start.
+    # Restart wificond and netd before starting zygote so netd drops stale pre-takeover NetIds
+    # holding wlan0 (otherwise fresh system_server's NetId 100 gets EBUSY on wlan0, leaving
+    # table wlan0 empty and MagicOS stuck on "Connected, no internet").
+    # netd.rc has `onrestart restart zygote` + `zygote_secondary`, so wait briefly for it before
+    # falling back to explicit ctl.start.
+    setprop ctl.restart wificond 2>/dev/null || true
+    netd_old=$(pidof netd 2>/dev/null || true)
+    setprop ctl.restart netd 2>/dev/null || true
+    for _ in 1 2 3 4 5 6 7 8 9 10; do
+        netd_new=$(pidof netd 2>/dev/null || true)
+        if [ "$(getprop init.svc.netd 2>/dev/null || true)" = "running" ] \
+            && [ -n "$netd_new" ] && [ "$netd_new" != "$netd_old" ]; then
+            break
+        fi
+        sleep 0.5 2>/dev/null || sleep 1
+    done
+    for _ in 1 2 3 4 5 6; do
+        [ "$(getprop init.svc.zygote 2>/dev/null || true)" = "running" ] && break
+        sleep 0.5 2>/dev/null || sleep 1
+    done
+    [ "$(getprop init.svc.zygote 2>/dev/null || true)" = "running" ] || setprop ctl.start zygote 2>/dev/null || true
+    [ "$(getprop init.svc.zygote_secondary 2>/dev/null || true)" = "running" ] || setprop ctl.start zygote_secondary 2>/dev/null || true
     for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
         if [ "$(getprop init.svc.zygote)" = "running" ] \
             && service check activity 2>/dev/null | grep -q "found" \
