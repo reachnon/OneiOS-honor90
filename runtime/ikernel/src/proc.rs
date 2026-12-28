@@ -2734,6 +2734,104 @@ fn pressure_tier_for(path: &[u8], severe: bool, reserve_at_risk: bool, mac: bool
     .then_some(1)
 }
 
+/// Maximum concurrent live instances allowed for any single non-WebKit `.appex/` extension
+/// before older orphaned copies are reaped (prevents runaway respawn leaks such as
+/// `fileproviderd` restarting and leaking 180+ `PhotosFileProvider` copies / 5+ GiB RSS).
+const kMaxDupAppex: usize = 3;
+
+fn is_dup_capped_appex(path: &[u8]) -> bool {
+    if find(path, b".appex/").is_none() {
+        return false;
+    }
+    let Some(name) = path.rsplit(|b| *b == b'/').next() else { return false };
+    !matches!(
+        name,
+        b"com.apple.WebKit.WebContent"
+            | b"com.apple.WebKit.Networking"
+            | b"com.apple.WebKit.GPU"
+            | b"PhotosPosterProvider"
+    )
+}
+
+/// Returns the oldest excess `(pid, host_pid, path_hash, live_count)` entries for every
+/// duplicate `.appex/` group that exceeds `limit`, capped at `budget` kills per tick.
+fn select_excess_dup_appex(
+    entries: &[(i32, libc::pid_t, u64)],
+    limit: usize,
+    budget: usize,
+) -> Vec<(i32, libc::pid_t, u64, usize)> {
+    if entries.len() <= limit || budget == 0 {
+        return Vec::new();
+    }
+    let mut sorted: Vec<(u64, i32, libc::pid_t)> =
+        entries.iter().map(|&(pid, host, hash)| (hash, pid, host)).collect();
+    sorted.sort_unstable();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < sorted.len() && out.len() < budget {
+        let hash = sorted[i].0;
+        let mut j = i + 1;
+        while j < sorted.len() && sorted[j].0 == hash {
+            j += 1;
+        }
+        let count = j - i;
+        if count > limit {
+            for &(_, pid, host) in &sorted[i..j - limit] {
+                if out.len() >= budget {
+                    break;
+                }
+                out.push((pid, host, hash, count));
+            }
+        }
+        i = j;
+    }
+    out
+}
+
+fn shed_duplicate_appex() {
+    let t = table_ptr();
+    let mut entries: Vec<(i32, libc::pid_t, u64)> = Vec::new();
+    // SAFETY: t is the live shared process table; lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        for k in 0..kMaxProcs {
+            let p = addr_of!((*t).procs[k]);
+            if !(*p).used || (*p).exited || (*p).host_pid <= 0 || (*p).pid <= 1 {
+                continue;
+            }
+            let gp = cbuf(&(*p).path).to_bytes();
+            if !is_dup_capped_appex(gp) {
+                continue;
+            }
+            entries.push(((*p).pid, (*p).host_pid, ShedHistory::key(gp)));
+        }
+    }
+    let excess = select_excess_dup_appex(&entries, kMaxDupAppex, 16);
+    for (pid, host, hash, count) in excess {
+        let mut path_copy = [0u8; 512];
+        let killed = send_kill_if(pid, Some(host), KillRequest::jetsam(), |p| {
+            let gp = cbuf(&p.path).to_bytes();
+            if is_dup_capped_appex(gp) && ShedHistory::key(gp) == hash {
+                copy_cstr(&mut path_copy, gp);
+                true
+            } else {
+                false
+            }
+        })
+        .is_ok();
+        if killed {
+            logf!(
+                "ikernel: jetsam: pid %d (%s, host %d) shed as excess duplicate extension (%zu live, limit %zu)",
+                pid,
+                path_copy.as_ptr(),
+                host,
+                count,
+                kMaxDupAppex
+            );
+        }
+    }
+}
+
 fn shed_under_pressure() {
     let now = steady_now_ns();
     // Claim this second's look only when actually taking it: poll_children runs on every
@@ -2746,6 +2844,11 @@ fn shed_under_pressure() {
     if g_shed_last_ns.compare_exchange(last, now, Ordering::SeqCst, Ordering::SeqCst).is_err() {
         return;
     }
+
+    // Reap runaway orphaned duplicate `.appex/` extensions before they exhaust RAM and
+    // trigger OOM/kswapd storms (independent of the 12% pressure threshold and per-path
+    // 20 s ShedHistory cooldown).
+    shed_duplicate_appex();
 
     let mut total_kb: c_long = 0;
     let mut avail_kb: c_long = -1;
@@ -5482,6 +5585,39 @@ pub(crate) mod tests {
         assert_eq!(pressure_tier(b"/Applications/MobileSafari.app/MobileSafari", true, true), None);
         assert_eq!(pressure_tier(b"/usr/libexec/other", false, true), None);
         assert_eq!(pressure_tier(b"/usr/libexec/other", true, true), Some(1));
+    }
+
+    #[test]
+    fn duplicate_appex_guard_reaps_oldest_excess_and_spares_webkit() {
+        let pfp = b"/System/Library/ExtensionKit/Extensions/PhotosFileProvider.appex/PhotosFileProvider";
+        let setstore = b"/System/Library/PrivateFrameworks/CascadeSets.framework/XPCServices/SetStoreUpdateService.appex/SetStoreUpdateService";
+        let webkit = b"/System/Library/ExtensionKit/Extensions/com.apple.WebKit.WebContent.appex/com.apple.WebKit.WebContent";
+        let photos_poster = b"/System/Library/ExtensionKit/Extensions/PhotosPosterProvider.appex/PhotosPosterProvider";
+        assert!(is_dup_capped_appex(pfp));
+        assert!(is_dup_capped_appex(setstore));
+        assert!(!is_dup_capped_appex(webkit));
+        assert!(!is_dup_capped_appex(photos_poster));
+        assert!(!is_dup_capped_appex(b"/Applications/Preferences.app/Preferences"));
+
+        let h_pfp = ShedHistory::key(pfp);
+        let h_set = ShedHistory::key(setstore);
+        let entries = [
+            (205, 1205, h_pfp),
+            (201, 1201, h_pfp),
+            (203, 1203, h_pfp),
+            (202, 1202, h_pfp),
+            (204, 1204, h_pfp),
+            (301, 1301, h_set),
+            (302, 1302, h_set),
+            (303, 1303, h_set),
+        ];
+        // pfp has 5 live (> limit 3) -> oldest 2 (pid 201, 202) shed; set has 3 (<= limit 3) -> untouched.
+        assert_eq!(
+            select_excess_dup_appex(&entries, kMaxDupAppex, 16),
+            vec![(201, 1201, h_pfp, 5), (202, 1202, h_pfp, 5)]
+        );
+        // Budget cap is respected.
+        assert_eq!(select_excess_dup_appex(&entries, kMaxDupAppex, 1), vec![(201, 1201, h_pfp, 5)]);
     }
 
     #[test]

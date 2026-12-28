@@ -286,7 +286,7 @@ do_stop() {
     fi
 
     # Harvest any newly seen pipeline-trace keys into hot.list (prioritizing backboardd context=1
-    # and highest first_use_wait_ns, capped at 300 keys) so future boots warm them automatically.
+    # and highest first_use_wait_ns, capped at 450 keys) so future boots warm them automatically.
     if [ -s "$STAGE/logs/xnuhost.log" ] && [ -d "$STAGE/data/.cache/gpu-warmup" ]; then
         awk '
             /pipeline-trace/ && /key=[0-9a-f]{64}/ {
@@ -314,7 +314,7 @@ do_stop() {
             {
                 cat "$STAGE/session/harvested.keys"
                 [ -f "$STAGE/data/.cache/gpu-warmup/hot.list" ] && cat "$STAGE/data/.cache/gpu-warmup/hot.list"
-            } | awk 'length($0)==64 && !seen[$0]++ { print; if (++n >= 300) exit }' \
+            } | awk 'length($0)==64 && !seen[$0]++ { print; if (++n >= 450) exit }' \
               > "$STAGE/data/.cache/gpu-warmup/hot.list.new" 2>/dev/null || true
             if [ -s "$STAGE/data/.cache/gpu-warmup/hot.list.new" ]; then
                 mv -f "$STAGE/data/.cache/gpu-warmup/hot.list.new" "$STAGE/data/.cache/gpu-warmup/hot.list"
@@ -323,6 +323,16 @@ do_stop() {
             fi
         fi
         rm -f "$STAGE/session/harvested.keys"
+        # Prune stale warmup progress.* markers (keep 5 newest).
+        ls -1t "$STAGE/data/.cache/gpu-warmup"/progress.* 2>/dev/null | awk 'NR > 5' | while IFS= read -r pf; do
+            rm -f "$pf" 2>/dev/null || true
+        done
+    fi
+    # Prune dead old Turnip UUID pipeline blobs (keep 2 newest).
+    if [ -d "$STAGE/data/.cache/reims-vgpu-rt" ]; then
+        ls -1t "$STAGE/data/.cache/reims-vgpu-rt"/pipelines-* 2>/dev/null | awk 'NR > 2' | while IFS= read -r pb; do
+            rm -f "$pb" 2>/dev/null || true
+        done
     fi
 
     # Restore display composer + SurfaceFlinger first, then MagicOS zygote.
@@ -852,8 +862,17 @@ do_start() {
                     export REIMS_VGPU_PRECOMPILE="$STAGE/data/.cache/gpu-warmup"
                 fi
             fi
-            if [ "${HONOR90_GPU_WARMUP_TRACE:-0}" = "1" ]; then
+            if [ "${HONOR90_GPU_WARMUP_TRACE:-1}" != "0" ]; then
                 export REIMS_VGPU_PIPELINE_TRACE=1
+            fi
+            if [ -n "${HONOR90_IR3_SCHED_PRESSURE:-}" ]; then
+                export ONEIOS_IR3_SCHED_PRESSURE="$HONOR90_IR3_SCHED_PRESSURE"
+            fi
+            if [ -n "${HONOR90_IR3_RA_RETRY:-}" ]; then
+                export ONEIOS_IR3_RA_RETRY="$HONOR90_IR3_RA_RETRY"
+            fi
+            if [ -n "${HONOR90_IR3_TEX_BURST:-}" ]; then
+                export ONEIOS_IR3_TEX_BURST="$HONOR90_IR3_TEX_BURST"
             fi
             if [ -n "${HONOR90_GPU_WARMUP_MAX_MS:-}" ]; then
                 export REIMS_VGPU_PRECOMPILE_MAX_MS="$HONOR90_GPU_WARMUP_MAX_MS"

@@ -1,0 +1,795 @@
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+index e42660f..77ed824 100644
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -6,6 +6,9 @@
+  *    Rob Clark <robclark@freedesktop.org>
+  */
+ 
++#include <stdlib.h>
++#include <string.h>
++
+ #include "util/u_call_once.h"
+ #include "util/ralloc.h"
+ 
+@@ -372,6 +375,26 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+ 
+    compiler->reg_size_vec4 = dev_info->props.reg_size_vec4;
+ 
++   {
++      const char *env_sp = getenv("ONEIOS_IR3_SCHED_PRESSURE");
++      compiler->sched_pressure =
++         env_sp ? (strcmp(env_sp, "0") != 0 && env_sp[0] != '\0')
++                : (compiler->gen == 6);
++
++      const char *env_ra = getenv("ONEIOS_IR3_RA_RETRY");
++      compiler->ra_compress_retry =
++         env_ra ? (strcmp(env_ra, "0") != 0 && env_ra[0] != '\0')
++                : (compiler->gen == 6);
++
++      const char *env_tb = getenv("ONEIOS_IR3_TEX_BURST");
++      if (env_tb && env_tb[0] != '\0') {
++         unsigned long val = strtoul(env_tb, NULL, 10);
++         compiler->tex_burst = (val > 32) ? 32 : (unsigned)val;
++      } else {
++         compiler->tex_burst = (compiler->gen == 6) ? 8 : 0;
++      }
++   }
++
+    if (compiler->gen >= 4) {
+       /* need special handling for "flat" */
+       compiler->flat_bypass = true;
+diff --git a/src/freedreno/ir3/ir3_compiler.h b/src/freedreno/ir3/ir3_compiler.h
+index 8f3f85a..ce94c5a 100644
+--- a/src/freedreno/ir3/ir3_compiler.h
++++ b/src/freedreno/ir3/ir3_compiler.h
+@@ -62,6 +62,13 @@ struct ir3_compiler_options {
+ };
+ 
+ struct ir3_compiler {
++   /* Samples to issue back to back in separable blur blocks (0: off). */
++   unsigned tex_burst;
++   /* Bound pre-RA latency-hiding deferral by live GPR pressure (a6xx mergedregs). */
++   bool sched_pressure;
++   /* Dry-run tight merged-regs RA and retry with +1 vec4 on compress_regs_left(). */
++   bool ra_compress_retry;
++
+    struct fd_device *dev;
+    const struct fd_dev_id *dev_id;
+    uint8_t gen;
+diff --git a/src/freedreno/ir3/ir3_postsched.c b/src/freedreno/ir3/ir3_postsched.c
+index 4c7863d..e048fbf 100644
+--- a/src/freedreno/ir3/ir3_postsched.c
++++ b/src/freedreno/ir3/ir3_postsched.c
+@@ -631,6 +631,27 @@ sched_dag_init(struct ir3_postsched_ctx *ctx)
+    struct util_dynarray inputs;
+    util_dynarray_init(&inputs, ctx->mem_ctx);
+ 
++   /* Keep separable-blur texture bursts (ir3_sched.c sched_tex_burst) intact:
++    * every coordinate before the first sample, and samples in shader order.
++    * Guarded to kill-free blocks with >= 4 texture samples so ordinary shaders
++    * retain full post-RA scheduling freedom.
++    */
++   bool tex_burst = false;
++   if (ctx->v->compiler->tex_burst != 0) {
++      unsigned tex_count = 0;
++      bool has_kill = false;
++      foreach_instr (instr, &ctx->unscheduled_list) {
++         if (is_kill_or_demote(instr)) {
++            has_kill = true;
++            break;
++         }
++         if (is_tex(instr))
++            tex_count++;
++      }
++      tex_burst = !has_kill && tex_count >= 4;
++   }
++   struct ir3_instruction *last_tex = NULL;
++
+    /*
+     * Normal srcs won't be in SSA at this point, those are dealt with in
+     * calculate_forward_deps() and calculate_reverse_deps().  But we still
+@@ -640,6 +661,21 @@ sched_dag_init(struct ir3_postsched_ctx *ctx)
+    foreach_instr (instr, &ctx->unscheduled_list) {
+       struct ir3_postsched_node *n = instr->data;
+ 
++      if (tex_burst && is_tex(instr)) {
++         if (last_tex) {
++            struct ir3_postsched_node *ln = last_tex->data;
++            dag_add_edge_max_data(&ln->dag, &n->dag, 0);
++         } else {
++            foreach_instr (prev, &ctx->unscheduled_list) {
++               if (prev == instr)
++                  break;
++               struct ir3_postsched_node *pn = prev->data;
++               dag_add_edge_max_data(&pn->dag, &n->dag, 0);
++            }
++         }
++         last_tex = instr;
++      }
++
+       foreach_ssa_src_n (src, i, instr) {
+          if (src->block != instr->block)
+             continue;
+diff --git a/src/freedreno/ir3/ir3_ra.c b/src/freedreno/ir3/ir3_ra.c
+index 463cd70..45eb9e2 100644
+--- a/src/freedreno/ir3/ir3_ra.c
++++ b/src/freedreno/ir3/ir3_ra.c
+@@ -359,6 +359,14 @@ struct ra_ctx {
+    struct ra_block_state *blocks;
+ 
+    bool merged_regs;
++
++   /* Dry-run probe state used to detect compress_regs_left() shuffle storms
++    * before mutating IR so RA can retry with +1 vec4 of slack.
++    */
++   bool dry_run;
++   physreg_t *dry_def_physreg;
++   bool *dry_def_assigned;
++   unsigned compress_calls;
+ };
+ 
+ #define foreach_interval(interval, file)                                       \
+@@ -1048,6 +1056,7 @@ static physreg_t
+ compress_regs_left(struct ra_ctx *ctx, struct ra_file *file,
+                    struct ir3_register *reg)
+ {
++   ctx->compress_calls++;
+    unsigned reg_align = reg_elem_size(reg);
+    DECLARE_ARRAY(struct ra_removed_interval, intervals);
+    intervals_count = intervals_sz = 0;
+@@ -1446,13 +1455,30 @@ rpt_has_unique_merge_set(struct ir3_instruction *instr)
+  * and assign a new one, as this potentially reduces the number of movs needed
+  * for the as of yet unallocated regs.
+  */
+-void
+-ir3_ra_handle_unavailable_merge_set(struct ir3_register *reg)
++static bool
++ra_def_is_unassigned(struct ra_ctx *ctx, struct ir3_register *reg)
++{
++   if (ctx && ctx->dry_run)
++      return !ctx->dry_def_assigned[reg->name];
++   return reg->num == INVALID_REG;
++}
++
++static physreg_t
++ra_def_physreg(struct ra_ctx *ctx, struct ir3_register *def)
++{
++   if (ctx->dry_run)
++      return ctx->dry_def_physreg[def->name];
++   return ra_reg_get_physreg(def);
++}
++
++static void
++ir3_ra_handle_unavailable_merge_set_ctx(struct ra_ctx *ctx,
++                                        struct ir3_register *reg)
+ {
+    unsigned num_unallocated = 0;
+ 
+    for (unsigned i = 0; i < reg->merge_set->regs_count; i++) {
+-      if (reg->merge_set->regs[i]->num == INVALID_REG) {
++      if (ra_def_is_unassigned(ctx, reg->merge_set->regs[i])) {
+          num_unallocated++;
+ 
+          /* Only reset the preferred reg if there are at least two still
+@@ -1468,6 +1494,12 @@ ir3_ra_handle_unavailable_merge_set(struct ir3_register *reg)
+    }
+ }
+ 
++void
++ir3_ra_handle_unavailable_merge_set(struct ir3_register *reg)
++{
++   ir3_ra_handle_unavailable_merge_set_ctx(NULL, reg);
++}
++
+ /* This is the main entrypoint for picking a register. Pick a free register
+  * for "reg", shuffling around sources if necessary. In the normal case where
+  * "is_source" is false, this register can overlap with killed sources
+@@ -1499,7 +1531,7 @@ get_reg(struct ra_ctx *ctx, struct ra_file *file, struct ir3_register *reg)
+           get_reg_specified(ctx, file, reg, preferred_reg, false))
+          return preferred_reg;
+ 
+-      ir3_ra_handle_unavailable_merge_set(reg);
++      ir3_ra_handle_unavailable_merge_set_ctx(ctx, reg);
+    }
+ 
+    /* For repeated instructions whose merge set is unique (i.e., only used for
+@@ -1535,7 +1567,8 @@ get_reg(struct ra_ctx *ctx, struct ra_file *file, struct ir3_register *reg)
+     * potentially avoids needing (ss) syncs for write after read hazards for
+     * SFU instructions:
+     */
+-   if (is_sfu(reg->instr) || is_alu(reg->instr)) {
++   if (is_sfu(reg->instr) || is_alu(reg->instr) ||
++       (ctx->compiler->tex_burst && is_tex(reg->instr))) {
+       physreg_t src_reg = try_allocate_src(ctx, file, reg);
+       if (src_reg != (physreg_t)~0)
+          return src_reg;
+@@ -1574,9 +1607,11 @@ get_reg(struct ra_ctx *ctx, struct ra_file *file, struct ir3_register *reg)
+ }
+ 
+ static void
+-assign_reg(struct ir3_instruction *instr, struct ir3_register *reg,
+-           unsigned num)
++assign_reg(struct ra_ctx *ctx, struct ir3_instruction *instr,
++           struct ir3_register *reg, unsigned num)
+ {
++   if (ctx && ctx->dry_run)
++      return;
+    if (reg->flags & IR3_REG_ARRAY) {
+       reg->array.base = num;
+       if (reg->flags & IR3_REG_RELATIV)
+@@ -1629,7 +1664,11 @@ insert_dst(struct ra_ctx *ctx, struct ir3_register *dst)
+    if (!(dst->flags & IR3_REG_UNUSED))
+       ra_file_insert(file, interval);
+ 
+-   assign_reg(dst->instr, dst, ra_interval_get_num(interval));
++   if (ctx->dry_run) {
++      ctx->dry_def_physreg[dst->name] = ra_interval_get_physreg(interval);
++      ctx->dry_def_assigned[dst->name] = true;
++   }
++   assign_reg(ctx, dst->instr, dst, ra_interval_get_num(interval));
+ }
+ 
+ static void
+@@ -1716,7 +1755,7 @@ assign_src(struct ra_ctx *ctx, struct ir3_instruction *instr,
+       physreg = ra_interval_get_physreg(interval);
+    }
+ 
+-   assign_reg(instr, src, ra_physreg_to_num(physreg, src->flags));
++   assign_reg(ctx, instr, src, ra_physreg_to_num(physreg, src->flags));
+ 
+    if (src->flags & IR3_REG_FIRST_KILL)
+       ra_file_remove(file, interval);
+@@ -1731,6 +1770,11 @@ insert_parallel_copy_instr(struct ra_ctx *ctx, struct ir3_instruction *instr)
+    if (ctx->parallel_copies_count == 0)
+       return;
+ 
++   if (ctx->dry_run) {
++      ctx->parallel_copies_count = 0;
++      return;
++   }
++
+    struct ir3_instruction *pcopy = ir3_instr_create_at(
+       ir3_before_instr(instr), OPC_META_PARALLEL_COPY,
+       ctx->parallel_copies_count, ctx->parallel_copies_count);
+@@ -1743,7 +1787,7 @@ insert_parallel_copy_instr(struct ra_ctx *ctx, struct ir3_instruction *instr)
+                         (IR3_REG_HALF | IR3_REG_ARRAY | IR3_REG_SHARED));
+       reg->size = entry->interval->interval.reg->size;
+       reg->wrmask = entry->interval->interval.reg->wrmask;
+-      assign_reg(pcopy, reg, ra_interval_get_num(entry->interval));
++      assign_reg(ctx, pcopy, reg, ra_interval_get_num(entry->interval));
+    }
+ 
+    for (unsigned i = 0; i < ctx->parallel_copies_count; i++) {
+@@ -1754,7 +1798,7 @@ insert_parallel_copy_instr(struct ra_ctx *ctx, struct ir3_instruction *instr)
+                         (IR3_REG_HALF | IR3_REG_ARRAY | IR3_REG_SHARED));
+       reg->size = entry->interval->interval.reg->size;
+       reg->wrmask = entry->interval->interval.reg->wrmask;
+-      assign_reg(pcopy, reg, ra_physreg_to_num(entry->src, reg->flags));
++      assign_reg(ctx, pcopy, reg, ra_physreg_to_num(entry->src, reg->flags));
+    }
+ 
+    ctx->parallel_copies_count = 0;
+@@ -1957,6 +2001,10 @@ handle_precolored_input(struct ra_ctx *ctx, struct ir3_instruction *instr)
+    d("insert precolored dst %u physreg %u", instr->dsts[0]->name,
+      ra_interval_get_physreg(interval));
+ 
++   if (ctx->dry_run) {
++      ctx->dry_def_physreg[instr->dsts[0]->name] = physreg;
++      ctx->dry_def_assigned[instr->dsts[0]->name] = true;
++   }
+    ra_file_insert(file, interval);
+    interval->frozen = true;
+ }
+@@ -1984,7 +2032,12 @@ assign_input(struct ra_ctx *ctx, struct ir3_instruction *instr)
+    struct ra_file *file = ra_get_file(ctx, instr->dsts[0]);
+ 
+    if (instr->dsts[0]->num == INVALID_REG) {
+-      assign_reg(instr, instr->dsts[0], ra_interval_get_num(interval));
++      if (ctx->dry_run) {
++         ctx->dry_def_physreg[instr->dsts[0]->name] =
++            ra_interval_get_physreg(interval);
++         ctx->dry_def_assigned[instr->dsts[0]->name] = true;
++      }
++      assign_reg(ctx, instr, instr->dsts[0], ra_interval_get_num(interval));
+    } else {
+       interval->frozen = false;
+    }
+@@ -2073,7 +2126,7 @@ read_register(struct ra_ctx *ctx, struct ir3_block *block,
+       }
+    }
+ 
+-   return ra_reg_get_physreg(def);
++   return ra_def_physreg(ctx, def);
+ }
+ 
+ static void
+@@ -2114,7 +2167,7 @@ handle_live_out(struct ra_ctx *ctx, struct ir3_register *def)
+    struct ra_block_state *state = &ctx->blocks[ctx->block->index];
+    struct ra_interval *interval = ra_interval_get(ctx, def);
+    physreg_t physreg = ra_interval_get_physreg(interval);
+-   if (physreg != ra_reg_get_physreg(def)) {
++   if (physreg != ra_def_physreg(ctx, def)) {
+       if (!state->renames)
+          state->renames = _mesa_pointer_hash_table_create(ctx);
+       _mesa_hash_table_insert(state->renames, def, (void *)(uintptr_t)physreg);
+@@ -2157,13 +2210,18 @@ assign_phi(struct ra_ctx *ctx, struct ir3_instruction *phi)
+    struct ra_interval *interval = ra_interval_get(ctx, phi->dsts[0]);
+    assert(!interval->interval.parent);
+    unsigned num = ra_interval_get_num(interval);
+-   assign_reg(phi, phi->dsts[0], num);
++   if (ctx->dry_run) {
++      ctx->dry_def_physreg[phi->dsts[0]->name] =
++         ra_interval_get_physreg(interval);
++      ctx->dry_def_assigned[phi->dsts[0]->name] = true;
++   }
++   assign_reg(ctx, phi, phi->dsts[0], num);
+ 
+    /* Assign the parallelcopy sources of this phi */
+    for (unsigned i = 0; i < phi->srcs_count; i++) {
+       if (phi->srcs[i]->def) {
+-         assign_reg(phi, phi->srcs[i], num);
+-         assign_reg(phi, phi->srcs[i]->def, num);
++         assign_reg(ctx, phi, phi->srcs[i], num);
++         assign_reg(ctx, phi, phi->srcs[i]->def, num);
+       }
+    }
+ 
+@@ -2218,7 +2276,7 @@ insert_liveout_copy(struct ir3_block *block, physreg_t dst, physreg_t src,
+    struct ir3_register *dst_reg = ir3_dst_create(pcopy, INVALID_REG, flags);
+    dst_reg->wrmask = reg->wrmask;
+    dst_reg->size = reg->size;
+-   assign_reg(pcopy, dst_reg, ra_physreg_to_num(dst, reg->flags));
++   assign_reg(NULL, pcopy, dst_reg, ra_physreg_to_num(dst, reg->flags));
+ 
+    for (unsigned i = 0; i < old_pcopy_srcs; i++) {
+       pcopy->srcs[pcopy->srcs_count++] = old_pcopy->srcs[i];
+@@ -2227,7 +2285,7 @@ insert_liveout_copy(struct ir3_block *block, physreg_t dst, physreg_t src,
+    struct ir3_register *src_reg = ir3_src_create(pcopy, INVALID_REG, flags);
+    src_reg->wrmask = reg->wrmask;
+    src_reg->size = reg->size;
+-   assign_reg(pcopy, src_reg, ra_physreg_to_num(src, reg->flags));
++   assign_reg(NULL, pcopy, src_reg, ra_physreg_to_num(src, reg->flags));
+ 
+    if (old_pcopy)
+       list_del(&old_pcopy->node);
+@@ -2248,7 +2306,8 @@ insert_live_in_move(struct ra_ctx *ctx, struct ra_interval *interval)
+       physreg_t pred_reg = read_register(ctx, pred, interval->interval.reg);
+       if (pred_reg != physreg) {
+          assert(!(interval->interval.reg->flags & IR3_REG_SHARED));
+-         insert_liveout_copy(pred, physreg, pred_reg, interval->interval.reg);
++         if (!ctx->dry_run)
++            insert_liveout_copy(pred, physreg, pred_reg, interval->interval.reg);
+       }
+    }
+ }
+@@ -2326,8 +2385,9 @@ insert_live_out_move(struct ra_ctx *ctx, struct ra_interval *interval)
+ 
+       physreg_t new_reg = (physreg_t)(uintptr_t)entry->data;
+       if (new_reg != interval->physreg_start) {
+-         insert_liveout_copy(ctx->block, new_reg, interval->physreg_start,
+-                             interval->interval.reg);
++         if (!ctx->dry_run)
++            insert_liveout_copy(ctx->block, new_reg, interval->physreg_start,
++                                interval->interval.reg);
+       }
+    }
+ }
+@@ -2350,13 +2410,14 @@ insert_live_out_moves(struct ra_ctx *ctx)
+ }
+ 
+ static bool
+-has_merge_set_preferred_reg(struct ir3_register *reg)
++has_merge_set_preferred_reg(struct ra_ctx *ctx, struct ir3_register *reg)
+ {
+    assert(reg->merge_set);
+-   assert(reg->num != INVALID_REG);
++   if (!ctx->dry_run)
++      assert(reg->num != INVALID_REG);
+ 
+    return reg->merge_set->preferred_reg != (physreg_t)~0 &&
+-          ra_reg_get_physreg(reg) ==
++          ra_def_physreg(ctx, reg) ==
+              reg->merge_set->preferred_reg + reg->merge_set_offset;
+ }
+ 
+@@ -2396,17 +2457,18 @@ handle_block(struct ra_ctx *ctx, struct ir3_block *block)
+          }
+ 
+          struct ir3_register *dst = input->dsts[0];
+-         assert(dst->num != INVALID_REG);
++         if (!ctx->dry_run)
++            assert(dst->num != INVALID_REG);
+ 
+          physreg_t dst_end;
+ 
+-         if (dst->merge_set && has_merge_set_preferred_reg(dst)) {
++         if (dst->merge_set && has_merge_set_preferred_reg(ctx, dst)) {
+             /* Take the whole merge set into account to prevent its range being
+              * allocated for defs not part of the merge set.
+              */
+             dst_end = dst->merge_set->preferred_reg + dst->merge_set->size;
+          } else {
+-            dst_end = ra_reg_get_physreg(dst) + reg_size(dst);
++            dst_end = ra_def_physreg(ctx, dst) + reg_size(dst);
+          }
+ 
+          struct ra_file *file = ra_get_file(ctx, dst);
+@@ -2923,6 +2985,65 @@ ir3_ra(struct ir3_shader_variant *v)
+ 
+    ctx->full.start = ctx->half.start = ctx->shared.start = 0;
+ 
++   /* On a6xx merged-regs targets, calc_target_full_pressure() can pick a tight
++    * full.size (slack < 1 vec4) that forces compress_regs_left() to shuffle
++    * the entire register file into dozens of swz instructions (e.g. QuartzCore
++    * narrow_blur_15_frag_lph). Dry-run tight allocations without mutating IR;
++    * if compress_regs_left() fires, retry with +1 vec4 (8 half-regs) of slack.
++    */
++   if (v->compiler->ra_compress_retry &&
++       ctx->merged_regs &&
++       ctx->full.size >= max_pressure.full &&
++       ctx->full.size - max_pressure.full < 8 &&
++       ctx->full.size + 8 <= full_limit &&
++       ctx->full.size + 8 <= RA_FULL_SIZE) {
++      physreg_t *saved_pref =
++         ralloc_array(ctx, physreg_t, live->definitions_count);
++      for (unsigned i = 0; i < live->definitions_count; i++) {
++         struct ir3_register *def = live->definitions[i];
++         saved_pref[i] = (def && def->merge_set)
++                            ? def->merge_set->preferred_reg
++                            : (physreg_t)~0u;
++      }
++
++      ctx->dry_run = true;
++      ctx->dry_def_physreg =
++         rzalloc_array(ctx, physreg_t, live->definitions_count);
++      ctx->dry_def_assigned =
++         rzalloc_array(ctx, bool, live->definitions_count);
++      ctx->compress_calls = 0;
++
++      foreach_block (block, &v->ir->block_list)
++         handle_block(ctx, block);
++
++      unsigned dry_compress = ctx->compress_calls;
++
++      /* Restore merge-set preferred_reg and reset per-run RA state. */
++      for (unsigned i = 0; i < live->definitions_count; i++) {
++         struct ir3_register *def = live->definitions[i];
++         if (def && def->merge_set)
++            def->merge_set->preferred_reg = saved_pref[i];
++      }
++      ralloc_free(saved_pref);
++      ralloc_free(ctx->dry_def_physreg);
++      ralloc_free(ctx->dry_def_assigned);
++      ctx->dry_def_physreg = NULL;
++      ctx->dry_def_assigned = NULL;
++      memset(ctx->intervals, 0,
++             sizeof(*ctx->intervals) * live->definitions_count);
++      memset(ctx->blocks, 0, sizeof(*ctx->blocks) * live->block_count);
++      ctx->parallel_copies_count = 0;
++      ctx->full.start = ctx->half.start = ctx->shared.start = 0;
++      ctx->dry_run = false;
++      ctx->compress_calls = 0;
++
++      if (dry_compress > 0) {
++         ctx->full.size += 8;
++         d("retrying RA with full.size=%u after %u compress_regs_left() calls",
++           ctx->full.size, dry_compress);
++      }
++   }
++
+    foreach_block (block, &v->ir->block_list)
+       handle_block(ctx, block);
+ 
+diff --git a/src/freedreno/ir3/ir3_sched.c b/src/freedreno/ir3/ir3_sched.c
+index 5fbc460..9b5673f 100644
+--- a/src/freedreno/ir3/ir3_sched.c
++++ b/src/freedreno/ir3/ir3_sched.c
+@@ -7,10 +7,14 @@
+  */
+ 
+ #include "util/dag.h"
++#include "util/set.h"
+ #include "util/u_math.h"
+ 
+ #include "ir3.h"
+ #include "ir3_compiler.h"
++#include "ir3_ra.h"
++#undef d
++#undef di
+ 
+ #if MESA_DEBUG
+ #define SCHED_DEBUG (ir3_shader_debug & IR3_DBG_SCHEDMSGS)
+@@ -107,6 +111,9 @@ struct ir3_sched_ctx {
+     */
+    int sy_index, first_outstanding_sy_index;
+    int ss_index, first_outstanding_ss_index;
++   struct ir3_liveness *live;
++   int live_regs;
++   int pressure_limit;
+ };
+ 
+ struct ir3_sched_node {
+@@ -163,6 +170,7 @@ struct ir3_sched_node {
+ #define foreach_sched_node(__n, __list)                                        \
+    list_for_each_entry (struct ir3_sched_node, __n, __list, dag.link)
+ 
++static int live_delta(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr);
+ static void sched_node_init(struct ir3_sched_ctx *ctx,
+                             struct ir3_instruction *instr);
+ static void sched_node_add_dep(struct ir3_sched_ctx *ctx,
+@@ -407,6 +415,9 @@ schedule(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+       ctx->remaining_kills--;
+    }
+ 
++   if (ctx->pressure_limit > 0)
++      ctx->live_regs = MAX2(0, ctx->live_regs + live_delta(ctx, instr));
++
+    struct ir3_sched_node *n = instr->data;
+ 
+    /* If this instruction is a meta:collect src, mark the remaining
+@@ -672,6 +683,75 @@ new_regs(struct ir3_instruction *instr)
+    return regs;
+ }
+ 
++static unsigned
++reg_units(struct ir3_instruction *instr)
++{
++   unsigned regs = 0;
++   bool merged = instr->block->shader->compiler->gen >= 6;
++
++   foreach_dst (dst, instr) {
++      if (!is_dest_gpr(dst) || (dst->flags & IR3_REG_SHARED))
++         continue;
++      regs += merged ? reg_size(dst) : reg_elems(dst);
++   }
++
++   return regs;
++}
++
++static bool
++is_only_nonscheduled_use_in_block(struct ir3_instruction *instr,
++                                  struct ir3_instruction *use,
++                                  struct ir3_block *block)
++{
++   foreach_ssa_use (other_use, instr) {
++      if (other_use->block == block && other_use != use &&
++          !is_scheduled(other_use))
++         return false;
++   }
++
++   return true;
++}
++
++static int
++live_delta(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
++{
++   int delta =
++      (!instr->uses || instr->uses->entries == 0) ? 0 : (int)reg_units(instr);
++
++   foreach_ssa_src_n (src, n, instr) {
++      if (__is_false_dep(instr, n))
++         continue;
++
++      /* Deduplicate repeated SSA sources (e.g. mul x, x) so a killed operand
++       * is only subtracted once.
++       */
++      bool dup = false;
++      for (unsigned prev = 0; prev < n; prev++) {
++         if (!__is_false_dep(instr, prev) && instr->srcs[prev]->def &&
++             instr->srcs[prev]->def->instr == src) {
++            dup = true;
++            break;
++         }
++      }
++      if (dup)
++         continue;
++
++      if (instr->block == src->block) {
++         if (is_only_nonscheduled_use(src, instr))
++            delta -= (int)reg_units(src);
++      } else if (ctx->live && src->dsts_count > 0 &&
++                 (src->dsts[0]->flags & IR3_REG_SSA) &&
++                 src->dsts[0]->name < ctx->live->definitions_count &&
++                 !BITSET_TEST(ctx->live->live_out[ctx->block->index],
++                              src->dsts[0]->name) &&
++                 is_only_nonscheduled_use_in_block(src, instr, ctx->block)) {
++         delta -= (int)reg_units(src);
++      }
++   }
++
++   return delta;
++}
++
+ /* find net change to live values if instruction were scheduled: */
+ static int
+ live_effect(struct ir3_instruction *instr)
+@@ -733,10 +813,14 @@ should_defer(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr)
+     * and prevents unacceptably large increases in register pressure from too
+     * many outstanding texture instructions.
+     */
+-   if (ctx->sy_index - ctx->first_outstanding_sy_index >= 8 && is_sy_producer(instr))
++   int max_inflight =
++      (ctx->pressure_limit > 0 && ctx->live_regs >= ctx->pressure_limit) ? 2 : 8;
++   if (ctx->sy_index - ctx->first_outstanding_sy_index >= max_inflight &&
++       is_sy_producer(instr))
+       return true;
+ 
+-   if (ctx->ss_index - ctx->first_outstanding_ss_index >= 8 && is_ss_producer(instr))
++   if (ctx->ss_index - ctx->first_outstanding_ss_index >= max_inflight &&
++       is_ss_producer(instr))
+       return true;
+ 
+    if (writes_addr0(instr) && ctx->addr0)
+@@ -847,7 +931,10 @@ choose_instr_dec(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes,
+       return chosen;
+    }
+ 
+-   return choose_instr_inc(ctx, notes, defer, true);
++   if (ctx->pressure_limit <= 0 || ctx->live_regs < ctx->pressure_limit)
++      return choose_instr_inc(ctx, notes, defer, true);
++
++   return NULL;
+ }
+ 
+ enum choose_instr_inc_rank {
+@@ -998,6 +1085,16 @@ choose_instr(struct ir3_sched_ctx *ctx, struct ir3_sched_notes *notes)
+    if (chosen)
+       return chosen->instr;
+ 
++   if (ctx->pressure_limit > 0 && ctx->live_regs >= ctx->pressure_limit) {
++      chosen = choose_instr_inc(ctx, notes, true, true);
++      if (chosen)
++         return chosen->instr;
++
++      chosen = choose_instr_inc(ctx, notes, false, true);
++      if (chosen)
++         return chosen->instr;
++   }
++
+    chosen = choose_instr_inc(ctx, notes, false, false);
+    if (chosen)
+       return chosen->instr;
+@@ -1245,6 +1342,103 @@ sched_dag_destroy(struct ir3_sched_ctx *ctx)
+    ctx->dag = NULL;
+ }
+ 
++/* Mark INSTR and everything in this block it still waits for. False if that
++ * includes a texture/SFU producer, kill/demote, or addr/pred writer.
++ */
++static bool
++tex_burst_mark(struct ir3_sched_ctx *ctx, struct ir3_instruction *instr,
++               struct set *cand)
++{
++   if (instr->block != ctx->block || is_scheduled(instr) ||
++       _mesa_set_search(cand, instr))
++      return true;
++   if (is_sy_producer(instr) || is_ss_producer(instr) ||
++       is_kill_or_demote(instr) || writes_addr0(instr) || writes_addr1(instr) ||
++       writes_pred(instr))
++      return false;
++   _mesa_set_add(cand, instr);
++   foreach_ssa_src (src, instr) {
++      if (!tex_burst_mark(ctx, src, cand))
++         return false;
++   }
++   return true;
++}
++
++/* Separable blur burst scheduling: in a kill-free block with >= 4 texture
++ * samples whose coordinates depend on no other sample, schedule all coordinate
++ * computations first and then up to compiler->tex_burst samples back to back
++ * in shader order (respecting check_instr). With RA reusing a sample's killed
++ * coordinate registers, consecutive taps issue without interleaving waves and
++ * evicting shared TP L1 texels.
++ */
++static void
++sched_tex_burst(struct ir3_sched_ctx *ctx)
++{
++   unsigned max = ctx->compiler->tex_burst;
++   if (!max || ctx->remaining_kills > 0)
++      return;
++
++   while (true) {
++      struct set *marked = _mesa_pointer_set_create(ctx);
++      struct ir3_instruction *tex[32];
++      unsigned n = 0;
++
++      foreach_instr (instr, &ctx->unscheduled_list) {
++         if (!is_tex(instr) || n >= MIN2(max, ARRAY_SIZE(tex)))
++            continue;
++         struct set *cand = _mesa_pointer_set_create(ctx);
++         bool ok = true;
++         foreach_ssa_src (src, instr) {
++            if (!tex_burst_mark(ctx, src, cand)) {
++               ok = false;
++               break;
++            }
++         }
++         if (ok) {
++            set_foreach (cand, entry)
++               _mesa_set_add(marked, entry->key);
++            tex[n++] = instr;
++         }
++         _mesa_set_destroy(cand, NULL);
++      }
++
++      if (n < 4) {
++         _mesa_set_destroy(marked, NULL);
++         return;
++      }
++
++      /* Drain ready coordinate instructions in topological waves. */
++      bool coord_progress;
++      do {
++         coord_progress = false;
++         foreach_instr_safe (instr, &ctx->unscheduled_list) {
++            struct ir3_sched_node *node = instr->data;
++            struct ir3_sched_notes notes = {0};
++            if (_mesa_set_search(marked, instr) &&
++                node->dag.parent_count == 0 &&
++                check_instr(ctx, &notes, instr)) {
++               schedule(ctx, instr);
++               coord_progress = true;
++            }
++         }
++      } while (coord_progress);
++
++      unsigned done = 0;
++      for (unsigned i = 0; i < n; i++) {
++         struct ir3_sched_node *node = tex[i]->data;
++         struct ir3_sched_notes notes = {0};
++         if (!is_scheduled(tex[i]) && node->dag.parent_count == 0 &&
++             check_instr(ctx, &notes, tex[i])) {
++            schedule(ctx, tex[i]);
++            done++;
++         }
++      }
++      _mesa_set_destroy(marked, NULL);
++      if (!done)
++         return;
++   }
++}
++
+ static void
+ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
+ {
+@@ -1257,6 +1451,18 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
+    ctx->ss_delay = 0;
+    ctx->sy_index = ctx->first_outstanding_sy_index = 0;
+    ctx->ss_index = ctx->first_outstanding_ss_index = 0;
++   ctx->live_regs = 0;
++   if (ctx->live) {
++      unsigned name;
++      bool merged = ctx->compiler->gen >= 6;
++      BITSET_FOREACH_SET (name, ctx->live->live_in[block->index],
++                          ctx->live->definitions_count) {
++         struct ir3_register *reg = ctx->live->definitions[name];
++         if (!is_dest_gpr(reg) || (reg->flags & IR3_REG_SHARED))
++            continue;
++         ctx->live_regs += merged ? reg_size(reg) : reg_elems(reg);
++      }
++   }
+ 
+    /* The terminator has to stay at the end. Instead of trying to set up
+     * dependencies to achieve this, it's easier to just remove it now and add it
+@@ -1305,6 +1511,8 @@ sched_block(struct ir3_sched_ctx *ctx, struct ir3_block *block)
+       if (instr->opc == OPC_PUSH_CONSTS_LOAD_MACRO)
+          schedule(ctx, instr);
+ 
++   sched_tex_burst(ctx);
++
+    while (!list_is_empty(&ctx->unscheduled_list)) {
+       struct ir3_sched_notes notes = {0};
+       struct ir3_instruction *instr;
+@@ -1357,6 +1565,10 @@ ir3_sched(struct ir3 *ir)
+ 
+    ctx->ir = ir;
+    ctx->compiler = ir->compiler;
++   if (ctx->compiler->sched_pressure) {
++      ctx->live = ir3_calc_liveness(ctx, ir);
++      ctx->pressure_limit = MAX2(16, (int)(ctx->compiler->reg_size_vec4 * 5 / 8));
++   }
+ 
+    foreach_block (block, &ir->block_list) {
+       foreach_instr (instr, &block->instr_list) {
