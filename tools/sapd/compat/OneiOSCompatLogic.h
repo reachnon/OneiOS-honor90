@@ -449,6 +449,30 @@ static inline int oneios_store_should_auto_download_stdq_c(int is_iap, int statu
     return pricing_parameters == NULL || pricing_parameters[0] == '\0' || strcmp(pricing_parameters, "STDQ") == 0;
 }
 
+/* Loopback sapd transient connect-refused retry policy (e.g. while sapd is starting/respawning). */
+#define ONEIOS_SAPD_CONNECT_RETRY_MAX 6
+#define ONEIOS_SAPD_CONNECT_RETRY_DELAY_MS 500
+#define ONEIOS_NSURL_ERROR_CANNOT_CONNECT_TO_HOST (-1004L)
+
+static inline int oneios_sapd_should_retry_connect_c(const char *error_domain, long error_code, int attempt)
+{
+    if (!error_domain || attempt < 0 || attempt + 1 >= ONEIOS_SAPD_CONNECT_RETRY_MAX)
+        return 0;
+    return !strcmp(error_domain, "NSURLErrorDomain") && error_code == ONEIOS_NSURL_ERROR_CANNOT_CONNECT_TO_HOST;
+}
+
+/* Private Access Token (PAT) 30 s timeout bypass policy (enabled by default, ONEIOS_NO_PAT_BYPASS=1 disables). */
+static inline int oneios_appleid_pat_bypass_enabled_c(const char *env_no_pat_bypass)
+{
+    return !(env_no_pat_bypass && !strcmp(env_no_pat_bypass, "1"));
+}
+
+/* Fail-closed SSV/Mescal policy: do not fall back to broken native FairPlay SAP crypto unless opted in. */
+static inline int oneios_appleid_allow_native_mescal_fallback_c(const char *env_allow_fallback)
+{
+    return (env_allow_fallback && !strcmp(env_allow_fallback, "1")) ? 1 : 0;
+}
+
 /* --- Objective-C method type encodings: "is this the ABI the hook was written for?" --- */
 
 /* BOOL: `B` (the modern bool) or `c` (char, what older frameworks declare). */

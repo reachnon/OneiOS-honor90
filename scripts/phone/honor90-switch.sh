@@ -397,6 +397,16 @@ do_stop() {
     done
 
     # Re-enable Honor kernel watchdogs and restore Qualcomm core_ctl, KGSL bus_split, aptouch_daemon, FAS, WALT.
+    if [ -f "$STAGE/session/prev_hung_task_panic" ]; then
+        prev_htp=$(cat "$STAGE/session/prev_hung_task_panic" 2>/dev/null || echo 1)
+        [ -w /proc/sys/kernel/hung_task_panic ] && echo "$prev_htp" > /proc/sys/kernel/hung_task_panic 2>/dev/null || true
+        rm -f "$STAGE/session/prev_hung_task_panic"
+    fi
+    if [ -f "$STAGE/session/prev_ctl_hung_panic" ]; then
+        prev_chp=$(cat "$STAGE/session/prev_ctl_hung_panic" 2>/dev/null || echo on)
+        [ -w /sys/kernel/hungtask/ctl_hung_task_panic ] && echo "$prev_chp" > /sys/kernel/hungtask/ctl_hung_task_panic 2>/dev/null || true
+        rm -f "$STAGE/session/prev_ctl_hung_panic"
+    fi
     [ -w /sys/kernel/hungtask/enable ] && echo on > /sys/kernel/hungtask/enable 2>/dev/null || true
     [ -w /proc/hangdetect/userpet_disable ] && echo 0 > /proc/hangdetect/userpet_disable 2>/dev/null || true
     if [ -f "$STAGE/session/prev_bus_split" ]; then
@@ -552,9 +562,18 @@ do_start() {
     input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
     echo 2800 > /sys/class/backlight/panel0-backlight/brightness 2>/dev/null || true
 
-    # Pause Honor kernel userspace watchdogs while zygote/system_server are stopped.
+    # Pause Honor kernel userspace watchdogs and Linux hung_task_panic (default 30s panic on Honor 90)
+    # while zygote/system_server are stopped so a transient D-state wait cannot trigger AP_S_PANIC.
     [ -w /proc/hangdetect/userpet_disable ] && echo 1 > /proc/hangdetect/userpet_disable 2>/dev/null || true
     [ -w /sys/kernel/hungtask/enable ] && echo off > /sys/kernel/hungtask/enable 2>/dev/null || true
+    if [ -w /sys/kernel/hungtask/ctl_hung_task_panic ]; then
+        cat /sys/kernel/hungtask/ctl_hung_task_panic > "$STAGE/session/prev_ctl_hung_panic" 2>/dev/null || true
+        echo off > /sys/kernel/hungtask/ctl_hung_task_panic 2>/dev/null || true
+    fi
+    if [ -w /proc/sys/kernel/hung_task_panic ]; then
+        cat /proc/sys/kernel/hung_task_panic > "$STAGE/session/prev_hung_task_panic" 2>/dev/null || true
+        echo 0 > /proc/sys/kernel/hung_task_panic 2>/dev/null || true
+    fi
 
     # Ensure display + Honor THP0 touch IC are awake (not in AOD/sleep) before stopping MagicOS.
     if command -v input >/dev/null 2>&1; then
@@ -628,7 +647,11 @@ do_start() {
         fi
     done
     : > "$STAGE/session/prev_walt_hispeed"
-    VM_SWAPPINESS="${HONOR90_SWAPPINESS:-0}"
+    # Keep mild zram swappiness (20, not 0) on 8 GB Honor 90: hyperhold_zswapd stays paused so
+    # hot SpringBoard/backboardd pages are not paged out at idle, while heavy multi-app sessions
+    # (Safari + Photos + App Store + Files) can offload cold anonymous pages instead of thrashing
+    # dyld_shared_cache file pages in direct reclaim (300%+ sys CPU stalls).
+    VM_SWAPPINESS="${HONOR90_SWAPPINESS:-20}"
     VM_VFS_PRESSURE="${HONOR90_VFS_CACHE_PRESSURE:-20}"
     DDR_BOOST_FREQ="${HONOR90_DDR_BOOST_FREQ:-}"
     for wpair in \
@@ -854,6 +877,10 @@ do_start() {
             fi
             if [ "${HONOR90_KB_CACHE_LOG:-0}" = "1" ]; then
                 export ONEIOS_KB_CACHE_LOG=1
+            fi
+            if [ -n "${HONOR90_HEIC_VT:-}" ]; then
+                export IKERNEL_HEIC_VT="$HONOR90_HEIC_VT"
+                export ONEIOS_HEIC_VT="$HONOR90_HEIC_VT"
             fi
             if [ "${HONOR90_GPU_WARMUP:-auto}" != "0" ]; then
                 if [ -n "${HONOR90_GPU_WARMUP_DIR:-}" ]; then

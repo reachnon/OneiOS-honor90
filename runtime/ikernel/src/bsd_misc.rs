@@ -545,6 +545,37 @@ fn persona_find(t: *mut PersonaTable, a: &[u64]) -> Sys {
     Sys::ok(0)
 }
 
+/// Returns whether a process whose own persona is `persona_id` may adopt another persona from a
+/// thread Mach voucher (XNU `bank` / `current_persona_get()` multi-persona rule).
+///
+/// Unassigned (`kNoPersona`), `PERSONA_PRIV` (3), `PERSONA_SYSTEM` (4), `PERSONA_SYSTEM_PROXY` (6),
+/// and `PERSONA_SYS_EXT` (7) daemons (such as `fileproviderd`, `bird`, `cloudd`, `cfprefsd`) are
+/// multi-persona services that legitimately adopt a client's personal persona (`1000`).
+/// Single-user apps and app extensions spawned into a personal/user persona (`PERSONA_DEFAULT` (5),
+/// `PERSONA_GUEST` (1), `PERSONA_MANAGED` (2), `PERSONA_ENTERPRISE` (8) — such as
+/// `PhotosFileProvider`, `WidgetRenderer_Default`, `Spotlight`) must keep their own persona and
+/// never let an incoming `PERSONA_SYSTEM_PROXY` (`200`) XPC voucher overwrite it.
+pub(crate) fn proc_can_adopt_persona(persona_id: u32) -> bool {
+    if persona_id == proc::kNoPersona {
+        return true;
+    }
+    let t = personas();
+    if t.is_null() {
+        return true;
+    }
+    // SAFETY: t is the shared PersonaTable; fields are accessed only while _hold holds its lock.
+    let _hold = unsafe { Hold::new(&(*t).lock) };
+    let n = unsafe { (*t).n as usize };
+    let info = unsafe { &(*t).info };
+    for e in &info[..n] {
+        if u32::from_ne_bytes(e[4..8].try_into().unwrap()) == persona_id {
+            let kind = i32::from_ne_bytes(e[8..12].try_into().unwrap());
+            return matches!(kind, 3 | 4 | 6 | 7);
+        }
+    }
+    true
+}
+
 fn persona_call(th: *mut crate::signals::ThreadHost, a: &[u64]) -> Sys {
     // (operation, flags, kpersona_info* info, uid_t* id, size_t* idlen, char* path)
     let op = a[0] as u32;
@@ -562,14 +593,15 @@ fn persona_call(th: *mut crate::signals::ThreadHost, a: &[u64]) -> Sys {
             return Sys::fail(d::EFAULT_);
         }
     }
-    // Only current-identity queries can see the caller's adopted voucher.
-    // PIDINFO and audit-token lookups refer to the process itself.
-    let current = if matches!(op, 4 | 5) {
+    // Only current-identity queries on multi-persona daemons can see the caller's adopted voucher.
+    // PIDINFO, audit-token lookups, and single-persona apps/extensions refer to the process itself.
+    let proc_persona = proc::persona_of_pid(about);
+    let current = if matches!(op, 4 | 5) && proc_can_adopt_persona(proc_persona) {
         ipc::thread_voucher_persona_by_key(crate::signals::caller_thread_key(th))
             .filter(|&persona| persona != proc::kNoPersona)
-            .unwrap_or_else(|| proc::persona_of_pid(about))
+            .unwrap_or(proc_persona)
     } else {
-        proc::persona_of_pid(about)
+        proc_persona
     };
     let mut requested = 0u32;
     if matches!(op, 3 | 5) && a[3] != 0 && !fetch(a[3], &mut requested) {
@@ -1266,8 +1298,59 @@ mod tests {
             let info: [u8; 348] = read_guest(p + 768);
             assert_eq!(u32::from_ne_bytes(info[344..348].try_into().unwrap()), 501);
             assert_eq!(info[88..344].split(|&b| b == 0).next(), Some(UID501_UUID));
+            assert!(!proc_can_adopt_persona(1000));
+            assert!(proc_can_adopt_persona(1001));
+            assert!(proc_can_adopt_persona(proc::kNoPersona));
             libc::munmap(p as *mut _, crate::vm::kPage as usize);
         }
+    }
+
+    #[test]
+    fn personal_persona_task_ignores_foreign_voucher_persona() {
+        if !crate::kevent::tests::isolated_kevent_test() {
+            return;
+        }
+        shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        PERSONAS.store(ptr::null_mut(), Ordering::Release);
+        let port = ipc::ThreadPort::create();
+        // SAFETY: the block stays live for all synthetic calls.
+        let mut th: crate::signals::ThreadHost = unsafe { core::mem::zeroed() };
+        th.set_thread_port(port);
+        let mut c = Ctx { th: &mut th, uc: ptr::null_mut() };
+        let p = crate::vm::test_guest_page();
+
+        // Register a UID-501 PERSONA_SYSTEM_PROXY (type 6, id 200) matching usermanagerd.
+        let mut proxy_info = [0u8; 348];
+        persona_fill(&mut proxy_info, 200, 6, 501, b"FEEDEEEE-DDDD-CCCC-BBBB-5555000001F5");
+        assert!(send_value(p + 128, &proxy_info));
+        assert_eq!(persona_call(c.th, &[1, 0, p + 128, p + 512, 0, 0]), Sys::ok(0));
+
+        // 1. Personal-persona task (1000, PERSONA_DEFAULT=5) ignores an adopted systemproxy (200) voucher.
+        proc::set_self_persona_for_test(1000);
+        assert!(!proc_can_adopt_persona(1000));
+        let v_proxy = ipc::kobject_port(Kobj::kVoucher, 200);
+        assert_eq!(crate::bsd::bsd(&mut c, B_bsdthread_ctl, &[0x100, 0, v_proxy.into(), 2]), Sys::ok(0));
+        ipc::port_deallocate(v_proxy);
+        assert_eq!(persona_call(c.th, &[4, 0, 0, p, 0, 0]), Sys::ok(0));
+        let mut id = 0u32;
+        assert!(fetch(p, &mut id));
+        assert_eq!(id, 1000);
+        crate::threads::clear_worker_voucher(port);
+
+        // 2. System-proxy daemon (200, PERSONA_SYSTEM_PROXY=6) CAN adopt personal persona (1000) via voucher.
+        proc::set_self_persona_for_test(200);
+        assert!(proc_can_adopt_persona(200));
+        let v_personal = ipc::kobject_port(Kobj::kVoucher, 1000);
+        assert_eq!(crate::bsd::bsd(&mut c, B_bsdthread_ctl, &[0x100, 0, v_personal.into(), 2]), Sys::ok(0));
+        ipc::port_deallocate(v_personal);
+        assert_eq!(persona_call(c.th, &[4, 0, 0, p, 0, 0]), Sys::ok(0));
+        assert!(fetch(p, &mut id));
+        assert_eq!(id, 1000);
+        crate::threads::clear_worker_voucher(port);
+        proc::set_self_persona_for_test(proc::kNoPersona);
+        port.terminate(port.name);
     }
 
     #[test]

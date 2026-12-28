@@ -487,6 +487,30 @@ static void test_type_matching(void)
     assert(oneios_type_matches_c("@", NULL) == 0);
 }
 
+static void test_sapd_retry_and_pat_policy(void)
+{
+    /* Retry transient NSURLErrorCannotConnectToHost (-1004) up to ONEIOS_SAPD_CONNECT_RETRY_MAX attempts. */
+    for (int attempt = 0; attempt < ONEIOS_SAPD_CONNECT_RETRY_MAX - 1; ++attempt)
+        assert(oneios_sapd_should_retry_connect_c("NSURLErrorDomain", -1004, attempt) == 1);
+    assert(oneios_sapd_should_retry_connect_c("NSURLErrorDomain", -1004, ONEIOS_SAPD_CONNECT_RETRY_MAX - 1) == 0);
+    assert(oneios_sapd_should_retry_connect_c("NSURLErrorDomain", -1004, -1) == 0);
+    assert(oneios_sapd_should_retry_connect_c("NSURLErrorDomain", -1001, 0) == 0);
+    assert(oneios_sapd_should_retry_connect_c("org.oneios.compat.store", -1004, 0) == 0);
+    assert(oneios_sapd_should_retry_connect_c(NULL, -1004, 0) == 0);
+
+    /* PAT bypass is enabled by default; ONEIOS_NO_PAT_BYPASS=1 opts out. */
+    assert(oneios_appleid_pat_bypass_enabled_c(NULL) == 1);
+    assert(oneios_appleid_pat_bypass_enabled_c("") == 1);
+    assert(oneios_appleid_pat_bypass_enabled_c("0") == 1);
+    assert(oneios_appleid_pat_bypass_enabled_c("1") == 0);
+
+    /* SSV/Mescal fails closed by default; ONEIOS_ALLOW_NATIVE_MESCAL_FALLBACK=1 opts into native fallback. */
+    assert(oneios_appleid_allow_native_mescal_fallback_c(NULL) == 0);
+    assert(oneios_appleid_allow_native_mescal_fallback_c("") == 0);
+    assert(oneios_appleid_allow_native_mescal_fallback_c("0") == 0);
+    assert(oneios_appleid_allow_native_mescal_fallback_c("1") == 1);
+}
+
 int main(void)
 {
     test_appleid_roles();
@@ -511,6 +535,7 @@ int main(void)
     test_storefront_normalization();
     test_os_version_helpers();
     test_store_download_decisions();
+    test_sapd_retry_and_pat_policy();
     test_absinthe_bag_json();
     puts("test_compat_logic: ok");
     return 0;

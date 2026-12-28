@@ -765,7 +765,13 @@ pub fn serve(
                 *n = r.simple(KERN_INVALID_ARGUMENT, &[]);
                 return 0;
             }
-            let val: u32 = if command == 3 { rq.kobj_data as u32 } else { 1 };
+            let self_persona = proc::persona_of_pid(proc::self_pid());
+            let adopt_any = crate::bsd_misc::proc_can_adopt_persona(self_persona);
+            let val: u32 = if command == 3 {
+                if adopt_any { rq.kobj_data as u32 } else { self_persona }
+            } else {
+                u32::from(adopt_any)
+            };
             let payload: [u32; 2] = [4, val];
             *n = r.simple(KERN_SUCCESS, bytes_of(&payload));
             return 0;

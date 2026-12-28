@@ -94,6 +94,9 @@ static IMP oneios_original_http_value_for_header_field;
 static IMP oneios_original_http_all_header_fields;
 static IMP oneios_original_reverse_push_sampling_percentage;
 static IMP oneios_original_reverse_push_type;
+static IMP oneios_original_pat_get;
+static IMP oneios_original_pat_ids;
+static IMP oneios_original_pat_chals;
 static IMP oneios_original_store_protocol_decode;
 static IMP oneios_original_store_protocol_decode_async;
 static BOOL oneios_ssv_signature_with_data_hooked;
@@ -108,6 +111,9 @@ static BOOL oneios_http_value_for_header_field_hooked;
 static BOOL oneios_http_all_header_fields_hooked;
 static BOOL oneios_reverse_push_sampling_percentage_hooked;
 static BOOL oneios_reverse_push_type_hooked;
+static BOOL oneios_pat_get_hooked;
+static BOOL oneios_pat_ids_hooked;
+static BOOL oneios_pat_chals_hooked;
 static BOOL oneios_store_protocol_decode_hooked;
 static BOOL oneios_store_protocol_decode_async_hooked;
 /* Honor 90 iOS 27.2.1 App Store artwork (.heic->.webp + Placeholder.mill) & HTTP/3 disable on amp-api/mzstatic. */
@@ -558,13 +564,14 @@ static struct timespec oneios_wait_deadline(NSTimeInterval seconds)
     return deadline;
 }
 
-static void oneios_sapd_sign_async(NSData *data, NSTimeInterval timeout,
-                                   void (^completion)(NSData *signature, NSError *error))
+static void oneios_sapd_sign_async_attempt(NSData *data, NSTimeInterval timeout, int attempt,
+                                           void (^completion)(NSData *signature, NSError *error))
 {
+    NSData *payload = [data copy];
     NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:oneios_sapd_url()];
     request.HTTPMethod = @"POST";
     request.timeoutInterval = timeout;
-    request.HTTPBody = [data copy];
+    request.HTTPBody = payload;
     [request setValue:@"application/octet-stream" forHTTPHeaderField:@"Content-Type"];
     [[oneios_sapd_session() dataTaskWithRequest:request
                               completionHandler:^(NSData *body, NSURLResponse *response, NSError *taskError) {
@@ -573,6 +580,17 @@ static void oneios_sapd_sign_async(NSData *data, NSTimeInterval timeout,
                                                     : 0;
                                   if (status == 200 && body.length > 0) {
                                       completion([body copy], nil);
+                                      return;
+                                  }
+                                  if (taskError &&
+                                      oneios_sapd_should_retry_connect_c(taskError.domain.UTF8String,
+                                                                         (long)taskError.code, attempt)) {
+                                      dispatch_after(
+                                          dispatch_time(DISPATCH_TIME_NOW,
+                                                        (int64_t)ONEIOS_SAPD_CONNECT_RETRY_DELAY_MS * NSEC_PER_MSEC),
+                                          dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                                              oneios_sapd_sign_async_attempt(payload, timeout, attempt + 1, completion);
+                                          });
                                       return;
                                   }
                                   completion(
@@ -584,32 +602,50 @@ static void oneios_sapd_sign_async(NSData *data, NSTimeInterval timeout,
                               }] resume];
 }
 
+static void oneios_sapd_sign_async(NSData *data, NSTimeInterval timeout,
+                                   void (^completion)(NSData *signature, NSError *error))
+{
+    oneios_sapd_sign_async_attempt(data, timeout, 0, completion);
+}
+
 static NSData *oneios_sapd_sign_sync(NSData *data, NSError *__autoreleasing *errorOut)
 {
-    __block NSData *result = nil;
-    __block NSError *resultError = nil;
-    oneios_wait_t *wait = oneios_wait_create();
-    if (!wait)
-        return nil;
-    oneios_sapd_sign_async(data, 20.0, ^(NSData *signature, NSError *error) {
+    NSData *signature = nil;
+    NSError *error = nil;
+    for (int attempt = 0; attempt < ONEIOS_SAPD_CONNECT_RETRY_MAX; ++attempt) {
+        __block NSData *result = nil;
+        __block NSError *resultError = nil;
+        oneios_wait_t *wait = oneios_wait_create();
+        if (!wait)
+            return nil;
+        oneios_sapd_sign_async_attempt(data, 20.0, ONEIOS_SAPD_CONNECT_RETRY_MAX - 1,
+                                       ^(NSData *sig, NSError *err) {
+                                           pthread_mutex_lock(&wait->mutex);
+                                           result = sig;
+                                           resultError = err;
+                                           wait->done = 1;
+                                           pthread_cond_signal(&wait->condition);
+                                           pthread_mutex_unlock(&wait->mutex);
+                                           oneios_wait_release(wait);
+                                       });
+        struct timespec deadline = oneios_wait_deadline(22.0);
         pthread_mutex_lock(&wait->mutex);
-        result = signature;
-        resultError = error;
-        wait->done = 1;
-        pthread_cond_signal(&wait->condition);
+        while (!wait->done) {
+            if (pthread_cond_timedwait(&wait->condition, &wait->mutex, &deadline) != 0)
+                break;
+        }
+        signature = result;
+        error = resultError;
         pthread_mutex_unlock(&wait->mutex);
         oneios_wait_release(wait);
-    });
-    struct timespec deadline = oneios_wait_deadline(22.0);
-    pthread_mutex_lock(&wait->mutex);
-    while (!wait->done) {
-        if (pthread_cond_timedwait(&wait->condition, &wait->mutex, &deadline) != 0)
-            break;
+        if (signature.length > 0)
+            return signature;
+        if (error && oneios_sapd_should_retry_connect_c(error.domain.UTF8String, (long)error.code, attempt)) {
+            usleep(ONEIOS_SAPD_CONNECT_RETRY_DELAY_MS * 1000);
+            continue;
+        }
+        break;
     }
-    NSData *signature = result;
-    NSError *error = resultError;
-    pthread_mutex_unlock(&wait->mutex);
-    oneios_wait_release(wait);
     if (!signature && errorOut) {
         *errorOut = error ?: [NSError errorWithDomain:oneios_store_error_domain
                                                  code:-3
@@ -1478,18 +1514,34 @@ static int oneios_store_resolve_compatible_download(NSDictionary *context, NSDic
 }
 
 /* --- SSV FairPlay SAP signing -> loopback sapd (the Apple ID sign-in gap) --- */
+static BOOL oneios_allow_native_mescal_fallback(void)
+{
+    return oneios_appleid_allow_native_mescal_fallback_c(getenv("ONEIOS_ALLOW_NATIVE_MESCAL_FALLBACK")) != 0;
+}
+
 static id oneios_ssv_signature_with_data(id self, SEL selector, id data, NSError *__autoreleasing *error)
 {
     auto original = reinterpret_cast<id (*)(id, SEL, id, NSError *__autoreleasing *)>(oneios_original_ssv_signature_with_data);
-    NSUInteger inputLength = [data isKindOfClass:NSData.class] ? static_cast<NSData *>(data).length : 0;
+    if (![data isKindOfClass:NSData.class] || static_cast<NSData *>(data).length == 0)
+        return original(self, selector, data, error);
+    NSUInteger inputLength = static_cast<NSData *>(data).length;
     NSError *sapdError = nil;
-    NSData *signature = oneios_sapd_sign_sync(data, &sapdError);
+    NSData *signature = oneios_sapd_sign_sync(static_cast<NSData *>(data), &sapdError);
     if (signature.length > 0) {
         os_log(OS_LOG_DEFAULT, "OneiOSAppleID: SSVFairPlaySAPSession signatureWithData %lu B -> sapd %lu B",
                static_cast<unsigned long>(inputLength), static_cast<unsigned long>(signature.length));
         if (error)
             *error = nil;
         return signature;
+    }
+    if (!oneios_allow_native_mescal_fallback()) {
+        os_log_error(OS_LOG_DEFAULT,
+                     "OneiOSAppleID: SSVFairPlaySAPSession signatureWithData %lu B -> sapd unavailable (%{public}@), "
+                     "failing closed",
+                     static_cast<unsigned long>(inputLength), sapdError);
+        if (error)
+            *error = sapdError;
+        return nil;
     }
     os_log_error(OS_LOG_DEFAULT,
                  "OneiOSAppleID: SSVFairPlaySAPSession signatureWithData %lu B -> sapd unavailable (%{public}@), "
@@ -1503,16 +1555,24 @@ static void oneios_ssv_sign_data_completion(id self, SEL selector, id data,
 {
     auto original = reinterpret_cast<void (*)(id, SEL, id, void (^)(NSData *, NSError *))>(
         oneios_original_ssv_sign_data_completion);
-    if (![data isKindOfClass:NSData.class] || !completionBlock) {
+    if (![data isKindOfClass:NSData.class] || static_cast<NSData *>(data).length == 0 || !completionBlock) {
         original(self, selector, data, completionBlock);
         return;
     }
     NSUInteger inputLength = static_cast<NSData *>(data).length;
-    oneios_sapd_sign_async(data, 20.0, ^(NSData *signature, NSError *error) {
+    oneios_sapd_sign_async(static_cast<NSData *>(data), 20.0, ^(NSData *signature, NSError *error) {
         if (signature.length > 0) {
             os_log(OS_LOG_DEFAULT, "OneiOSAppleID: SSVFairPlaySAPSession signData(async) %lu B -> sapd %lu B",
                    static_cast<unsigned long>(inputLength), static_cast<unsigned long>(signature.length));
             completionBlock(signature, nil);
+            return;
+        }
+        if (!oneios_allow_native_mescal_fallback()) {
+            os_log_error(OS_LOG_DEFAULT,
+                         "OneiOSAppleID: SSVFairPlaySAPSession signData(async) %lu B -> sapd unavailable "
+                         "(%{public}@), failing closed",
+                         static_cast<unsigned long>(inputLength), error);
+            completionBlock(nil, error);
             return;
         }
         os_log_error(OS_LOG_DEFAULT,
@@ -1521,6 +1581,36 @@ static void oneios_ssv_sign_data_completion(id self, SEL selector, id data,
                      static_cast<unsigned long>(inputLength), error);
         original(self, selector, data, completionBlock);
     });
+}
+
+/* --- Private Access Token (PAT) 30 s stall bypass for AMSMediaTokenService --- */
+static id oneios_pat_get(id self, SEL selector, id challenge)
+{
+    Class cls = objc_getClass("AMSPromise");
+    if (cls) {
+        NSError *err = [NSError errorWithDomain:@"AMSErrorDomain"
+                                           code:12
+                                       userInfo:@{NSLocalizedDescriptionKey : @"PAT unavailable"}];
+        id promise = reinterpret_cast<id (*)(id, SEL, id)>(objc_msgSend)(cls, sel_registerName("promiseWithError:"), err);
+        if (promise)
+            return promise;
+    }
+    auto original = reinterpret_cast<id (*)(id, SEL, id)>(oneios_original_pat_get);
+    return original ? original(self, selector, challenge) : nil;
+}
+
+static id oneios_pat_ids(id self, SEL selector)
+{
+    (void)self;
+    (void)selector;
+    return nil;
+}
+
+static id oneios_pat_chals(id self, SEL selector)
+{
+    (void)self;
+    (void)selector;
+    return nil;
 }
 
 /* What a purchase or a download carries is written down: only whether each part is there, never its value. */
@@ -2113,6 +2203,39 @@ BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class u
     return ok;
 }
 
+BOOL oneios_appleid_activate_pat_bypass(Class mediaTokenService, Class bagProperties, NSError **error)
+{
+    if (!oneios_appleid_pat_bypass_enabled_c(getenv("ONEIOS_NO_PAT_BYPASS")))
+        return YES;
+    if (!mediaTokenService && !bagProperties)
+        return YES;
+    static const char *const kGetterArgs[] = {"@", ":"};
+    static const char *const kChallengeArgs[] = {"@", ":", "@"};
+    os_unfair_lock_lock(&oneios_appleid_lock);
+    BOOL ok = YES;
+    NSError *first = nil;
+    if (mediaTokenService) {
+        oneios_try_hook(&ok, &first, mediaTokenService, "getPrivateAccessToken:", "@", kChallengeArgs,
+                        sizeof(kChallengeArgs) / sizeof(kChallengeArgs[0]), reinterpret_cast<IMP>(oneios_pat_get),
+                        &oneios_original_pat_get, &oneios_pat_get_hooked,
+                        @"-[AMSMediaTokenService getPrivateAccessToken:]");
+    }
+    if (bagProperties) {
+        oneios_try_hook(&ok, &first, bagProperties, "anonymousRateLimitingClientIds", "@", kGetterArgs,
+                        sizeof(kGetterArgs) / sizeof(kGetterArgs[0]), reinterpret_cast<IMP>(oneios_pat_ids),
+                        &oneios_original_pat_ids, &oneios_pat_ids_hooked,
+                        @"-[AMSMediaTokenServiceBagProperties anonymousRateLimitingClientIds]");
+        oneios_try_hook(&ok, &first, bagProperties, "anonymousRateLimitingClientChallenges", "@", kGetterArgs,
+                        sizeof(kGetterArgs) / sizeof(kGetterArgs[0]), reinterpret_cast<IMP>(oneios_pat_chals),
+                        &oneios_original_pat_chals, &oneios_pat_chals_hooked,
+                        @"-[AMSMediaTokenServiceBagProperties anonymousRateLimitingClientChallenges]");
+    }
+    os_unfair_lock_unlock(&oneios_appleid_lock);
+    if (!ok && error)
+        *error = first;
+    return ok;
+}
+
 BOOL oneios_appleid_activate_store_download(Class amsURLProtocolHandler, NSError **error)
 {
     /* Opt-in until the purchase/download flow is phone-proven on OneiOS. */
@@ -2173,6 +2296,9 @@ void oneios_appleid_reset_for_test(void)
     oneios_original_http_all_header_fields = NULL;
     oneios_original_reverse_push_sampling_percentage = NULL;
     oneios_original_reverse_push_type = NULL;
+    oneios_original_pat_get = NULL;
+    oneios_original_pat_ids = NULL;
+    oneios_original_pat_chals = NULL;
     oneios_original_store_protocol_decode = NULL;
     oneios_original_store_protocol_decode_async = NULL;
     oneios_ssv_signature_with_data_hooked = NO;
@@ -2187,6 +2313,9 @@ void oneios_appleid_reset_for_test(void)
     oneios_http_all_header_fields_hooked = NO;
     oneios_reverse_push_sampling_percentage_hooked = NO;
     oneios_reverse_push_type_hooked = NO;
+    oneios_pat_get_hooked = NO;
+    oneios_pat_ids_hooked = NO;
+    oneios_pat_chals_hooked = NO;
     oneios_store_protocol_decode_hooked = NO;
     oneios_store_protocol_decode_async_hooked = NO;
     os_unfair_lock_lock(&oneios_store_compat_cache_lock);
@@ -3670,6 +3799,11 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_appleid_activate_reverse_push(objc_getClass("AMSPurchaseProtocolHandler"),
                                                       objc_getClass("AMSURLRequestProperties"), &error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
+            /* 4b. Private Access Token (PAT) 30 s stall bypass for AMSMediaTokenService. */
+            error = nil;
+            if (!oneios_appleid_activate_pat_bypass(objc_getClass("AMSMediaTokenService"),
+                                                    objc_getClass("AMSMediaTokenServiceBagProperties"), &error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID: %{public}@", error);
             /* 5. Store download path (opt-in: ONEIOS_STORE_DOWNLOAD=1 until phone-proven). */
             error = nil;

@@ -19,6 +19,7 @@ BOOL oneios_appleid_activate_store_signing(Class ssvFairPlaySAPSession, NSError 
 BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **error);
 BOOL oneios_appleid_activate_storefront(Class account, Class httpURLResponse, NSError **error);
 BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class urlRequestProperties, NSError **error);
+BOOL oneios_appleid_activate_pat_bypass(Class mediaTokenService, Class bagProperties, NSError **error);
 BOOL oneios_appleid_activate_store_download(Class amsURLProtocolHandler, NSError **error);
 
 #if ONEIOS_APPLEID_TEST

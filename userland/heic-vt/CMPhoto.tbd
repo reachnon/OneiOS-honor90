@@ -1,0 +1,17 @@
+--- !tapi-tbd
+tbd-version:     4
+targets:         [ arm64-ios, arm64e-ios ]
+install-name:    '/System/Library/PrivateFrameworks/CMPhoto.framework/CMPhoto'
+exports:
+  - targets:         [ arm64-ios, arm64e-ios ]
+    symbols:
+      - _CMPhotoDecompressionContainerCreateImageForIndex
+      - _CMPhotoDecompressionContainerDecodeImageForIndexAsync
+      - _CMPhotoDecompressionContainerDecodeImageForIndexAsyncF
+      - _CMPhotoDecompressionContainerCreateThumbnailImageForIndex
+      - _CMPhotoDecompressionContainerDecodeThumbnailForIndexAsync
+      - _CMPhotoDecompressionContainerDecodeThumbnailForIndexAsyncF
+      - _CMPhotoDecompressionContainerCreateAuxiliaryImageForIndex
+      - _CMPhotoDecompressionContainerDecodeAuxiliaryImageForIndexAsync
+      - _CMPhotoDecompressionContainerDecodeAuxiliaryImageForIndexAsyncF
+...

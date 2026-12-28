@@ -1010,12 +1010,15 @@ const kUltraIslandDylibPath: &CStr = c"/usr/local/lib/liboneios-ultra-island.dyl
 const kHomeCacheDylibPath: &CStr = c"/usr/local/lib/liboneios-home-cache.dylib";
 // Optional per-runloop-turn UIKeyboardImpl padding memoizer for foreground UIKit apps.
 const kKbCacheDylibPath: &CStr = c"/usr/local/lib/liboneios-kb-cache.dylib";
+// Optional CMPhoto HEIC VideoToolbox software decode shim for UIKit apps.
+const kHeicVtDylibPath: &CStr = c"/usr/local/lib/liboneios-heic-vt.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
 static g_home_cache_logged: AtomicBool = AtomicBool::new(false);
 static g_kb_cache_logged: AtomicBool = AtomicBool::new(false);
+static g_heic_vt_logged: AtomicBool = AtomicBool::new(false);
 
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 // Keep the catalog client separate from account authentication, provisioning and protected media.
@@ -1099,6 +1102,7 @@ struct CompatAvail {
     ultra_island: bool,
     home_cache: bool,
     kb_cache: bool,
+    heic_vt: bool,
 }
 
 fn guest_regular_file_exists(cpath: &CStr) -> bool {
@@ -1122,7 +1126,7 @@ fn classify_service_dylibs(
     sapd_on: bool,
     compat_on: bool,
     avail: CompatAvail,
-    out: &mut [&'static [u8]; 3],
+    out: &mut [&'static [u8]; 4],
 ) -> usize {
     let mut n = 0usize;
     let mut matched_primary = false;
@@ -1226,10 +1230,16 @@ fn classify_service_dylibs(
             n += 1;
         }
     }
+    if n < out.len() {
+        if let Some(heic) = wants_heic_vt_dylib(path, avail.heic_vt) {
+            out[n] = heic;
+            n += 1;
+        }
+    }
     n
 }
 
-fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 3]) -> usize {
+fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 4]) -> usize {
     let path = program.to_bytes();
     let sapd_on = NATIVE_SAPD.load(Ordering::Relaxed);
     let compat_on = APPLEID_COMPAT.load(Ordering::Relaxed);
@@ -1243,6 +1253,7 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 3]) -> usize {
         ultra_island: is_program_base(path, b"SpringBoard") && ultra_island_dylib_exists(),
         home_cache: is_program_base(path, b"SpringBoard") && home_cache_enabled() && home_cache_dylib_exists(),
         kb_cache: wants_kb_cache_dylib(path, true).is_some() && kb_cache_enabled() && kb_cache_dylib_exists(),
+        heic_vt: wants_heic_vt_dylib(path, true).is_some() && heic_vt_enabled() && heic_vt_dylib_exists(),
     };
     let n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
     if n != 0 {
@@ -1252,11 +1263,15 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 3]) -> usize {
         if out[..n].contains(&kKbCacheDylibPath.to_bytes()) && !g_kb_cache_logged.swap(true, Ordering::Relaxed) {
             logf!("ikernel: kb-cache: injecting /usr/local/lib/liboneios-kb-cache.dylib into UIKit apps (first: %s)", program.as_ptr());
         }
+        if out[..n].contains(&kHeicVtDylibPath.to_bytes()) && !g_heic_vt_logged.swap(true, Ordering::Relaxed) {
+            logf!("ikernel: heic-vt: injecting /usr/local/lib/liboneios-heic-vt.dylib into UIKit apps (first: %s)", program.as_ptr());
+        }
         if sapd_on
             && out[0] != kCameraZoomDylibPath.to_bytes()
             && out[0] != kUltraIslandDylibPath.to_bytes()
             && out[0] != kHomeCacheDylibPath.to_bytes()
             && out[0] != kKbCacheDylibPath.to_bytes()
+            && out[0] != kHeicVtDylibPath.to_bytes()
         {
             logf!("ikernel: sapd-compat: injecting %zu shim(s) into %s", n, program.as_ptr());
         }
@@ -1287,6 +1302,23 @@ fn kb_cache_dylib_exists() -> bool {
 fn wants_kb_cache_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
     (exists && find(path, b".app/").is_some() && find(path, b".appex/").is_none())
         .then_some(kKbCacheDylibPath.to_bytes())
+}
+
+fn heic_vt_enabled() -> bool {
+    std::env::var("IKERNEL_HEIC_VT").map(|v| v != "0").unwrap_or(true)
+}
+
+fn heic_vt_dylib_exists() -> bool {
+    guest_regular_file_exists(kHeicVtDylibPath)
+}
+
+fn wants_heic_vt_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
+    if !exists {
+        return None;
+    }
+    let is_uikit_app = find(path, b".app/").is_some() && find(path, b".appex/").is_none();
+    let is_webkit_media = matches!(program_base(path), b"com.apple.WebKit.WebContent" | b"com.apple.WebKit.GPU");
+    (is_uikit_app || is_webkit_media).then_some(kHeicVtDylibPath.to_bytes())
 }
 
 fn ultra_island_dylib_exists() -> bool {
@@ -3331,7 +3363,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(a[3], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 3] = [b"", b"", b""];
+    let mut dylib_slots: [&'static [u8]; 4] = [b"", b"", b"", b""];
     let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
@@ -3860,7 +3892,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(a[1], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 3] = [b"", b"", b""];
+    let mut dylib_slots: [&'static [u8]; 4] = [b"", b"", b"", b""];
     let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
@@ -4174,6 +4206,16 @@ pub fn persona_of_pid(pid: i32) -> u32 {
         return kSystemPersona;
     }
     persona
+}
+
+#[cfg(test)]
+pub(crate) fn set_self_persona_for_test(persona: u32) {
+    let t = table_ptr();
+    // SAFETY: lock guards procs; self_ptr() is this process's live Proc slot.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        (*self_ptr()).persona = persona;
+    }
 }
 
 /// The audit session id (au_asid_t) of this process or another (default 100000).
@@ -5899,8 +5941,9 @@ pub(crate) mod tests {
             ultra_island: false,
             home_cache: true,
             kb_cache: false,
+            heic_vt: false,
         };
-        let mut slots: [&'static [u8]; 3] = [b"", b"", b""];
+        let mut slots: [&'static [u8]; 4] = [b"", b"", b"", b""];
 
         // Store + Apple ID daemons get colon-joined Mescal + AppleID shims, and the opt-in store-download env.
         for path in [
@@ -6912,31 +6955,59 @@ pub(crate) mod tests {
             location: true,
             fairplay: true,
             camera_zoom: true,
-            ultra_island: false,
+            ultra_island: true,
             home_cache: true,
             kb_cache: true,
+            heic_vt: true,
         };
-        let mut slots: [&'static [u8]; 3] = [b"", b"", b""];
+        let mut slots: [&'static [u8]; 4] = [b"", b"", b"", b""];
         assert_eq!(
             classify_service_dylibs(b"/Applications/AppStore.app/AppStore", true, true, all, &mut slots),
-            3
+            4
         );
         assert_eq!(slots[0], kMescalDylibPath.to_bytes());
         assert_eq!(slots[1], kAppleIdDylibPath.to_bytes());
         assert_eq!(slots[2], kKbCacheDylibPath.to_bytes());
+        assert_eq!(slots[3], kHeicVtDylibPath.to_bytes());
 
         assert_eq!(
             classify_service_dylibs(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true, true, all, &mut slots),
-            2
+            4
         );
-        assert_eq!(slots[0], kHomeCacheDylibPath.to_bytes());
-        assert_eq!(slots[1], kKbCacheDylibPath.to_bytes());
+        assert_eq!(slots[0], kUltraIslandDylibPath.to_bytes());
+        assert_eq!(slots[1], kHomeCacheDylibPath.to_bytes());
+        assert_eq!(slots[2], kKbCacheDylibPath.to_bytes());
+        assert_eq!(slots[3], kHeicVtDylibPath.to_bytes());
 
         assert_eq!(
             classify_service_dylibs(b"/Applications/MobileSafari.app/MobileSafari", true, true, all, &mut slots),
-            1
+            2
         );
         assert_eq!(slots[0], kKbCacheDylibPath.to_bytes());
+        assert_eq!(slots[1], kHeicVtDylibPath.to_bytes());
+
+        assert_eq!(
+            wants_heic_vt_dylib(
+                b"/System/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.WebContent.xpc/com.apple.WebKit.WebContent",
+                true
+            ),
+            Some(kHeicVtDylibPath.to_bytes())
+        );
+        assert_eq!(
+            wants_heic_vt_dylib(
+                b"/System/Cryptexes/OS/System/Library/Frameworks/WebKit.framework/XPCServices/com.apple.WebKit.GPU.xpc/com.apple.WebKit.GPU",
+                true
+            ),
+            Some(kHeicVtDylibPath.to_bytes())
+        );
+        assert_eq!(
+            wants_heic_vt_dylib(
+                b"/System/Library/ExtensionKit/Extensions/PhotosFileProvider.appex/PhotosFileProvider",
+                true
+            ),
+            None
+        );
+        assert_eq!(wants_heic_vt_dylib(b"/usr/libexec/cameracaptured", true), None);
     }
 
     #[test]
