@@ -27,6 +27,9 @@
 #import <dispatch/dispatch.h>
 #include <dlfcn.h>
 #include <errno.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
 #import <objc/message.h>
 #import <os/log.h>
 #import <pthread.h>
@@ -467,6 +470,188 @@ IMP g_orig_aaui_so_dataclass = nullptr;
 BOOL g_h_aaui_so_dataclass = NO;
 id hook_aaui_so_dataclass(id, SEL) { return @{}; }
 
+// --- MobileBackup disabled-daemon sign-out unblock (_completedRestoreFromiCloud:) ------------
+// When com.apple.backupd is disabled in launchd's disabled.plist, MobileBackup's XPC check
+// fails and _completedRestoreFromiCloud: invokes completion(NO), aborting Sign Out silently
+// with com.apple.AppleAccount.Error Code=-12 ("restoring from iCloud").
+volatile int g_backupd_disabled_state = 0;  // 0=unprobed, 1=disabled, -1=enabled
+volatile int g_backupd_logged = 0;
+
+bool backupd_is_disabled() {
+  int cached = __atomic_load_n(&g_backupd_disabled_state, __ATOMIC_ACQUIRE);
+  if (cached != 0) return cached > 0;
+  bool dis = oneios_signin_launchd_label_disabled("com.apple.backupd") ? true : false;
+  __atomic_store_n(&g_backupd_disabled_state, dis ? 1 : -1, __ATOMIC_RELEASE);
+  if (dis && !__atomic_exchange_n(&g_backupd_logged, 1, __ATOMIC_ACQ_REL)) {
+    SIGNIN_LOG("com.apple.backupd disabled in disabled.plist -> _completedRestoreFromiCloud: YES");
+  }
+  return dis;
+}
+
+typedef void (*completed_restore_fn)(id, SEL, void (^)(BOOL));
+IMP g_orig_aaui_completed_restore = nullptr;
+BOOL g_h_aaui_completed_restore = NO;
+void hook_aaui_completed_restore(id self, SEL _cmd, void (^completion)(BOOL)) {
+  if (backupd_is_disabled()) {
+    if (completion) completion(YES);
+    return;
+  }
+  auto orig = reinterpret_cast<completed_restore_fn>(g_orig_aaui_completed_restore);
+  if (orig) orig(self, _cmd, completion);
+}
+
+IMP g_orig_aaui_conv_completed_restore = nullptr;
+BOOL g_h_aaui_conv_completed_restore = NO;
+void hook_aaui_conv_completed_restore(id self, SEL _cmd, void (^completion)(BOOL)) {
+  if (backupd_is_disabled()) {
+    if (completion) completion(YES);
+    return;
+  }
+  auto orig = reinterpret_cast<completed_restore_fn>(g_orig_aaui_conv_completed_restore);
+  if (orig) orig(self, _cmd, completion);
+}
+
+// --- Find My disabled-daemon sign-out unblock (AAUIDeviceLocatorService / FMDFMIPManager) ----
+// When com.apple.icloud.findmydeviced is disabled in launchd's disabled.plist, FMDFMIPManager's
+// XPC query fails and AAUIDeviceLocatorService stays in Unknown/Changing forever, graying out
+// Settings -> Apple Account -> Sign Out with "a change in Find My Settings is still in progress".
+// When findmydeviced is disabled, report settled FMDFMIPStateDisabled (3) so sign-out works cleanly.
+
+constexpr NSUInteger kOneiOSFMDStateDisabled = 3;
+volatile int g_findmy_disabled_state = 0;  // 0=unprobed, 1=disabled, -1=enabled
+volatile int g_findmy_logged = 0;
+
+bool findmydeviced_is_disabled() {
+  int cached = __atomic_load_n(&g_findmy_disabled_state, __ATOMIC_ACQUIRE);
+  if (cached != 0) return cached > 0;
+  bool dis = oneios_signin_launchd_label_disabled("com.apple.icloud.findmydeviced") ? true : false;
+  __atomic_store_n(&g_findmy_disabled_state, dis ? 1 : -1, __ATOMIC_RELEASE);
+  if (dis && !__atomic_exchange_n(&g_findmy_logged, 1, __ATOMIC_ACQ_REL)) {
+    SIGNIN_LOG("com.apple.icloud.findmydeviced disabled in disabled.plist -> reporting Find My Disabled/settled");
+  }
+  return dis;
+}
+
+typedef BOOL (*bool_fn)(id, SEL);
+
+IMP g_orig_dl_changing = nullptr;
+BOOL g_h_dl_changing = NO;
+BOOL hook_dl_changing(id self, SEL _cmd) {
+  if (findmydeviced_is_disabled()) return NO;
+  auto orig = reinterpret_cast<bool_fn>(g_orig_dl_changing);
+  return orig ? orig(self, _cmd) : NO;
+}
+
+IMP g_orig_dl_enabled = nullptr;
+BOOL g_h_dl_enabled = NO;
+BOOL hook_dl_enabled(id self, SEL _cmd) {
+  if (findmydeviced_is_disabled()) return NO;
+  auto orig = reinterpret_cast<bool_fn>(g_orig_dl_enabled);
+  return orig ? orig(self, _cmd) : NO;
+}
+
+IMP g_orig_dl_state_known = nullptr;
+BOOL g_h_dl_state_known = NO;
+BOOL hook_dl_state_known(id self, SEL _cmd) {
+  if (findmydeviced_is_disabled()) return YES;
+  auto orig = reinterpret_cast<bool_fn>(g_orig_dl_state_known);
+  return orig ? orig(self, _cmd) : YES;
+}
+
+typedef void (*dl_refresh_fn)(id, SEL, void (^)(NSUInteger));
+IMP g_orig_dl_refresh = nullptr;
+BOOL g_h_dl_refresh = NO;
+void hook_dl_refresh(id self, SEL _cmd, void (^completion)(NSUInteger)) {
+  if (findmydeviced_is_disabled()) {
+    if (completion) {
+      void (^cb)(NSUInteger) = [completion copy];
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        cb(kOneiOSFMDStateDisabled);
+      });
+    }
+    return;
+  }
+  auto orig = reinterpret_cast<dl_refresh_fn>(g_orig_dl_refresh);
+  if (orig) orig(self, _cmd, completion);
+}
+
+typedef void (*fmd_state_fn)(id, SEL, void (^)(NSUInteger, NSError *));
+IMP g_orig_fmd_state = nullptr;
+BOOL g_h_fmd_state = NO;
+void hook_fmd_state(id self, SEL _cmd, void (^completion)(NSUInteger, NSError *)) {
+  if (findmydeviced_is_disabled()) {
+    if (completion) {
+      void (^cb)(NSUInteger, NSError *) = [completion copy];
+      dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        cb(kOneiOSFMDStateDisabled, nil);
+      });
+    }
+    return;
+  }
+  auto orig = reinterpret_cast<fmd_state_fn>(g_orig_fmd_state);
+  if (orig) orig(self, _cmd, completion);
+}
+
+// --- AKNetworkObserver reachability fallback -------------------------------------------------
+// On hosted/iKernel boots, nw_path_monitor may not report satisfied even while bridged Wi-Fi
+// (en0) or cellular (pdp_ip0) is up, causing Settings -> Apple Account -> Sign Out to show
+// "Your iPhone must be connected to the Internet to sign out". Fall back to getifaddrs()
+// when the native observer returns NO so real online interfaces unblock Sign Out while true
+// offline / airplane mode still reports NO.
+
+bool has_live_non_loopback_iface() {
+  struct ifaddrs *list = nullptr;
+  if (getifaddrs(&list) != 0 || !list) return false;
+  bool live = false;
+  for (struct ifaddrs *ifa = list; ifa != nullptr; ifa = ifa->ifa_next) {
+    if (!ifa->ifa_addr) continue;
+    unsigned int flags = ifa->ifa_flags;
+    if ((flags & IFF_LOOPBACK) != 0) continue;
+    if ((flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) continue;
+    int family = ifa->ifa_addr->sa_family;
+    if (family == AF_INET) {
+      const auto *sin = reinterpret_cast<const struct sockaddr_in *>(ifa->ifa_addr);
+      uint32_t addr = ntohl(sin->sin_addr.s_addr);
+      if (addr != 0 && (addr & 0xFFFF0000u) != 0xA9FE0000u) {  // non-zero, non-169.254.x.x
+        live = true;
+        break;
+      }
+    } else if (family == AF_INET6) {
+      const auto *sin6 = reinterpret_cast<const struct sockaddr_in6 *>(ifa->ifa_addr);
+      const uint8_t *b = sin6->sin6_addr.s6_addr;
+      bool is_link_local = (b[0] == 0xFE && (b[1] & 0xC0) == 0x80);
+      bool is_zero = true;
+      for (int i = 0; i < 16; ++i) {
+        if (b[i] != 0) {
+          is_zero = false;
+          break;
+        }
+      }
+      if (!is_zero && !is_link_local) {
+        live = true;
+        break;
+      }
+    }
+  }
+  freeifaddrs(list);
+  return live;
+}
+
+volatile int g_ak_net_logged = 0;
+IMP g_orig_ak_net_reachable = nullptr;
+BOOL g_h_ak_net_reachable = NO;
+BOOL hook_ak_net_reachable(id self, SEL _cmd) {
+  auto orig = reinterpret_cast<bool_fn>(g_orig_ak_net_reachable);
+  if (orig && orig(self, _cmd)) return YES;
+  if (has_live_non_loopback_iface()) {
+    if (!__atomic_exchange_n(&g_ak_net_logged, 1, __ATOMIC_ACQ_REL)) {
+      SIGNIN_LOG("AKNetworkObserver.isNetworkReachable NO -> YES (live non-loopback iface present)");
+    }
+    return YES;
+  }
+  return NO;
+}
+
 // --- mobileactivationd local activation state ------------------------------------------------
 
 IMP g_orig_mad_should_hactivate = nullptr;
@@ -637,6 +822,36 @@ BOOL oneios_appleid_activate_signin_compat(NSError **error) {
         &g_orig_aaui_so_dataclass, &g_h_aaui_so_dataclass, @"-[AAUISignOutController _dataclassOptions]",
         &firstError);
 
+    // MobileBackup disabled-daemon sign-out unblock (prevents AAError -12 on tap).
+    Class aauiSoDelegate = objc_getClass("AAUISignOutFlowControllerDelegate");
+    reg(aauiSoDelegate, "_completedRestoreFromiCloud:", "v", kArgs1Obj, 3,
+        reinterpret_cast<IMP>(hook_aaui_completed_restore), &g_orig_aaui_completed_restore,
+        &g_h_aaui_completed_restore, @"-[AAUISignOutFlowControllerDelegate _completedRestoreFromiCloud:]",
+        &firstError);
+    Class aauiConvSoDelegate = objc_getClass("AAUIAccountConversionSignOutFlowControllerDelegate");
+    reg(aauiConvSoDelegate, "_completedRestoreFromiCloud:", "v", kArgs1Obj, 3,
+        reinterpret_cast<IMP>(hook_aaui_conv_completed_restore), &g_orig_aaui_conv_completed_restore,
+        &g_h_aaui_conv_completed_restore,
+        @"-[AAUIAccountConversionSignOutFlowControllerDelegate _completedRestoreFromiCloud:]", &firstError);
+
+    // Find My disabled-daemon sign-out unblock (only overrides when findmydeviced is disabled in disabled.plist).
+    Class dlSvc = objc_getClass("AAUIDeviceLocatorService");
+    reg(dlSvc, "isChangingState", "BOOL", kArgs0, 2, reinterpret_cast<IMP>(hook_dl_changing), &g_orig_dl_changing,
+        &g_h_dl_changing, @"-[AAUIDeviceLocatorService isChangingState]", &firstError);
+    reg(dlSvc, "isEnabled", "BOOL", kArgs0, 2, reinterpret_cast<IMP>(hook_dl_enabled), &g_orig_dl_enabled,
+        &g_h_dl_enabled, @"-[AAUIDeviceLocatorService isEnabled]", &firstError);
+    reg(dlSvc, "isStateKnown", "BOOL", kArgs0, 2, reinterpret_cast<IMP>(hook_dl_state_known), &g_orig_dl_state_known,
+        &g_h_dl_state_known, @"-[AAUIDeviceLocatorService isStateKnown]", &firstError);
+    reg(dlSvc, "refreshCurrentState:", "v", kArgs1Obj, 3, reinterpret_cast<IMP>(hook_dl_refresh), &g_orig_dl_refresh,
+        &g_h_dl_refresh, @"-[AAUIDeviceLocatorService refreshCurrentState:]", &firstError);
+    Class fmdMgr = objc_getClass("FMDFMIPManager");
+    reg(fmdMgr, "fmipStateWithCompletion:", "v", kArgs1Obj, 3, reinterpret_cast<IMP>(hook_fmd_state),
+        &g_orig_fmd_state, &g_h_fmd_state, @"-[FMDFMIPManager fmipStateWithCompletion:]", &firstError);
+
+    Class akNetObs = objc_getClass("AKNetworkObserver");
+    reg(akNetObs, "isNetworkReachable", "BOOL", kArgs0, 2, reinterpret_cast<IMP>(hook_ak_net_reachable),
+        &g_orig_ak_net_reachable, &g_h_ak_net_reachable, @"-[AKNetworkObserver isNetworkReachable]", &firstError);
+
     // mobileactivationd local activation state.
     Class devType = objc_getClass("DeviceType");
     reg(devType, "should_hactivate", "BOOL", kArgs0, 2, reinterpret_cast<IMP>(hook_mad_should_hactivate),
@@ -655,13 +870,20 @@ void oneios_signin_compat_reset_for_test(void) {
   g_reset_runs = nil;
   g_renewals = {};
   pthread_mutex_unlock(&g_retry_mu);
+  __atomic_store_n(&g_backupd_disabled_state, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_backupd_logged, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_findmy_disabled_state, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_findmy_logged, 0, __ATOMIC_RELEASE);
+  __atomic_store_n(&g_ak_net_logged, 0, __ATOMIC_RELEASE);
   BOOL *flags[] = {&g_h_ak_device_strong_id, &g_h_ak_should_exclude_baa, &g_h_nat_vm_baa_exempt, &g_h_baa_update,
                    &g_h_nat_erase, &g_h_nat_sync, &g_h_acd_renew,
                    &g_h_baa_encode, &g_h_baa_headers, &g_h_svc_refresh_baa, &g_h_apc_refresh_baa,
                    &g_h_cdpd_handle_state, &g_h_cdpd_repair_cdp, &g_h_cdpd_repair_pdp, &g_h_cdpd_should_repair,
                    &g_h_cdpd_should_auth_repair, &g_h_cdpd_should_silent, &g_h_cdpd_allow_enroll, &g_h_ids_timeout,
                    &g_h_ids_cred, &g_h_ids_user, &g_h_acd_can_remove, &g_h_aa_better_signout,
-                   &g_h_aaui_signout_redesign, &g_h_aaui_so_dataclass, &g_h_mad_should_hactivate,
+                   &g_h_aaui_signout_redesign, &g_h_aaui_so_dataclass, &g_h_aaui_completed_restore,
+                   &g_h_aaui_conv_completed_restore, &g_h_dl_changing, &g_h_dl_enabled, &g_h_dl_state_known,
+                   &g_h_dl_refresh, &g_h_fmd_state, &g_h_ak_net_reachable, &g_h_mad_should_hactivate,
                    &g_h_mad_get_state};
   for (BOOL *f : flags) *f = NO;
 }

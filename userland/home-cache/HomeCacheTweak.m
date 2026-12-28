@@ -27,7 +27,13 @@
  *      - Disables Home Screen parallax (_UIMotionEffectEngine -_shouldGenerateUpdates -> NO).
  *      - Switches Clock app icon from 90 Hz sweep to 1 Hz tick (sweepsSecondHand -> NO).
  *   7. Boot-time off-screen Today View pre-warm (boot + 15 s, 5 s settled).
- *   8. Boot-loop safety guard: 2 consecutive SpringBoard starts ending within 40 s auto-disable
+ *   8. Dynamic Island Flashlight CAPackage GPU optimization:
+ *      Caps the animating 2796x3472 container's rasterizationScale to 0.70 (1:1 at @2x, ~2x
+ *      fewer FBO pixels while preserving overlayBlendMode/plusL isolation), downscales the
+ *      full-res variableBlur (1182x1067 @ 1.0 -> 0.25) and bloom CABackdropLayers (1.0 -> 0.35),
+ *      and switches stacked gaussianBlur filters to low quality / no dither inside
+ *      Flashlight-Dynamic.ca & Flashlight-Leading-Expanded-D83.ca.
+ *   9. Boot-loop safety guard: 2 consecutive SpringBoard starts ending within 40 s auto-disable
  *      all hooks on the next start; counter resets cleanly after 40 s of uptime.
  *
  * Environment / rollback controls (forwarded by ikernel):
@@ -39,6 +45,7 @@
  *   ONEIOS_HOME_CACHE_LB_FREEZE=0   disable settled SBSearchBackdropView static opaque freeze
  *   ONEIOS_HOME_CACHE_IDLE=0        disable parallax-off & Clock 1 Hz tick
  *   ONEIOS_HOME_CACHE_TODAY_WARM=0  disable boot+15s off-screen Today View pre-warm
+ *   ONEIOS_HOME_CACHE_TORCH=0       disable Dynamic Island Flashlight CAPackage GPU optimization
  *   ONEIOS_HOME_CACHE_LOG=1         enable diagnostic log at /tmp/oneios-home-cache.log
  *
  * File rollback switches (instant, no rebuild):
@@ -49,6 +56,7 @@
  *   /private/var/db/lb.off                  disable settled SBSearchBackdropView freeze
  *   /private/var/db/hc-idle.off             disable parallax-off & Clock 1 Hz tick
  *   /private/var/db/hc-today-warm.off       disable Today View boot pre-warm
+ *   /private/var/db/hc-torch.off            disable Dynamic Island Flashlight optimization
  */
 
 #import <Accelerate/Accelerate.h>
@@ -79,6 +87,7 @@ static BOOL gPodBlurEnabled = YES;
 static BOOL gLbFreezeEnabled = YES;
 static BOOL gIdleEnabled = YES;
 static BOOL gTodayWarmEnabled = YES;
+static BOOL gTorchEnabled = YES;
 
 static int gLogFd = -1;
 static int gLogEnabled = 0;
@@ -457,79 +466,17 @@ static void warmAllWindows(const char *reason)
 }
 
 /* ============================================================================
- * PART 2: Control Centre Liquid Glass retention, status bar reuse & pre-warm
+ * PART 2: Control Centre status bar reuse, deferred key window & boot pre-warm
+ *
+ * Note: UIView -_traitCollectionDidChangeInternal: / -_updateBackground glass
+ * skipping was removed because changedTraitsFromTraitCollection: only compares
+ * public traits; suppressing _updateBackground after boot+11s hidden pre-warm or
+ * private glass-trait updates caused Favorites ("heart") tab Liquid Glass blobs
+ * to disappear. Keeping status bar reuse, deferred makeKeyAndVisible, and boot
+ * pre-warm preserves first-open smoothness with 100% reliable Liquid Glass.
  * ============================================================================ */
 
 static Class gCcWindowClass;
-static NSInteger gGlassGen = 1;
-static int gGlassSkipDepth = 0;
-static unsigned gGlassSkipped = 0;
-static unsigned gGlassBuilt = 0;
-static unsigned gGlassLastLogged = 0;
-static char kGlassBuiltGenKey;
-
-typedef void (*TraitChangeInternalFn)(void *, SEL, void **);
-typedef void (*UpdateBgFn)(id, SEL);
-typedef size_t (*MallocSizeFn)(const void *);
-
-static TraitChangeInternalFn origViewTraitChangeInternal;
-static UpdateBgFn origViewUpdateBackground;
-static MallocSizeFn gMallocSizeFn;
-
-static id safeHeapObj(void *p)
-{
-    if (!p || ((uintptr_t)p & 7) != 0 || ((uintptr_t)p >> 32) == 0)
-        return nil;
-    if (!gMallocSizeFn || gMallocSizeFn(p) == 0)
-        return nil;
-    return (__bridge id)p;
-}
-
-static void hookViewTraitChangeInternal(void *selfPtr, SEL _cmd, void **ctx)
-{
-    if (gCcEnabled && gCcWindowClass && selfPtr && ctx && NSThread.isMainThread) {
-        UIView *v = (__bridge UIView *)selfPtr;
-        if ([v.window isKindOfClass:gCcWindowClass] &&
-            [objc_getAssociatedObject(v, &kGlassBuiltGenKey) integerValue] == gGlassGen) {
-            id oldTc = safeHeapObj(ctx[0]);
-            id newTc = safeHeapObj(ctx[1]);
-            SEL changedSel = sel_registerName("changedTraitsFromTraitCollection:");
-            if ([oldTc isKindOfClass:UITraitCollection.class] &&
-                [newTc isKindOfClass:UITraitCollection.class] &&
-                [newTc respondsToSelector:changedSel]) {
-                NSSet *diff = ((id (*)(id, SEL, id))objc_msgSend)(newTc, changedSel, oldTc);
-                if (diff.count == 0) {
-                    gGlassSkipDepth++;
-                    origViewTraitChangeInternal(selfPtr, _cmd, ctx);
-                    gGlassSkipDepth--;
-                    return;
-                }
-            }
-        }
-    }
-    int savedDepth = gGlassSkipDepth;
-    gGlassSkipDepth = 0;
-    origViewTraitChangeInternal(selfPtr, _cmd, ctx);
-    gGlassSkipDepth = savedDepth;
-}
-
-static void hookViewUpdateBackground(id self, SEL _cmd)
-{
-    if (gGlassSkipDepth > 0) {
-        gGlassSkipped++;
-        if (gLogEnabled && (gGlassSkipped - gGlassLastLogged >= 24 || gGlassSkipped == 1)) {
-            gGlassLastLogged = gGlassSkipped;
-            hcLog("cc-glass: skipped=%u built=%u gen=%ld", gGlassSkipped, gGlassBuilt, (long)gGlassGen);
-        }
-        return;
-    }
-    origViewUpdateBackground(self, _cmd);
-    gGlassBuilt++;
-    if (gCcEnabled && gCcWindowClass && NSThread.isMainThread &&
-        [((UIView *)self).window isKindOfClass:gCcWindowClass]) {
-        objc_setAssociatedObject(self, &kGlassBuiltGenKey, @(gGlassGen), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    }
-}
 
 /* Control Centre status bar reuse & deferred makeKeyAndVisible */
 static int gCcInBegin = 0;
@@ -633,39 +580,6 @@ static void hookCcMakeKeyAndVisible(UIWindow *self, SEL _cmd)
 static void installCcHooks(void)
 {
     gCcWindowClass = objc_getClass("SBControlCenterWindow");
-    gMallocSizeFn = (MallocSizeFn)dlsym(RTLD_DEFAULT, "malloc_size");
-
-    BOOL gotTrait = NO, gotBg = NO;
-    if (gCcEnabled && gCcWindowClass && gMallocSizeFn) {
-        for (NSString *name in @[
-                 UIAccessibilityReduceTransparencyStatusDidChangeNotification,
-                 UIAccessibilityDarkerSystemColorsStatusDidChangeNotification,
-             ]) {
-            [NSNotificationCenter.defaultCenter addObserverForName:name
-                                                            object:nil
-                                                             queue:NSOperationQueue.mainQueue
-                                                        usingBlock:^(__unused NSNotification *note) {
-                                                            gGlassGen++;
-                                                        }];
-        }
-        typedef uint32_t (*NotifyRegDispatchFn)(const char *, int *, dispatch_queue_t, void (^)(int));
-        NotifyRegDispatchFn notifyReg = (NotifyRegDispatchFn)dlsym(RTLD_DEFAULT, "notify_register_dispatch");
-        if (notifyReg) {
-            for (NSString *name in @[
-                     @"UIViewGlassLegibilityUpdateNotification",
-                     @"UIViewGlassTintAmountUpdateNotification",
-                 ]) {
-                int token = 0;
-                notifyReg(name.UTF8String, &token, dispatch_get_main_queue(), ^(__unused int t) {
-                    gGlassGen++;
-                });
-            }
-        }
-        gotBg = hookInstanceMethod(UIView.class, "_updateBackground",
-                                   (IMP)hookViewUpdateBackground, (IMP *)&origViewUpdateBackground);
-        gotTrait = hookInstanceMethod(UIView.class, "_traitCollectionDidChangeInternal:",
-                                      (IMP)hookViewTraitChangeInternal, (IMP *)&origViewTraitChangeInternal);
-    }
 
     BOOL gotBar = NO, gotWrap = NO, gotMode = NO, gotBeg = NO, gotKey = NO;
     if (gCcBarsEnabled && gCcWindowClass) {
@@ -688,8 +602,8 @@ static void installCcHooks(void)
         }
     }
 
-    hcLog("cc hooks: glass(trait=%d bg=%d) bars(bar=%d wrap=%d mode=%d beg=%d key=%d)",
-          gotTrait, gotBg, gotBar, gotWrap, gotMode, gotBeg, gotKey);
+    hcLog("cc hooks: bars(bar=%d wrap=%d mode=%d beg=%d key=%d) prewarm=%d",
+          gotBar, gotWrap, gotMode, gotBeg, gotKey, (int)gCcEnabled);
 }
 
 static int vcAppearState(id vc)
@@ -1367,6 +1281,132 @@ static void installBlurHooks(void)
 }
 
 /* ============================================================================
+ * PART 3B: Dynamic Island Flashlight CAPackage GPU optimization
+ * ============================================================================ */
+
+typedef id (*CAPackageWithURLFn)(id, SEL, NSURL *, NSString *, NSDictionary *, NSError **);
+static CAPackageWithURLFn origCAPackageWithURL;
+
+typedef struct {
+    int backdrops;
+    int blurFilters;
+    int rasterCapped;
+    int edgeAaOff;
+} TorchOptStats;
+
+static void optimizeFlashlightLayerTree(CALayer *layer, Class backdropCls, BOOL isDynamic, TorchOptStats *st)
+{
+    if (!layer)
+        return;
+
+    CGRect b = layer.bounds;
+    // Keep shouldRasterize=YES on the 2796x3472 container so overlayBlendMode / plusL sublayers
+    // stay isolated (no color bleed/vignette), but cap rasterizationScale to 0.70 (matches @2x
+    // display density at transform=0.35..0.46 with ~2x fewer offscreen FBO pixels and zero pixelation).
+    if (layer.shouldRasterize && isDynamic && b.size.width >= 1000.0 && b.size.height >= 1000.0) {
+        if (layer.rasterizationScale > 0.70) {
+            layer.rasterizationScale = 0.70;
+            st->rasterCapped++;
+        }
+    }
+
+    if (backdropCls && [layer isKindOfClass:backdropCls]) {
+        if (layer.allowsEdgeAntialiasing) {
+            layer.allowsEdgeAntialiasing = NO;
+            st->edgeAaOff++;
+        }
+        SEL getScaleSel = sel_registerName("scale");
+        SEL setScaleSel = sel_registerName("setScale:");
+        if ([layer respondsToSelector:getScaleSel] && [layer respondsToSelector:setScaleSel]) {
+            double cur = ((double (*)(id, SEL))objc_msgSend)(layer, getScaleSel);
+            double target = cur;
+            if (isDynamic && b.size.width >= 500.0 && b.size.height >= 500.0 && cur > 0.25) {
+                // unified variable blur (1182x1067 @ scale=1.0 -> 0.25: 16x fewer pixels).
+                target = 0.25;
+            } else if (!isDynamic && cur > 0.35) {
+                // Flashlight-Leading-Expanded-D83 bloom @ 10/20/30px (scale=1.0 -> 0.35: ~8x fewer pixels).
+                target = 0.35;
+            }
+            if (fabs(target - cur) > 0.005) {
+                ((void (*)(id, SEL, double))objc_msgSend)(layer, setScaleSel, target);
+                st->backdrops++;
+            }
+        }
+    }
+
+    NSArray *filters = layer.filters;
+    if (filters && filters.count > 0) {
+        BOOL mutated = NO;
+        for (id f in filters) {
+            @try {
+                NSString *t = [f valueForKey:@"type"];
+                if (t && [t isEqualToString:@"gaussianBlur"]) {
+                    [f setValue:@"low" forKey:@"inputQuality"];
+                    [f setValue:@NO forKey:@"inputDither"];
+                    mutated = YES;
+                    st->blurFilters++;
+                }
+            } @catch (__unused id e) {
+            }
+        }
+        if (mutated) {
+            layer.filters = filters;
+        }
+    }
+
+    NSArray<CALayer *> *subs = layer.sublayers;
+    for (CALayer *sub in subs) {
+        optimizeFlashlightLayerTree(sub, backdropCls, isDynamic, st);
+    }
+}
+
+static id hookCAPackageWithURL(id self, SEL _cmd, NSURL *url, NSString *type,
+                               NSDictionary *options, NSError **error)
+{
+    id pkg = origCAPackageWithURL(self, _cmd, url, type, options, error);
+    if (!gTorchEnabled || !pkg || !url)
+        return pkg;
+
+    NSString *last = url.lastPathComponent;
+    if (!last)
+        return pkg;
+    BOOL isDynamic = [last isEqualToString:@"Flashlight-Dynamic.ca"];
+    BOOL isExpanded = !isDynamic && [last isEqualToString:@"Flashlight-Leading-Expanded-D83.ca"];
+    if (!isDynamic && !isExpanded)
+        return pkg;
+
+    SEL rootSel = sel_registerName("rootLayer");
+    if ([pkg respondsToSelector:rootSel]) {
+        Class caLayerCls = objc_getClass("CALayer");
+        CALayer *root = ((id (*)(id, SEL))objc_msgSend)(pkg, rootSel);
+        if (caLayerCls && [root isKindOfClass:caLayerCls]) {
+            TorchOptStats st = {0, 0, 0, 0};
+            Class backdropCls = objc_getClass("CABackdropLayer");
+            optimizeFlashlightLayerTree(root, backdropCls, isDynamic, &st);
+            hcLog("torch-ca: optimized %s (backdrops=%d blurs=%d rast=%d aa=%d)",
+                  last.UTF8String, st.backdrops, st.blurFilters, st.rasterCapped, st.edgeAaOff);
+        }
+    }
+    return pkg;
+}
+
+static void installTorchHooks(void)
+{
+    if (!gTorchEnabled)
+        return;
+    BOOL gotPkg = NO;
+    Class caPkgCls = objc_getClass("CAPackage");
+    SEL pkgSel = sel_registerName("packageWithContentsOfURL:type:options:error:");
+    Method m = checkedClassMethodN(caPkgCls, pkgSel, "@", 6);
+    if (m) {
+        origCAPackageWithURL = (CAPackageWithURLFn)method_getImplementation(m);
+        installMethod(object_getClass(caPkgCls), pkgSel, m, (IMP)hookCAPackageWithURL);
+        gotPkg = YES;
+    }
+    hcLog("torch hooks: CAPackage.packageWithContentsOfURL=%d", gotPkg);
+}
+
+/* ============================================================================
  * PART 4: Idle CPU & thermal cuts (parallax off + Clock icon 1 Hz tick)
  * ============================================================================ */
 
@@ -1492,9 +1532,10 @@ hookNewTodayVc(id self, SEL _cmd, id iconMgr, id listModel, id rootFolder, long 
 
 static void installEarlyHooks(void)
 {
-    // Install blur, backdrop freeze, and Today VC factory hooks immediately in ctor
-    // so they are in place before SpringBoard constructs Home/Today/App Library controllers.
+    // Install blur, backdrop freeze, torch CAPackage, and Today VC factory hooks immediately in ctor
+    // so they are in place before SpringBoard constructs Home/Today/App Library/SystemAperture controllers.
     installBlurHooks();
+    installTorchHooks();
 
     BOOL gotToday = NO;
     if (gTodayWarmEnabled) {
@@ -1601,9 +1642,10 @@ static void initialize(void)
         gLbFreezeEnabled = !envDisabled("ONEIOS_HOME_CACHE_LB_FREEZE", "/private/var/db/lb.off");
         gIdleEnabled = !envDisabled("ONEIOS_HOME_CACHE_IDLE", "/private/var/db/hc-idle.off");
         gTodayWarmEnabled = !envDisabled("ONEIOS_HOME_CACHE_TODAY_WARM", "/private/var/db/hc-today-warm.off");
+        gTorchEnabled = !envDisabled("ONEIOS_HOME_CACHE_TORCH", "/private/var/db/hc-torch.off");
 
-        hcLog("home-cache v5: loaded in %s (pid=%d, mode=%d, podBlur=%d)",
-              bundleId.UTF8String, getpid(), gMode, (int)gPodBlurEnabled);
+        hcLog("home-cache v7: loaded in %s (pid=%d, mode=%d, podBlur=%d, torch=%d)",
+              bundleId.UTF8String, getpid(), gMode, (int)gPodBlurEnabled, (int)gTorchEnabled);
 
         installEarlyHooks();
         dispatch_async(dispatch_get_main_queue(), ^{

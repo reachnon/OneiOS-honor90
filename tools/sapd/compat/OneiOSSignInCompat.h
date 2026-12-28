@@ -48,6 +48,8 @@ NSDictionary<NSString *, NSString *> *oneios_signin_machine(void);
 void oneios_signin_note(NSString *line);
 /* Build an AKBAAAttestationData (with setClientOrHostExcludesBAA:YES) from Anisette headers, or nil. */
 id oneios_signin_build_baa(NSDictionary *hdrs);
+/* YES when `label` is explicitly disabled (<true/>) in launchd's disabled.plist. */
+BOOL oneios_signin_launchd_label_disabled(const char *label);
 
 #ifdef __cplusplus
 }
