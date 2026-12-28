@@ -66,6 +66,27 @@ EOF
     mv -f "$CONF.tmp" "$CONF"
 }
 
+prune_old_tracev3() {
+    diag_dir="$STAGE/ikernel-root/private/var/db/diagnostics"
+    [ -d "$diag_dir" ] || return 0
+    pruned=0
+    for sub in Persist Special Signpost; do
+        d="$diag_dir/$sub"
+        [ -d "$d" ] || continue
+        idx=0
+        for f in $(ls -t "$d"/*.tracev3 2>/dev/null || true); do
+            [ -f "$f" ] || continue
+            idx=$((idx + 1))
+            if [ "$idx" -gt 3 ]; then
+                rm -f "$f" 2>/dev/null && pruned=$((pruned + 1)) || true
+            fi
+        done
+    done
+    if [ "$pruned" -gt 0 ]; then
+        log_quiet "diagnostics: pruned $pruned old .tracev3 archives (kept 3 newest per folder)"
+    fi
+}
+
 is_xnuhost_running() {
     pid=$(cat "$STAGE/session/xnuhost.pid" 2>/dev/null || true)
     if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null && grep -qa xnuhost "/proc/$pid/cmdline" 2>/dev/null; then
@@ -257,6 +278,12 @@ do_stop() {
 
     rm -f "$STAGE/session/xnuhost.pid" "$STAGE/session/ready" "$STAGE/session/return.request"
     rm -rf "$STAGE/session/boot-status"
+
+    # Prune older closed logd .tracev3 archives after iOS has stopped (keeping the 3 newest per
+    # folder) so Persist/Special/Signpost never grow past ~1-2 GiB on /data (opt-out: HONOR90_PRUNE_TRACEV3=0).
+    if [ "${HONOR90_PRUNE_TRACEV3:-1}" != "0" ]; then
+        prune_old_tracev3
+    fi
 
     # Harvest any newly seen pipeline-trace keys into hot.list (prioritizing backboardd context=1
     # and highest first_use_wait_ns, capped at 300 keys) so future boots warm them automatically.
@@ -465,6 +492,16 @@ do_start() {
     fi
 
     load_conf
+    if [ -f "$STAGE/session/last_stop_ts" ]; then
+        last_ts=$(cat "$STAGE/session/last_stop_ts" 2>/dev/null || echo 0)
+        now_ts=$(date +%s 2>/dev/null || echo 9999999999)
+        diff=$((now_ts - last_ts))
+        if [ "$diff" -ge 0 ] && [ "$diff" -lt 15 ]; then
+            wait_s=$((15 - diff))
+            log_msg "start: waiting ${wait_s}s for MagicOS to finish settling after stop..."
+            sleep "$wait_s"
+        fi
+    fi
     log_msg "start: switching to iOS (native iKernel @${RENDER_SCALE}x, DRM ${PANEL_HZ}Hz, UBWC=${SCANOUT_UBWC})..."
 
     # Disarm Android-side volume-hold monitor immediately so it yields control cleanly.
@@ -766,12 +803,22 @@ do_start() {
                 export REIMS_VGPU_LOG="info${reims_log_filters}"
             fi
             # Note: CA_DISABLE_BACKDROP_COMPUTE / CA_DISABLE_LUMA_COMPUTE / CA_BACKDROP_SCALE=0.5
-            # trigger a NULL vertex-buffer dereference in QuartzCore (0x18439cb7c) on iOS 27.2.1.
+            # trigger a NULL vertex-buffer dereference in QuartzCore (0x18439cb7c) on iOS 27.2.1,
+            # and CA_DISABLE_THROTTLE=1 without frame-info phase-lock causes swap-queue backlog
+            # during Today View -> Home transitions plus 90 fps idle redraws.
             # Keep only the verified crash-free 4x heap expansion (~45 MiB transient + persistent).
             CA_ENV_DEFAULT="CA_TRANSIENT_HEAP_FACTOR=4;CA_PERSISTENT_HEAP_FACTOR=4"
             CA_ENV_VAL="${HONOR90_CA_ENV-$CA_ENV_DEFAULT}"
             if [ -n "$CA_ENV_VAL" ] && [ "$CA_ENV_VAL" != "none" ]; then
                 export IKERNEL_CA_ENV="$CA_ENV_VAL"
+            fi
+            # RenderBox overrides for SpringBoard & WidgetRenderer_Default stay opt-in (default off).
+            # RB_SCHEDULER=7 alters RenderBox's async render queue and causes end-of-animation
+            # Today View -> Home stalls (60-130 ms) and missing Control Centre Liquid Glass blobs
+            # on Turnip/Vulkan reims-vgpu. Opt-in for testing: HONOR90_RB_ENV="RB_MAX_GLYPH_MASK_AREA=262144".
+            RB_ENV_VAL="${HONOR90_RB_ENV:-}"
+            if [ -n "$RB_ENV_VAL" ] && [ "$RB_ENV_VAL" != "none" ]; then
+                export IKERNEL_RB_ENV="$RB_ENV_VAL"
             fi
             SKIP_RT_ZERO="${HONOR90_SKIP_PRIVATE_RT_ZERO:-2}"
             if [ -n "$SKIP_RT_ZERO" ] && [ "$SKIP_RT_ZERO" != "0" ]; then
@@ -786,7 +833,7 @@ do_start() {
             if [ "${HONOR90_HOME_CACHE_LOG:-0}" = "1" ]; then
                 export ONEIOS_HOME_CACHE_LOG=1
             fi
-            for hc_sub in CC CC_BARS BLUR POD_BLUR LB_FREEZE IDLE TODAY_WARM; do
+            for hc_sub in CC CC_BARS BLUR POD_BLUR LB_FREEZE IDLE TODAY_WARM TORCH; do
                 eval "hc_val=\${HONOR90_HOME_CACHE_${hc_sub}:-}"
                 if [ -n "$hc_val" ]; then
                     export "ONEIOS_HOME_CACHE_${hc_sub}=$hc_val"

@@ -808,6 +808,29 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; kGuestEnvCap]) -> usize {
             }
         }
     }
+    if wants_renderbox_env(gpath.to_bytes()) {
+        let extra_rb = renderbox_env();
+        if !extra_rb.is_empty() {
+            for entry in extra_rb {
+                let bytes = entry.as_bytes();
+                if let Some(eq) = bytes.iter().position(|&b| b == b'=') {
+                    if !env_has_key(&out[..n], &bytes[..=eq]) && n < out.len() {
+                        out[n] = entry.as_ptr();
+                        n += 1;
+                    }
+                }
+            }
+            if !g_rb_extra_env_logged.swap(true, Ordering::Relaxed) {
+                if let Ok(raw) = std::env::var("IKERNEL_RB_ENV") {
+                    logf!(
+                        "ikernel: RenderBox env overrides: %.*s",
+                        raw.len() as c_int,
+                        raw.as_ptr()
+                    );
+                }
+            }
+        }
+    }
     if wants_store_download_env(
         gpath.to_bytes(),
         NATIVE_SAPD.load(Ordering::Relaxed),
@@ -859,6 +882,7 @@ fn home_cache_forwarded_envs() -> &'static [CString] {
             "ONEIOS_HOME_CACHE_LB_FREEZE",
             "ONEIOS_HOME_CACHE_IDLE",
             "ONEIOS_HOME_CACHE_TODAY_WARM",
+            "ONEIOS_HOME_CACHE_TORCH",
         ];
         let mut out = Vec::new();
         for key in KEYS {
@@ -892,6 +916,7 @@ fn kb_cache_log_env() -> Option<&'static CString> {
 }
 
 static g_ca_extra_env_logged: AtomicBool = AtomicBool::new(false);
+static g_rb_extra_env_logged: AtomicBool = AtomicBool::new(false);
 
 fn parse_ca_env_list(raw: &str) -> Vec<CString> {
     let mut out = Vec::new();
@@ -920,6 +945,39 @@ fn backboard_ca_env() -> &'static [CString] {
             .map(|raw| parse_ca_env_list(&raw))
             .unwrap_or_default()
     })
+}
+
+fn parse_rb_env_list(raw: &str) -> Vec<CString> {
+    let mut out = Vec::new();
+    for part in raw.split(';') {
+        if out.len() >= 16 {
+            break;
+        }
+        let trimmed = part.trim();
+        let Some((key, _val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if !key.starts_with("RB_") || key.len() <= 3 {
+            continue;
+        }
+        if let Ok(cstr) = CString::new(trimmed) {
+            out.push(cstr);
+        }
+    }
+    out
+}
+
+fn renderbox_env() -> &'static [CString] {
+    static ENTRIES: OnceLock<Vec<CString>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        std::env::var("IKERNEL_RB_ENV")
+            .map(|raw| parse_rb_env_list(&raw))
+            .unwrap_or_default()
+    })
+}
+
+fn wants_renderbox_env(path: &[u8]) -> bool {
+    is_program_base(path, b"SpringBoard") || is_program_base(path, b"WidgetRenderer_Default")
 }
 
 // 24B156 QuartzCore removed CA_FORCE_TIMER and always paces IOMFBServer via CADisplayTimer
@@ -1663,6 +1721,12 @@ fn classify_ui_sched_tier(path: &[u8]) -> UiSchedTier {
     }
     if find(base, b"PosterExtension").is_some() || base == b"PosterBoard" {
         return UiSchedTier::BackgroundPoster;
+    }
+    // Out-of-process keyboard UI and input daemon run under /System/Library/CoreServices/ and
+    // /System/Library/TextInput/ rather than /Applications/, so without an explicit boost they
+    // inherit Default and stall on LITTLE cores during Spotlight / App Library / Messages keyboard popups.
+    if base == b"InputUI" || base == b"kbd" {
+        return UiSchedTier::ForegroundApp;
     }
     let is_app_bundle = path.starts_with(b"/Applications/")
         || path.starts_with(b"/var/containers/Bundle/Application/")
@@ -6754,6 +6818,11 @@ pub(crate) mod tests {
             classify_ui_sched_tier(b"/private/var/containers/Bundle/Application/UUID/Demo.app/Demo"),
             UiSchedTier::ForegroundApp
         );
+        assert_eq!(
+            classify_ui_sched_tier(b"/System/Library/CoreServices/InputUI.app/InputUI"),
+            UiSchedTier::ForegroundApp
+        );
+        assert_eq!(classify_ui_sched_tier(b"/System/Library/TextInput/kbd"), UiSchedTier::ForegroundApp);
         assert_eq!(UiSchedTier::ForegroundApp.nice(), -4);
         assert_eq!(UiSchedTier::ForegroundApp.uclamp_min(), 512);
 
@@ -6771,6 +6840,21 @@ pub(crate) mod tests {
         assert_eq!(classify_ui_sched_tier(b"/sbin/launchd"), UiSchedTier::Default);
         assert_eq!(UiSchedTier::Default.nice(), 0);
         assert_eq!(UiSchedTier::Default.uclamp_min(), 0);
+    }
+
+    #[test]
+    fn renderbox_env_parser_and_targets() {
+        let parsed = parse_rb_env_list("RB_MAX_GLYPH_MASK_AREA=262144; RB_SCHEDULER=7; CA_BAD=1; RB_=0; invalid");
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].to_bytes(), b"RB_MAX_GLYPH_MASK_AREA=262144");
+        assert_eq!(parsed[1].to_bytes(), b"RB_SCHEDULER=7");
+
+        assert!(wants_renderbox_env(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
+        assert!(wants_renderbox_env(
+            b"/System/Library/PrivateFrameworks/ChronoCore.framework/Support/WidgetRenderer_Default.app/WidgetRenderer_Default"
+        ));
+        assert!(!wants_renderbox_env(b"/usr/libexec/backboardd"));
+        assert!(!wants_renderbox_env(b"/Applications/MobileSafari.app/MobileSafari"));
     }
 
     #[test]

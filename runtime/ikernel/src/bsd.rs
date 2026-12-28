@@ -2640,7 +2640,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
         B_fstat64 | B_fstat64_extended => unsafe {
             let r = do_fstat(a[0] as c_int, a[1]);
             if r.err == 0 && num == B_fstat64_extended && a[3] != 0 {
-                ptr::write_unaligned(gp(a[3]), 0u64);
+                bsd_fs::write_stat_extended_acl(None, a[0] as c_int, true, a[2], a[3]);
             }
             r
         },
@@ -2654,7 +2654,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             }
             let r = do_stat(cbuf(&hp), follow, a[1], st.as_ref());
             if r.err == 0 && matches!(num, B_stat64_extended | B_lstat64_extended) && a[3] != 0 {
-                ptr::write_unaligned(gp(a[3]), 0u64);
+                bsd_fs::write_stat_extended_acl(Some(cbuf(&hp)), -1, follow, a[2], a[3]);
             }
             r
         },

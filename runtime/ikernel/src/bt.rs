@@ -568,6 +568,22 @@ const LEGACY_OK_VSC: &[u16] = &[
     0xfd47,
 ];
 
+/// Broadcom VSCs whose iOS 27 `bluetoothd` (`bcm_vsc.c`) reply parsers abort (`SIGABRT`) when a
+/// `Command Complete (status 0)` payload after the status byte is shorter than the parser reads.
+/// Lengths match the maximum read size per opcode (NamiOS `SYS-07` / `nami_bt_vsc.h`).
+fn long_vsc_payload_len(op: u16) -> Option<usize> {
+    match op {
+        0xfdf0 => Some(197), // enhanced profiling statistics (polled periodically by power logging)
+        0xfe10 => Some(16),  // internal/external amplifier TX counters
+        0xfe3b => Some(212), // low-power core statistics (requested on LE scan start)
+        0xfe47 => Some(212), // LE scan statistics
+        0xfe5a => Some(170), // high-rate link channel map
+        0xfe5d => Some(12),  // enhanced transmit power level
+        0xfe61 => Some(20),  // power database entries (inspects echoed sub-op byte at ev[7])
+        _ => None,
+    }
+}
+
 /// Per-connection HCI shim mirroring `drivers/bluetooth/oneios_bt_h4.c`.
 #[derive(Debug)]
 pub struct HciShim {
@@ -615,10 +631,14 @@ impl HciShim {
 
         let mut status = 0u8;
         let len = if (op >> 10) == 0x3f && self.vsc_empty {
-            7usize
+            7usize + long_vsc_payload_len(op).unwrap_or(0)
         } else if (op >> 10) == 0x3f {
             status = if LEGACY_OK_VSC.contains(&op) { 0x00 } else { 0x01 };
-            15usize
+            if status == 0 {
+                long_vsc_payload_len(op).map_or(15usize, |extra| 7usize + extra)
+            } else {
+                15usize
+            }
         } else if op == 0x204a {
             8usize
         } else if op == 0x0c5a && self.reporting.read_local {
@@ -651,8 +671,7 @@ impl HciShim {
         ev[6] = status;
         if op == 0x0c5a {
             ev[7] = self.reporting.value;
-        }
-        if len == 15 && cmd.len() > 4 {
+        } else if len > 7 && op != 0x204a && cmd.len() > 4 {
             ev[7] = cmd[4];
         }
         Some(ev)
@@ -3195,6 +3214,34 @@ mod tests {
         let mut cc_err = [H4_EVENT, 0x0e, 0x04, 0x01, 0x6d, 0x0c, 0x12];
         assert!(shim.fix_event(&mut cc_err));
         assert_eq!(cc_err[6], 0x00);
+    }
+
+    #[test]
+    fn hci_shim_pads_long_broadcom_vsc_replies() {
+        let mut shim = HciShim::default();
+        let cases: &[(u16, usize)] = &[
+            (0xfdf0, 197),
+            (0xfe10, 16),
+            (0xfe3b, 212),
+            (0xfe47, 212),
+            (0xfe5a, 170),
+            (0xfe5d, 12),
+            (0xfe61, 20),
+        ];
+        for &(op, extra) in cases {
+            let [lo, hi] = op.to_le_bytes();
+            let cmd = [H4_COMMAND, lo, hi, 0x01, 0x02];
+            let ev = shim.local_answer(&cmd).expect("long VSC intercepted");
+            assert_eq!(ev.len(), 7 + extra);
+            assert_eq!(ev[0], H4_EVENT);
+            assert_eq!(ev[1], 0x0e);
+            assert_eq!(ev[2] as usize, 4 + extra);
+            assert_eq!(ev[4], lo);
+            assert_eq!(ev[5], hi);
+            assert_eq!(ev[6], 0x00);
+            assert_eq!(ev[7], 0x02, "sub-op byte echoed for opcode {op:#06x}");
+            assert!(ev[8..].iter().all(|&b| b == 0));
+        }
     }
 
     #[test]

@@ -2898,7 +2898,8 @@ fn read_battery(props: &mut Value) {
     set(props, c"Voltage", r.voltage as i64);
     set(props, c"Amperage", r.current as i64);
     set(props, c"InstantAmperage", r.current as i64);
-    set(props, c"Temperature", r.temperature as i64 * 10); // 0.01 degrees Celsius
+    let temp_centi = r.temperature as i64 * 10; // 0.01 degrees Celsius
+    set(props, c"Temperature", temp_centi);
     if r.cycles >= 0 {
         set(props, c"CycleCount", r.cycles as i64);
     }
@@ -2911,6 +2912,10 @@ fn read_battery(props: &mut Value) {
     set(data, c"AppleRawCurrentCapacity", left);
     set(data, c"StateOfCharge", r.percent as i64);
     set(data, c"Voltage", r.voltage as i64);
+    // iOS 27.3+ dasd (+[_DASBatteryTemperatureReader maxBatteryTemperatureAcrossPacks]) reads
+    // BatteryData[@"VirtualTemperature"] (centi-degrees C); set_prop inserts it safely without
+    // requiring the template registry to pre-populate the key.
+    set_prop(data, b"VirtualTemperature", make_num(temp_centi as u64, 64));
     if r.cycles >= 0 {
         set(data, c"CycleCount", r.cycles as i64);
     }

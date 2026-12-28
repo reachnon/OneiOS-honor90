@@ -1705,19 +1705,109 @@ unsafe fn fs_call_inner(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool
                 }
             }
         }
-        B_chmod_extended => {
-            // (path, uid, gid, mode, xsecurity): -1 leaves an id or the mode alone. This call leaves the ACL alone.
-            let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
-            if e != 0 {
-                Sys::fail(e)
-            } else if d::is_read_only_host_path(cbuf(&hp)) {
-                Sys::fail(d::EROFS_)
+        B_chmod_extended | B_fchmod_extended => {
+            // (path|fd, uid, gid, mode, xsecurity): -1 / KAUTH_UID_NONE leaves an id or mode alone;
+            // xsecurity == 0 leaves the ACL alone, otherwise stores or removes (KAUTH_FILESEC_NOACL) it.
+            let acl = if a[4] != 0 {
+                match copy_in_filesec(a[4]) {
+                    Ok(acl) => Some(acl),
+                    Err(e) => {
+                        *out = Sys::fail(e);
+                        return true;
+                    }
+                }
             } else {
-                let r = if (a[3] as i32) != -1 { d::set_guest_mode(Some(cbuf(&hp)), -1, a[3] as u32, true) } else { 0 };
-                if r != 0 {
-                    Sys::fail(r)
+                None
+            };
+            let uid_arg = a[1] as u32;
+            let gid_arg = a[2] as u32;
+            let want_uid = uid_arg != u32::MAX && uid_arg != proc::kAuthIdNone;
+            let want_gid = gid_arg != u32::MAX && gid_arg != proc::kAuthIdNone;
+            let want_mode = (a[3] as i32) != -1;
+            if n == B_fchmod_extended {
+                let fd = a[0] as c_int;
+                let held = if fd < 0 { -1 } else { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) };
+                if held < 0 {
+                    Sys::fail(d::EBADF_)
+                } else if d::is_read_only_fd(held) {
+                    libc::close(held);
+                    Sys::fail(d::EROFS_)
                 } else {
-                    Sys::ok(0)
+                    let mut st = zeroed::<libc::stat>();
+                    let res = if libc::fstat(held, &mut st) != 0 {
+                        Sys::fail(d::err(errno()))
+                    } else {
+                        let mut host_path_buf = [0u8; 32];
+                        libc::snprintf(
+                            host_path_buf.as_mut_ptr().cast(),
+                            host_path_buf.len(),
+                            c"/proc/self/fd/%d".as_ptr(),
+                            held,
+                        );
+                        let host_path = cbuf(&host_path_buf);
+                        let mut err = 0;
+                        if want_uid || want_gid {
+                            d::apply_guest_mode(&mut st, Some(host_path), -1, true, true, true);
+                            err = d::set_owner(
+                                Some(host_path),
+                                -1,
+                                if want_uid { uid_arg } else { st.st_uid },
+                                if want_gid { gid_arg } else { st.st_gid },
+                                true,
+                                false,
+                            );
+                        }
+                        if err == 0 && want_mode {
+                            err = d::set_guest_mode(None, held, a[3] as u32, true);
+                        }
+                        if err == 0 {
+                            if let Some(ref data) = acl {
+                                if matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR) {
+                                    err = store_acl(host_path, held, data);
+                                }
+                            }
+                        }
+                        if err != 0 { Sys::fail(err) } else { Sys::ok(0) }
+                    };
+                    libc::close(held);
+                    res
+                }
+            } else {
+                let e = at(d::AT_FDCWD_, a[0], true, &mut hp, None);
+                if e != 0 {
+                    Sys::fail(e)
+                } else if d::is_read_only_host_path(cbuf(&hp)) {
+                    Sys::fail(d::EROFS_)
+                } else {
+                    let mut st = zeroed::<libc::stat>();
+                    if libc::stat(hp.as_ptr().cast(), &mut st) != 0 {
+                        Sys::fail(d::err(errno()))
+                    } else {
+                        let host_path = cbuf(&hp);
+                        let mut err = 0;
+                        if want_uid || want_gid {
+                            d::apply_guest_mode(&mut st, Some(host_path), -1, true, true, true);
+                            err = d::set_owner(
+                                Some(host_path),
+                                -1,
+                                if want_uid { uid_arg } else { st.st_uid },
+                                if want_gid { gid_arg } else { st.st_gid },
+                                true,
+                                false,
+                            );
+                        }
+                        if err == 0 && want_mode {
+                            err = d::set_guest_mode(Some(host_path), -1, a[3] as u32, true);
+                        }
+                        if err == 0 {
+                            if let Some(ref data) = acl {
+                                if matches!(st.st_mode & libc::S_IFMT, libc::S_IFREG | libc::S_IFDIR) {
+                                    err = store_acl(host_path, -1, data);
+                                }
+                            }
+                        }
+                        if err != 0 { Sys::fail(err) } else { Sys::ok(0) }
+                    }
                 }
             }
         }
@@ -2708,6 +2798,53 @@ mod tests {
             assert_eq!(libc::setxattr(host.as_ptr(), ACL_ATTR.as_ptr(), empty.as_ptr().cast(), empty.len(), 0), 0);
         }
         check(B_getattrlist, file, &[]);
+        // fchmod_extended and chmod_extended store & clear ACLs and round-trip through fstat64_extended / fgetattrlist.
+        let mut fsec = [0u8; d::kFilesecHeader + d::kAclEntrySize];
+        fsec[..4].copy_from_slice(&d::kFilesecMagic.to_ne_bytes());
+        fsec[36..40].copy_from_slice(&1u32.to_ne_bytes());
+        fsec[d::kFilesecHeader..].fill(0x3c);
+        let fsec_ptr = guest_value(fsec);
+        let rw_fd = unsafe { libc::open(host.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
+        assert!(rw_fd >= 0);
+        assert_eq!(call(B_fchmod_extended, &[u64::MAX, proc::kAuthIdNone as u64, proc::kAuthIdNone as u64, u64::MAX, fsec_ptr]), Sys::fail(d::EBADF_));
+        assert_eq!(
+            call(B_fchmod_extended, &[rw_fd as u64, proc::kAuthIdNone as u64, proc::kAuthIdNone as u64, u64::MAX, fsec_ptr]),
+            Sys::ok(0)
+        );
+        check(B_fgetattrlist, rw_fd as u64, &fsec);
+        let xsec_out = crate::vm::test_guest_page();
+        let xsec_sz = guest_value(0u64);
+        unsafe { write_stat_extended_acl(None, rw_fd, true, xsec_out, xsec_sz) };
+        let mut got_sz = [0u8; 8];
+        assert!(copy_in(got_sz.as_mut_ptr().cast(), xsec_sz, 8));
+        assert_eq!(u64::from_ne_bytes(got_sz) as usize, fsec.len());
+        let cap_val = (fsec.len() as u64).to_ne_bytes();
+        assert!(copy_out(xsec_sz, cap_val.as_ptr().cast(), 8));
+        unsafe { write_stat_extended_acl(None, rw_fd, true, xsec_out, xsec_sz) };
+        let mut got_acl = [0u8; d::kFilesecHeader + d::kAclEntrySize];
+        assert!(copy_in(got_acl.as_mut_ptr().cast(), xsec_out, got_acl.len()));
+        assert_eq!(got_acl, fsec);
+        // Clear via KAUTH_FILESEC_NOACL on fchmod_extended, then re-store & clear via chmod_extended.
+        let mut noacl = [0u8; d::kFilesecHeader];
+        noacl[..4].copy_from_slice(&d::kFilesecMagic.to_ne_bytes());
+        noacl[36..40].copy_from_slice(&u32::MAX.to_ne_bytes());
+        let noacl_ptr = guest_value(noacl);
+        assert_eq!(
+            call(B_fchmod_extended, &[rw_fd as u64, proc::kAuthIdNone as u64, proc::kAuthIdNone as u64, u64::MAX, noacl_ptr]),
+            Sys::ok(0)
+        );
+        check(B_fgetattrlist, rw_fd as u64, &[]);
+        assert_eq!(
+            call(B_chmod_extended, &[file, proc::kAuthIdNone as u64, proc::kAuthIdNone as u64, u64::MAX, fsec_ptr]),
+            Sys::ok(0)
+        );
+        check(B_getattrlist, file, &fsec);
+        assert_eq!(
+            call(B_chmod_extended, &[file, proc::kAuthIdNone as u64, proc::kAuthIdNone as u64, u64::MAX, noacl_ptr]),
+            Sys::ok(0)
+        );
+        check(B_getattrlist, file, &[]);
+        unsafe { libc::close(rw_fd) };
         std::fs::remove_dir_all(base).unwrap();
     }
 
@@ -3718,6 +3855,34 @@ fn read_acl(host: &CStr, fd: c_int, follow: bool, data: &mut [u8; ACL_MAX_SIZE])
         n as usize
     } else {
         0
+    }
+}
+
+// Write stored extended security (kauth_filesec) for stat64_extended / lstat64_extended / fstat64_extended.
+// XNU writes the required size to *xsecurity_size and copies the payload only when xsecurity != 0
+// and the caller's capacity is large enough (returning 0 either way so libc can reallocate and retry).
+pub(crate) unsafe fn write_stat_extended_acl(
+    host: Option<&CStr>,
+    fd: c_int,
+    follow: bool,
+    xsec_addr: u64,
+    xsec_size_addr: u64,
+) {
+    if xsec_size_addr == 0 {
+        return;
+    }
+    let mut cap_bytes = [0u8; 8];
+    let cap = if copy_in(cap_bytes.as_mut_ptr().cast(), xsec_size_addr, 8) {
+        u64::from_ne_bytes(cap_bytes) as usize
+    } else {
+        0
+    };
+    let mut acl = [0u8; ACL_MAX_SIZE];
+    let n = read_acl(host.unwrap_or(c""), fd, follow, &mut acl);
+    let len_u64 = (n as u64).to_ne_bytes();
+    let _ = copy_out(xsec_size_addr, len_u64.as_ptr().cast(), 8);
+    if n > 0 && xsec_addr != 0 && cap >= n {
+        let _ = copy_out(xsec_addr, acl.as_ptr().cast(), n);
     }
 }
 
