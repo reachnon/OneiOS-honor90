@@ -28,10 +28,13 @@ const CELL_INTERFACE_INDEX: u32 = bsd_if::IFINDEX_CELL;
 const IP_OUT_IF: c_int = 0x25e0;
 const DARWIN_SO_LINGER: c_int = 0x0080;
 const DARWIN_SO_OOBINLINE: c_int = 0x0100;
+const DARWIN_SO_TIMESTAMP: c_int = 0x0400;
 const DARWIN_SO_LINGER_SEC: c_int = 0x1080;
 const DARWIN_SO_NECP_CLIENTUUID: c_int = 0x1111;
+const DARWIN_SCM_TIMESTAMP: c_int = 0x02;
 const DARWIN_LINGER_TICKS_PER_SECOND: c_int = 100;
-// Darwin arm64 <netinet/in.h> & <netinet6/in6.h> multicast / pktinfo option and cmsg types.
+// Darwin arm64 <netinet/in.h> & <netinet6/in6.h> multicast / pktinfo / ECN option and cmsg types.
+const DARWIN_IP_TOS: c_int = 3;
 const DARWIN_IP_TTL: c_int = 4;
 const DARWIN_IP_RECVDSTADDR: c_int = 7;
 const DARWIN_IP_MULTICAST_IF: c_int = 9;
@@ -43,6 +46,7 @@ const DARWIN_IP_RECVIF: c_int = 20;
 const DARWIN_IP_RECVTTL: c_int = 24;
 const DARWIN_IP_BOUND_IF: c_int = 25;
 const DARWIN_IP_PKTINFO: c_int = 26;
+const DARWIN_IP_RECVTOS: c_int = 27;
 const DARWIN_IP_DONTFRAG: c_int = 28;
 const DARWIN_IP_MULTICAST_IFINDEX: c_int = 66;
 const DARWIN_MCAST_JOIN_GROUP: c_int = 80;
@@ -53,6 +57,8 @@ const DARWIN_IPV6_MULTICAST_HOPS: c_int = 10;
 const DARWIN_IPV6_MULTICAST_LOOP: c_int = 11;
 const DARWIN_IPV6_JOIN_GROUP: c_int = 12;
 const DARWIN_IPV6_LEAVE_GROUP: c_int = 13;
+const DARWIN_IPV6_RECVTCLASS: c_int = 35;
+const DARWIN_IPV6_TCLASS: c_int = 36;
 const DARWIN_IPV6_RECVHOPLIMIT: c_int = 37;
 const DARWIN_IPV6_PKTINFO: c_int = 46;
 const DARWIN_IPV6_HOPLIMIT: c_int = 47;
@@ -65,6 +71,8 @@ const LINUX_IPV6_PKTINFO: c_int = 50;
 const LINUX_IPV6_RECVHOPLIMIT: c_int = 51;
 const LINUX_IPV6_HOPLIMIT: c_int = 52;
 const LINUX_IPV6_DONTFRAG: c_int = 62;
+const LINUX_IPV6_RECVTCLASS: c_int = 66;
+const LINUX_IPV6_TCLASS: c_int = 67;
 // Per-fd IPv4 receive ancillary flags requested by Darwin guests (backed by Linux IP_PKTINFO).
 const FD_RECV_PKTINFO: u8 = 1 << 0;
 const FD_RECV_IF: u8 = 1 << 1;
@@ -2517,7 +2525,7 @@ fn darwin_cmsg_align(n: usize) -> usize {
 }
 
 const CONTROL_STACK_WORDS: usize = 32; // 256 bytes on stack: zero heap alloc for typical cmsgs
-const MAX_INET_CMSGS: usize = 4;
+const MAX_INET_CMSGS: usize = 6;
 
 const _: () = {
     assert!(size_of::<ip_mreq>() == 8);
@@ -2530,9 +2538,12 @@ const _: () = {
 #[derive(Clone, Copy)]
 enum HostInetCmsg {
     IpPktinfo(in_pktinfo),
+    IpTos(c_int),
     IpTtl(c_int),
     Ipv6Pktinfo(in6_pktinfo),
     Ipv6Hoplimit(c_int),
+    Ipv6Tclass(c_int),
+    Ipv6Dontfrag(c_int),
 }
 
 unsafe fn control_bytes_to_host(
@@ -2581,6 +2592,18 @@ unsafe fn control_bytes_to_host(
             }
             _ if matches!(kind, SocketKind::Local | SocketKind::LocalDatagram) => {
                 return (d::EINVAL_, ptr::null_mut(), 0);
+            }
+            (IPPROTO_IP, DARWIN_IP_TOS) => {
+                let tos = match payload_len {
+                    1 => c_int::from(*payload_ptr),
+                    4 => payload_ptr.cast::<c_int>().read_unaligned(),
+                    _ => return (d::EINVAL_, ptr::null_mut(), 0),
+                };
+                if !(0..=255).contains(&tos) || n_inet >= MAX_INET_CMSGS {
+                    return (d::EINVAL_, ptr::null_mut(), 0);
+                }
+                inet_cmsgs[n_inet] = Some(HostInetCmsg::IpTos(tos));
+                n_inet += 1;
             }
             // mDNSResponder can reply to multiple peers from the same socket.
             // Keep the guest's TTL alongside its per-datagram source and interface.
@@ -2639,6 +2662,28 @@ unsafe fn control_bytes_to_host(
                 inet_cmsgs[n_inet] = Some(HostInetCmsg::Ipv6Hoplimit(hl));
                 n_inet += 1;
             }
+            (IPPROTO_IPV6, DARWIN_IPV6_TCLASS) => {
+                if payload_len < size_of::<c_int>() || n_inet >= MAX_INET_CMSGS {
+                    return (d::EINVAL_, ptr::null_mut(), 0);
+                }
+                let tclass = payload_ptr.cast::<c_int>().read_unaligned();
+                if !(-1..=255).contains(&tclass) {
+                    return (d::EINVAL_, ptr::null_mut(), 0);
+                }
+                inet_cmsgs[n_inet] = Some(HostInetCmsg::Ipv6Tclass(tclass));
+                n_inet += 1;
+            }
+            (IPPROTO_IPV6, DARWIN_IPV6_DONTFRAG) => {
+                if payload_len < size_of::<c_int>() || n_inet >= MAX_INET_CMSGS {
+                    return (d::EINVAL_, ptr::null_mut(), 0);
+                }
+                let df = payload_ptr.cast::<c_int>().read_unaligned();
+                if !matches!(df, 0 | 1) {
+                    return (d::EINVAL_, ptr::null_mut(), 0);
+                }
+                inet_cmsgs[n_inet] = Some(HostInetCmsg::Ipv6Dontfrag(df));
+                n_inet += 1;
+            }
             // Network.framework attaches SO_TRAFFIC_CLASS to each video packet.
             // Linux schedules the datagram. An unknown IPv6 option on IPv6 is still an error.
             _ if kind == SocketKind::Ipv6Datagram && c.level == IPPROTO_IPV6 => {
@@ -2657,7 +2702,11 @@ unsafe fn control_bytes_to_host(
         let sz = match item {
             HostInetCmsg::IpPktinfo(_) => size_of::<in_pktinfo>(),
             HostInetCmsg::Ipv6Pktinfo(_) => size_of::<in6_pktinfo>(),
-            HostInetCmsg::IpTtl(_) | HostInetCmsg::Ipv6Hoplimit(_) => size_of::<c_int>(),
+            HostInetCmsg::IpTos(_)
+            | HostInetCmsg::IpTtl(_)
+            | HostInetCmsg::Ipv6Hoplimit(_)
+            | HostInetCmsg::Ipv6Tclass(_)
+            | HostInetCmsg::Ipv6Dontfrag(_) => size_of::<c_int>(),
         };
         total_bytes += CMSG_SPACE(sz as u32) as usize;
     }
@@ -2702,13 +2751,24 @@ unsafe fn control_bytes_to_host(
                 ptr::copy_nonoverlapping(ptr::from_ref(pkt).cast::<u8>(), CMSG_DATA(c), bytes as usize);
                 bytes
             }
-            HostInetCmsg::IpTtl(hl) | HostInetCmsg::Ipv6Hoplimit(hl) => {
+            HostInetCmsg::IpTos(val)
+            | HostInetCmsg::IpTtl(val)
+            | HostInetCmsg::Ipv6Hoplimit(val)
+            | HostInetCmsg::Ipv6Tclass(val)
+            | HostInetCmsg::Ipv6Dontfrag(val) => {
                 let bytes = size_of::<c_int>() as u32;
                 (*c).cmsg_len = CMSG_LEN(bytes) as _;
-                let ipv4 = matches!(item, HostInetCmsg::IpTtl(_));
-                (*c).cmsg_level = if ipv4 { IPPROTO_IP } else { IPPROTO_IPV6 };
-                (*c).cmsg_type = if ipv4 { IP_TTL } else { LINUX_IPV6_HOPLIMIT };
-                ptr::copy_nonoverlapping(ptr::from_ref(hl).cast::<u8>(), CMSG_DATA(c), bytes as usize);
+                let (level, ty) = match item {
+                    HostInetCmsg::IpTos(_) => (IPPROTO_IP, IP_TOS),
+                    HostInetCmsg::IpTtl(_) => (IPPROTO_IP, IP_TTL),
+                    HostInetCmsg::Ipv6Hoplimit(_) => (IPPROTO_IPV6, LINUX_IPV6_HOPLIMIT),
+                    HostInetCmsg::Ipv6Tclass(_) => (IPPROTO_IPV6, LINUX_IPV6_TCLASS),
+                    HostInetCmsg::Ipv6Dontfrag(_) => (IPPROTO_IPV6, LINUX_IPV6_DONTFRAG),
+                    _ => unreachable!(),
+                };
+                (*c).cmsg_level = level;
+                (*c).cmsg_type = ty;
+                ptr::copy_nonoverlapping(ptr::from_ref(val).cast::<u8>(), CMSG_DATA(c), bytes as usize);
                 bytes
             }
         };
@@ -2811,6 +2871,20 @@ unsafe fn control_to_guest(msg: &msghdr, dst: *mut u8, room: u32, ip_recv_flags:
                     push_darwin_cmsg(dst, room, &mut at, IPPROTO_IP, DARWIN_IP_RECVIF, &sdl, truncated);
                 }
             }
+            (SOL_SOCKET, SO_TIMESTAMP) if data_len >= size_of::<timeval>() => {
+                let tv = CMSG_DATA(c).cast::<timeval>().read_unaligned();
+                let dtv = DarwinTimeval { sec: tv.tv_sec as i64, usec: tv.tv_usec as i32, pad: 0 };
+                let bytes = core::slice::from_raw_parts(ptr::from_ref(&dtv).cast::<u8>(), size_of::<DarwinTimeval>());
+                push_darwin_cmsg(dst, room, &mut at, DARWIN_SOL_SOCKET, DARWIN_SCM_TIMESTAMP, bytes, truncated);
+            }
+            (IPPROTO_IP, IP_TOS) if data_len >= 1 => {
+                let tos = if data_len >= size_of::<c_int>() {
+                    CMSG_DATA(c).cast::<c_int>().read_unaligned() as u8
+                } else {
+                    *CMSG_DATA(c)
+                };
+                push_darwin_cmsg(dst, room, &mut at, IPPROTO_IP, DARWIN_IP_RECVTOS, &[tos], truncated);
+            }
             (IPPROTO_IP, IP_TTL) if data_len >= 1 => {
                 let ttl = if data_len >= size_of::<c_int>() {
                     CMSG_DATA(c).cast::<c_int>().read_unaligned() as u8
@@ -2828,6 +2902,18 @@ unsafe fn control_to_guest(msg: &msghdr, dst: *mut u8, room: u32, ip_recv_flags:
             (IPPROTO_IPV6, LINUX_IPV6_HOPLIMIT) if data_len >= size_of::<c_int>() => {
                 let hl = CMSG_DATA(c).cast::<c_int>().read_unaligned();
                 push_darwin_cmsg(dst, room, &mut at, IPPROTO_IPV6, DARWIN_IPV6_HOPLIMIT, &hl.to_ne_bytes(), truncated);
+            }
+            (IPPROTO_IPV6, LINUX_IPV6_TCLASS) if data_len >= size_of::<c_int>() => {
+                let tclass = CMSG_DATA(c).cast::<c_int>().read_unaligned();
+                push_darwin_cmsg(
+                    dst,
+                    room,
+                    &mut at,
+                    IPPROTO_IPV6,
+                    DARWIN_IPV6_TCLASS,
+                    &tclass.to_ne_bytes(),
+                    truncated,
+                );
             }
             _ => {}
         }
@@ -3021,9 +3107,10 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
                 return Sys::fail(d::EFAULT_);
             }
             let fds = MAX_PASSED_FDS.min(control_room as usize / size_of::<c_int>());
-            // Ensure enough host cmsg room for IP_PKTINFO + IP_TTL or IPV6_PKTINFO + IPV6_HOPLIMIT
+            // Ensure enough host cmsg room for IP_PKTINFO + IP_TTL + IP_TOS or
+            // IPV6_PKTINFO + IPV6_HOPLIMIT + IPV6_TCLASS + SO_TIMESTAMP
             // (Linux cmsghdr is 16 B with 8-byte alignment vs Darwin's 12 B with 4-byte alignment).
-            let host_bytes = (CMSG_SPACE((fds * size_of::<c_int>()) as u32) as usize).max(128);
+            let host_bytes = (CMSG_SPACE((fds * size_of::<c_int>()) as u32) as usize).max(192);
             let words = host_bytes.div_ceil(size_of::<usize>());
             if words <= CONTROL_STACK_WORDS {
                 control_stack = [0usize; CONTROL_STACK_WORDS];
@@ -3660,7 +3747,7 @@ const _: () = assert!(size_of::<DarwinTimeval>() == 16);
 /// Maps simple pass-through Darwin `IPPROTO_IP` options to `(linux_opt, is_u8_or_int)`.
 fn translate_simple_ip_opt(darwin_opt: c_int) -> Option<(c_int, bool)> {
     match darwin_opt {
-        3 => Some((IP_TOS, false)),
+        DARWIN_IP_TOS => Some((IP_TOS, false)),
         DARWIN_IP_TTL => Some((IP_TTL, false)),
         DARWIN_IP_MULTICAST_IF => Some((IP_MULTICAST_IF, false)),
         DARWIN_IP_MULTICAST_TTL => Some((IP_MULTICAST_TTL, true)),
@@ -3668,6 +3755,7 @@ fn translate_simple_ip_opt(darwin_opt: c_int) -> Option<(c_int, bool)> {
         DARWIN_IP_ADD_MEMBERSHIP => Some((IP_ADD_MEMBERSHIP, false)),
         DARWIN_IP_DROP_MEMBERSHIP => Some((IP_DROP_MEMBERSHIP, false)),
         DARWIN_IP_RECVTTL => Some((IP_RECVTTL, false)),
+        DARWIN_IP_RECVTOS => Some((IP_RECVTOS, false)),
         _ => None,
     }
 }
@@ -3679,7 +3767,8 @@ fn translate_simple_ipv6_opt(darwin_opt: c_int) -> Option<c_int> {
         DARWIN_IPV6_MULTICAST_HOPS => Some(IPV6_MULTICAST_HOPS),
         DARWIN_IPV6_MULTICAST_LOOP => Some(IPV6_MULTICAST_LOOP),
         27 => Some(IPV6_V6ONLY),
-        36 => Some(IPV6_TCLASS),
+        DARWIN_IPV6_RECVTCLASS => Some(LINUX_IPV6_RECVTCLASS),
+        DARWIN_IPV6_TCLASS => Some(LINUX_IPV6_TCLASS),
         DARWIN_IPV6_RECVHOPLIMIT => Some(LINUX_IPV6_RECVHOPLIMIT),
         DARWIN_IPV6_RECVPKTINFO => Some(LINUX_IPV6_RECVPKTINFO),
         DARWIN_IPV6_DONTFRAG => Some(LINUX_IPV6_DONTFRAG),
@@ -4386,6 +4475,7 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                 }
                 DARWIN_SO_OOBINLINE => opt = SO_OOBINLINE,
                 0x200 => opt = SO_REUSEPORT,
+                DARWIN_SO_TIMESTAMP => opt = SO_TIMESTAMP,
                 0x1001..=0x1004 => return socket_buffer_option(fd, a, get, domain),
                 0x1005 => {
                     opt = SO_SNDTIMEO;
@@ -8647,6 +8737,7 @@ mod tests {
         assert_eq!(translate_simple_ip_opt(DARWIN_IP_ADD_MEMBERSHIP), Some((IP_ADD_MEMBERSHIP, false)));
         assert_eq!(translate_simple_ip_opt(DARWIN_IP_DROP_MEMBERSHIP), Some((IP_DROP_MEMBERSHIP, false)));
         assert_eq!(translate_simple_ip_opt(DARWIN_IP_RECVTTL), Some((IP_RECVTTL, false)));
+        assert_eq!(translate_simple_ip_opt(DARWIN_IP_RECVTOS), Some((IP_RECVTOS, false)));
         assert_eq!(translate_simple_ip_opt(999), None);
 
         // IPPROTO_IPV6 simple mappings.
@@ -8654,9 +8745,11 @@ mod tests {
         assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_MULTICAST_HOPS), Some(IPV6_MULTICAST_HOPS));
         assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_MULTICAST_LOOP), Some(IPV6_MULTICAST_LOOP));
         assert_eq!(translate_simple_ipv6_opt(27), Some(IPV6_V6ONLY));
-        assert_eq!(translate_simple_ipv6_opt(36), Some(IPV6_TCLASS));
+        assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_RECVTCLASS), Some(LINUX_IPV6_RECVTCLASS));
+        assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_TCLASS), Some(LINUX_IPV6_TCLASS));
         assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_RECVHOPLIMIT), Some(LINUX_IPV6_RECVHOPLIMIT));
         assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_RECVPKTINFO), Some(LINUX_IPV6_RECVPKTINFO));
+        assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_DONTFRAG), Some(LINUX_IPV6_DONTFRAG));
         assert_eq!(translate_simple_ipv6_opt(999), None);
 
         // Interface index translation and ipv6_mreq translation.
@@ -9476,5 +9569,314 @@ mod tests {
         assert!(proc_routes_allowed_for(Some(35), 2_000)); // adb shell
         assert!(proc_routes_allowed_for(Some(28), 10_234)); // pre-Android 10
         assert!(proc_routes_allowed_for(None, 10_234)); // standalone Linux
+    }
+
+    #[test]
+    fn quic_ecn_tos_tclass_dontfrag_and_timestamp_sockopts_and_cmsgs_round_trip() {
+        use std::os::fd::AsRawFd;
+
+        // 1. Direct Darwin <-> Linux cmsg conversion checks.
+        unsafe {
+            let mut stack = [0usize; CONTROL_STACK_WORDS];
+            let mut heap = Vec::new();
+            let mut guest_in = [0u8; 128];
+            let mut guest_out = [0u8; 128];
+            let mut trunc = false;
+
+            // IPv4 DARWIN_IP_TOS (u8 and c_int) -> Linux IP_TOS -> Darwin DARWIN_IP_RECVTOS (u8).
+            for (payload, expected_tos) in [(&[0x02u8][..], 0x02i32), (&0x2ai32.to_ne_bytes()[..], 0x2a)] {
+                let mut at = 0usize;
+                push_darwin_cmsg(
+                    guest_in.as_mut_ptr(),
+                    guest_in.len(),
+                    &mut at,
+                    IPPROTO_IP,
+                    DARWIN_IP_TOS,
+                    payload,
+                    &mut trunc,
+                );
+                assert!(!trunc);
+                let (err, ptr_host, len_host) =
+                    control_bytes_to_host(SocketKind::Ipv4Datagram, &guest_in[..at], &mut stack, &mut heap);
+                assert_eq!(err, 0);
+                let mut msg: msghdr = zeroed();
+                msg.msg_control = ptr_host;
+                msg.msg_controllen = len_host as _;
+                let ch = CMSG_FIRSTHDR(&msg);
+                assert!(!ch.is_null());
+                assert_eq!(((*ch).cmsg_level, (*ch).cmsg_type), (IPPROTO_IP, IP_TOS));
+                assert_eq!(CMSG_DATA(ch).cast::<c_int>().read_unaligned(), expected_tos);
+
+                guest_out.fill(0xaa);
+                let (out_len, _) =
+                    control_to_guest(&msg, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
+                assert!(!trunc);
+                assert_eq!(out_len, 16);
+                let hdr = guest_out.as_ptr().cast::<DarwinCmsg>().read_unaligned();
+                assert_eq!((hdr.len, hdr.level, hdr.ty), (13, IPPROTO_IP, DARWIN_IP_RECVTOS));
+                assert_eq!(guest_out[12], expected_tos as u8);
+            }
+
+            // Invalid IP_TOS cmsg values and lengths must fail with EINVAL.
+            for bad in [&[1u8, 2][..], &(-1i32).to_ne_bytes()[..], &256i32.to_ne_bytes()[..]] {
+                let mut at = 0usize;
+                push_darwin_cmsg(
+                    guest_in.as_mut_ptr(),
+                    guest_in.len(),
+                    &mut at,
+                    IPPROTO_IP,
+                    DARWIN_IP_TOS,
+                    bad,
+                    &mut trunc,
+                );
+                assert_eq!(
+                    control_bytes_to_host(SocketKind::Ipv4Datagram, &guest_in[..at], &mut stack, &mut heap).0,
+                    d::EINVAL_
+                );
+            }
+
+            // IPv6 DARWIN_IPV6_TCLASS (36) + DARWIN_IPV6_DONTFRAG (62) -> Linux (67, 62) -> Darwin (36).
+            let mut at6 = 0usize;
+            let tc_in: c_int = 0x02; // ECT(0)
+            let df_in: c_int = 1;
+            push_darwin_cmsg(
+                guest_in.as_mut_ptr(),
+                guest_in.len(),
+                &mut at6,
+                IPPROTO_IPV6,
+                DARWIN_IPV6_TCLASS,
+                &tc_in.to_ne_bytes(),
+                &mut trunc,
+            );
+            push_darwin_cmsg(
+                guest_in.as_mut_ptr(),
+                guest_in.len(),
+                &mut at6,
+                IPPROTO_IPV6,
+                DARWIN_IPV6_DONTFRAG,
+                &df_in.to_ne_bytes(),
+                &mut trunc,
+            );
+            assert!(!trunc);
+            let (err6, ptr6, len6) =
+                control_bytes_to_host(SocketKind::Ipv6Datagram, &guest_in[..at6], &mut stack, &mut heap);
+            assert_eq!(err6, 0);
+            let mut msg6: msghdr = zeroed();
+            msg6.msg_control = ptr6;
+            msg6.msg_controllen = len6 as _;
+            let c0 = CMSG_FIRSTHDR(&msg6);
+            assert!(!c0.is_null());
+            assert_eq!(((*c0).cmsg_level, (*c0).cmsg_type), (IPPROTO_IPV6, LINUX_IPV6_TCLASS));
+            assert_eq!(CMSG_DATA(c0).cast::<c_int>().read_unaligned(), 0x02);
+            let c1 = CMSG_NXTHDR(&msg6, c0);
+            assert!(!c1.is_null());
+            assert_eq!(((*c1).cmsg_level, (*c1).cmsg_type), (IPPROTO_IPV6, LINUX_IPV6_DONTFRAG));
+            assert_eq!(CMSG_DATA(c1).cast::<c_int>().read_unaligned(), 1);
+
+            guest_out.fill(0);
+            let (out6, _) = control_to_guest(&msg6, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
+            assert!(!trunc);
+            assert_eq!(out6, 16);
+            let h6 = guest_out.as_ptr().cast::<DarwinCmsg>().read_unaligned();
+            assert_eq!((h6.len, h6.level, h6.ty), (16, IPPROTO_IPV6, DARWIN_IPV6_TCLASS));
+            assert_eq!(guest_out.as_ptr().add(12).cast::<c_int>().read_unaligned(), 0x02);
+
+            // IPV6_TCLASS = -1 (kernel default) is accepted; out-of-range values fail with EINVAL.
+            let mut at_def = 0usize;
+            push_darwin_cmsg(
+                guest_in.as_mut_ptr(),
+                guest_in.len(),
+                &mut at_def,
+                IPPROTO_IPV6,
+                DARWIN_IPV6_TCLASS,
+                &(-1i32).to_ne_bytes(),
+                &mut trunc,
+            );
+            assert_eq!(
+                control_bytes_to_host(SocketKind::Ipv6Datagram, &guest_in[..at_def], &mut stack, &mut heap).0,
+                0
+            );
+            for (ty, bad) in [
+                (DARWIN_IPV6_TCLASS, &(-2i32).to_ne_bytes()[..]),
+                (DARWIN_IPV6_TCLASS, &256i32.to_ne_bytes()[..]),
+                (DARWIN_IPV6_TCLASS, &[0x02u8, 0x00][..]),
+                (DARWIN_IPV6_DONTFRAG, &2i32.to_ne_bytes()[..]),
+                (DARWIN_IPV6_DONTFRAG, &(-1i32).to_ne_bytes()[..]),
+            ] {
+                let mut at = 0usize;
+                push_darwin_cmsg(guest_in.as_mut_ptr(), guest_in.len(), &mut at, IPPROTO_IPV6, ty, bad, &mut trunc);
+                assert_eq!(
+                    control_bytes_to_host(SocketKind::Ipv6Datagram, &guest_in[..at], &mut stack, &mut heap).0,
+                    d::EINVAL_
+                );
+            }
+
+            // Linux SO_TIMESTAMP -> Darwin SCM_TIMESTAMP (DarwinTimeval).
+            let mut ts_buf = [0usize; 8];
+            let mut ts_msg: msghdr = zeroed();
+            ts_msg.msg_control = ts_buf.as_mut_ptr().cast();
+            ts_msg.msg_controllen = CMSG_SPACE(size_of::<timeval>() as u32) as _;
+            let tsc = CMSG_FIRSTHDR(&ts_msg);
+            (*tsc).cmsg_len = CMSG_LEN(size_of::<timeval>() as u32) as _;
+            (*tsc).cmsg_level = SOL_SOCKET;
+            (*tsc).cmsg_type = SO_TIMESTAMP;
+            let ltv = timeval { tv_sec: 1_700_000_123, tv_usec: 456_789 };
+            ptr::copy_nonoverlapping(ptr::from_ref(&ltv).cast::<u8>(), CMSG_DATA(tsc), size_of::<timeval>());
+            guest_out.fill(0);
+            let (ts_out, _) = control_to_guest(&ts_msg, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
+            assert!(!trunc);
+            assert_eq!(ts_out, 28);
+            let h_ts = guest_out.as_ptr().cast::<DarwinCmsg>().read_unaligned();
+            assert_eq!((h_ts.len, h_ts.level, h_ts.ty), (28, DARWIN_SOL_SOCKET, DARWIN_SCM_TIMESTAMP));
+            let dtv = guest_out.as_ptr().add(12).cast::<DarwinTimeval>().read_unaligned();
+            assert_eq!((dtv.sec, dtv.usec, dtv.pad), (1_700_000_123, 456_789, 0));
+        }
+
+        // 2. Live IPv4 and IPv6 loopback UDP sockopt + sendmsg/recvmsg round-trip (Cronet/QUICHE ECN path).
+        with_guest_page(|page| unsafe {
+            let val = page.cast::<c_int>();
+            let optlen = page.add(8).cast::<u32>();
+            let header = page.add(64).cast::<DarwinMsghdr>();
+            let iov = page.add(128).cast::<iovec>();
+            let payload = page.add(160);
+            let controls = page.add(192);
+            payload.write(0x7a);
+            iov.write(iovec { iov_base: payload.cast(), iov_len: 1 });
+
+            let set_opt = |fd: c_int, level: c_int, opt: c_int, v: c_int| {
+                val.write(v);
+                socket_option(fd, &[fd as u64, level as u64, opt as u64, val as u64, 4], false)
+            };
+            let get_opt = |fd: c_int, level: c_int, opt: c_int| -> c_int {
+                val.write(-99);
+                optlen.write(4);
+                assert_eq!(
+                    socket_option(fd, &[fd as u64, level as u64, opt as u64, val as u64, optlen as u64], true),
+                    Sys::ok(0)
+                );
+                assert_eq!(optlen.read(), 4);
+                val.read()
+            };
+
+            // IPv4: IP_RECVTOS + IP_TOS + SO_TIMESTAMP round-trip.
+            let rx4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            let tx4 = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+            tx4.connect(rx4.local_addr().unwrap()).unwrap();
+            let (rx4_fd, tx4_fd) = (rx4.as_raw_fd(), tx4.as_raw_fd());
+            clear_fd_type_cache(rx4_fd);
+            clear_fd_type_cache(tx4_fd);
+
+            assert_eq!(set_opt(rx4_fd, IPPROTO_IP, DARWIN_IP_RECVTOS, 1), Sys::ok(0));
+            assert_eq!(get_opt(rx4_fd, IPPROTO_IP, DARWIN_IP_RECVTOS), 1);
+            assert_eq!(set_opt(rx4_fd, DARWIN_SOL_SOCKET, DARWIN_SO_TIMESTAMP, 1), Sys::ok(0));
+            assert_eq!(get_opt(rx4_fd, DARWIN_SOL_SOCKET, DARWIN_SO_TIMESTAMP), 1);
+            assert_eq!(set_opt(tx4_fd, IPPROTO_IP, DARWIN_IP_TOS, 0x02), Sys::ok(0));
+            assert_eq!(get_opt(tx4_fd, IPPROTO_IP, DARWIN_IP_TOS), 0x02);
+
+            let mut at = 0usize;
+            let mut trunc = false;
+            push_darwin_cmsg(controls, 128, &mut at, IPPROTO_IP, DARWIN_IP_TOS, &0x02i32.to_ne_bytes(), &mut trunc);
+            assert!(!trunc);
+            header.write(DarwinMsghdr {
+                name: 0,
+                name_len: 0,
+                iov,
+                count: 1,
+                control: controls as u64,
+                control_len: at as u32,
+                flags: 0,
+            });
+            assert_eq!(socket_message(tx4_fd, header as u64, 0, false), Sys::ok(1));
+            ptr::write_bytes(controls, 0, 128);
+            (*header).control_len = 128;
+            assert_eq!(socket_message(rx4_fd, header as u64, MSG_DONTWAIT, true), Sys::ok(1));
+            let got_len = (*header).control_len as usize;
+            let (mut saw_tos, mut saw_ts) = (None, false);
+            let mut off = 0usize;
+            while off + DARWIN_CMSG_HEADER <= got_len {
+                let c = controls.add(off).cast::<DarwinCmsg>().read_unaligned();
+                if (c.level, c.ty) == (IPPROTO_IP, DARWIN_IP_RECVTOS) {
+                    saw_tos = Some(*controls.add(off + DARWIN_CMSG_HEADER));
+                } else if (c.level, c.ty) == (DARWIN_SOL_SOCKET, DARWIN_SCM_TIMESTAMP) {
+                    let dtv = controls.add(off + DARWIN_CMSG_HEADER).cast::<DarwinTimeval>().read_unaligned();
+                    assert!(dtv.sec > 0);
+                    saw_ts = true;
+                }
+                off += darwin_cmsg_align(c.len as usize);
+            }
+            assert_eq!(saw_tos, Some(0x02));
+            assert!(saw_ts);
+            net_fd_closed(rx4_fd);
+            net_fd_closed(tx4_fd);
+
+            // IPv6: IPV6_RECVTCLASS + IPV6_TCLASS + IPV6_DONTFRAG + SO_TIMESTAMP round-trip.
+            if let (Ok(rx6), Ok(tx6)) =
+                (UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)), UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)))
+            {
+                tx6.connect(rx6.local_addr().unwrap()).unwrap();
+                let (rx6_fd, tx6_fd) = (rx6.as_raw_fd(), tx6.as_raw_fd());
+                clear_fd_type_cache(rx6_fd);
+                clear_fd_type_cache(tx6_fd);
+
+                assert_eq!(set_opt(rx6_fd, IPPROTO_IPV6, DARWIN_IPV6_RECVTCLASS, 1), Sys::ok(0));
+                assert_eq!(get_opt(rx6_fd, IPPROTO_IPV6, DARWIN_IPV6_RECVTCLASS), 1);
+                assert_eq!(set_opt(rx6_fd, DARWIN_SOL_SOCKET, DARWIN_SO_TIMESTAMP, 1), Sys::ok(0));
+                assert_eq!(get_opt(rx6_fd, DARWIN_SOL_SOCKET, DARWIN_SO_TIMESTAMP), 1);
+                assert_eq!(set_opt(tx6_fd, IPPROTO_IPV6, DARWIN_IPV6_TCLASS, 0x02), Sys::ok(0));
+                assert_eq!(get_opt(tx6_fd, IPPROTO_IPV6, DARWIN_IPV6_TCLASS), 0x02);
+
+                let mut at6 = 0usize;
+                push_darwin_cmsg(
+                    controls,
+                    128,
+                    &mut at6,
+                    IPPROTO_IPV6,
+                    DARWIN_IPV6_TCLASS,
+                    &0x02i32.to_ne_bytes(),
+                    &mut trunc,
+                );
+                push_darwin_cmsg(
+                    controls,
+                    128,
+                    &mut at6,
+                    IPPROTO_IPV6,
+                    DARWIN_IPV6_DONTFRAG,
+                    &1i32.to_ne_bytes(),
+                    &mut trunc,
+                );
+                assert!(!trunc);
+                header.write(DarwinMsghdr {
+                    name: 0,
+                    name_len: 0,
+                    iov,
+                    count: 1,
+                    control: controls as u64,
+                    control_len: at6 as u32,
+                    flags: 0,
+                });
+                assert_eq!(socket_message(tx6_fd, header as u64, 0, false), Sys::ok(1));
+                ptr::write_bytes(controls, 0, 128);
+                (*header).control_len = 128;
+                assert_eq!(socket_message(rx6_fd, header as u64, MSG_DONTWAIT, true), Sys::ok(1));
+                let got_len6 = (*header).control_len as usize;
+                let (mut saw_tclass, mut saw_ts6) = (None, false);
+                let mut off6 = 0usize;
+                while off6 + DARWIN_CMSG_HEADER <= got_len6 {
+                    let c = controls.add(off6).cast::<DarwinCmsg>().read_unaligned();
+                    if (c.level, c.ty) == (IPPROTO_IPV6, DARWIN_IPV6_TCLASS) {
+                        saw_tclass = Some(controls.add(off6 + DARWIN_CMSG_HEADER).cast::<c_int>().read_unaligned());
+                    } else if (c.level, c.ty) == (DARWIN_SOL_SOCKET, DARWIN_SCM_TIMESTAMP) {
+                        let dtv = controls.add(off6 + DARWIN_CMSG_HEADER).cast::<DarwinTimeval>().read_unaligned();
+                        assert!(dtv.sec > 0);
+                        saw_ts6 = true;
+                    }
+                    off6 += darwin_cmsg_align(c.len as usize);
+                }
+                assert_eq!(saw_tclass, Some(0x02));
+                assert!(saw_ts6);
+                net_fd_closed(rx6_fd);
+                net_fd_closed(tx6_fd);
+            }
+        });
     }
 }

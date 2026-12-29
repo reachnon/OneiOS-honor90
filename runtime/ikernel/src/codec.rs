@@ -607,8 +607,10 @@ fn copy_nv12_to_surface(
     let copy_w = (src_w as usize).min(p0.width as usize).min(p0.bytes_per_row as usize);
     let copy_h = (src_h as usize).min(p0.height as usize);
     let chroma_h = copy_h.div_ceil(2).min(p1.height as usize);
-    let chroma_w = copy_w.min(p1.bytes_per_row as usize);
     let src_stride = src_stride as usize;
+    // NV12 chroma stores interleaved Cb/Cr byte pairs (2 bytes per 2x2 luma block),
+    // so an odd luma width needs ceil(copy_w / 2) * 2 chroma bytes per row.
+    let chroma_w = copy_w.div_ceil(2).saturating_mul(2).min(src_stride).min(p1.bytes_per_row as usize);
     let src_luma_bytes = src_stride.saturating_mul(src_h as usize);
     let src_chroma_bytes = src_stride.saturating_mul(chroma_h);
     if src_luma_bytes.saturating_add(src_chroma_bytes) > src.len() {
@@ -4339,8 +4341,6 @@ impl Client {
             || d.height < MIN_CODED_SIZE
             || d.width > MAX_DECODABLE_DIM
             || d.height > MAX_DECODABLE_DIM
-            || (d.width & 1) != 0
-            || (d.height & 1) != 0
         {
             host_bridge::log_line(&format!(
                 "decode refused: unsupported dimensions {} {}x{}",
@@ -4350,6 +4350,11 @@ impl Client {
             ));
             return VT_UNSUPPORTED_FORMAT;
         }
+        // Align odd cropped/display dimensions (e.g. 1125x1100 at 3x scale) up to even
+        // coded dimensions for MediaCodec 4:2:0 NV12 while preserving display dimensions
+        // in Dpba and Session state.
+        let coded_w = (d.width + 1) & !1;
+        let coded_h = (d.height + 1) & !1;
         let parsed =
             if raw_stream_codec(d.codec) { extract_raw_stream_headers(&d) } else { extract_parameter_sets(&d) };
         let Some((nal_len, params)) = parsed else {
@@ -4366,19 +4371,23 @@ impl Client {
 
         let Some(s) = self.sessions.get_mut(uuid) else { return VT_INVALID_SESSION };
         Self::teardown_session(&self.io, s);
-        let (host_session, err) = self.io.open_decode_sync(idx as u32, d.width, d.height);
+        let (host_session, err) = self.io.open_decode_sync(idx as u32, coded_w, coded_h);
         if err != 0 || host_session == 0 {
             host_bridge::log_line(&format!(
-                "decode refused: host open failed ({err}) {} {}x{}",
+                "decode refused: host open failed ({err}) {} {}x{} (coded {}x{})",
                 fourcc_text(d.codec),
                 d.width,
-                d.height
+                d.height,
+                coded_w,
+                coded_h
             ));
             return if err != 0 { err } else { VT_MALFUNCTION };
         }
         s.codec = d.codec;
         s.width = d.width;
         s.height = d.height;
+        s.coded_w = coded_w;
+        s.coded_h = coded_h;
         s.nal_length = nal_len;
         s.parameter_sets = params;
         s.parameters_sent = false;
@@ -4412,14 +4421,27 @@ impl Client {
         };
         s.worker = Some(tid);
         self.send_pixel_buffer_attrs(uuid, cc(b"Dpba"), 0, 0, d.width, d.height, false);
-        host_bridge::log_line(&format!(
-            "decode session {} open: {} {}x{} matrix={}",
-            host_session,
-            ["avc1", "hvc1", "vp09", "av01"][idx],
-            d.width,
-            d.height,
-            color_matrix.iosurface_value()
-        ));
+        if coded_w != d.width || coded_h != d.height {
+            host_bridge::log_line(&format!(
+                "decode session {} open: {} {}x{} (coded {}x{}) matrix={}",
+                host_session,
+                ["avc1", "hvc1", "vp09", "av01"][idx],
+                d.width,
+                d.height,
+                coded_w,
+                coded_h,
+                color_matrix.iosurface_value()
+            ));
+        } else {
+            host_bridge::log_line(&format!(
+                "decode session {} open: {} {}x{} matrix={}",
+                host_session,
+                ["avc1", "hvc1", "vp09", "av01"][idx],
+                d.width,
+                d.height,
+                color_matrix.iosurface_value()
+            ));
+        }
         0
     }
 
@@ -6824,5 +6846,231 @@ mod tests {
 
         assert_eq!(close_user_client(handle), kIOReturnSuccess);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn odd_display_dimensions_align_coded_open_and_preserve_dpba_and_nv12_chroma() {
+        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = temp_sock_path("odd-decode");
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let path_owned = path.clone();
+        let opened_dims = Arc::new(Mutex::new(Vec::<(u32, u32, u32)>::new()));
+        let opened_dims_srv = Arc::clone(&opened_dims);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let fd = stream.as_raw_fd();
+            let pool_size = 4 << 20;
+            let pool_fd = make_memfd(pool_size);
+            let pool_ptr = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    pool_size,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_SHARED,
+                    pool_fd.as_raw_fd(),
+                    0,
+                )
+            } as *mut u8;
+            assert!(!pool_ptr.is_null() && pool_ptr != libc::MAP_FAILED.cast());
+            mock_hello(fd, pool_fd.as_raw_fd(), pool_size, 3);
+
+            let mut dec_w = 0u32;
+            let mut dec_h = 0u32;
+            while let Some((h, p)) = recv_ocdc(fd) {
+                match h.kind {
+                    MSG_OPEN => {
+                        let codec_idx = u32::from_le_bytes(p[0..4].try_into().unwrap());
+                        dec_w = u32::from_le_bytes(p[4..8].try_into().unwrap());
+                        dec_h = u32::from_le_bytes(p[8..12].try_into().unwrap());
+                        opened_dims_srv.lock().unwrap().push((codec_idx, dec_w, dec_h));
+                        let mut r = [0u8; 8];
+                        r[0..4].copy_from_slice(&h.session.to_le_bytes());
+                        r[4..8].copy_from_slice(&0i32.to_le_bytes());
+                        assert!(send_all_blocking(fd, &ocdc_message(MSG_OPENED, 51, &r)));
+                    }
+                    MSG_FEED => {
+                        let pts = i64::from_le_bytes(p[0..8].try_into().unwrap());
+                        let stride = dec_w.div_ceil(64) * 64;
+                        let chroma_h = dec_h.div_ceil(2);
+                        let nbytes = (stride * (dec_h + chroma_h)) as usize;
+                        unsafe {
+                            ptr::write_bytes(pool_ptr, 0x42, (stride * dec_h) as usize);
+                            let uv_base = pool_ptr.add((stride * dec_h) as usize);
+                            for row in 0..chroma_h as usize {
+                                let dst = core::slice::from_raw_parts_mut(
+                                    uv_base.add(row * stride as usize),
+                                    stride as usize,
+                                );
+                                for pair in dst.chunks_exact_mut(2) {
+                                    pair[0] = 0x81;
+                                    pair[1] = 0x92;
+                                }
+                            }
+                        }
+                        let mut fm = [0u8; 44];
+                        fm[0..4].copy_from_slice(&0u32.to_le_bytes());
+                        fm[4..8].copy_from_slice(&(nbytes as u32).to_le_bytes());
+                        fm[8..16].copy_from_slice(&pts.to_le_bytes());
+                        fm[16..24].copy_from_slice(&0u64.to_le_bytes());
+                        fm[24..28].copy_from_slice(&0u32.to_le_bytes());
+                        fm[28..32].copy_from_slice(&800u32.to_le_bytes());
+                        fm[32..36].copy_from_slice(&dec_w.to_le_bytes());
+                        fm[36..40].copy_from_slice(&dec_h.to_le_bytes());
+                        fm[40..44].copy_from_slice(&stride.to_le_bytes());
+                        assert!(send_all_blocking(fd, &ocdc_message(MSG_FRAME, h.session, &fm)));
+                    }
+                    MSG_DRAIN => {
+                        assert!(send_all_blocking(fd, &ocdc_message(MSG_EOS, h.session, &[])));
+                    }
+                    MSG_RELEASE | MSG_RESTART | MSG_CLOSE => {}
+                    _ => {}
+                }
+            }
+            unsafe { libc::munmap(pool_ptr.cast(), pool_size) };
+            let _ = std::fs::remove_file(&path_owned);
+        });
+
+        let cpath = CString::new(path).unwrap();
+        set_socket(&cpath);
+        let handle = open_user_client(0).expect("open_user_client");
+
+        let req0 = MethodRequest {
+            selector: 0,
+            scalars: &[FIRST_SEND_BYTES],
+            struct_in: &[],
+            scalar_out_count: 3,
+            struct_out_cap: 0,
+            async_port: 0,
+            async_ref: [0; 8],
+            async_ref_count: 0,
+        };
+        let mut resp0 = MethodResponse::default();
+        assert_eq!(external_method(handle, &req0, &mut resp0), kIOReturnSuccess);
+        let send_addr = resp0.scalars[1];
+        let queue_addr = resp0.scalars[2];
+        assert_eq!(register_notification_port(handle, 0, 0x1007), kIOReturnSuccess);
+
+        let uuid = [0x88u8; 16];
+        let mut w_add = VtWriter::new(cc(b"+dec"), FLAG_REQUEST, &uuid, 1);
+        w_add.s32(cc(b",cod"), cc(b"hvc1") as i32);
+        send_guest_msg(handle, send_addr, &w_add.into_bytes(), &[]);
+        assert_eq!(param_s32(&dequeue_guest(queue_addr), cc(b",err")), Some(0));
+
+        // Out-of-range odd dimensions are still rejected.
+        for (bad_w, bad_h) in [(95u16, 100u16), (4097u16, 1080u16)] {
+            let bad = build_image_desc(b"hvc1", bad_w, bad_h, b"hvcC", HVCC_MIRROR);
+            let mut w_bad = VtWriter::new(cc(b"dsta"), FLAG_REQUEST, &uuid, 2);
+            w_bad.para(cc(b",fds"), cc(b"=fds"), &bad);
+            send_guest_msg(handle, send_addr, &w_bad.into_bytes(), &[]);
+            assert_eq!(param_s32(&dequeue_guest(queue_addr), cc(b",err")), Some(VT_UNSUPPORTED_FORMAT));
+        }
+
+        // Find My HEVC 1125x1100 (odd display width): host opens at even 1126x1100,
+        // Dpba keeps 1125x1100, dcan accepts 1125x1100, and NV12 copy preserves all 563 UV pairs.
+        let fds = build_image_desc(b"hvc1", 1125, 1100, b"hvcC", HVCC_MIRROR);
+        let mut w_sta = VtWriter::new(cc(b"dsta"), FLAG_REQUEST, &uuid, 3);
+        w_sta.para(cc(b",fds"), cc(b"=fds"), &fds);
+        send_guest_msg(handle, send_addr, &w_sta.into_bytes(), &[]);
+        let dpba = dequeue_guest(queue_addr);
+        assert_eq!(parse_vt_header(&dpba).unwrap().msg_type, cc(b"Dpba"));
+        let pba = find_param(&dpba, cc(b",pba")).unwrap();
+        let plist = PropertyList::parse(pba.value).unwrap();
+        let dict: Vec<_> = plist.dictionary().unwrap().collect();
+        let dpba_w = dict.iter().find(|(k, _)| *k == "Width").and_then(|(_, v)| plist.number(*v));
+        let dpba_h = dict.iter().find(|(k, _)| *k == "Height").and_then(|(_, v)| plist.number(*v));
+        assert_eq!(dpba_w, Some(1125.0));
+        assert_eq!(dpba_h, Some(1100.0));
+        let r_sta = dequeue_guest(queue_addr);
+        assert_eq!(param_s32(&r_sta, cc(b",err")), Some(0));
+
+        let mut w_can = VtWriter::new(cc(b"dcan"), FLAG_REQUEST, &uuid, 4);
+        w_can.para(cc(b",fds"), cc(b"=fds"), &fds);
+        send_guest_msg(handle, send_addr, &w_can.into_bytes(), &[]);
+        assert_eq!(param_s32(&dequeue_guest(queue_addr), cc(b",can")), Some(1));
+
+        let surf_id = 9125u32;
+        let bpr = 1280u64;
+        let y_bytes = bpr * 1100;
+        let uv_bytes = bpr * 550;
+        host_bridge::test_surfaces().lock().unwrap().insert(
+            surf_id,
+            host_bridge::TestSurface {
+                layout: SurfaceLayout {
+                    alloc_size: y_bytes + uv_bytes,
+                    pixel_format: cc(b"420v"),
+                    plane_count: 2,
+                    planes: [
+                        SurfacePlane { width: 1125, height: 1100, offset: 0, bytes_per_row: bpr },
+                        SurfacePlane { width: 563, height: 550, offset: y_bytes, bytes_per_row: bpr },
+                    ],
+                },
+                pixels: vec![0xeeu8; (y_bytes + uv_bytes) as usize],
+                seed: 0,
+                locks: 0,
+                unlocks: 0,
+            },
+        );
+
+        let mut sbuf = AtomOut::new(64);
+        let top = sbuf.begin(cc(b"sbuf"));
+        sbuf.leaf(cc(b"sdat"), &[0, 0, 0, 3, 0x26, 0x01, 0xaa]);
+        sbuf.end(top);
+        let mut w_frm = VtWriter::new(cc(b"dfrm"), FLAG_REQUEST, &uuid, 5);
+        w_frm.s64(cc(b",frm"), 701);
+        w_frm.para(cc(b",sbf"), cc(b"=sbf"), &sbuf.buf);
+        send_guest_msg(handle, send_addr, &w_frm.into_bytes(), &[]);
+
+        let mut r_frm = dequeue_guest(queue_addr);
+        let mut dbuf = dequeue_guest(queue_addr);
+        if parse_vt_header(&r_frm).unwrap().msg_type == cc(b"Dbuf") {
+            std::mem::swap(&mut r_frm, &mut dbuf);
+        }
+        assert_eq!(param_s32(&r_frm, cc(b",err")), Some(0));
+        let h_dbuf = parse_vt_header(&dbuf).unwrap();
+        let mut r_dbuf = VtWriter::new(cc(b"Dbuf"), FLAG_GUEST_REPLY, &uuid, h_dbuf.request);
+        r_dbuf.s32(cc(b",err"), 0);
+        r_dbuf.uuid(cc(b",uui"), &[0x33u8; 16]);
+        send_guest_msg(handle, send_addr, &r_dbuf.into_bytes(), &[surf_id]);
+
+        let demt = dequeue_guest(queue_addr);
+        let h_demt = parse_vt_header(&demt).unwrap();
+        assert_eq!(h_demt.msg_type, cc(b"Demt"));
+        assert_eq!(param_s32(&demt, cc(b",err")), Some(0));
+        let mut r_demt = VtWriter::new(cc(b"Demt"), FLAG_GUEST_REPLY, &uuid, h_demt.request);
+        r_demt.s32(cc(b",err"), 0);
+        send_guest_msg(handle, send_addr, &r_demt.into_bytes(), &[]);
+
+        {
+            let map = host_bridge::test_surfaces().lock().unwrap();
+            let s = map.get(&surf_id).unwrap();
+            // Luma copies exactly 1125 pixels per row and leaves row padding untouched.
+            assert!(s.pixels[0..1125].iter().all(|&b| b == 0x42));
+            assert_eq!(s.pixels[1125], 0xee);
+            let last_y = 1099 * bpr as usize;
+            assert!(s.pixels[last_y..last_y + 1125].iter().all(|&b| b == 0x42));
+            // Chroma copies all 563 interleaved Cb/Cr pairs (1126 bytes), including the final Cr byte.
+            let uv0 = y_bytes as usize;
+            assert_eq!(s.pixels[uv0 + 1124], 0x81);
+            assert_eq!(s.pixels[uv0 + 1125], 0x92);
+            assert_eq!(s.pixels[uv0 + 1126], 0xee);
+        }
+
+        // Odd width AND odd height (129x127) aligns both dimensions to even (130x128) on the host.
+        let fds_odd_both = build_image_desc(b"hvc1", 129, 127, b"hvcC", HVCC_MIRROR);
+        let mut w_sta2 = VtWriter::new(cc(b"dsta"), FLAG_REQUEST, &uuid, 6);
+        w_sta2.para(cc(b",fds"), cc(b"=fds"), &fds_odd_both);
+        send_guest_msg(handle, send_addr, &w_sta2.into_bytes(), &[]);
+        let dpba2 = dequeue_guest(queue_addr);
+        let pba2 = find_param(&dpba2, cc(b",pba")).unwrap();
+        let plist2 = PropertyList::parse(pba2.value).unwrap();
+        let dict2: Vec<_> = plist2.dictionary().unwrap().collect();
+        assert_eq!(dict2.iter().find(|(k, _)| *k == "Width").and_then(|(_, v)| plist2.number(*v)), Some(129.0));
+        assert_eq!(dict2.iter().find(|(k, _)| *k == "Height").and_then(|(_, v)| plist2.number(*v)), Some(127.0));
+        assert_eq!(param_s32(&dequeue_guest(queue_addr), cc(b",err")), Some(0));
+
+        assert_eq!(close_user_client(handle), kIOReturnSuccess);
+        server.join().unwrap();
+        assert_eq!(*opened_dims.lock().unwrap(), vec![(1, 1126, 1100), (1, 130, 128)]);
     }
 }
