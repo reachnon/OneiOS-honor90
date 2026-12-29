@@ -7161,6 +7161,35 @@ fn num_of(d: &Value, key: &[u8]) -> u64 {
     }
 }
 
+// Plane extended-pixel counts are non-negative 32-bit values; reject negative or out-of-range
+// numbers before narrowing so upper bits are never silently truncated.
+fn ext_pixels_of(d: &Value, key: &[u8], out: &mut u32) -> bool {
+    let Some(v) = d.get(key) else { return true };
+    if v.t != T::kNumber {
+        return true;
+    }
+    if v.is_float() {
+        let r = v.real();
+        if !r.is_finite() || r < 0.0 || r > i32::MAX as f64 {
+            return false;
+        }
+        *out = r as u32;
+        return true;
+    }
+    if v.num > i32::MAX as u64 {
+        return false;
+    }
+    *out = v.num as u32;
+    true
+}
+
+fn extended_pixels(d: &Value, plane: &mut iosurface::Plane) -> bool {
+    ext_pixels_of(d, b"IOSurfacePlaneExtendedPixelsOnLeft", &mut plane.ext_left)
+        && ext_pixels_of(d, b"IOSurfacePlaneExtendedPixelsOnRight", &mut plane.ext_right)
+        && ext_pixels_of(d, b"IOSurfacePlaneExtendedPixelsOnTop", &mut plane.ext_top)
+        && ext_pixels_of(d, b"IOSurfacePlaneExtendedPixelsOnBottom", &mut plane.ext_bottom)
+}
+
 fn surface_props(ser: &[u8], p: &mut iosurface::Props) -> bool {
     let mut d = Value::default();
     if !parse_matching(ser, &mut d) || d.t != T::kDict {
@@ -7188,19 +7217,22 @@ fn surface_props(ser: &[u8], p: &mut iosurface::Props) -> bool {
                 o.width = num_of(pl, b"IOSurfacePlaneWidth");
                 o.height = num_of(pl, b"IOSurfacePlaneHeight");
                 o.base = pl.get(b"IOSurfacePlaneBase").filter(|v| v.t == T::kNumber).map(Value::integer);
-                o.offset = pl
-                    .get(b"IOSurfacePlaneOffset")
-                    .filter(|v| v.t == T::kNumber)
-                    .map_or(o.base.unwrap_or(0), Value::integer);
+                if let Some(ov) = pl.get(b"IOSurfacePlaneOffset").filter(|v| v.t == T::kNumber) {
+                    o.offset = ov.integer();
+                    o.has_offset = true;
+                }
                 o.bytes_per_row = num_of(pl, b"IOSurfacePlaneBytesPerRow");
                 o.size = num_of(pl, b"IOSurfacePlaneSize");
                 o.bytes_per_element = num_of(pl, b"IOSurfacePlaneBytesPerElement") as u16;
                 o.element_width = num_of(pl, b"IOSurfacePlaneElementWidth") as u8;
                 o.element_height = num_of(pl, b"IOSurfacePlaneElementHeight") as u8;
+                if !extended_pixels(pl, o) {
+                    return false;
+                }
             }
         }
     }
-    true
+    p.plane_count != 0 || extended_pixels(&d, &mut p.planes[0])
 }
 
 fn nul_terminated(s: &[u8]) -> Vec<u8> {
@@ -10214,16 +10246,89 @@ mod tests {
         let mut explicit_zero = Value { t: T::kDict, ..Default::default() };
         set_prop(&mut explicit_zero, b"IOSurfacePlaneBase", make_num(0, 32));
         set_prop(&mut explicit_zero, b"IOSurfacePlaneOffset", make_num(256, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneExtendedPixelsOnLeft", make_num(2, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneExtendedPixelsOnRight", make_num(6, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneExtendedPixelsOnTop", make_num(1, 32));
+        set_prop(&mut explicit_zero, b"IOSurfacePlaneExtendedPixelsOnBottom", make_num(6, 32));
         let mut default_origin = Value { t: T::kDict, ..Default::default() };
         set_prop(&mut default_origin, b"IOSurfacePlaneBase", make_num(1024, 32));
+        set_prop(&mut default_origin, b"IOSurfacePlaneExtendedPixelsOnBottom", make_num(3, 32));
         set_prop(
             &mut d,
             b"IOSurfacePlaneInfo",
             Value { t: T::kArray, arr: vec![explicit_zero, default_origin], ..Default::default() },
         );
         assert!(surface_props(&serialize(&d), &mut props));
-        assert_eq!((props.planes[0].base, props.planes[0].offset), (Some(0), 256));
-        assert_eq!((props.planes[1].base, props.planes[1].offset), (Some(1024), 1024));
+        assert_eq!((props.planes[0].base, props.planes[0].offset, props.planes[0].has_offset), (Some(0), 256, true));
+        assert_eq!(
+            (props.planes[0].ext_left, props.planes[0].ext_right, props.planes[0].ext_top, props.planes[0].ext_bottom),
+            (2, 6, 1, 6)
+        );
+        assert_eq!((props.planes[1].base, props.planes[1].offset, props.planes[1].has_offset), (Some(1024), 0, false));
+        assert_eq!(
+            (props.planes[1].ext_left, props.planes[1].ext_right, props.planes[1].ext_top, props.planes[1].ext_bottom),
+            (0, 0, 0, 3)
+        );
+
+        // Explicit IOSurfacePlaneOffset = 0 sets has_offset = true.
+        let mut zero_off = Value { t: T::kDict, ..Default::default() };
+        let mut zero_plane = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut zero_plane, b"IOSurfacePlaneOffset", make_num(0, 32));
+        set_prop(&mut zero_plane, b"IOSurfacePlaneExtendedPixelsOnTop", make_num(1, 32));
+        set_prop(
+            &mut zero_off,
+            b"IOSurfacePlaneInfo",
+            Value { t: T::kArray, arr: vec![zero_plane], ..Default::default() },
+        );
+        assert!(surface_props(&serialize(&zero_off), &mut props));
+        assert!(props.planes[0].has_offset);
+        assert_eq!(props.planes[0].offset, 0);
+        assert_eq!(props.planes[0].ext_top, 1);
+
+        // Non-planar top-level extended pixels are stored in planes[0] with plane_count == 0.
+        let mut flat = Value { t: T::kDict, ..Default::default() };
+        set_prop(&mut flat, b"IOSurfaceWidth", make_num(124, 32));
+        set_prop(&mut flat, b"IOSurfaceHeight", make_num(156, 32));
+        set_prop(&mut flat, b"IOSurfacePlaneExtendedPixelsOnLeft", make_num(2, 32));
+        set_prop(&mut flat, b"IOSurfacePlaneExtendedPixelsOnRight", make_num(34, 32));
+        set_prop(&mut flat, b"IOSurfacePlaneExtendedPixelsOnTop", make_num(1, 32));
+        set_prop(&mut flat, b"IOSurfacePlaneExtendedPixelsOnBottom", make_num(3, 32));
+        assert!(surface_props(&serialize(&flat), &mut props));
+        assert_eq!(props.plane_count, 0);
+        assert_eq!(
+            (props.planes[0].ext_left, props.planes[0].ext_right, props.planes[0].ext_top, props.planes[0].ext_bottom),
+            (2, 34, 1, 3)
+        );
+
+        // Negative, NaN, and > i32::MAX extended pixel counts are rejected on both planes and top-level dicts.
+        for key in [
+            &b"IOSurfacePlaneExtendedPixelsOnLeft"[..],
+            b"IOSurfacePlaneExtendedPixelsOnRight",
+            b"IOSurfacePlaneExtendedPixelsOnTop",
+            b"IOSurfacePlaneExtendedPixelsOnBottom",
+        ] {
+            for bad_val in [
+                make_num((-1i64) as u64, 64),
+                make_num(i32::MAX as u64 + 1, 64),
+                Value { t: T::kNumber, num: (-1.0_f64).to_bits(), bits: 63, ..Default::default() },
+                Value { t: T::kNumber, num: f64::NAN.to_bits(), bits: 63, ..Default::default() },
+                Value { t: T::kNumber, num: ((i32::MAX as f64) + 1.0).to_bits(), bits: 63, ..Default::default() },
+            ] {
+                let mut top_bad = Value { t: T::kDict, ..Default::default() };
+                set_prop(&mut top_bad, key, bad_val.clone());
+                assert!(!surface_props(&serialize(&top_bad), &mut props));
+
+                let mut pl_bad = Value { t: T::kDict, ..Default::default() };
+                set_prop(&mut pl_bad, key, bad_val);
+                let mut wrap_bad = Value { t: T::kDict, ..Default::default() };
+                set_prop(
+                    &mut wrap_bad,
+                    b"IOSurfacePlaneInfo",
+                    Value { t: T::kArray, arr: vec![pl_bad], ..Default::default() },
+                );
+                assert!(!surface_props(&serialize(&wrap_bad), &mut props));
+            }
+        }
     }
 
     #[test]

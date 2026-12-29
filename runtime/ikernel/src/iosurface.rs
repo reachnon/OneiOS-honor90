@@ -36,9 +36,15 @@ pub struct Plane {
     pub offset: u64,
     pub bytes_per_row: u64,
     pub size: u64,
+    pub ext_left: u32,
+    pub ext_right: u32,
+    pub ext_top: u32,
+    pub ext_bottom: u32,
     pub bytes_per_element: u16,
     pub element_width: u8,
     pub element_height: u8,
+    /// Whether `IOSurfacePlaneOffset` was explicitly provided (distinguishes explicit 0 from omitted).
+    pub has_offset: bool,
 }
 
 impl Plane {
@@ -580,6 +586,199 @@ fn layout_rows(
     lead <= *size && min_extent <= *size - lead
 }
 
+// The video formats IOSurface lays out itself as two planes: luma, then chroma.
+fn biplanar_format(format: u32) -> bool {
+    matches!(&format.to_be_bytes(), b"420v" | b"420f" | b"x420" | b"xf20")
+}
+
+// Element byte size for planar formats whose creator omits IOSurfacePlaneBytesPerElement.
+fn plane_format_bpe(format: u32, plane: usize) -> u16 {
+    if biplanar_format(format) {
+        let ten = (format >> 24) == b'x' as u32;
+        return match plane {
+            0 => {
+                if ten {
+                    2
+                } else {
+                    1
+                }
+            }
+            1 => {
+                if ten {
+                    4
+                } else {
+                    2
+                }
+            }
+            _ => 0,
+        };
+    }
+    if format == u32::from_be_bytes(*b"b3a8") {
+        return match plane {
+            0 => 4,
+            1 => 1,
+            _ => 0,
+        };
+    }
+    0
+}
+
+// Validates and derives one plane's stride, base/offset, and backing size, accounting for
+// extended border pixels around the visible width x height region.
+fn layout_plane(
+    pl: &mut Plane,
+    pixel_format: u32,
+    plane_index: usize,
+    row_align: u64,
+    at: u64,
+    first: bool,
+) -> Option<(u64, u64)> {
+    if pl.element_width == 0 {
+        pl.element_width = 1;
+    }
+    if pl.element_height == 0 {
+        pl.element_height = 1;
+    }
+    let mut bytes_known = pl.bytes_per_element != 0;
+    if pl.bytes_per_element == 0 {
+        let inferred = plane_format_bpe(pixel_format, plane_index);
+        if inferred != 0 {
+            pl.bytes_per_element = inferred;
+            bytes_known = true;
+        } else {
+            pl.bytes_per_element = 1;
+        }
+    }
+
+    if pl.ext_left > i32::MAX as u32
+        || pl.ext_right > i32::MAX as u32
+        || pl.ext_top > i32::MAX as u32
+        || pl.ext_bottom > i32::MAX as u32
+    {
+        return None;
+    }
+    let ext_w = u64::from(pl.ext_left) + u64::from(pl.ext_right);
+    let ext_h = u64::from(pl.ext_top) + u64::from(pl.ext_bottom);
+    if ext_w > i32::MAX as u64 || ext_h > i32::MAX as u64 {
+        return None;
+    }
+    if (ext_w != 0 || ext_h != 0) && (pl.width == 0 || pl.height == 0) {
+        return None;
+    }
+
+    let total_w = pl.width.checked_add(ext_w)?;
+    let total_h = pl.height.checked_add(ext_h)?;
+
+    let ew = u64::from(pl.element_width);
+    let eh = u64::from(pl.element_height);
+    let bpe = u64::from(pl.bytes_per_element);
+    let total_cols = total_w / ew + u64::from(total_w % ew != 0);
+    let total_rows = total_h / eh + u64::from(total_h % eh != 0);
+    let mut total_row_bytes = total_cols.checked_mul(bpe)?;
+
+    let stride_given = pl.bytes_per_row != 0;
+    if !stride_given {
+        if total_row_bytes > u64::MAX - (row_align - 1) {
+            return None;
+        }
+        pl.bytes_per_row = align(total_row_bytes, row_align);
+    } else {
+        if total_rows != 0 && (bytes_known || ext_w != 0) && pl.bytes_per_row < total_row_bytes {
+            return None;
+        }
+        if !bytes_known {
+            total_row_bytes = pl.bytes_per_row;
+        }
+    }
+    let stride = pl.bytes_per_row;
+    let total_extent = total_rows.checked_mul(stride)?;
+
+    let top_bytes = (u64::from(pl.ext_top) / eh).checked_mul(stride)?;
+    let left_bytes = (u64::from(pl.ext_left) / ew).checked_mul(bpe)?;
+    if pl.ext_left != 0 && left_bytes >= stride {
+        return None;
+    }
+    let top_lead = top_bytes.checked_add(left_bytes)?;
+
+    let offset_given = pl.has_offset || pl.offset != 0;
+    let base_val = if let Some(b) = pl.base {
+        if !offset_given {
+            pl.offset = b.checked_add(top_lead)?;
+        } else if pl.offset < b || pl.offset - b < top_lead {
+            return None;
+        }
+        b
+    } else if offset_given {
+        if pl.offset < top_lead {
+            return None;
+        }
+        let b = pl.offset - top_lead;
+        pl.base = Some(b);
+        b
+    } else {
+        if !first && at > u64::MAX - (row_align - 1) {
+            return None;
+        }
+        let b = if first { 0 } else { align(at, row_align) };
+        pl.base = Some(b);
+        pl.offset = b.checked_add(top_lead)?;
+        b
+    };
+    let lead = pl.offset - base_val;
+
+    let vis_rows = pl.height / eh + u64::from(pl.height % eh != 0);
+    let vis_extent = vis_rows.checked_mul(stride)?;
+
+    if pl.size == 0 {
+        let extra_lead = lead - top_lead;
+        pl.size = total_extent.checked_add(extra_lead)?;
+    } else {
+        let min_total_extent = if total_rows != 0 { (total_rows - 1) * stride + total_row_bytes } else { 0 };
+        if pl.size < min_total_extent {
+            return None;
+        }
+
+        let vis_right_w = pl.width + u64::from(pl.ext_right);
+        let vis_bottom_h = pl.height + u64::from(pl.ext_bottom);
+        let vis_right_cols = vis_right_w / ew + u64::from(vis_right_w % ew != 0);
+        let vis_bottom_rows = vis_bottom_h / eh + u64::from(vis_bottom_h % eh != 0);
+        let vis_right_bytes = if bytes_known || !stride_given { vis_right_cols * bpe } else { stride - left_bytes };
+        let min_from_offset = if vis_bottom_rows != 0 { (vis_bottom_rows - 1) * stride + vis_right_bytes } else { 0 };
+        if lead > pl.size || min_from_offset > pl.size - lead {
+            return None;
+        }
+    }
+
+    if base_val > (1u64 << 31) || pl.size > (1u64 << 31) - base_val {
+        return None;
+    }
+    if total_extent > (1u64 << 31) - base_val {
+        return None;
+    }
+    if pl.offset > (1u64 << 31) || vis_extent > (1u64 << 31) - pl.offset {
+        return None;
+    }
+
+    let plane_end = base_val + pl.size;
+    let plane_backed = (base_val + pl.size.max(total_extent)).max(pl.offset + vis_extent);
+    Some((plane_end, plane_backed))
+}
+
+// Whether two planes' full-stride backing ranges overlap.
+fn planes_overlap(p: &Props, backed_end: &[u64; 4]) -> bool {
+    for i in 0..p.plane_count as usize {
+        for j in (i + 1)..p.plane_count as usize {
+            let start_a = p.planes[i].backing_start();
+            let start_b = p.planes[j].backing_start();
+            if backed_end[i] > start_a && backed_end[j] > start_b && start_a < backed_end[j] && start_b < backed_end[i]
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 // layout() with the strides and plane offsets it derives aligned to `row_align`.
 fn layout_at(p: &mut Props, row_align: u64) -> bool {
     if p.pixel_format == 0 && p.bytes_per_element == 0 && p.plane_count == 0 && p.alloc_size == 0 {
@@ -592,7 +791,7 @@ fn layout_at(p: &mut Props, row_align: u64) -> bool {
         p.element_height = 1;
     }
     let ten_bit = matches!(&p.pixel_format.to_be_bytes(), b"x420" | b"xf20");
-    let biplanar = ten_bit || matches!(&p.pixel_format.to_be_bytes(), b"420v" | b"420f");
+    let biplanar = biplanar_format(p.pixel_format);
     if biplanar && p.plane_count == 0 {
         p.plane_count = 2;
         p.planes[0] = Plane {
@@ -616,7 +815,9 @@ fn layout_at(p: &mut Props, row_align: u64) -> bool {
     let mut backed: u64 = 0;
     if p.plane_count != 0 {
         p.offset = 0; // planar surfaces define an offset per plane
-        let mut at: u64 = 0;
+        let mut next_at: u64 = 0;
+        let mut min_alloc: u64 = 0;
+        let mut backed_end = [0u64; 4];
         for i in 0..p.plane_count as usize {
             let pl = &mut p.planes[i];
             if pl.element_width == 0 {
@@ -640,44 +841,22 @@ fn layout_at(p: &mut Props, row_align: u64) -> bool {
                 }
                 pl.bytes_per_element = bytes;
             }
-            let bytes_known = pl.bytes_per_element != 0;
-            if pl.bytes_per_element == 0 {
-                pl.bytes_per_element = 1;
-            }
-            if pl.base.is_none() && pl.offset == 0 && i != 0 {
-                pl.offset = align(at, row_align);
-            }
-            let base = pl.backing_start();
-            let Some(lead) = pl.offset.checked_sub(base) else { return false };
-            let mut extent: u64 = 0;
-            if !layout_rows(
-                pl.width,
-                pl.height,
-                pl.element_width as u64,
-                pl.element_height as u64,
-                pl.bytes_per_element as u64,
-                row_align,
-                bytes_known,
-                lead,
-                &mut pl.bytes_per_row,
-                &mut pl.size,
-                &mut extent,
-            ) {
+            let Some((plane_end, plane_backed)) = layout_plane(pl, p.pixel_format, i, row_align, next_at, i == 0)
+            else {
                 return false;
-            }
-            if base > (1u64 << 31) || pl.size > (1u64 << 31) - base {
-                return false;
-            }
-            if pl.offset > (1u64 << 31) || extent > (1u64 << 31) - pl.offset {
-                return false;
-            }
-            at = at.max(base + pl.size);
-            backed = backed.max(pl.offset + extent);
+            };
+            backed_end[i] = plane_backed;
+            min_alloc = min_alloc.max(plane_end);
+            next_at = next_at.max(plane_backed);
+            backed = backed.max(plane_backed);
+        }
+        if planes_overlap(p, &backed_end) {
+            return false;
         }
         if p.alloc_size == 0 {
-            p.alloc_size = at;
+            p.alloc_size = min_alloc;
         }
-        if p.alloc_size < at {
+        if p.alloc_size < min_alloc {
             return false;
         }
         if p.bytes_per_row == 0 {
@@ -687,6 +866,16 @@ fn layout_at(p: &mut Props, row_align: u64) -> bool {
             p.bytes_per_element = p.planes[0].bytes_per_element;
         }
     } else {
+        let e0 = &p.planes[0];
+        if e0.ext_left > i32::MAX as u32
+            || e0.ext_right > i32::MAX as u32
+            || e0.ext_top > i32::MAX as u32
+            || e0.ext_bottom > i32::MAX as u32
+            || u64::from(e0.ext_left) + u64::from(e0.ext_right) > i32::MAX as u64
+            || u64::from(e0.ext_top) + u64::from(e0.ext_bottom) > i32::MAX as u64
+        {
+            return false;
+        }
         let mut bytes_known = true;
         if p.bytes_per_element == 0 {
             p.bytes_per_element = match p.pixel_format {
@@ -735,22 +924,6 @@ fn layout_at(p: &mut Props, row_align: u64) -> bool {
     }
     p.alloc_size = vm::round_up(p.alloc_size);
     true
-}
-
-// Whether two of the planes laid out share bytes.
-fn planes_overlap(p: &Props) -> bool {
-    for i in 0..p.plane_count as usize {
-        for j in (i + 1)..p.plane_count as usize {
-            let a = &p.planes[i];
-            let b = &p.planes[j];
-            let start_a = a.backing_start();
-            let start_b = b.backing_start();
-            if a.size != 0 && b.size != 0 && start_a < start_b + b.size && start_b < start_a + a.size {
-                return true;
-            }
-        }
-    }
-    false
 }
 
 // PhotosPosterProvider and WebKit can give up if creation fails. Advertise the actual
@@ -826,12 +999,17 @@ pub fn layout(p: &mut Props) -> bool {
     let host = gpu::surface_row_alignment() as u64;
     if host > kRowAlign {
         let mut wide = *p;
-        if layout_at(&mut wide, host) && !planes_overlap(&wide) {
+        if layout_at(&mut wide, host) {
             *p = wide;
             return true;
         }
     }
-    layout_at(p, kRowAlign) && !planes_overlap(p)
+    let mut narrow = *p;
+    if layout_at(&mut narrow, kRowAlign) {
+        *p = narrow;
+        return true;
+    }
+    false
 }
 
 fn strerror_now() -> *const c_char {
@@ -1233,9 +1411,18 @@ fn reply(p: &Props, id: u32, l: &Local, out: &mut Vec<u8>) {
     b[0x63] = p.element_height;
     u32_(b, 0x64, p.cache_mode);
     u64_(b, 0x78, 0x100001000u64 + id as u64); // trace id
-    for i in 0..p.plane_count as usize {
+    for i in 0..n as usize {
         let o = 0x88 + i * 0x98;
         let pl = &p.planes[i];
+        // IOSurfaceRoot on macOS/iOS 27 returns top-level edges in record zero even with no planes.
+        // Plane record stores extended pixels in right, bottom, left, top order.
+        u32_(b, o + 0x88, pl.ext_right);
+        u32_(b, o + 0x8c, pl.ext_bottom);
+        u32_(b, o + 0x90, pl.ext_left);
+        u32_(b, o + 0x94, pl.ext_top);
+        if p.plane_count == 0 {
+            break;
+        }
         u64_(b, o, pl.width);
         u64_(b, o + 0x08, pl.height);
         u64_(b, o + 0x10, pl.backing_start());
@@ -2956,5 +3143,236 @@ mod tests {
         }
         assert_eq!(method(27, &[], &req, None, &mut oscal, &mut sout), kIOReturnNotFound);
         drop_global(id);
+    }
+
+    #[test]
+    fn extended_pixels_preserve_heic_tile_edges_and_layout() {
+        let _guard = TEST_ROWS_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let u32_at = |buf: &[u8], off: usize| u32::from_le_bytes(buf[off..off + 4].try_into().unwrap());
+
+        // App Store non-multiple-of-8 HEIC artwork destinations decoded by videocodecd
+        // (60x64 -> 64x64, 50x64 -> 56x64, 108x108 -> 112x112, 186x186 -> 192x192, 658x360 -> 664x360).
+        for align in [64u32, 256u32] {
+            gpu::set_surface_row_alignment_for_test(align);
+            for (w, h, er, eb) in
+                [(60u64, 64u64, 4u32, 0u32), (50, 64, 6, 0), (108, 108, 4, 4), (186, 186, 6, 6), (658, 360, 6, 0)]
+            {
+                let cw = w.div_ceil(2);
+                let ch = h.div_ceil(2);
+                let cer = er / 2;
+                let ceb = eb / 2;
+                let mut p = Props {
+                    width: w,
+                    height: h,
+                    pixel_format: u32::from_be_bytes(*b"420f"),
+                    plane_count: 2,
+                    ..Default::default()
+                };
+                p.planes[0] = Plane {
+                    width: w,
+                    height: h,
+                    bytes_per_element: 1,
+                    ext_right: er,
+                    ext_bottom: eb,
+                    ..Default::default()
+                };
+                p.planes[1] = Plane {
+                    width: cw,
+                    height: ch,
+                    bytes_per_element: 2,
+                    ext_right: cer,
+                    ext_bottom: ceb,
+                    ..Default::default()
+                };
+                assert!(layout(&mut p), "align={align} {w}x{h}+{er}/{eb}");
+                let expected_bpr0 = (w + u64::from(er)).div_ceil(u64::from(align)) * u64::from(align);
+                let expected_size0 = (h + u64::from(eb)) * expected_bpr0;
+                assert_eq!(p.planes[0].bytes_per_row, expected_bpr0);
+                assert_eq!(p.planes[0].size, expected_size0);
+                assert_eq!(p.planes[0].offset, 0);
+                assert_eq!(p.planes[1].offset, expected_size0);
+
+                let mut out = Vec::new();
+                reply(&p, 7, &Local::default(), &mut out);
+                assert_eq!(out.len(), 0x88 + 2 * 0x98);
+                // Plane 0 extended pixels: right, bottom, left, top at +0x88..+0x94.
+                assert_eq!(u32_at(&out, 0x88 + 0x88), er);
+                assert_eq!(u32_at(&out, 0x88 + 0x8c), eb);
+                assert_eq!(u32_at(&out, 0x88 + 0x90), 0);
+                assert_eq!(u32_at(&out, 0x88 + 0x94), 0);
+                // Plane 1 extended pixels.
+                assert_eq!(u32_at(&out, 0x88 + 0x98 + 0x88), cer);
+                assert_eq!(u32_at(&out, 0x88 + 0x98 + 0x8c), ceb);
+                assert_eq!(u32_at(&out, 0x88 + 0x98 + 0x90), 0);
+                assert_eq!(u32_at(&out, 0x88 + 0x98 + 0x94), 0);
+            }
+        }
+        gpu::set_surface_row_alignment_for_test(64);
+
+        // CMPhoto odd-height 4:2:0 decode ('420f' 1216x2633 with ext_bottom=1 on luma).
+        for align in [64u32, 256u32] {
+            gpu::set_surface_row_alignment_for_test(align);
+            let mut p = Props {
+                width: 1216,
+                height: 2633,
+                pixel_format: u32::from_be_bytes(*b"420f"),
+                plane_count: 2,
+                alloc_size: (2634 + 1317) * 1216,
+                ..Default::default()
+            };
+            p.planes[0] = Plane {
+                width: 1216,
+                height: 2633,
+                offset: 0,
+                bytes_per_row: 1216,
+                size: 2634 * 1216,
+                bytes_per_element: 1,
+                ext_bottom: 1,
+                ..Default::default()
+            };
+            p.planes[1] = Plane {
+                width: 608,
+                height: 1317,
+                offset: 2634 * 1216,
+                bytes_per_row: 1216,
+                size: 1317 * 1216,
+                bytes_per_element: 2,
+                ..Default::default()
+            };
+            assert!(layout(&mut p));
+            assert_eq!(p.planes[0].bytes_per_row, 1216);
+            assert_eq!(p.planes[0].size, 2634 * 1216);
+            assert_eq!(p.planes[0].ext_bottom, 1);
+            assert_eq!(p.planes[1].offset, 2634 * 1216);
+        }
+        gpu::set_surface_row_alignment_for_test(64);
+
+        // Omitted stride/size/offset with all four borders derives backing and non-overlapping plane 1.
+        let mut p = Props { width: 64, height: 32, plane_count: 2, ..Default::default() };
+        p.planes[0] = Plane {
+            width: 64,
+            height: 32,
+            bytes_per_element: 1,
+            ext_left: 2,
+            ext_right: 3,
+            ext_top: 4,
+            ext_bottom: 5,
+            ..Default::default()
+        };
+        p.planes[1] = Plane {
+            width: 32,
+            height: 16,
+            bytes_per_element: 2,
+            ext_left: 1,
+            ext_right: 1,
+            ext_top: 2,
+            ext_bottom: 3,
+            ..Default::default()
+        };
+        assert!(layout(&mut p));
+        assert_eq!(p.planes[0].bytes_per_row, 128);
+        assert_eq!(p.planes[0].size, 41 * 128);
+        assert_eq!(p.planes[0].base, Some(0));
+        assert_eq!(p.planes[0].offset, 4 * 128 + 2);
+        assert_eq!(p.planes[1].base, Some(41 * 128));
+        assert_eq!(p.planes[1].bytes_per_row, 128);
+        assert_eq!(p.planes[1].size, 21 * 128);
+        assert_eq!(p.planes[1].offset, 41 * 128 + 2 * 128 + 2);
+        assert_eq!(p.alloc_size, vm::round_up((41 + 21) * 128));
+
+        // Left-padded plane keeps auto plane 1 clear of full-stride write-back and refuses overlap.
+        let mut lp = Props { width: 60, height: 2, plane_count: 2, ..Default::default() };
+        lp.planes[0] =
+            Plane { width: 60, height: 2, bytes_per_row: 64, bytes_per_element: 1, ext_left: 4, ..Default::default() };
+        lp.planes[1] = Plane { width: 30, height: 1, bytes_per_row: 64, bytes_per_element: 2, ..Default::default() };
+        assert!(layout(&mut lp));
+        assert_eq!((lp.planes[0].base, lp.planes[0].offset, lp.planes[0].size), (Some(0), 4, 128));
+        assert_eq!((lp.planes[1].base, lp.planes[1].offset), (Some(192), 192));
+
+        let mut ov = lp;
+        ov.planes[1].base = None;
+        ov.planes[1].offset = 128;
+        ov.planes[1].size = 64;
+        assert!(!layout(&mut ov));
+        ov.planes[1].base = None;
+        ov.planes[1].offset = 132;
+        assert!(layout(&mut ov));
+
+        // Explicit offset = 0 with ext_top > 0 must be refused.
+        let mut bad_zero = Props { width: 64, height: 64, plane_count: 1, ..Default::default() };
+        bad_zero.planes[0] = Plane {
+            width: 64,
+            height: 64,
+            offset: 0,
+            has_offset: true,
+            bytes_per_element: 1,
+            ext_top: 1,
+            ..Default::default()
+        };
+        assert!(!layout(&mut bad_zero));
+
+        // Lossless &BGA normalization clears discarded plane extended pixels.
+        let mut comp = Props {
+            width: 1088,
+            height: 1984,
+            pixel_format: u32::from_be_bytes(*b"&BGA"),
+            plane_count: 1,
+            alloc_size: 0x85cf40,
+            ..Default::default()
+        };
+        comp.planes[0] = Plane {
+            width: 1088,
+            height: 1984,
+            bytes_per_element: 1024,
+            element_width: 16,
+            element_height: 16,
+            size: 0x85cf40,
+            ext_right: 4,
+            ..Default::default()
+        };
+        assert!(layout(&mut comp));
+        assert_eq!(comp.pixel_format, u32::from_be_bytes(*b"BGRA"));
+        assert_eq!(comp.plane_count, 0);
+        assert_eq!(comp.planes[0].ext_right, 0);
+
+        // Non-planar top-level extended pixels appear in record zero of reply().
+        let mut flat = Props {
+            width: 124,
+            height: 156,
+            pixel_format: u32::from_be_bytes(*b"L008"),
+            bytes_per_row: 160,
+            offset: 162,
+            alloc_size: 25600,
+            ..Default::default()
+        };
+        flat.planes[0].ext_right = 34;
+        flat.planes[0].ext_bottom = 3;
+        flat.planes[0].ext_left = 2;
+        flat.planes[0].ext_top = 1;
+        assert!(layout(&mut flat));
+        let mut flat_out = Vec::new();
+        reply(&flat, 9, &Local::default(), &mut flat_out);
+        assert_eq!(flat_out.len(), 0x88 + 0x98);
+        assert_eq!(u32_at(&flat_out, 0x58), 0);
+        assert_eq!(u32_at(&flat_out, 0x40), 162);
+        assert_eq!(u32_at(&flat_out, 0x110), 34);
+        assert_eq!(u32_at(&flat_out, 0x114), 3);
+        assert_eq!(u32_at(&flat_out, 0x118), 2);
+        assert_eq!(u32_at(&flat_out, 0x11c), 1);
+
+        // Invalid extended pixel counts (out of range or on 0x0 plane) must be refused.
+        let mut bad_ext = Props { width: 64, height: 64, plane_count: 1, ..Default::default() };
+        bad_ext.planes[0] =
+            Plane { width: 64, height: 64, bytes_per_element: 1, ext_right: i32::MAX as u32 + 1, ..Default::default() };
+        assert!(!layout(&mut bad_ext));
+        bad_ext.planes[0].ext_right = i32::MAX as u32;
+        bad_ext.planes[0].ext_left = 1;
+        assert!(!layout(&mut bad_ext));
+        let mut zero_dim = Props { width: 0, height: 0, plane_count: 1, ..Default::default() };
+        zero_dim.planes[0] = Plane { width: 0, height: 0, bytes_per_element: 1, ext_right: 4, ..Default::default() };
+        assert!(!layout(&mut zero_dim));
+        let mut bad_flat = flat;
+        bad_flat.planes[0].ext_right = i32::MAX as u32 + 1;
+        assert!(!layout(&mut bad_flat));
     }
 }
