@@ -5648,6 +5648,14 @@ decoder"):
 
 `encctl decode FILE` checks the second and third on the phone, and a session's lines the first.
 
+### Native iKernel VP9/AV1 WebM and `vtpv` capability alignment (2026-12-30)
+
+`runtime/ikernel/src/codec.rs` now accepts WebM `vp09` (no `vpcC` atom), `vpcC` v0 (8-byte), WebM `av01`
+(no `av1C` atom), and in-band `avc3` streams in `decodable_format` / `accept_format` / `handle_dsta`,
+includes `VTDecoderCapabilities` in `handle_decs` and `,ver = 6` + `VTIsHDRAllowedOnDevice` in `handle_dcap`,
+and logs refused `dsta` opens via `ikernel: codec: decode refused (...)`. Host `ikernel` `codec::` unit tests
+passed; phone verification pending.
+
 ## 7h. The host device (host-device, 2026-11-21)
 
 One tree for every known host phone: xnuhost finds which phone it runs on at its start and takes that phone's

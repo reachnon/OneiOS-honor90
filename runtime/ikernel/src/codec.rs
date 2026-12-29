@@ -1845,7 +1845,7 @@ fn color_matrix_from_description(d: &ImageDescription<'_>) -> ColorMatrix {
 }
 
 fn codec_index(codec: u32) -> Option<usize> {
-    if codec == cc(b"avc1") {
+    if codec == cc(b"avc1") || codec == cc(b"avc3") {
         Some(0)
     } else if codec == cc(b"hvc1") || codec == cc(b"hev1") {
         Some(1)
@@ -1856,6 +1856,11 @@ fn codec_index(codec: u32) -> Option<usize> {
     } else {
         None
     }
+}
+
+fn fourcc_text(fourcc: u32) -> String {
+    let bytes = fourcc.to_be_bytes();
+    bytes.iter().map(|&b| if b.is_ascii_graphic() { b as char } else { '?' }).collect()
 }
 
 fn raw_stream_codec(codec: u32) -> bool {
@@ -1883,6 +1888,10 @@ fn decodable_format(d: &ImageDescription<'_>) -> bool {
         let profile = rec.body[1];
         return matches!(profile, 66 | 77 | 100); // Baseline, Main, High
     }
+    if d.codec == cc(b"avc3") {
+        // In-band SPS/PPS H.264 carries parameter sets inside the bitstream.
+        return true;
+    }
     if let Some(rec) = find_atom(d.extensions, cc(b"hvcC")) {
         if rec.body.len() < 23 {
             return false;
@@ -1892,16 +1901,32 @@ fn decodable_format(d: &ImageDescription<'_>) -> bool {
         let chroma_depth = (rec.body[18] & 7) + 8;
         return chroma == 1 && luma_depth <= 10 && chroma_depth <= 10;
     }
-    if let Some(rec) = find_atom(d.extensions, cc(b"vpcC")) {
-        if rec.body.len() < 12 {
-            return false;
+    if d.codec == cc(b"vp09") {
+        let Some(rec) = find_atom(d.extensions, cc(b"vpcC")) else {
+            // WebM VP9 (e.g. YouTube HAMPlayer) omits vpcC; MediaCodec parses VP9 headers in-band.
+            return true;
+        };
+        if rec.body.len() >= 12 && rec.body[0] >= 1 {
+            // vpcC FullBox v1 (version + 3 flags bytes, profile, level, bitDepth|chroma|fullRange, ...).
+            let profile = rec.body[4];
+            let depth = rec.body[6] >> 4;
+            let chroma = (rec.body[6] >> 1) & 7;
+            return profile == 0 && depth == 8 && chroma <= 1;
         }
-        let profile = rec.body[4];
-        let depth = rec.body[6] >> 4;
-        let chroma = (rec.body[6] >> 1) & 7;
-        return profile == 0 && depth == 8 && chroma <= 1;
+        if rec.body.len() >= 8 && rec.body[0] == 0 {
+            // vpcC FullBox v0 (8–10 bytes: profile at [4], level at [5], bitDepth at [6]>>4, chroma at [7]>>4).
+            let profile = rec.body[4];
+            let depth = rec.body[6] >> 4;
+            let chroma = rec.body[7] >> 4;
+            return profile == 0 && depth == 8 && chroma <= 1;
+        }
+        return false;
     }
-    if let Some(rec) = find_atom(d.extensions, cc(b"av1C")) {
+    if d.codec == cc(b"av01") {
+        let Some(rec) = find_atom(d.extensions, cc(b"av1C")) else {
+            // WebM AV1 carries sequence header OBUs in-band in keyframe temporal units.
+            return true;
+        };
         if rec.body.len() < 4 || rec.body[0] != 0x81 {
             return false;
         }
@@ -1981,15 +2006,21 @@ fn extract_parameter_sets(d: &ImageDescription<'_>) -> Option<(usize, Vec<u8>)> 
         }
         return Some((nal_len, out));
     }
+    if d.codec == cc(b"avc3") {
+        return Some((4, Vec::new()));
+    }
     None
 }
 
-/// Extracts VP9 (empty) or AV1 (`av1C` configOBUs after first 4 bytes) stream headers (`nal_length = 0`).
+/// Extracts VP9 (empty) or AV1 (`av1C` configOBUs after first 4 bytes, or empty when omitted in WebM)
+/// stream headers (`nal_length = 0`).
 fn extract_raw_stream_headers(d: &ImageDescription<'_>) -> Option<(usize, Vec<u8>)> {
     if d.codec != cc(b"av01") {
         return Some((0, Vec::new()));
     }
-    let rec = find_atom(d.extensions, cc(b"av1C"))?;
+    let Some(rec) = find_atom(d.extensions, cc(b"av1C")) else {
+        return Some((0, Vec::new()));
+    };
     if rec.body.len() < 4 {
         return None;
     }
@@ -3939,15 +3970,29 @@ impl Client {
     }
 
     fn handle_decs(&self, h: &VtHeader) {
-        const CODECS: [(&str, &str, &str); 4] = [
-            ("avc1", "com.oneios.videodecoder.ikernel.avc", "OneiOS Video Decoder - AVC (ikernel)"),
-            ("hvc1", "com.oneios.videodecoder.ikernel.hevc", "OneiOS Video Decoder - HEVC (ikernel)"),
-            ("vp09", "com.oneios.videodecoder.ikernel.vp9", "OneiOS Video Decoder - VP9 (ikernel)"),
-            ("av01", "com.oneios.videodecoder.ikernel.av1", "OneiOS Video Decoder - AV1 (ikernel)"),
+        const CODECS: [(&str, &str, &str, &[i64], &[&str], i64); 4] = [
+            (
+                "avc1",
+                "com.oneios.videodecoder.ikernel.avc",
+                "OneiOS Video Decoder - AVC (ikernel)",
+                &[66, 77, 100],
+                &["66", "77", "100"],
+                51,
+            ),
+            (
+                "hvc1",
+                "com.oneios.videodecoder.ikernel.hevc",
+                "OneiOS Video Decoder - HEVC (ikernel)",
+                &[1, 2],
+                &["1", "2"],
+                153,
+            ),
+            ("vp09", "com.oneios.videodecoder.ikernel.vp9", "OneiOS Video Decoder - VP9 (ikernel)", &[0], &["0"], 51),
+            ("av01", "com.oneios.videodecoder.ikernel.av1", "OneiOS Video Decoder - AV1 (ikernel)", &[0], &["0"], 13),
         ];
         let mut p = Plist::default();
         let mut entries = Vec::with_capacity(4);
-        for (i, (fourcc, id, name)) in CODECS.iter().enumerate() {
+        for (i, (fourcc, id, name, profiles, names, max_level)) in CODECS.iter().enumerate() {
             if self.decode_codecs & (1u32 << i) == 0 {
                 continue;
             }
@@ -3962,7 +4007,22 @@ impl Client {
             let v3 = p.integer(400);
             let k4 = p.string("CMClassImplementationID");
             let v4 = p.string(id);
-            entries.push(p.dict(&[(k0, types), (k1, v1), (k2, v2), (k3, v3), (k4, v4)]));
+            let mut prof_nodes = Vec::with_capacity(profiles.len());
+            let mut per_prof = Vec::with_capacity(profiles.len());
+            for (&prof, &pname) in profiles.iter().zip(names.iter()) {
+                prof_nodes.push(p.integer(prof));
+                let kn = p.string(pname);
+                let kl = p.string("VTMaxDecodeLevel");
+                let vl = p.integer(*max_level);
+                per_prof.push((kn, p.dict(&[(kl, vl)])));
+            }
+            let k_per = p.string("VTPerProfileDetails");
+            let v_per = p.dict(&per_prof);
+            let k_arr = p.string("VTSupportedProfileArray");
+            let v_arr = p.array(&prof_nodes);
+            let k5 = p.string("VTDecoderCapabilities");
+            let v5 = p.dict(&[(k_per, v_per), (k_arr, v_arr)]);
+            entries.push(p.dict(&[(k0, types), (k1, v1), (k2, v2), (k3, v3), (k4, v4), (k5, v5)]));
         }
         let list = p.array(&entries);
         let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
@@ -4039,14 +4099,17 @@ impl Client {
             let entry = p.dict(&[(k_hw, v_hw), (k_dec, v_dec), (k_play, v_play)]);
             per_prof.push((kn, entry));
         }
+        let k_hdr = p.string("VTIsHDRAllowedOnDevice");
+        let v_hdr = p.boolean(false);
         let k_sup = p.string("VTSupportedProfiles");
         let v_sup = p.array(&prof_nodes);
         let k_per = p.string("VTPerProfileSupport");
         let v_per = p.dict(&per_prof);
-        let caps = p.dict(&[(k_sup, v_sup), (k_per, v_per)]);
+        let caps = p.dict(&[(k_hdr, v_hdr), (k_sup, v_sup), (k_per, v_per)]);
         let mut w = VtWriter::new(h.msg_type, FLAG_REPLY, &h.uuid, h.request);
         w.s32(cc(b",err"), 0);
         w.plist(cc(b",cda"), &p, caps);
+        w.u32(cc(b",ver"), 6);
         let _ = self.send_guest(&w.into_bytes());
     }
 
@@ -4071,11 +4134,17 @@ impl Client {
         if !decodable_format(&d) {
             return false;
         }
-        let Some(rec) = configuration_atom(&d) else { return false };
-        if rec.body.len() > 512 {
-            return false;
-        }
-        if rec.body == s.config_record.as_slice() {
+        let rec_body = match configuration_atom(&d) {
+            Some(rec) => {
+                if rec.body.len() > 512 {
+                    return false;
+                }
+                rec.body
+            }
+            None if raw_stream_codec(d.codec) || d.codec == cc(b"avc3") => &[],
+            None => return false,
+        };
+        if rec_body == s.config_record.as_slice() {
             return true;
         }
         let parsed =
@@ -4083,7 +4152,7 @@ impl Client {
         let Some((nal_len, params)) = parsed else { return false };
         s.nal_length = nal_len;
         s.parameter_sets = params;
-        s.config_record = rec.body.to_vec();
+        s.config_record = rec_body.to_vec();
         s.parameters_sent = false;
         s.color_matrix = color_matrix_from_description(&d);
         true
@@ -4228,13 +4297,42 @@ impl Client {
     }
 
     fn handle_dsta(&mut self, uuid: &[u8; 16], msg: &[u8]) -> i32 {
-        let Some(fds) = find_param(msg, cc(b",fds")) else { return VT_PARAMETER_ERR };
-        let Some(d) = parse_image_description(fds.value) else { return VT_PARAMETER_ERR };
-        let Some(idx) = codec_index(d.codec) else { return VT_NO_DECODER };
+        let Some(fds) = find_param(msg, cc(b",fds")) else {
+            host_bridge::log_line("decode refused: missing ,fds");
+            return VT_PARAMETER_ERR;
+        };
+        let Some(d) = parse_image_description(fds.value) else {
+            host_bridge::log_line(&format!("decode refused: unparseable ,fds ({}B)", fds.value.len()));
+            return VT_PARAMETER_ERR;
+        };
+        let Some(idx) = codec_index(d.codec) else {
+            host_bridge::log_line(&format!(
+                "decode refused: unknown codec {} {}x{}",
+                fourcc_text(d.codec),
+                d.width,
+                d.height
+            ));
+            return VT_NO_DECODER;
+        };
         if self.decode_codecs & (1u32 << idx) == 0 {
+            host_bridge::log_line(&format!(
+                "decode refused: disabled codec {} {}x{}",
+                fourcc_text(d.codec),
+                d.width,
+                d.height
+            ));
             return VT_NO_DECODER;
         }
         if !decodable_format(&d) {
+            let cfg_len = configuration_atom(&d).map_or(0, |a| a.body.len());
+            host_bridge::log_line(&format!(
+                "decode refused: unsupported format {} {}x{} cfg={}B ext={}B",
+                fourcc_text(d.codec),
+                d.width,
+                d.height,
+                cfg_len,
+                d.extensions.len()
+            ));
             return VT_UNSUPPORTED_FORMAT;
         }
         if d.width < MIN_CODED_SIZE
@@ -4244,11 +4342,25 @@ impl Client {
             || (d.width & 1) != 0
             || (d.height & 1) != 0
         {
+            host_bridge::log_line(&format!(
+                "decode refused: unsupported dimensions {} {}x{}",
+                fourcc_text(d.codec),
+                d.width,
+                d.height
+            ));
             return VT_UNSUPPORTED_FORMAT;
         }
         let parsed =
             if raw_stream_codec(d.codec) { extract_raw_stream_headers(&d) } else { extract_parameter_sets(&d) };
-        let Some((nal_len, params)) = parsed else { return VT_BAD_DATA };
+        let Some((nal_len, params)) = parsed else {
+            host_bridge::log_line(&format!(
+                "decode refused: bad codec headers {} {}x{}",
+                fourcc_text(d.codec),
+                d.width,
+                d.height
+            ));
+            return VT_BAD_DATA;
+        };
         let config_rec = configuration_atom(&d).map(|a| a.body.to_vec()).unwrap_or_default();
         let color_matrix = color_matrix_from_description(&d);
 
@@ -4256,6 +4368,12 @@ impl Client {
         Self::teardown_session(&self.io, s);
         let (host_session, err) = self.io.open_decode_sync(idx as u32, d.width, d.height);
         if err != 0 || host_session == 0 {
+            host_bridge::log_line(&format!(
+                "decode refused: host open failed ({err}) {} {}x{}",
+                fourcc_text(d.codec),
+                d.width,
+                d.height
+            ));
             return if err != 0 { err } else { VT_MALFUNCTION };
         }
         s.codec = d.codec;
@@ -5613,17 +5731,35 @@ mod tests {
             build_image_desc(b"avc1", 1920, 1080, b"avcC", &[1, 110, 0, 41, 0xff, 0xe1, 0, 1, 0x67, 1, 0, 1, 0x68]);
         assert!(!decodable_format(&parse_image_description(&avc_10).unwrap()));
 
-        // VP9 profile 0 8-bit 4:2:0 accepted; profile 2 10-bit rejected.
+        // VP9 profile 0 8-bit 4:2:0 accepted (v1 vpcC, v0 8-byte vpcC, and WebM without vpcC);
+        // profile 2 10-bit rejected in both v1 and v0.
         let vp9_ok = build_image_desc(b"vp09", 1280, 720, b"vpcC", &[1, 0, 0, 0, 0, 31, 0x80, 1, 1, 1, 0, 0]);
         assert!(decodable_format(&parse_image_description(&vp9_ok).unwrap()));
+        let vp9_v0_ok = build_image_desc(b"vp09", 1280, 720, b"vpcC", &[0, 0, 0, 0, 0, 31, 0x80, 0x00]);
+        assert!(decodable_format(&parse_image_description(&vp9_v0_ok).unwrap()));
+        let vp9_v0_10 = build_image_desc(b"vp09", 1280, 720, b"vpcC", &[0, 0, 0, 0, 2, 31, 0xa0, 0x00]);
+        assert!(!decodable_format(&parse_image_description(&vp9_v0_10).unwrap()));
+        let vp9_webm = build_image_desc(b"vp09", 1280, 720, b"colr", b"nclx\x00\x01\x00\x01\x00\x01\x00");
+        assert!(decodable_format(&parse_image_description(&vp9_webm).unwrap()));
         let vp9_10 = build_image_desc(b"vp09", 1280, 720, b"vpcC", &[1, 0, 0, 0, 2, 31, 0xa0, 9, 16, 9, 0, 0]);
         assert!(!decodable_format(&parse_image_description(&vp9_10).unwrap()));
 
-        // AV1 Main 8-bit 4:2:0 accepted; 10-bit high_bitdepth rejected.
+        // AV1 Main 8-bit 4:2:0 accepted (with av1C or WebM without av1C); 10-bit high_bitdepth rejected.
         let av1_ok = build_image_desc(b"av01", 1920, 1080, b"av1C", &[0x81, 0x0d, 0x0c, 0x00, 0x0a, 0x01]);
         assert!(decodable_format(&parse_image_description(&av1_ok).unwrap()));
+        let av1_webm = build_image_desc(b"av01", 1920, 1080, b"colr", b"nclx\x00\x01\x00\x01\x00\x01\x00");
+        let av1_webm_d = parse_image_description(&av1_webm).unwrap();
+        assert!(decodable_format(&av1_webm_d));
+        assert_eq!(extract_raw_stream_headers(&av1_webm_d), Some((0, Vec::new())));
         let av1_10 = build_image_desc(b"av01", 1920, 1080, b"av1C", &[0x81, 0x0d, 0x4c, 0x00]);
         assert!(!decodable_format(&parse_image_description(&av1_10).unwrap()));
+
+        // H.264 avc3 (in-band SPS/PPS) accepted without avcC.
+        let avc3 = build_image_desc(b"avc3", 1280, 720, b"colr", b"nclx\x00\x01\x00\x01\x00\x01\x00");
+        let avc3_d = parse_image_description(&avc3).unwrap();
+        assert_eq!(codec_index(avc3_d.codec), Some(0));
+        assert!(decodable_format(&avc3_d));
+        assert_eq!(extract_parameter_sets(&avc3_d), Some((4, Vec::new())));
     }
 
     #[test]
@@ -5679,14 +5815,16 @@ mod tests {
         assert!(p_dec.value.windows(4).any(|w| w == b"hvc1"));
         assert!(p_dec.value.windows(4).any(|w| w == b"vp09"));
         assert!(p_dec.value.windows(4).any(|w| w == b"av01"));
+        assert!(p_dec.value.windows(21).any(|w| w == b"VTDecoderCapabilities"));
 
-        // 2. `dcap` for AV1 and VP9: must reply err=0 and `,cda` with `VTIsHardwareAccelerated`.
+        // 2. `dcap` for AV1 and VP9: must reply err=0, `,ver=6`, and `,cda` with `VTIsHardwareAccelerated`.
         for fourcc in [cc(b"av01"), cc(b"vp09"), cc(b"avc1"), cc(b"hvc1")] {
             let mut w = VtWriter::new(cc(b"dcap"), FLAG_REQUEST, &uuid, 2);
             w.s32(cc(b",cod"), fourcc as i32);
             send_guest_msg(handle, send_addr, &w.into_bytes(), &[]);
             let r = dequeue_guest(queue_addr);
             assert_eq!(param_s32(&r, cc(b",err")), Some(0));
+            assert_eq!(param_s32(&r, cc(b",ver")), Some(6));
             let cda = find_param(&r, cc(b",cda")).unwrap();
             assert!(cda.value.windows(23).any(|w| w == b"VTIsHardwareAccelerated"));
         }
