@@ -1601,6 +1601,116 @@ pub fn net_mib(name: &[c_int], oldp: u64, oldlenp: u64) -> Sys {
     Sys::fail(d::ENOENT_)
 }
 
+#[derive(Clone, Copy)]
+struct RouteAnswer {
+    index: u32,
+    prefix: u8,
+    source: std::net::IpAddr,
+    gateway: Option<std::net::IpAddr>,
+    iftype: u8,
+}
+
+fn route_answer(ip: std::net::IpAddr, scope: u32, ifaces: &NetInterfaces) -> Option<RouteAnswer> {
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+    let (index, prefix) = if ip.is_loopback() {
+        (IFINDEX_LO, if ip.is_ipv4() { 8 } else { 128 })
+    } else if let IpAddr::V4(v4) = ip {
+        let bits = u32::from_be_bytes(ifaces.wifi.mask.to_ne_bytes());
+        let wifi_network = ifaces.wifi.addr & ifaces.wifi.mask;
+        if ifaces.wifi.addr != 0
+            && ifaces.wifi.mask != 0
+            && (scope == 0 || scope == IFINDEX_WIFI)
+            && u32::from_ne_bytes(v4.octets()) & ifaces.wifi.mask == wifi_network
+        {
+            (IFINDEX_WIFI, bits.count_ones() as u8)
+        } else {
+            let index = if scope != 0 { scope } else { ifaces.primary_index };
+            // Match the route dump even when a local-only link has a lease.
+            let uplink = match index {
+                IFINDEX_WIFI => &ifaces.wifi,
+                IFINDEX_CELL => &ifaces.cell,
+                _ => return None,
+            };
+            if !uplink.has_ipv4_default() {
+                return None;
+            }
+            (index, 0)
+        }
+    } else {
+        return None;
+    };
+    if scope != 0 && scope != index {
+        return None;
+    }
+    let (iftype, source, gateway) = match index {
+        IFINDEX_LO => (
+            IFT_LOOP,
+            if ip.is_ipv4() { IpAddr::from([127, 0, 0, 1]) } else { IpAddr::V6(Ipv6Addr::LOCALHOST) },
+            None,
+        ),
+        IFINDEX_WIFI if ifaces.wifi.addr != 0 && ip.is_ipv4() => (
+            IFT_ETHER,
+            IpAddr::from(ifaces.wifi.addr.to_ne_bytes()),
+            (prefix == 0 && ifaces.wifi.gateway != 0).then(|| IpAddr::from(ifaces.wifi.gateway.to_ne_bytes())),
+        ),
+        IFINDEX_CELL if ifaces.cell.addr != 0 && ip.is_ipv4() => (
+            IFT_CELLULAR,
+            IpAddr::from(ifaces.cell.addr.to_ne_bytes()),
+            (prefix == 0 && ifaces.cell.gateway != 0).then(|| IpAddr::from(ifaces.cell.gateway.to_ne_bytes())),
+        ),
+        _ => return None,
+    };
+    let _ = Ipv4Addr::UNSPECIFIED;
+    Some(RouteAnswer { index, prefix, source, gateway, iftype })
+}
+
+/// Source, Darwin interface and directness for libinfo's destination comparison.
+/// Reuse one physical snapshot for a burst of address comparisons.
+pub(crate) fn netsrc_source(ip: std::net::IpAddr, scope: u32) -> Option<(std::net::IpAddr, u32, bool)> {
+    use std::cell::RefCell;
+    use std::net::{IpAddr, Ipv6Addr, UdpSocket};
+    use std::time::{Duration, Instant};
+    thread_local! {
+        static SNAPSHOT: RefCell<Option<(Instant, NetInterfaces)>> = const { RefCell::new(None) };
+    }
+    if ip.is_loopback() {
+        let route = route_answer(ip, scope, &NetInterfaces::default())?;
+        return Some((route.source, route.index, true));
+    }
+    SNAPSHOT.with(|slot| {
+        let mut snapshot = slot.borrow_mut();
+        if snapshot.as_ref().is_none_or(|(at, _)| at.elapsed() >= Duration::from_millis(20)) {
+            *snapshot = Some((Instant::now(), interface_snapshot(true)));
+        }
+        let (_, ifaces) = snapshot.as_ref()?;
+        if let Some(route) = route_answer(ip, scope, ifaces) {
+            let direct = route.iftype == IFT_ETHER && route.gateway.is_none() && route.prefix != 0;
+            return Some((route.source, route.index, direct));
+        }
+        let IpAddr::V6(v6) = ip else { return None };
+        if v6.is_unicast_link_local() {
+            let (addr, _) = match scope {
+                IFINDEX_AWDL => ifaces.awdl?.ipv6_ll?,
+                IFINDEX_WIFI => ifaces.wifi.wifi_link_local()?,
+                _ => return None,
+            };
+            return Some((IpAddr::from(addr), scope, true));
+        }
+        // The guest route table doesn't publish an IPv6 default. Ask Linux
+        // which source it would use without sending a packet. Only accept an
+        // address actually exposed on the requested guest interface.
+        if !matches!(scope, 0 | IFINDEX_WIFI) || ifaces.wifi_unicast.is_empty() {
+            return None;
+        }
+        let socket = UdpSocket::bind((Ipv6Addr::UNSPECIFIED, 0)).ok()?;
+        socket.connect((v6, 443)).ok()?;
+        let IpAddr::V6(source) = socket.local_addr().ok()?.ip() else { return None };
+        let (_, mask) = ifaces.wifi_unicast.iter().find(|(address, _)| *address == source.octets())?;
+        let direct = (u128::from(source) ^ u128::from(v6)) & u128::from_be_bytes(*mask) == 0;
+        Some((IpAddr::V6(source), IFINDEX_WIFI, direct))
+    })
+}
+
 /// Declared in bsd.cpp.
 // configd listens for its own route acknowledgements. As the actual route belongs
 // to Android, requests don't change it. Return an error if no reply could be queued.

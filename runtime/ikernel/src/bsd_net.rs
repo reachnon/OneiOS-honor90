@@ -21,6 +21,7 @@ use crate::trap::Sys;
 use crate::{bsd_if, kevent, lock, path, shm, vm};
 
 mod delegation;
+pub(crate) mod netsrc;
 pub(crate) const NECP_OFFER_BYTES: usize = delegation::OFFER_BYTES;
 
 const INTERFACE_INDEX: u32 = bsd_if::IFINDEX_WIFI;
@@ -77,7 +78,7 @@ const LINUX_IPV6_TCLASS: c_int = 67;
 const FD_RECV_PKTINFO: u8 = 1 << 0;
 const FD_RECV_IF: u8 = 1 << 1;
 const FD_RECV_DSTADDR: u8 = 1 << 2;
-const INERT_BITS: c_int = 1024;
+const INERT_BITS: c_int = FD_CACHE_BITS;
 const FD_CACHE_BITS: c_int = 4096;
 const UDP_DEFAULT_BUF_BYTES: c_int = 1024 * 1024;
 const DNS_TIMEOUT_MS: u64 = 1200;
@@ -157,6 +158,32 @@ fn is_inert_ctl(fd: c_int) -> bool {
     (0..INERT_BITS).contains(&fd) && INERT_CTL[(fd >> 6) as usize].load(Ordering::Relaxed) & (1u64 << (fd & 63)) != 0
 }
 
+fn read_guest<T: Copy>(addr: u64) -> Option<T> {
+    let mut out = core::mem::MaybeUninit::<T>::uninit();
+    if crate::bsd_sysctl::copy_in(out.as_mut_ptr().cast(), addr, size_of::<T>()) {
+        // SAFETY: copy_in initialized all bytes of `out`.
+        Some(unsafe { out.assume_init() })
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+fn write_guest<T: Copy>(addr: u64, value: &T) -> bool {
+    crate::bsd_sysctl::copy_out(addr, ptr::from_ref(value).cast(), size_of::<T>())
+}
+
+pub(crate) fn control_send(fd: c_int, vectors: &[iovec]) -> Option<Sys> {
+    if is_inert_ctl(fd) && netsrc::is_fd(fd) {
+        Some(netsrc::send_vectors(fd, vectors))
+    } else {
+        None
+    }
+}
+
+pub(crate) fn is_control_fd(fd: c_int) -> bool {
+    is_inert_ctl(fd)
+}
 pub(crate) fn get_socket_int(fd: c_int, opt: c_int) -> Option<c_int> {
     let mut value = 0;
     let mut len = size_of::<c_int>() as socklen_t;
@@ -599,7 +626,7 @@ fn loopback(ss: &sockaddr_storage) -> bool {
 }
 
 pub fn net_route_fd(fd: c_int) -> bool {
-    if !HAS_ROUTES.load(Ordering::SeqCst) {
+    if !HAS_ROUTES.load(Ordering::SeqCst) || is_inert_ctl(fd) {
         return false;
     }
     unsafe {
@@ -986,6 +1013,9 @@ pub fn necp_to_fileport(fd: c_int, key: u64) -> bool {
 }
 
 pub fn necp_from_fileport(key: u64, fd: c_int) {
+    if netsrc::is_fd(fd) {
+        set_inert_ctl(fd, true);
+    }
     if !G_HAS_NECP.load(Ordering::SeqCst) {
         return;
     }
@@ -2048,9 +2078,24 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                 let mut addr = Address::default();
                 let is_bind = n == B_bind;
                 let mut e = addr.read(a[1], a[2] as u32, is_bind);
-                if e == d::EAFNOSUPPORT_ && !is_bind && *gp::<u8>(a[1]).add(1) == 32 {
-                    kevent::socket_connecting(fd);
-                    *out = Sys::ok(0); // PF_SYSTEM control socket
+                if e == d::EAFNOSUPPORT_ && read_guest::<u8>(a[1] + 1) == Some(32) {
+                    let mut ctl = [0u8; 32];
+                    let len = (a[2] as usize).min(ctl.len());
+                    if !crate::bsd_sysctl::copy_in(ctl.as_mut_ptr().cast(), a[1], len) {
+                        *out = Sys::fail(d::EFAULT_);
+                    } else if ctl[1] != 32 {
+                        *out = Sys::fail(e);
+                    } else if len >= 8
+                        && u32::from_ne_bytes(ctl[4..8].try_into().unwrap()) == netsrc::CONTROL_ID
+                        && !is_bind
+                    {
+                        *out = netsrc::connect_control(fd, &ctl[..len]);
+                    } else if is_bind {
+                        *out = Sys::fail(d::EINVAL_);
+                    } else {
+                        kevent::socket_connecting(fd);
+                        *out = Sys::ok(0); // Other PF_SYSTEM control sockets.
+                    }
                 } else if e != 0 {
                     *out = Sys::fail(e);
                 } else {
@@ -2127,6 +2172,13 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
             if crate::torch::is_inherited_writable(fd) {
                 *out = Sys::fail(d::EPERM_);
                 return true;
+            }
+            if a[4] == 0 && is_control_fd(fd) {
+                let vector = iovec { iov_base: a[1] as *mut c_void, iov_len: a[2] as usize };
+                if let Some(res) = control_send(fd, &[vector]) {
+                    *out = res;
+                    return true;
+                }
             }
             unsafe {
                 let mut addr = Address::default();
@@ -2845,7 +2897,7 @@ unsafe fn control_to_guest(msg: &msghdr, dst: *mut u8, room: u32, ip_recv_flags:
                     );
                     for i in 0..fit {
                         let received_fd = *fds.add(i);
-                        set_inert_ctl(received_fd, false);
+                        set_inert_ctl(received_fd, netsrc::is_fd(received_fd));
                         clear_fd_type_cache(received_fd);
                         clear_fd_net_opts(received_fd);
                     }
@@ -3068,6 +3120,12 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
         let mut control_stack;
         let mut control_heap = Vec::<usize>::new();
         if !receive {
+            if h.name == 0 && is_control_fd(fd) {
+                let vectors = core::slice::from_raw_parts(h.iov, count);
+                if let Some(res) = control_send(fd, vectors) {
+                    return res;
+                }
+            }
             let kind = socket_kind(fd);
             if h.control != 0 && h.control_len != 0 && kind != SocketKind::LoopbackUdp {
                 control_stack = [0usize; CONTROL_STACK_WORDS];
@@ -6523,6 +6581,46 @@ mod tests {
             test(page.cast());
             munmap(page, vm::kPage as usize);
         }
+    }
+
+    #[test]
+    fn netsrc_libinfo_query_queues_the_selected_source() {
+        use crate::bsd::bsd;
+        use crate::trap::Ctx;
+        use std::os::fd::FromRawFd;
+
+        with_guest_page(|page| unsafe {
+            let mut ctx = Ctx { uc: ptr::null_mut(), th: ptr::null_mut() };
+            let sock = open_socket(32, SOCK_DGRAM, 2);
+            assert_eq!(sock.err, 0);
+            let fd = sock.v0;
+            let _socket = std::os::fd::OwnedFd::from_raw_fd(fd as c_int);
+            let p = page as u64;
+            assert!(write_guest(p + 4, b"com.apple.netsrc\0"));
+            assert_eq!(bsd(&mut ctx, B_ioctl, &[fd, 0xc0644e03, p]), Sys::ok(0));
+            let id = read_guest::<u32>(p).unwrap();
+            assert!(write_guest(p, &[32u8, 32, 2, 0]));
+            assert!(write_guest(p + 4, &id));
+            assert!(write_guest(p + 8, &[0u8; 24]));
+            let mut out = Sys::default();
+            assert!(net_call(B_connect, &[fd, p, 32], &mut out));
+            assert_eq!(out, Sys::ok(0));
+
+            // libinfo uses send/recv on the connected control socket for each candidate.
+            let mut req = [0u8; 36];
+            req[0] = 2;
+            req[8..10].copy_from_slice(&[16, 2]);
+            req[12..16].copy_from_slice(&[127, 0, 0, 1]);
+            assert!(write_guest(p, &req));
+            assert!(net_call(B_sendto, &[fd, p, 36, 0, 0, 0], &mut out));
+            assert_eq!(out, Sys::ok(36));
+            assert!(net_call(B_recvfrom, &[fd, p, 64, 0x80, 0, 0], &mut out));
+            assert_eq!(out, Sys::ok(56));
+            let rep = read_guest::<[u8; 56]>(p).unwrap();
+            assert_eq!(&rep[..8], &[16, 2, 0, 0, 127, 0, 0, 1]);
+            assert_eq!(&rep[40..], &[0x60, 0, 0, 0, 4, 0, 35, 0, 4, 0, 35, 0, 1, 0, 0, 0]);
+            net_fd_closed(fd as c_int);
+        });
     }
 
     #[test]

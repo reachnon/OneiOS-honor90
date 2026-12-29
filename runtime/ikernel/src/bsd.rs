@@ -1270,6 +1270,8 @@ unsafe fn do_ioctl(a: &[u64]) -> Sys {
                         } else {
                             return Sys::fail(d::ENOENT_);
                         }
+                    } else if &name[..nul] == bsd_net::netsrc::NAME {
+                        ptr::write_unaligned(gp(arg), bsd_net::netsrc::CONTROL_ID);
                     } else {
                         ptr::write_unaligned(gp(arg), 1u32);
                     }
@@ -2409,6 +2411,12 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if bsd_net::net_route_fd(fd) {
                 return bsd_if::net_route_write(fd, a[1], a[2] as usize);
             }
+            if bsd_net::is_control_fd(fd) {
+                let vector = iovec { iov_base: a[1] as *mut c_void, iov_len: a[2] as usize };
+                if let Some(res) = bsd_net::control_send(fd, &[vector]) {
+                    return res;
+                }
+            }
             if log_on(Log::kTrap) && a[2] < 1024 {
                 let mut t = [0u8; 200];
                 let m = (a[2] as usize).min(t.len() - 1);
@@ -2488,7 +2496,22 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
             if torch::is_inherited_writable(fd) {
                 return Sys::fail(d::EPERM_);
             }
-            if log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2) {
+            if bsd_net::is_control_fd(fd) {
+                let cnt = a[2] as c_int;
+                if cnt > 0 && cnt <= 1024 {
+                    let mut vectors = vec![iovec { iov_base: ptr::null_mut(), iov_len: 0 }; cnt as usize];
+                    if !crate::bsd_sysctl::copy_in(
+                        vectors.as_mut_ptr().cast(),
+                        a[1],
+                        core::mem::size_of_val(vectors.as_slice()),
+                    ) {
+                        return Sys::fail(d::EFAULT_);
+                    }
+                    if let Some(res) = bsd_net::control_send(fd, &vectors) {
+                        return res;
+                    }
+                }
+            }
                 let v = gp::<iovec>(a[1]);
                 let cnt = (a[2] as c_int).min(8);
                 for k in 0..cnt.max(0) as usize {
