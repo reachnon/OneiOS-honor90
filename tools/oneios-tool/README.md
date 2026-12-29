@@ -19,6 +19,7 @@ require a handset or iOS SDK.
 
 See [Building and testing OneiOS](../../docs/building.md#build-from-one-cli).
 
+
 ### Native Rust ikernel build (Alpha)
 
 `oneios-tool build ikernel [--out DIR]` builds the native Rust iOS runtime (`runtime/ikernel` -> `bin/ikernel`,
@@ -2817,14 +2818,13 @@ Existing icon placements, folders and widgets stay in their original slots.
   printed URL in Safari on the test phone. It serves a 40-second, 48 kHz stereo WAV
   locally and removes its temporary adb reverse mapping. Check the final contiguous
   byte count, then confirm playback and a seek after the server exits.
-- **Capture.** Use `phone pull-log DIR --native` before returning to One UI. For an intended
-  [screenshot](../../docs/port-handoff/native-screenshot.md) use
-  `oneios-tool phone screenshot --out out/private/current.png` on an unlocked, non-sensitive screen
-  outside benchmarks. Power + Volume Up is sent once. Exactly one new SDR PNG must appear within
-  12 seconds. Full-Screen Previews may require manual saving. The command leaves the original
-  in iOS Photos and creates a new 0600 host file. Native sessions read DCIM under `ikernel-root`.
-  Hosted takeover uses APFS. Both modes require a ready session and the display fully on.
-  Screenshots have no temperature cutoff of their own. Session thermal controls still apply.
+- **Capture.** Use `phone pull-log DIR --native` before returning to One UI. Use
+  `oneios-tool phone screenshot --out out/private/current.png` on an awake, upright SDR iKernel
+  session with the updated runtime. The host writes a new mode-0600 sRGB PNG from the compositor
+  before panel color calibration and brightness. Add `--photos` for the
+  [guest's Power + Volume Up screenshot](../../docs/port-handoff/native-screenshot.md). It leaves
+  the original in iOS Photos and works in hosted or native takeover. Full-Screen Previews may
+  require manual saving. Take screenshots outside benchmarks.
 
 [Boot 40 on the S24 Ultra](../../docs/building.md#native-phone-validation)
 ([PR 275](https://github.com/akshaynexus/OneiOS/pull/275)) verified 16 backup files, ran paired
@@ -2929,7 +2929,8 @@ oneios-tool phone inject text                 # hidden terminal prompt, no text 
 oneios-tool phone inject tap X Y              # a finger tap written into the touch screen's evdev node (percent; x across, y down)
 oneios-tool phone inject swipe X1 Y1 X2 Y2 [--steps 12] [--ms 200]   # a swipe of STEPS moves over MS ms (a page flick by default)
 oneios-tool phone inject seq [--file PATH] [STEP...]                 # scripted touch/wait benchmark sequence (e.g. bench/*.seq)
-oneios-tool phone screenshot --out NEW.png    # normal guest screenshot during takeover, retained in Photos
+oneios-tool phone screenshot --out NEW.png    # fast private PNG from the awake iKernel SDR compositor
+oneios-tool phone screenshot --photos --out NEW.png  # guest gesture screenshot, retained in Photos
 oneios-tool phone backlight set N             # 1..max_brightness (12750); the return writes One UI's own value back
 oneios-tool phone cpu [--trace S] [--out F]   # cores, domains, top and capped clocks, cpusets, xnuhost's threads and uclamps (read only)
 oneios-tool phone hw [--out DIR]              # the hardware map of a new port: fdt.dtb, iomem, interrupts, partitions, treble.txt, kernel.config (read only)

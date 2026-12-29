@@ -8,7 +8,7 @@ Use a fresh local path inside a private directory, outside a benchmark interval.
 ```sh
 umask 077
 mkdir -p out/private
-oneios-tool phone --serial SERIAL screenshot --out out/private/current.png
+oneios-tool phone --serial SERIAL screenshot --photos --out out/private/current.png
 ```
 
 The CLI sends the normal Power + Volume Up chord once. iOS controls capture restrictions,

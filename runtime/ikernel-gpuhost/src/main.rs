@@ -689,6 +689,10 @@ fn main() {
     }
     STARTED.store(true, Ordering::Release);
     #[cfg(target_os = "android")]
+    if scanout {
+        gpuhost::snapshot::start(Arc::clone(&host), say);
+    }
+    #[cfg(target_os = "android")]
     pressure::start();
 
     let dump_host = Arc::clone(&host);

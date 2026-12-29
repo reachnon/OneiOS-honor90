@@ -1,5 +1,10 @@
 # GPU: virtio-gpu 3D on the phone's Adreno
 
+`phone screenshot` requests one GPU readback from the native Reims SDR compositor.
+It works with compressed scanout buffers because Reims draws into a separate readback target.
+The CLI converts the returned BGRA8 pixels to an opaque sRGB PNG. The capture precedes
+DRM panel calibration and runs only when requested. See the [GPU host protocol](../runtime/ikernel-gpuhost/PROTOCOL.md#one-shot-screen-snapshot).
+
 For native iKernel, [guest IOSurface ownership](port-handoff/wallpaper-guest.md)
 describes how process teardown releases abandoned mappings while preserving
 surviving clients and Mach rights.

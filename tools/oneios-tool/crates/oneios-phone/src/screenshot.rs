@@ -263,7 +263,7 @@ fn transfer(adb: &Adb, stream: &str) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn save_new(out: &Path, bytes: &[u8]) -> Result<()> {
+pub(super) fn save_new(out: &Path, bytes: &[u8]) -> Result<()> {
     let mut f = std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)

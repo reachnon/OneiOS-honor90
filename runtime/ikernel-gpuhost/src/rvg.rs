@@ -16,6 +16,12 @@ pub struct RvgGraphicsDevice {
     _private: [u8; 0],
 }
 
+/// Opaque owner of a display readback and its mapped pixels.
+#[repr(C)]
+pub struct RvgDisplayFrame {
+    _private: [u8; 0],
+}
+
 pub type RvgDestroyFn = unsafe extern "C" fn(ctx: *mut c_void);
 pub type RvgGraphicsRaiseFn = unsafe extern "C" fn(ctx: *mut c_void, vector: u32);
 pub type RvgGraphicsScanoutWrittenFn =
@@ -162,6 +168,16 @@ pub type SetNativeWindowFn = unsafe extern "C" fn(a_native_window: *mut c_void);
 pub type HardwareGpuOpenedFn = unsafe extern "C" fn() -> bool;
 pub type ReplaceNativeWindowFn = unsafe extern "C" fn(a_native_window: *mut c_void) -> bool;
 pub type QuiesceForExitFn = unsafe extern "C" fn(timeout_ms: u64) -> bool;
+pub type DisplayFrameAtFn = unsafe extern "C" fn(
+    device: *mut RvgGraphicsDevice,
+    display: u32,
+    count: *mut u64,
+    frame: *mut *mut RvgDisplayFrame,
+    pixels: *mut *mut u8,
+    width: *mut u32,
+    height: *mut u32,
+) -> RvgStatus;
+pub type DisplayFrameReleaseFn = unsafe extern "C" fn(frame: *mut RvgDisplayFrame);
 
 /// Function table resolved from `libreims_vgpu.so`.
 pub struct Rvg {
@@ -173,6 +189,8 @@ pub struct Rvg {
     pub android_set_native_window: Option<SetNativeWindowFn>,
     pub android_hardware_gpu_opened: Option<HardwareGpuOpenedFn>,
     pub android_replace_native_window: Option<ReplaceNativeWindowFn>,
+    pub graphics_device_display_frame_at: Option<DisplayFrameAtFn>,
+    pub display_frame_release: Option<DisplayFrameReleaseFn>,
     pub quiesce_for_exit: Option<QuiesceForExitFn>,
 }
 
@@ -246,6 +264,8 @@ fn load_table() -> Result<Rvg, String> {
             android_set_native_window: opt!(c"rvg_android_set_native_window", SetNativeWindowFn),
             android_hardware_gpu_opened: opt!(c"rvg_android_hardware_gpu_opened", HardwareGpuOpenedFn),
             android_replace_native_window: opt!(c"rvg_android_replace_native_window", ReplaceNativeWindowFn),
+            graphics_device_display_frame_at: opt!(c"rvg_graphics_device_display_frame_at", DisplayFrameAtFn),
+            display_frame_release: opt!(c"rvg_display_frame_release", DisplayFrameReleaseFn),
             quiesce_for_exit: opt!(c"rvg_quiesce_for_exit", QuiesceForExitFn),
         })
     }

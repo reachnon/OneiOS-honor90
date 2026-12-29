@@ -32,6 +32,7 @@ mod refresh_addons;
 pub mod screenshot;
 pub mod session;
 pub mod sim;
+mod snapshot;
 pub mod sparse;
 pub mod standby;
 mod typing;
@@ -223,11 +224,17 @@ pub enum Command {
         #[command(subcommand)]
         command: InjectCommand,
     },
-    /// Take the guest's standard iOS screenshot in native takeover and save the new PNG.
+    /// Capture the native iKernel display into a PNG on this computer.
     Screenshot {
         /// A new PNG output path on this computer.
-        #[arg(long)]
-        out: std::path::PathBuf,
+        #[arg(long, required_unless_present = "local", conflicts_with = "local")]
+        out: Option<std::path::PathBuf>,
+        /// Use the guest's screenshot gesture and save the original in iOS Photos.
+        #[arg(long, conflicts_with = "local")]
+        photos: bool,
+        /// Stream the raw GPU snapshot on Android.
+        #[arg(long, hide = true)]
+        local: bool,
     },
     /// List the installed camctl's advertised sensor modes and controls while One UI is active.
     CameraModes {
@@ -864,7 +871,11 @@ pub fn main(cli: Cli) -> i32 {
             };
             Adb::connect(serial).and_then(|adb| session::inject(&adb, &g))
         }
-        Command::Screenshot { out } => Adb::connect(serial).and_then(|adb| screenshot::run(&adb, &out)),
+        Command::Screenshot { local: true, .. } => snapshot::local(),
+        Command::Screenshot { out: Some(out), photos, .. } => screenshot::validate_out(&out)
+            .and_then(|()| Adb::connect(serial))
+            .and_then(|adb| if photos { screenshot::run(&adb, &out) } else { snapshot::run(&adb, &out) }),
+        Command::Screenshot { out: None, .. } => unreachable!("clap requires --out on the host"),
         Command::CameraModes { backend } => Adb::connect(serial).and_then(|adb| {
             let script = camera_modes_script(&backend)?;
             let report = adb.root_ok(&script, "reading the staged camera modes")?;

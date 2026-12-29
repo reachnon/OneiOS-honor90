@@ -571,6 +571,12 @@ impl ScanoutWindow {
     }
 
     #[cfg(target_os = "android")]
+    pub(crate) fn has_queued_frame(&self) -> bool {
+        // SAFETY: this handle holds a reference to the direct window.
+        unsafe { &*self.inner }.queued_once.load(Ordering::Acquire)
+    }
+
+    #[cfg(target_os = "android")]
     pub fn hdr_caps(&self) -> u32 {
         // SAFETY: this handle owns a reference to the window throughout the allocation.
         let inner = unsafe { &*self.inner };

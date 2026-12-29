@@ -13,4 +13,6 @@ pub mod rgfx;
 pub mod rvg;
 pub mod scanout;
 pub mod scanout_window;
+#[cfg(any(target_os = "android", test))]
+pub mod snapshot;
 pub mod wire;

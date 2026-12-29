@@ -75,6 +75,20 @@ can carry SDR and HDR in one AB30 ring. The renderer supplies the final RGB tran
 The window still rejects Android PQ, HLG and extended-range dataspaces. AImageReader stays SDR.
 See [native HDR presentation](../../docs/hdr.md) for capability gates and validation.
 
+## One-shot screen snapshot
+
+On Android the GPU host listens on the abstract Unix stream socket `oneios-screen-snapshot`
+while direct scanout is in use. Access is restricted to root via `SO_PEERCRED`. Connecting requests
+one frame from the awake, upright SDR compositor. A dedicated worker uses the Reims display-frame
+readback and closes the connection after sending the result. The readback includes compositor color
+processing and precedes calibration, tint and brightness applied by the physical display.
+
+The 24-byte header begins with `OSSP`, followed by five little-endian `u32` fields for width,
+height, pixel format `2` (BGRA8), color transfer `0` (full-range sRGB), and payload length.
+The top-to-bottom payload has four bytes per pixel with no row padding. It is limited to 64 MiB
+and each dimension is limited to 8192 pixels. If the compositor cannot provide the frame, the
+connection closes without a header. A held request has a five-second socket write timeout.
+
 ## The socket
 
 - `AF_UNIX`, `SOCK_SEQPACKET`. One message per packet. Every packet is exactly 64 bytes (below), carrying at most

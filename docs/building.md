@@ -1502,13 +1502,12 @@ stereo WAV through a temporary adb reverse mapping, checks coverage across byte 
 and removes its mapping. `contiguous_bytes=7680044` confirms delivery to the socket.
 Verify [buffering, playback and replay](port-handoff/boot45-playback.md) separately.
 
-For an intended [iOS screenshot](port-handoff/native-screenshot.md), outside performance measurements,
-use `$T phone screenshot --out out/private/current.png` once on an unlocked, non-sensitive screen.
-It sends Power + Volume Up and requires exactly one new SDR PNG in DCIM within 12 seconds.
-Capture requires a live takeover with a ready guest and the display fully on.
-It has no separate temperature threshold. Session thermal controls remain active.
-**The original stays in guest Photos.** Full-Screen Previews may need an explicit save. If no PNG
-appears, inspect the preview before considering a second shot. The helper leaves it untouched.
+Use `$T phone screenshot --out out/private/current.png` to capture the awake native iKernel
+compositor in upright SDR. The updated runtime supplies one frame, and the host writes a private
+sRGB PNG with the red and blue channels in display order. Capture happens before panel color
+calibration and brightness. For a screenshot saved by iOS in Photos, use the
+[`--photos` option](port-handoff/native-screenshot.md) on an unlocked, non-sensitive screen.
+Take both types of captures outside performance measurements.
 
 ### Native phone validation
 
@@ -1808,7 +1807,8 @@ $T phone inject tap 50 50             # one tap
 $T phone inject power                 # one power key press during a live takeover
 $T phone inject text --check          # check the awake native iKernel panel without typing
 $T phone inject text                  # hidden terminal prompt, sends no Return key
-$T phone screenshot --out out/private/shot.png  # one new PNG in takeover, original stays in guest Photos
+$T phone screenshot --out out/private/shot.png  # private PNG from an awake, upright SDR iKernel session
+$T phone screenshot --photos --out out/private/shot.png  # guest gesture capture, original stays in iOS Photos
 $T phone cpu                       # each CPU's core, domain, clocks and governor; the cpusets; xnuhost's and iOS's threads (read only)
 $T phone cpu --trace 30 --out cpu.pftrace   # also a 30 s Perfetto trace (sched, freq, idle), copied here
 $T phone hw --out logs/phone-hw   # read only, no session: the device tree, iomem, interrupts, CPUs, panel, partitions, kernel.config

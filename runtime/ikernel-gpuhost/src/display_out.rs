@@ -817,6 +817,13 @@ impl DisplayOut {
         }
     }
 
+    #[cfg(target_os = "android")]
+    pub(crate) fn direct_scanout_snapshot_ready(&self) -> bool {
+        let Backend::Scanout { scanout, _direct_window, .. } = &self.backend else { return false };
+        _direct_window.as_ref().is_some_and(ScanoutWindow::has_queued_frame)
+            && !self.hidden.load(Ordering::Acquire)
+            && scanout.showing()
+    }
     /// Reads the nominal KMS mode from READY before Reims constructs its HostScreen.
     #[cfg(target_os = "android")]
     pub fn startup_refresh_mhz(&self) -> u32 {

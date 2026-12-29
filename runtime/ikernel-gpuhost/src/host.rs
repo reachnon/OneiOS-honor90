@@ -692,6 +692,11 @@ pub trait DeviceOps: Send + Sync {
     fn heap_texture_size(&self, _message: &[u8]) -> Option<SizeAnsBytes> {
         None
     }
+
+    #[cfg(target_os = "android")]
+    fn display_frame(&self) -> std::io::Result<crate::snapshot::Frame> {
+        Err(std::io::ErrorKind::Unsupported.into())
+    }
 }
 
 struct RvgDevice {
@@ -719,6 +724,12 @@ impl DeviceOps for RvgDevice {
         // thread and writes the complete reply synchronously into the separate buffer.
         let status = unsafe { query(self.device, message.as_ptr(), message.len(), answer.as_mut_ptr(), answer.len()) };
         (status == RVG_OK).then_some(answer)
+    }
+
+    #[cfg(target_os = "android")]
+    fn display_frame(&self) -> std::io::Result<crate::snapshot::Frame> {
+        // SAFETY: the device remains live while Host owns it. Reims accepts a read on any thread.
+        unsafe { crate::snapshot::Frame::read(self.rvg, self.device) }
     }
 }
 
@@ -1299,6 +1310,27 @@ impl Host {
 
     fn started(&self) -> &Started {
         self.started.get().expect("Host::start has not succeeded")
+    }
+
+    #[cfg(target_os = "android")]
+    pub(crate) fn sdr_snapshot(&self) -> std::io::Result<crate::snapshot::Frame> {
+        use std::io::ErrorKind;
+
+        // Reims returns BGRA8 from a separate compositor draw, without KMS HDR metadata
+        // or the direct window's physical rotation.
+        if self.config.scanout_turn != 0 || self.kms_transfers.load(Ordering::Acquire) != 0 {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        let started = self.started();
+        let display = started.display_out.as_ref().ok_or(ErrorKind::NotConnected)?;
+        if !display.direct_scanout_snapshot_ready() {
+            return Err(ErrorKind::NotConnected.into());
+        }
+        let frame = started.device.display_frame()?;
+        if !display.direct_scanout_snapshot_ready() {
+            return Err(ErrorKind::NotConnected.into());
+        }
+        Ok(frame)
     }
 
     /// Starts the graphics device (`libreims_vgpu.so`), allocates optional surface RAM, finds the region memfd, and
