@@ -76,6 +76,33 @@ pub fn h4_payload_len(hdr: &[u8]) -> Option<usize> {
     Some(len)
 }
 
+/// True for HCI LE Advertising / Direct Advertising / Extended Advertising Report events
+/// (`0x3e` subevents `0x02`, `0x0b`, `0x0d`) in H4-prefixed form.
+fn is_le_adv_report_h4(frame: &[u8]) -> bool {
+    frame.len() >= 4 && frame[0] == H4_EVENT && frame[1] == 0x3e && matches!(frame[3], 0x02 | 0x0b | 0x0d)
+}
+
+/// Enqueues a controller->guest H4 frame while keeping `rx_queue` bounded at [`RX_QUEUE_MAX`].
+/// Under BLE advertising bursts (e.g. with hardware duplicate filtering disabled for AirDrop /
+/// Find My), drops LE advertising reports before ever evicting HCI command completions,
+/// connection events, or ACL/SCO/ISO frames.
+fn push_rx_bounded(rx_queue: &mut VecDeque<Vec<u8>>, rx_dropped: &mut u64, kind: u8, packet: &[u8]) {
+    let incoming_adv =
+        kind == H4_EVENT && packet.len() >= 3 && packet[0] == 0x3e && matches!(packet[2], 0x02 | 0x0b | 0x0d);
+    if rx_queue.len() >= RX_QUEUE_MAX {
+        *rx_dropped += 1;
+        if incoming_adv {
+            return;
+        }
+        if let Some(pos) = rx_queue.iter().position(|f| is_le_adv_report_h4(f)) {
+            rx_queue.remove(pos);
+        } else {
+            rx_queue.pop_front();
+        }
+    }
+    rx_queue.push_back(encode_h4(kind, packet));
+}
+
 /// Encodes one `(kind, payload)` pair into a wire H4 frame.
 pub fn encode_h4(kind: u8, payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(1 + payload.len());
@@ -607,11 +634,8 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
         if st.ev_trace.len() < INIT_TRACE_MAX {
             st.ev_trace.push(format_ev_tag(kind, packet));
         }
-        if st.rx_queue.len() >= RX_QUEUE_MAX {
-            st.rx_queue.pop_front();
-            st.rx_dropped += 1;
-        }
-        st.rx_queue.push_back(encode_h4(kind, packet));
+        let peer_shared = &mut *st;
+        push_rx_bounded(&mut peer_shared.rx_queue, &mut peer_shared.rx_dropped, kind, packet);
         drop(st);
         wake_eventfd(rx_wake_fd);
     });
@@ -1224,5 +1248,39 @@ mod tests {
         coex.shape(&mut extended);
         assert_eq!(&extended[7..11], &[160, 0, 16, 0]);
         assert_eq!(&extended[12..16], &[80, 0, 16, 0]);
+    }
+
+    #[test]
+    fn rx_queue_drops_le_adv_reports_before_control_and_acl_frames() {
+        let mut q = VecDeque::new();
+        let mut dropped = 0u64;
+        let cc = [0x0e, 4, 1, 0x01, 0x10, 0];
+        let acl = [0x40, 0x20, 2, 0, 0xca, 0xfe];
+        let ext_adv = |tag: u8| [0x3e, 3, 0x0d, 1, tag];
+
+        push_rx_bounded(&mut q, &mut dropped, H4_EVENT, &cc);
+        push_rx_bounded(&mut q, &mut dropped, H4_ACL, &acl);
+        for i in 0..(RX_QUEUE_MAX - 2) {
+            push_rx_bounded(&mut q, &mut dropped, H4_EVENT, &ext_adv((i & 0xff) as u8));
+        }
+        assert_eq!(q.len(), RX_QUEUE_MAX);
+        assert_eq!(dropped, 0);
+
+        // Incoming LE advertising report drops at the door without evicting CC or ACL.
+        push_rx_bounded(&mut q, &mut dropped, H4_EVENT, &[0x3e, 3, 0x02, 1, 0xbb]);
+        assert_eq!(q.len(), RX_QUEUE_MAX);
+        assert_eq!(dropped, 1);
+        assert_eq!(q[0], encode_h4(H4_EVENT, &cc));
+        assert_eq!(q[1], encode_h4(H4_ACL, &acl));
+
+        // Incoming control event evicts the oldest LE adv report, preserving CC and ACL.
+        let disconn = [0x05, 4, 0, 0x40, 0x00, 0x13];
+        push_rx_bounded(&mut q, &mut dropped, H4_EVENT, &disconn);
+        assert_eq!(q.len(), RX_QUEUE_MAX);
+        assert_eq!(dropped, 2);
+        assert_eq!(q[0], encode_h4(H4_EVENT, &cc));
+        assert_eq!(q[1], encode_h4(H4_ACL, &acl));
+        assert_eq!(q[2], encode_h4(H4_EVENT, &ext_adv(1)));
+        assert_eq!(q.back().unwrap(), &encode_h4(H4_EVENT, &disconn));
     }
 }

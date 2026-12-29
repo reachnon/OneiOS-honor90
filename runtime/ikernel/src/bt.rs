@@ -23,9 +23,12 @@
 //! cleanly closes it on client disconnect so One UI always regains Bluetooth).
 //!
 //! The HCI shim mirrors `drivers/bluetooth/oneios_bt_h4.c`: Apple/Broadcom vendor-specific commands (`OGF 0x3f`)
-//! are answered locally with `Command Complete (status 0)` so they never reach Qualcomm WCN785x; Broadcom
-//! `0xfce2` sub-op `0x1e` (AirDrop/Continuity duplicate-filter bypass) clears `Filter_Duplicates` on
-//! `0x200c`/`0x2042`; `0x0c6d` clears `Simultaneous_LE_Host`; `0x1002` / `0x0c6d` / `0x2007` events are normalized.
+//! are answered locally with `Command Complete (status 0)` so they never reach Qualcomm WCN785x; in BTVC/VM mode
+//! (`vsc_empty`, where `bluetoothd` runs as `APPLE_VIRTUAL` with no Broadcom VSCs and therefore never sends `0xfce2`
+//! sub-op `0x1e` or per-RPA duplicate-cache eviction VSCs) and in legacy mode while Broadcom `0xfce2` sub-op `0x1e`
+//! is active, `Filter_Duplicates` is cleared on `0x200c`/`0x2042` scan-enable commands so hardware address-only
+//! deduplication does not suppress AirDrop (`0x05`) wake beacons or Find My (`0x12`) updates; `0x0c6d` clears
+//! `Simultaneous_LE_Host`; `0x1002` / `0x0c6d` / `0x2007` events are normalized.
 //! The guest can read back its erroneous-data reporting setting even on a controller that rejects the write.
 
 use core::ffi::{c_char, c_int, c_void, CStr};
@@ -688,8 +691,21 @@ impl HciShim {
             cmd[5] = 0;
             return true;
         }
-        // Clear Filter_Duplicates on LE Set [Extended] Scan Enable while AirDrop dup-bypass is active.
-        if self.dup_bypass && (op == 0x200c || op == 0x2042) && cmd.len() >= 6 && cmd[3] >= 2 && cmd[5] != 0 {
+        // Clear Filter_Duplicates on LE Set [Extended] Scan Enable:
+        // - In BTVC/VM mode (vsc_empty), iOS 27 bluetoothd selects APPLE_VIRTUAL (chipset 6000) with
+        //   an empty VSC table, so it never sends Broadcom 0xfce2 sub-op 0x1e or duplicate-cache
+        //   eviction VSCs. Without clearing Filter_Duplicates, strict BT 5.x controllers (WCN785x)
+        //   deduplicate solely by (BD_ADDR, AdvEventType) and drop Continuity AirDrop (0x05) wake
+        //   beacons or Find My (0x12) updates whenever another advertisement arrived first on the
+        //   same RPA. bluetoothd performs payload-aware deduplication in software.
+        // - In legacy non-BTVC mode (!vsc_empty), clear only while 0xfce2 sub-op 0x1e dup_bypass is set.
+        if (self.vsc_empty || self.dup_bypass)
+            && (op == 0x200c || op == 0x2042)
+            && cmd.len() >= 6
+            && cmd[3] >= 2
+            && cmd[4] != 0
+            && cmd[5] != 0
+        {
             cmd[5] = 0;
             return true;
         }
@@ -1125,6 +1141,13 @@ fn format_h4_event_tag(frame: &[u8]) -> String {
     }
 }
 
+/// True for HCI LE Advertising / Direct Advertising / Extended Advertising Report events
+/// (`0x3e` subevents `0x02`, `0x0b`, `0x0d`), which may be dropped under RX backpressure to
+/// protect HCI command completions, connection events, and ACL/SCO/ISO traffic.
+fn is_le_adv_report(frame: &[u8]) -> bool {
+    frame.len() >= 4 && frame[0] == H4_EVENT && frame[1] == 0x3e && matches!(frame[3], 0x02 | 0x0b | 0x0d)
+}
+
 struct SkShared {
     shim: HciShim,
     tx_framer: H4Framer,
@@ -1140,6 +1163,7 @@ struct SkShared {
     sync_tx_calls: u64,
     sync_rx_calls: u64,
     diag_acl_dropped: u64,
+    rx_adv_dropped: u64,
     version_logged: bool,
     init_logged: bool,
     cmd_trace: Vec<String>,
@@ -1163,6 +1187,7 @@ impl SkShared {
             sync_tx_calls: 0,
             sync_rx_calls: 0,
             diag_acl_dropped: 0,
+            rx_adv_dropped: 0,
             version_logged: false,
             init_logged: false,
             cmd_trace: Vec::with_capacity(SK_INIT_TRACE_MAX),
@@ -1198,7 +1223,18 @@ impl SkShared {
             track_active_handles(&mut self.active_handles, &frame);
         }
         if self.rx_queue.len() >= SK_RX_QUEUE_MAX {
-            self.rx_queue.pop_front();
+            if is_le_adv_report(&frame) {
+                self.rx_adv_dropped += 1;
+                return;
+            }
+            if let Some(pos) = self.rx_queue.iter().position(|(f, first)| *first && is_le_adv_report(f)) {
+                self.rx_queue.remove(pos);
+                self.rx_adv_dropped += 1;
+            } else if let Some(pos) = self.rx_queue.iter().position(|(_, first)| *first) {
+                self.rx_queue.remove(pos);
+            } else {
+                self.rx_queue.pop_front();
+            }
         }
         self.rx_queue.push_back((frame, true));
     }
@@ -1229,9 +1265,17 @@ impl SkShared {
         let (cmds, evs) = self.format_summary_cstrs();
         logf!(
             "ikernel: bt: sk %s (tx=%llu local=%llu rx=%llu rx_slots=%llu pending=%zu sync_tx=%llu sync_rx=%llu diag_acl_dropped=%llu cmds=[%s] evs=[%s])",
-            phase.as_ptr(), self.tx_cmds, self.local_answers, self.rx_frames, self.rx_slots_published,
-            self.rx_queue.len(), self.sync_tx_calls, self.sync_rx_calls, self.diag_acl_dropped,
-            cmds.as_ptr(), evs.as_ptr(),
+            phase.as_ptr(),
+            self.tx_cmds,
+            self.local_answers,
+            self.rx_frames,
+            self.rx_slots_published,
+            self.rx_queue.len(),
+            self.sync_tx_calls,
+            self.sync_rx_calls,
+            self.diag_acl_dropped,
+            cmds.as_ptr(),
+            evs.as_ptr(),
         );
     }
 
@@ -3214,6 +3258,89 @@ mod tests {
         let mut cc_err = [H4_EVENT, 0x0e, 0x04, 0x01, 0x6d, 0x0c, 0x12];
         assert!(shim.fix_event(&mut cc_err));
         assert_eq!(cc_err[6], 0x00);
+    }
+
+    #[test]
+    fn hci_shim_clears_scan_duplicate_filter_in_vsc_empty_vm_mode() {
+        // Default BTVC/VM mode (APPLE_VIRTUAL, vsc_empty=true) never receives Broadcom 0xfce2.
+        // Filter_Duplicates must still be cleared on both legacy (0x200c) and extended (0x2042)
+        // scan-enable commands so WCN785x delivers AirDrop (0x05) and Find My (0x12) updates on
+        // shared RPAs, including after HCI Reset.
+        let mut vm_shim = HciShim::default();
+        assert!(vm_shim.vsc_empty);
+        assert!(!vm_shim.dup_bypass);
+
+        let mut ext_enable = [H4_COMMAND, 0x42, 0x20, 0x06, 0x01, 0x01, 0, 0, 0, 0];
+        assert!(vm_shim.fix_command(&mut ext_enable));
+        assert_eq!(ext_enable[5], 0x00);
+
+        let mut ext_enable_reset_period = [H4_COMMAND, 0x42, 0x20, 0x06, 0x01, 0x02, 0, 0, 0, 0];
+        assert!(vm_shim.fix_command(&mut ext_enable_reset_period));
+        assert_eq!(ext_enable_reset_period[5], 0x00);
+
+        let mut legacy_enable = [H4_COMMAND, 0x0c, 0x20, 0x02, 0x01, 0x01];
+        assert!(vm_shim.fix_command(&mut legacy_enable));
+        assert_eq!(legacy_enable[5], 0x00);
+
+        // Scan-disable commands (Enable=0) are left untouched.
+        let mut ext_disable = [H4_COMMAND, 0x42, 0x20, 0x06, 0x00, 0x01, 0, 0, 0, 0];
+        assert!(!vm_shim.fix_command(&mut ext_disable));
+        assert_eq!(ext_disable[5], 0x01);
+
+        // Persists across HCI Reset in VM mode.
+        assert!(!vm_shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 0x03, 0x0c, 0]));
+        let mut post_reset_scan = [H4_COMMAND, 0x42, 0x20, 0x06, 0x01, 0x01, 0, 0, 0, 0];
+        assert!(vm_shim.fix_command(&mut post_reset_scan));
+        assert_eq!(post_reset_scan[5], 0x00);
+
+        // Legacy non-VM mode (!vsc_empty) still requires 0xfce2 sub-op 0x1e dup_bypass.
+        let mut legacy_shim = HciShim { vsc_empty: false, ..HciShim::default() };
+        let mut untouched = [H4_COMMAND, 0x42, 0x20, 0x06, 0x01, 0x01, 0, 0, 0, 0];
+        assert!(!legacy_shim.fix_command(&mut untouched));
+        assert_eq!(untouched[5], 0x01);
+        let dup_on = [H4_COMMAND, 0xe2, 0xfc, 0x08, 0x1e, 0, 0, 0, 1, 0, 0, 0];
+        assert!(legacy_shim.local_answer(&dup_on).is_some());
+        assert!(legacy_shim.fix_command(&mut untouched));
+        assert_eq!(untouched[5], 0x00);
+        assert!(!legacy_shim.fix_event(&mut [H4_EVENT, 0x0e, 4, 1, 0x03, 0x0c, 0]));
+        let mut restored = [H4_COMMAND, 0x42, 0x20, 0x06, 0x01, 0x01, 0, 0, 0, 0];
+        assert!(!legacy_shim.fix_command(&mut restored));
+        assert_eq!(restored[5], 0x01);
+    }
+
+    #[test]
+    fn skywalk_rx_queue_drops_adv_reports_before_control_and_acl_frames() {
+        let mut st = SkShared::new(-1);
+        let cc = vec![H4_EVENT, 0x0e, 4, 1, 0x01, 0x10, 0];
+        let ext_adv = |tag: u8| vec![H4_EVENT, 0x3e, 3, 0x0d, 1, tag];
+        let legacy_adv = vec![H4_EVENT, 0x3e, 3, 0x02, 1, 0xaa];
+
+        // Put a mid-frame continuation fragment and a Command Complete at the front,
+        // then fill the rest of the queue with LE Extended Advertising Reports.
+        st.rx_queue.push_back((vec![0xde, 0xad], false));
+        st.push_rx(cc.clone());
+        for i in 0..(SK_RX_QUEUE_MAX - 2) {
+            st.push_rx(ext_adv((i & 0xff) as u8));
+        }
+        assert_eq!(st.rx_queue.len(), SK_RX_QUEUE_MAX);
+
+        // Additional LE advertising reports must be dropped without evicting the front fragment or CC.
+        st.push_rx(legacy_adv);
+        assert_eq!(st.rx_queue.len(), SK_RX_QUEUE_MAX);
+        assert_eq!(st.rx_adv_dropped, 1);
+        assert_eq!(st.rx_queue[0], (vec![0xde, 0xad], false));
+        assert_eq!(st.rx_queue[1], (cc.clone(), true));
+
+        // An incoming HCI Command Complete must evict the oldest LE adv report, keeping both the
+        // continuation fragment and the earlier Command Complete intact.
+        let cc2 = vec![H4_EVENT, 0x0e, 4, 1, 0x02, 0x10, 0];
+        st.push_rx(cc2.clone());
+        assert_eq!(st.rx_queue.len(), SK_RX_QUEUE_MAX);
+        assert_eq!(st.rx_adv_dropped, 2);
+        assert_eq!(st.rx_queue[0], (vec![0xde, 0xad], false));
+        assert_eq!(st.rx_queue[1], (cc, true));
+        assert_eq!(st.rx_queue[2], (ext_adv(1), true));
+        assert_eq!(st.rx_queue.back().unwrap(), &(cc2, true));
     }
 
     #[test]
