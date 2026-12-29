@@ -132,8 +132,9 @@ impl ClpcLevel {
             return UiBoostLevel::Off;
         }
         match self {
-            Self::Peak => UiBoostLevel::for_tier(thermal),
-            Self::Mid => UiBoostLevel::for_tier(thermal.max(ThermalTier::Warm)),
+            // Keep UI uclamp stable across Peak <-> Mid GPU/DDR step-downs so CLPC never triggers
+            // 35-55 ms /proc thread-walk storms across 400 threads mid-interaction.
+            Self::Peak | Self::Mid => UiBoostLevel::for_tier(thermal),
             Self::Low => {
                 if ui_standby {
                     UiBoostLevel::Standby
@@ -718,7 +719,13 @@ impl Inner {
             let (prev_applied, needs_restore, prev_tier, new_tier, clpc, target_idx) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let new_tier = st.thermal_filter.step(sample, now_ns);
-                let clpc = if self.deadline_clpc { st.clpc_level } else { ClpcLevel::Peak };
+                let mut clpc = if self.deadline_clpc { st.clpc_level } else { ClpcLevel::Peak };
+                // Under deadline CLPC, proactively cap sustained Peak to Mid once battery >= 44.5 C
+                // (below Honor 90's 45-46 C vendor thermal latch) so long sessions never climb into
+                // thermal throttling or crash.
+                if self.deadline_clpc && sample.batt_deci_c.is_some_and(|b| b >= 445) && clpc > ClpcLevel::Mid {
+                    clpc = ClpcLevel::Mid;
+                }
                 let target_idx = clpc.floor_index(self.floors, new_tier, sample.kgsl_thermal_pwrlevel);
                 (st.applied_idx, st.needs_restore, st.thermal_tier, new_tier, clpc, target_idx)
             };
@@ -942,23 +949,6 @@ impl Inner {
                 return;
             }
             st.busy_demand = true;
-            let mut clpc_escalated = false;
-            if self.deadline_clpc && budget_ns > 0 {
-                let submit_lat_ns = if submit_ns != 0 && now_ns > submit_ns { now_ns - submit_ns } else { 0 };
-                let active_gap_over =
-                    prev != 0 && gap <= ANIMATION_GAP_NS && gap > budget_ns.saturating_mul(125) / 100;
-                let lat_over = submit_lat_ns > budget_ns.saturating_mul(70) / 100;
-                if missed_or_busy || active_gap_over || lat_over {
-                    st.clpc_window_pressure = st.clpc_window_pressure.saturating_add(1);
-                    st.clpc_calm_windows = 0;
-                    st.clpc_attack_until_ns = st.clpc_attack_until_ns.max(now_ns.saturating_add(CLPC_RECOVER_HOLD_NS));
-                    if st.clpc_level < ClpcLevel::Peak {
-                        st.clpc_level = ClpcLevel::Peak;
-                        st.clpc_escalations = st.clpc_escalations.saturating_add(1);
-                        clpc_escalated = true;
-                    }
-                }
-            }
             let recent_input = st.last_input_ns != 0 && now_ns.saturating_sub(st.last_input_ns) <= INPUT_RECENT_NS;
             // #467: a single 29-40 ms gap every four seconds repeatedly restarted a
             // two-second burst plus the full hold on an otherwise continuous 120 Hz stream.
@@ -970,6 +960,26 @@ impl Inner {
                     st.fast_since_ns = now_ns;
                 }
                 st.last_fast_ns = now_ns;
+            }
+            let steady_idle = !recent_input && st.steady(now_ns);
+            let mut clpc_escalated = false;
+            if self.deadline_clpc && budget_ns > 0 && st.want_active && st.active && !steady_idle {
+                let submit_lat_ns = if submit_ns != 0 && now_ns > submit_ns { now_ns - submit_ns } else { 0 };
+                // Require >140% frame gap (15.6 ms @ 90 Hz) or >75% submit latency so normal +/-2 ms
+                // KMS VSync jitter does not false-escalate CLPC back to Peak.
+                let active_gap_over =
+                    prev != 0 && gap <= ANIMATION_GAP_NS && gap > budget_ns.saturating_mul(140) / 100;
+                let lat_over = submit_lat_ns > budget_ns.saturating_mul(75) / 100;
+                if missed_or_busy || active_gap_over || lat_over {
+                    st.clpc_window_pressure = st.clpc_window_pressure.saturating_add(1);
+                    st.clpc_calm_windows = 0;
+                    st.clpc_attack_until_ns = st.clpc_attack_until_ns.max(now_ns.saturating_add(CLPC_RECOVER_HOLD_NS));
+                    if st.clpc_level < ClpcLevel::Peak {
+                        st.clpc_level = ClpcLevel::Peak;
+                        st.clpc_escalations = st.clpc_escalations.saturating_add(1);
+                        clpc_escalated = true;
+                    }
+                }
             }
             let animated =
                 (gap <= SMOOTH_FRAME_GAP_NS && !st.steady(now_ns)) || (recent_input && gap <= ANIMATION_GAP_NS);
@@ -3789,12 +3799,13 @@ mod tests {
         assert_eq!(*writes.lock().unwrap(), vec![0]);
 
         // After attack window: 1st calm window (busy=35 <= 42) stays Peak; 2nd calm window steps Peak -> Mid.
+        // UI uclamp stays at Full (no redundant /proc thread-walk churn on Peak <-> Mid).
         k.watchdog_step(t0 + 400_000_000);
         assert_eq!(*writes.lock().unwrap(), vec![0]);
         k.watchdog_step(t0 + 660_000_000);
         assert_eq!(*writes.lock().unwrap(), vec![0, 1]);
         assert_eq!(*bus.lock().unwrap().last().unwrap(), Some(ThermalTier::Warm));
-        assert_eq!(sets.lock().unwrap().iter().rev().take(2).copied().collect::<Vec<_>>(), vec![(301, 448), (300, 640)]);
+        assert_eq!(sets.lock().unwrap().len(), 2);
 
         // Further low load (busy=25 <= 32) for 2 calm windows steps Mid -> Low (orig idx 2, bus None, standby 320).
         busy.store(25, Ordering::Relaxed);
@@ -3804,14 +3815,29 @@ mod tests {
         assert_eq!(*writes.lock().unwrap(), vec![0, 1, 2]);
         assert_eq!(*bus.lock().unwrap().last().unwrap(), None);
 
-        // A single frame exceeding 70% budget (9 ms > 7.77 ms) escalates Low -> Peak IMMEDIATELY!
-        k.on_frame_deadline_at(t0 + 1_200_000_000, t0 + 1_209_000_000, budget, false);
+        // Normal +/-2 ms KMS jitter (14.5 ms < 140% of 11.1 ms) does NOT false-escalate Low -> Peak.
+        k.on_frame_deadline_at(t0 + 1_190_000_000, t0 + 1_192_000_000, budget, false);
+        k.on_frame_deadline_at(t0 + 1_204_500_000, t0 + 1_206_500_000, budget, false);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 1, 2]);
+
+        // A single frame exceeding 75% budget (9 ms > 8.33 ms) escalates Low -> Peak IMMEDIATELY!
+        k.on_frame_deadline_at(t0 + 1_220_000_000, t0 + 1_229_000_000, budget, false);
         assert_eq!(*writes.lock().unwrap(), vec![0, 1, 2, 0]);
         assert_eq!(*bus.lock().unwrap().last().unwrap(), Some(ThermalTier::Full));
 
-        // Thermal clamp (Hot case = 46.5 C) overrides Peak and caps GPU to hot_idx (1) cleanly.
-        sample.lock().unwrap().case_deci_c = Some(465);
+        // Battery >= 44.5 C caps CLPC Peak to Mid (hot_idx=1) proactively before vendor thermal latch
+        // (step past THERMAL_CACHE_NS=1s so sample_thermal re-reads).
+        sample.lock().unwrap().batt_deci_c = Some(445);
         k.watchdog_step(t0 + 2_300_000_000);
+        assert_eq!(*writes.lock().unwrap().last().unwrap(), 1);
+        sample.lock().unwrap().batt_deci_c = Some(360);
+
+        // Thermal clamp (Hot case = 46.5 C) overrides Peak and caps GPU to hot_idx (1) cleanly.
+        k.touch_at(t0 + 3_400_000_000, false);
+        k.watchdog_step(t0 + 3_400_000_000);
+        assert_eq!(*writes.lock().unwrap().last().unwrap(), 0);
+        sample.lock().unwrap().case_deci_c = Some(465);
+        k.watchdog_step(t0 + 4_500_000_000);
         assert_eq!(*writes.lock().unwrap().last().unwrap(), 1);
 
         // Stop restores orig_idx (2) and bus None.

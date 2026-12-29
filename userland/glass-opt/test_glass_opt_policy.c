@@ -37,6 +37,33 @@ int main(void)
     assert(glass_opt_is_frosted_glass(0.75) == 0);
     assert(glass_opt_is_frosted_glass(0.0) == 0);
 
+    /* UIKit.UISDFBackdropView / GlassGroupLayerView (Home/Today/App Library):
+     * >= 120x60 with br >= 0.5 clamps 0.50 -> sdf_scale_cap (0.25); small buttons stay untouched. */
+    assert(approx(glass_opt_glass_scale_cap_ex(400.0, 888.0, 0.50, 0.75, 1, 0.25), 0.25));
+    assert(approx(glass_opt_glass_scale_cap_ex(400.0, 400.0, 0.50, 0.75, 1, 0.25), 0.25));
+    assert(approx(glass_opt_glass_scale_cap_ex(400.0, 152.0, 0.50, 0.75, 1, 0.25), 0.25));
+    assert(approx(glass_opt_glass_scale_cap_ex(400.0, 400.0, 0.50, 0.75, 1, 0.33), 0.33));
+    assert(approx(glass_opt_glass_scale_cap_ex(400.0, 400.0, 0.25, 1.00, 1, 0.25), 0.25));
+    assert(approx(glass_opt_glass_scale_cap_ex(44.0, 44.0, 0.50, 0.75, 1, 0.25), 0.50));
+    assert(approx(glass_opt_glass_scale_cap_ex(400.0, 400.0, 0.50, 0.25, 1, 0.25), 0.50));
+    assert(approx(glass_opt_glass_scale_cap_ex(400.0, 888.0, 0.50, 0.75, 0, 0.25), 0.50));
+    assert(glass_opt_should_collapse_glass_mips(0.75, 1) == 1);
+    assert(glass_opt_should_collapse_glass_mips(1.00, 1) == 1);
+    assert(glass_opt_should_collapse_glass_mips(0.25, 1) == 0);
+    assert(glass_opt_should_collapse_glass_mips(0.75, 0) == 0);
+    assert(glass_opt_should_collapse_glass_mips(3.00, 0) == 1);
+
+    /* Protected Lock Screen clock / poster owners vs UIKit SDF group backdrops. */
+    assert(glass_opt_is_protected_owner_class("CSProminentTimeView") == 1);
+    assert(glass_opt_is_protected_owner_class("_TtGC7SwiftUI14_UIHostingViewV13CoverSheetKit14TitleLabelView_") == 1);
+    assert(glass_opt_is_protected_owner_class("PRRenderingView") == 1);
+    assert(glass_opt_is_protected_owner_class("SBHomeScreenWindow") == 0);
+    assert(glass_opt_is_protected_owner_class("UIKit.UISDFBackdropView") == 0);
+    assert(glass_opt_is_sdf_backdrop_class("UIKit.UISDFBackdropView") == 1);
+    assert(glass_opt_is_sdf_backdrop_class("_TtC5UIKitP33_0A8B4DB961B57EBA158E8356A5AC0B1F19GlassGroupLayerView") == 1);
+    assert(glass_opt_is_sdf_backdrop_class("ChronoUIServices.CHUISSolariumEffectView") == 1);
+    assert(glass_opt_is_sdf_backdrop_class("CSProminentTimeView") == 0);
+
     /* Blur radius cap. */
     assert(approx(glass_opt_cap_blur_radius(7.75, 3.0), 3.0));
     assert(approx(glass_opt_cap_blur_radius(2.5, 3.0), 2.5));

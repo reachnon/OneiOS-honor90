@@ -38,27 +38,51 @@ static inline double glass_opt_pure_blur_scale_cap(double width, double height, 
 /*
  * Computes the safe maximum CABackdropLayer capture scale for a Liquid Glass
  * (`glassBackground`) backdrop.
- *   - Frosted glass (`blur_radius >= 2.0`, e.g. Control Centre, Folders, App Library,
- *     Notifications, Popovers, Tab Bars): clamp >= 44x32 to <= 0.25 (Apple's native CC scale).
- *   - Ultra-clear see-through glass (`blur_radius < 2.0`, e.g. Lock Screen clock digits):
- *     leave capture scale untouched so unblurred refracted wallpaper stays razor-sharp.
+ *   - Frosted glass (`blur_radius >= 2.0`, e.g. Control Centre, Folders, Notifications,
+ *     Popovers, Tab Bars): clamp >= 44x32 to <= 0.25 (Apple's native CC scale).
+ *   - UIKit SDF group glass (`is_sdf_backdrop != 0`, `0.5 <= blur_radius < 2.0`, e.g.
+ *     Home Screen / Today View / App Library `GlassGroupLayerView` at 400x888, 400x400,
+ *     400x152): clamp >= 120x60 (or 60x120) to <= `sdf_scale_cap` (default 0.25, matching
+ *     Apple's App Library `UISDFBackdropView` scale) while leaving small clear icon buttons
+ *     untouched.
+ *   - Unprotected non-SDF clear glass (`blur_radius < 2.0`): leave scale untouched.
  */
-static inline double glass_opt_glass_scale_cap(double width,
-                                               double height,
-                                               double current_scale,
-                                               double blur_radius)
+static inline double glass_opt_glass_scale_cap_ex(double width,
+                                                  double height,
+                                                  double current_scale,
+                                                  double blur_radius,
+                                                  int is_sdf_backdrop,
+                                                  double sdf_scale_cap)
 {
     if (!isfinite(current_scale) || current_scale <= 0.0)
         return current_scale;
     if (!isfinite(width) || !isfinite(height) || width < 1.0 || height < 1.0)
         return current_scale;
-    if (!isfinite(blur_radius) || blur_radius < 2.0)
+    if (!isfinite(blur_radius))
         return current_scale;
 
-    if ((width >= 44.0 && height >= 32.0) || (width >= 32.0 && height >= 44.0)) {
-        return (current_scale > 0.25) ? 0.25 : current_scale;
+    if (blur_radius >= 2.0) {
+        if ((width >= 44.0 && height >= 32.0) || (width >= 32.0 && height >= 44.0)) {
+            return (current_scale > 0.25) ? 0.25 : current_scale;
+        }
+        return current_scale;
+    }
+
+    if (is_sdf_backdrop && blur_radius >= 0.5 && isfinite(sdf_scale_cap) &&
+        sdf_scale_cap > 0.0 && sdf_scale_cap < current_scale) {
+        if ((width >= 120.0 && height >= 60.0) || (width >= 60.0 && height >= 120.0)) {
+            return sdf_scale_cap;
+        }
     }
     return current_scale;
+}
+
+static inline double glass_opt_glass_scale_cap(double width,
+                                               double height,
+                                               double current_scale,
+                                               double blur_radius)
+{
+    return glass_opt_glass_scale_cap_ex(width, height, current_scale, blur_radius, 0, 0.25);
 }
 
 /*
@@ -68,6 +92,49 @@ static inline double glass_opt_glass_scale_cap(double width,
 static inline int glass_opt_is_frosted_glass(double blur_radius)
 {
     return isfinite(blur_radius) && blur_radius >= 2.0;
+}
+
+/*
+ * Returns 1 when a non-protected glassBackground filter should collapse blur mips
+ * (inputBlurOpacity1..4 -> 0):
+ *   - Any frosted glass (`blur_radius >= 2.0`).
+ *   - Any UIKit SDF backdrop (`is_sdf_backdrop != 0`, `blur_radius >= 0.5`, e.g. Home Screen /
+ *     Today View / App Library `UISDFBackdropView` which ships with op0=1.0, op1=0.5, op2=0.5).
+ */
+static inline int glass_opt_should_collapse_glass_mips(double blur_radius, int is_sdf_backdrop)
+{
+    if (!isfinite(blur_radius))
+        return 0;
+    if (blur_radius >= 2.0)
+        return 1;
+    return is_sdf_backdrop && blur_radius >= 0.5;
+}
+
+/*
+ * Returns 1 when an owner class name belongs to Lock Screen prominent clock/poster glass
+ * that must stay 100% Apple-native (never scale-clamped, mip-collapsed, or radius-capped).
+ */
+static inline int glass_opt_is_protected_owner_class(const char *cls_name)
+{
+    if (!cls_name || !cls_name[0])
+        return 0;
+    return strstr(cls_name, "CSProminent") != NULL ||
+           strstr(cls_name, "TitleLabelView") != NULL ||
+           strstr(cls_name, "PRRendering") != NULL ||
+           strstr(cls_name, "Poster") != NULL;
+}
+
+/*
+ * Returns 1 when an owner view class name belongs to UIKit/Chrono Solarium SDF Liquid Glass
+ * group backdrops (`UIKit.UISDFBackdropView` / `GlassGroupLayerView` / `CHUISSolariumEffectView`).
+ */
+static inline int glass_opt_is_sdf_backdrop_class(const char *cls_name)
+{
+    if (!cls_name || !cls_name[0])
+        return 0;
+    return strstr(cls_name, "UISDFBackdropView") != NULL ||
+           strstr(cls_name, "GlassGroupLayerView") != NULL ||
+           strstr(cls_name, "CHUISSolariumEffectView") != NULL;
 }
 
 /*
