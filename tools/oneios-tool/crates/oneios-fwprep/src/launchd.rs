@@ -13,8 +13,8 @@ use crate::util::{errorf, path_err, read_file, remove, rename, write_file, write
 
 mod store_events;
 
-const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v32\n";
-const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v31\n";
+const LAUNCHD_PRUNE_VERSION: &[u8] = b"p1-2-v34\n";
+const LAUNCHD_PREVIOUS_VERSION: &[u8] = b"p1-2-v33\n";
 const DUETEXPERTD: &str = "com.apple.duetexpertd";
 const MOBILEASSETD: &str = "com.apple.mobileassetd";
 const WIFIP2PD: &str = "com.apple.wifip2pd";
@@ -56,6 +56,13 @@ const SPACE_ATTRIBUTION: &str = "com.apple.spaceattributiond";
 // the update brain without this separate stock Mach service (MSU error 7).
 // Keep the listener on demand. Leave scheduling and authorization to iOS.
 const MOBILE_SOFTWARE_UPDATED: &str = "com.apple.mobile.softwareupdated";
+// Find My items (AirTags / Find My network) and device location services, plus iCloud Bluetooth
+// MagicPairing (AirPods / AudioAccessoryServices / HearingModeService). Kept strictly on demand
+// with no eager triggers so they spawn only when Find My, bluetoothd, sharingd, or Settings ask.
+const FINDMYLOCATED: &str = "com.apple.findmy.findmylocated";
+const FINDMYDEVICED: &str = "com.apple.icloud.findmydeviced";
+const SEARCHPARTYD: &str = "com.apple.icloud.searchpartyd";
+const CLOUDPAIRD: &str = "com.apple.cloudpaird";
 const RESTORE_ONCE: &[&str] = &[
     RAPPORTD,
     DEVICEACCESSD,
@@ -71,6 +78,10 @@ const RESTORE_ONCE: &[&str] = &[
     FOLLOWUPD,
     CDPD,
     MOBILE_SOFTWARE_UPDATED,
+    FINDMYLOCATED,
+    FINDMYDEVICED,
+    SEARCHPARTYD,
+    CLOUDPAIRD,
 ];
 const PASSD: &str = "com.apple.passd";
 const FINANCED: &str = "com.apple.financed";
@@ -166,10 +177,8 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.nanotimekitcompaniond",
     "com.apple.watchpresenced",
     "com.apple.visioncompaniond",
-    // Hearing accessibility (Live Listen, hearing modes of AirPods and hearing devices): heard
-    // talks to audioaccessoryd's com.apple.HearingModeService (cloudpaird, pruned below, which
-    // without Bluetooth spins itself), reconnecting without pause while it is missing, and holds
-    // launchd and itself busy and the interface stalled.
+    // Hearing accessibility (Live Listen, hearing modes of AirPods and hearing devices): keep heard
+    // disabled until explicitly needed so it does not spin polling absent hearing-aid audio routes.
     "com.apple.accessibility.heard",
     // Hardware / firmware / accessory / UWB / NFC / camera ISP updaters absent on Android.
     "com.apple.iomfb_bics_daemon",
@@ -276,20 +285,17 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.gamepolicyd",
     "com.apple.seserviced",
     "com.apple.frauddefensed",
-    // Routine / Find My / Maps Push / Health.
+    // Routine / Maps Push / Health (Find My daemons are restored on demand via RESTORE_ONCE).
     "com.apple.routined",
     "com.apple.Maps.mapspushd",
-    "com.apple.findmy.findmylocated",
-    "com.apple.icloud.findmydeviced",
-    "com.apple.icloud.searchpartyd",
     "com.apple.healthd",
     // Screen Time / Family Controls / MDM / Device Configuration.
     "com.apple.UsageTrackingAgent",
     "com.apple.deviceconfigurationd",
     "com.apple.DeviceConfigurationAgent",
     "com.apple.appmanagedfeaturesd",
-    // Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers.
-    "com.apple.cloudpaird",
+    // Continuity / CarPlay / External Accessories / OTA Assets / Telemetry / Indexers
+    // (com.apple.cloudpaird is restored on demand via RESTORE_ONCE for AirPods / MagicPairing).
     "com.apple.coreservices.useractivityd",
     "com.apple.carkitd",
     "com.apple.MobileInternetSharing",
@@ -436,6 +442,8 @@ pub fn prune_launchd_cache(root: &Path) -> Result<()> {
                 if matches!(
                     stamp.as_slice(),
                     LAUNCHD_PREVIOUS_VERSION
+                        | b"p1-2-v32\n"
+                        | b"p1-2-v31\n"
                         | b"p1-2-v30\n"
                         | b"p1-2-v29\n"
                         | b"p1-2-v28\n"
@@ -1353,7 +1361,7 @@ mod tests {
         prune_launchd_doc(&mut fresh);
         assert_eq!(fresh["LaunchDaemons"].as_dictionary().unwrap().get(job), Some(&expected));
         assert!(!disabled_labels(false).contains(&label));
-        assert!(disabled_labels(false).contains(&"com.apple.cloudpaird"));
+        assert!(disabled_labels(false).contains(&"com.apple.accessibility.heard"));
         let mut watch = stock.as_dictionary().unwrap().clone();
         prune_launchd_doc_for(&mut watch, true);
         assert!(!watch["LaunchDaemons"].as_dictionary().unwrap().contains_key(job));
@@ -1390,6 +1398,19 @@ mod tests {
             sync_ikernel_daemons(root, sync.unwrap_or(false)).unwrap();
             let after_sync = unmarshal(&fs::read(disabled).unwrap()).unwrap().into_dictionary().unwrap();
             assert_eq!(after_sync.get(label), Some(&b(true)));
+        }
+    }
+
+    #[test]
+    fn findmy_and_cloudpaird_are_on_demand_on_fresh_and_migrated_iphone_roots() {
+        for (label, service) in [
+            (FINDMYLOCATED, "com.apple.findmy.findmylocate.locationservice"),
+            (FINDMYDEVICED, "com.apple.icloud.findmydeviced"),
+            (SEARCHPARTYD, "com.apple.icloud.searchpartyd.beaconmanager"),
+            (CLOUDPAIRD, "com.apple.BTServer.cloudpairing"),
+        ] {
+            check_on_demand_migration(label, service, b"p1-2-v33\n");
+            assert!(disabled_labels(true).contains(&label));
         }
     }
 

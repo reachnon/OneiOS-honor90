@@ -758,11 +758,11 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
         let st = shared.lock().unwrap_or_else(|e| e.into_inner());
         (st.rx_dropped, st.diag_acl_dropped, st.first_diag_acl, st.pre_reset_dropped, st.ev_trace.join(","))
     };
+    let diag_note = match first_diag {
+        Some((h, len)) => format!("{diag_dropped} (first 0x{h:04x}/{len}B)"),
+        None => format!("{diag_dropped}"),
+    };
     if !init_logged {
-        let diag_note = match first_diag {
-            Some((h, len)) => format!("{diag_dropped} (first 0x{h:04x}/{len}B)"),
-            None => format!("{diag_dropped}"),
-        };
         logi!(
             "ikernel: bt: guest client disconnected (sent {}, guest-cmds {}, recv {}, dropped {}, rxq-dropped {}, diag-acl-dropped {}, pre-reset-dropped {}; cmds=[{}], evs=[{}]); HAL closed",
             sent,
@@ -783,7 +783,7 @@ fn serve_peer(peer: OwnedFd, stop: &OwnedFd, stopped: &AtomicBool, factory: HciF
             recv,
             dropped,
             rx_q_dropped,
-            diag_dropped
+            diag_note
         );
     }
 }
