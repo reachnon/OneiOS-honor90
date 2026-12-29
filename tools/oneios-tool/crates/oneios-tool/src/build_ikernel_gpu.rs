@@ -1647,6 +1647,7 @@ mod tests {
                 "0013-turnip-a6xx-gmem-swap.patch",
                 "0014-turnip-a6xx-ir3-sched-ra-tex-burst.patch",
                 "0015-turnip-count-written-colour-targets.patch",
+                "0016-turnip-read-raw-tables-through-the-texture-unit.patch",
             ]
         );
         for (patch, marker) in patches.iter().zip([
@@ -1665,6 +1666,7 @@ mod tests {
             "CHIP >= A7XX",
             "ONEIOS_IR3_SCHED_PRESSURE",
             "att->write_mask != 0",
+            "tu_nir_raw_loads_to_windows",
         ]) {
             let body = fs::read_to_string(patch).unwrap();
             assert!(body.contains("\nSubject: [PATCH] "), "{}", patch.display());
@@ -1823,6 +1825,7 @@ int main() {}
                 "fn an_in_place_xr_colour_exchanges_red_and_blue_once",
             ),
             ("0010-honor90-cold-action-responsiveness.patch", "wait_pipeline_cache_seeded"),
+            ("0011-honor90-plain-textures-and-fetch-once.patch", "METAL2VULKAN_PLAIN_TEXTURES"),
         ];
         assert_eq!(m2v.len(), expected.len());
         for (patch, (name, marker)) in m2v.iter().zip(expected) {

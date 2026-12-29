@@ -286,41 +286,53 @@ do_stop() {
     fi
 
     # Harvest any newly seen pipeline-trace keys into hot.list (prioritizing backboardd context=1
-    # and highest first_use_wait_ns, capped at 450 keys) so future boots warm them automatically.
-    if [ -s "$STAGE/logs/xnuhost.log" ] && [ -d "$STAGE/data/.cache/gpu-warmup" ]; then
-        awk '
-            /pipeline-trace/ && /key=[0-9a-f]{64}/ {
-                k = ""; w = 0; c = 99
-                for (i = 1; i <= NF; i++) {
-                    if (index($i, "key=") == 1) k = substr($i, 5)
-                    else if (index($i, "first_use_wait_ns=") == 1) w = substr($i, 19) + 0
-                    else if (index($i, "context=") == 1) c = substr($i, 9) + 0
+    # and highest first_use_wait_ns, capped at HONOR90_HOT_LIST_MAX=768, max 4096) and backfill
+    # remaining slots with newest recorded gpu-warmup/entries so Safari/Photos/Settings/CC/LS
+    # shaders warm automatically in Phase 2 without FIFO eviction.
+    if [ -d "$STAGE/data/.cache/gpu-warmup" ]; then
+        HOT_MAX="${HONOR90_HOT_LIST_MAX:-768}"
+        case "$HOT_MAX" in
+            ''|*[!0-9]*) HOT_MAX=768 ;;
+        esac
+        [ "$HOT_MAX" -gt 4096 ] && HOT_MAX=4096
+        [ "$HOT_MAX" -lt 64 ] && HOT_MAX=64
+        : > "$STAGE/session/harvested.keys" 2>/dev/null || true
+        if [ -s "$STAGE/logs/xnuhost.log" ]; then
+            awk '
+                /pipeline-trace/ && /key=[0-9a-f]{64}/ {
+                    k = ""; w = 0; c = 99
+                    for (i = 1; i <= NF; i++) {
+                        if (index($i, "key=") == 1) k = substr($i, 5)
+                        else if (index($i, "first_use_wait_ns=") == 1) w = substr($i, 19) + 0
+                        else if (index($i, "context=") == 1) c = substr($i, 9) + 0
+                    }
+                    if (length(k) == 64) {
+                        if (c == 1) ctx1[k] = 1
+                        if (w > maxw[k]) maxw[k] = w
+                        seen[k] = 1
+                    }
                 }
-                if (length(k) == 64) {
-                    if (c == 1) ctx1[k] = 1
-                    if (w > maxw[k]) maxw[k] = w
-                    seen[k] = 1
+                END {
+                    for (k in seen) {
+                        printf "%d %015.0f %s\n", (ctx1[k] ? 1 : 0), maxw[k], k
+                    }
                 }
-            }
-            END {
-                for (k in seen) {
-                    printf "%d %015.0f %s\n", (ctx1[k] ? 1 : 0), maxw[k], k
-                }
-            }
-        ' "$STAGE/logs/xnuhost.log" 2>/dev/null \
-            | sort -r \
-            | awk '{print $3}' > "$STAGE/session/harvested.keys" 2>/dev/null || true
-        if [ -s "$STAGE/session/harvested.keys" ]; then
-            {
-                cat "$STAGE/session/harvested.keys"
-                [ -f "$STAGE/data/.cache/gpu-warmup/hot.list" ] && cat "$STAGE/data/.cache/gpu-warmup/hot.list"
-            } | awk 'length($0)==64 && !seen[$0]++ { print; if (++n >= 450) exit }' \
-              > "$STAGE/data/.cache/gpu-warmup/hot.list.new" 2>/dev/null || true
-            if [ -s "$STAGE/data/.cache/gpu-warmup/hot.list.new" ]; then
-                mv -f "$STAGE/data/.cache/gpu-warmup/hot.list.new" "$STAGE/data/.cache/gpu-warmup/hot.list"
-            else
-                rm -f "$STAGE/data/.cache/gpu-warmup/hot.list.new"
+            ' "$STAGE/logs/xnuhost.log" 2>/dev/null \
+                | sort -r \
+                | awk '{print $3}' > "$STAGE/session/harvested.keys" 2>/dev/null || true
+        fi
+        {
+            [ -s "$STAGE/session/harvested.keys" ] && cat "$STAGE/session/harvested.keys"
+            [ -f "$STAGE/data/.cache/gpu-warmup/hot.list" ] && cat "$STAGE/data/.cache/gpu-warmup/hot.list"
+            if [ -d "$STAGE/data/.cache/gpu-warmup/entries" ]; then
+                ls -1t "$STAGE/data/.cache/gpu-warmup/entries" 2>/dev/null || true
             fi
+        } | awk -v cap="$HOT_MAX" 'length($0)==64 && /^[0-9a-f]+$/ && !seen[$0]++ { print; if (++n >= cap) exit }' \
+          > "$STAGE/data/.cache/gpu-warmup/hot.list.new" 2>/dev/null || true
+        if [ -s "$STAGE/data/.cache/gpu-warmup/hot.list.new" ]; then
+            mv -f "$STAGE/data/.cache/gpu-warmup/hot.list.new" "$STAGE/data/.cache/gpu-warmup/hot.list"
+        else
+            rm -f "$STAGE/data/.cache/gpu-warmup/hot.list.new"
         fi
         rm -f "$STAGE/session/harvested.keys"
         # Prune stale warmup progress.* markers (keep 5 newest).
@@ -578,7 +590,10 @@ do_start() {
     # Ensure display + Honor THP0 touch IC are awake (not in AOD/sleep) before stopping MagicOS.
     if command -v input >/dev/null 2>&1; then
         input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
-        sleep 1
+        for _ in 1 2 3; do
+            dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake' && break
+            sleep 1
+        done
     fi
 
     # Stop MagicOS userspace, SurfaceFlinger, and QTI display composer so xnuhost acquires DRM master.
@@ -756,6 +771,7 @@ do_start() {
         printf '%s\n' "$!" > "$STAGE/session/stoploop.pid"
     ) </dev/null >/dev/null 2>&1
 
+    H90_GPU_LEVEL="${HONOR90_GPU_LEVEL:-deadline}"
     DISPLAY_SCALE_ENV=0
     if [ "$RENDER_SCALE" = "2" ]; then
         DISPLAY_SCALE_ENV=1
@@ -778,7 +794,7 @@ do_start() {
             --set ikernel-ppi="$PPI_RES" \
             --set ikernel-display-scale=2 \
             --set ikernel-scanout-ubwc="$SCANOUT_UBWC" \
-            --set gpu-level=hold \
+            --set gpu-level="$H90_GPU_LEVEL" \
             --set gpu-anim-hold-ms=2500
     else
         set -- \
@@ -794,7 +810,7 @@ do_start() {
             --set ikernel-ppi=436 \
             --set ikernel-display-scale=3 \
             --set ikernel-scanout-ubwc="$SCANOUT_UBWC" \
-            --set gpu-level=hold \
+            --set gpu-level="$H90_GPU_LEVEL" \
             --set gpu-anim-hold-ms=2500
     fi
     # Cluster isolation on 1+3+4 SM7450-AB (4x A710 P-cores + 4x A510 E-cores):

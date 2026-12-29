@@ -49,9 +49,37 @@ fn cntvct() -> u64 {
 static HOST_FREQUENCY: AtomicU64 = AtomicU64::new(0);
 static BOOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 
+#[cfg(all(target_arch = "aarch64", target_os = "android"))]
+#[repr(C)]
+struct FastTimeCfg {
+    boot_counter: u64,
+    mode: u64,
+}
+
+#[cfg(all(target_arch = "aarch64", target_os = "android"))]
+extern "C" {
+    static mut idroid_fast_time_cfg: FastTimeCfg;
+}
+
+fn fast_time_mode(host_frequency: u64) -> u64 {
+    match host_frequency {
+        19_200_000 => 1,
+        kFrequency => 2,
+        38_400_000 => 3,
+        _ => 0,
+    }
+}
+
 extern "C" fn init_counters() {
-    HOST_FREQUENCY.store(cntfrq(), Ordering::Relaxed);
-    BOOT_COUNTER.store(cntvct(), Ordering::Relaxed);
+    let freq = cntfrq();
+    let boot = cntvct();
+    HOST_FREQUENCY.store(freq, Ordering::Relaxed);
+    BOOT_COUNTER.store(boot, Ordering::Relaxed);
+    #[cfg(all(target_arch = "aarch64", target_os = "android"))]
+    // SAFETY: runs single-threaded in .init_array before any guest threads exist.
+    unsafe {
+        idroid_fast_time_cfg = FastTimeCfg { boot_counter: boot, mode: fast_time_mode(freq) };
+    }
 }
 
 // Match the C++ static initialization before main.
@@ -352,6 +380,10 @@ mod clock_tests {
 
     #[test]
     fn reduced_counter_ratios_match_wide_arithmetic() {
+        assert_eq!(fast_time_mode(19_200_000), 1);
+        assert_eq!(fast_time_mode(kFrequency), 2);
+        assert_eq!(fast_time_mode(38_400_000), 3);
+        assert_eq!(fast_time_mode(13_000_000), 0);
         for freq in [19_200_000, 38_400_000] {
             for offset in 0..32 {
                 for cycles in [offset, u64::MAX / 5 + offset, u64::MAX - offset] {

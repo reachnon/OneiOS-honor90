@@ -1,0 +1,274 @@
+From: OneiOS <oneios@localhost>
+Date: Tue, 22 Dec 2026 11:52:53 -0800
+Subject: [PATCH] turnip: read small tables behind raw addresses through the texture unit
+
+Metal argument tables are read through raw addresses. On Adreno a 16-bit
+read at a divergent raw address goes to memory by itself: six of them ove
+a full screen took 5.5 ms at 285 MHz on Adreno 730, against 0.9 ms through
+a buffer descriptor in the texture unit cache. The brightness layer iOS
+draws over the screen and Liquid Glass/CoreImage LUTs make such reads.
+
+Cover the address space with one R16_UINT buffer descriptor per 256 MB
+window and send reorderable divergent 16-bit fragment raw loads through
+the texture unit. The pixels of a wave use the window of the first one
+first read; a read in another window falls back to the raw load.
+
+Extends upstream b8c366fb6 to support both A7XX (bindless base 6, default
+on Adreno 730) and A6XX with storage_16bit (bindless base 4 / reserved
+dynamic-offset set, guarded against dynamic-offset layouts, emitting both
+SP_GFX_BINDLESS_BASE_DESCRIPTOR and HLSQ_BINDLESS_BASE, default on Adreno
+644 / FD644 gpu_id 662). TU_RAW_WINDOWS=1 or 0 overrides on any A6xx/A7xx
+and is hashed into the shader cache UUID.
+
+---
+diff --git a/src/freedreno/vulkan/tu_cmd_buffer.cc b/src/freedreno/vulkan/tu_cmd_buffer.cc
+index 22aadc7..cef91af 100644
+--- a/src/freedreno/vulkan/tu_cmd_buffer.cc
++++ b/src/freedreno/vulkan/tu_cmd_buffer.cc
+@@ -2266,6 +2266,16 @@ template <chip CHIP>
+ static void
+ tu6_init_static_regs(struct tu_device *dev, struct tu_cs *cs)
+ {
++   if (dev->raw_window_bo) {
++      unsigned raw_set = dev->raw_window_set;
++      tu_cs_emit_pkt4(cs, __SP_GFX_BINDLESS_BASE_DESCRIPTOR<CHIP>(0, {}).reg + raw_set * 2, 2);
++      tu_cs_emit_qw(cs, dev->raw_window_bo->iova | BINDLESS_DESCRIPTOR_64B);
++      if (CHIP == A6XX) {
++         tu_cs_emit_pkt4(cs, REG_A6XX_HLSQ_BINDLESS_BASE(0) + raw_set * 2, 2);
++         tu_cs_emit_qw(cs, dev->raw_window_bo->iova | BINDLESS_DESCRIPTOR_64B);
++      }
++   }
++
+    const struct tu_physical_device *phys_dev = dev->physical_device;
+ 
+    if (CHIP == A7XX) {
+diff --git a/src/freedreno/vulkan/tu_common.h b/src/freedreno/vulkan/tu_common.h
+index 16a58e3..400bca9 100644
+--- a/src/freedreno/vulkan/tu_common.h
++++ b/src/freedreno/vulkan/tu_common.h
+@@ -110,6 +110,10 @@
+ #define TU_D3D12_MAX_TEXEL_BUFFER_ELEMENTS ((1u << 29u) - 1u)
+ #define TU_TEXEL_BUFFER_MAX_WIDTH (1u << 14)
+ #define TU_TEXEL_BUFFER_MAX_HEIGHT (1u << 14)
++/* The bindless base of the raw address windows: no pipeline layout may reach it while they are on. */
++#define TU_RAW_WINDOW_SET 6
++#define TU_RAW_WINDOW_SET_A6XX 4
++#define TU_RAW_WINDOW_SHIFT 28
+ #define TU_D3D12_MAX_STORAGE_BUFFER_RANGE_BYTES ((1u << 31u) - 1u)
+ /* We use ldc for uniform buffer loads, just like the Qualcomm driver, so
+  * expose the same maximum range.
+diff --git a/src/freedreno/vulkan/tu_device.cc b/src/freedreno/vulkan/tu_device.cc
+index 7458166..c5353b8 100644
+--- a/src/freedreno/vulkan/tu_device.cc
++++ b/src/freedreno/vulkan/tu_device.cc
+@@ -109,6 +109,19 @@ tu_physical_device_compiler_options_init(struct tu_physical_device *device,
+    device->compiler_options.compute_round_robin = TU_DEBUG(COMPUTE_ROUND_ROBIN);
+ }
+ 
++/* Reads through raw addresses go through the texture unit on Adreno 730 and Adreno 644 (gpu_id 662).
++ * TU_RAW_WINDOWS=1 or 0 turns this on or off on any supported A6xx/A7xx.
++ */
++static bool
++tu_raw_windows_on(const struct tu_physical_device *device)
++{
++   const char *value = getenv("TU_RAW_WINDOWS");
++   if (value && *value)
++      return strcmp(value, "0") != 0;
++   unsigned id = fd_dev_gpu_id(&device->dev_id);
++   return id == 730 || id == 662;
++}
++
+ static int
+ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
+ {
+@@ -130,6 +143,8 @@ tu_device_get_cache_uuid(struct tu_physical_device *device, void *uuid)
+    _mesa_blake3_update(&ctx, &device->uche_trap_base, sizeof(device->uche_trap_base));
+    _mesa_blake3_update(&ctx, &device->compiler_options,
+                        sizeof(device->compiler_options));
++   const bool raw_windows = tu_raw_windows_on(device);
++   _mesa_blake3_update(&ctx, &raw_windows, sizeof(raw_windows));
+    _mesa_blake3_final(&ctx, blake3);
+ 
+    memcpy(uuid, blake3, VK_UUID_SIZE);
+@@ -3151,6 +3166,45 @@ tu_CreateDevice(VkPhysicalDevice physicalDevice,
+ 
+    global = static_cast<struct tu6_global *>(device->global_bo->map);
+    device->global_bo_map = global;
++
++   {
++      const bool raw_a7xx = physical_device->info->chip == 7 &&
++                            physical_device->info->props.max_sets == 8;
++      const bool raw_a6xx = physical_device->info->chip == 6 &&
++                            physical_device->info->props.max_sets == 5 &&
++                            physical_device->reserved_set_idx == TU_RAW_WINDOW_SET_A6XX;
++      if (tu_raw_windows_on(physical_device) &&
++          physical_device->info->props.storage_16bit &&
++          (raw_a7xx || raw_a6xx)) {
++         const uint64_t end = physical_device->va_start + physical_device->va_size;
++         const uint64_t count = DIV_ROUND_UP(end, 1ull << TU_RAW_WINDOW_SHIFT);
++         if (count <= 65536 &&
++             tu_bo_init_new(device, NULL, &device->raw_window_bo, count * FDL6_TEX_CONST_DWORDS * 4,
++                            TU_BO_ALLOC_INTERNAL_RESOURCE, "raw windows") == VK_SUCCESS) {
++            if (tu_bo_map(device, device->raw_window_bo, NULL) == VK_SUCCESS) {
++               const uint8_t swiz[4] = {PIPE_SWIZZLE_X, PIPE_SWIZZLE_Y, PIPE_SWIZZLE_Z, PIPE_SWIZZLE_W};
++               uint32_t *d = (uint32_t *) device->raw_window_bo->map;
++               device->raw_window_set = raw_a7xx ? TU_RAW_WINDOW_SET : TU_RAW_WINDOW_SET_A6XX;
++               for (uint64_t i = 0; i < count; i++) {
++                  if (raw_a7xx) {
++                     fdl6_buffer_view_init<A7XX>(d + i * FDL6_TEX_CONST_DWORDS, PIPE_FORMAT_R16_UINT, swiz,
++                                                 i << TU_RAW_WINDOW_SHIFT, 1u << TU_RAW_WINDOW_SHIFT, 1,
++                                                 FDL_SSBO_EMULATION_DISABLED);
++                  } else {
++                     fdl6_buffer_view_init<A6XX>(d + i * FDL6_TEX_CONST_DWORDS, PIPE_FORMAT_R16_UINT, swiz,
++                                                 i << TU_RAW_WINDOW_SHIFT, 1u << TU_RAW_WINDOW_SHIFT, 1,
++                                                 FDL_SSBO_EMULATION_DISABLED);
++                  }
++               }
++            } else {
++               tu_bo_finish(device, device->raw_window_bo);
++               device->raw_window_bo = NULL;
++               device->raw_window_set = 0;
++            }
++         }
++      }
++   }
++
+    tu_init_clear_blit_shaders(device);
+ 
+    if (device->vk.enabled_features.accelerationStructure &&
+@@ -3448,6 +3502,9 @@ tu_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+    tu_bo_suballocator_finish(&device->event_suballoc);
+    tu_bo_suballocator_finish(&device->vis_stream_suballocator);
+ 
++   if (device->raw_window_bo)
++      tu_bo_finish(device, device->raw_window_bo);
++
+    tu_bo_finish(device, device->global_bo);
+ 
+    if (device->vis_stream_bo)
+diff --git a/src/freedreno/vulkan/tu_device.h b/src/freedreno/vulkan/tu_device.h
+index 0ef3a06..f8d4a72 100644
+--- a/src/freedreno/vulkan/tu_device.h
++++ b/src/freedreno/vulkan/tu_device.h
+@@ -343,6 +343,12 @@ struct tu_device
+    struct tu_pvtmem_bo fiber_pvtmem_bo, wave_pvtmem_bo;
+ 
+    struct tu_bo *global_bo;
++
++   /* A descriptor for each TU_RAW_WINDOW_BYTES of address space, for reads through a raw address
++    * that go through the texture unit (tu_nir_raw_loads_to_windows). NULL where they do not.
++    */
++   struct tu_bo *raw_window_bo;
++   unsigned raw_window_set;
+    struct tu6_global *global_bo_map;
+ 
+    struct tu_bo *null_accel_struct_bo;
+diff --git a/src/freedreno/vulkan/tu_shader.cc b/src/freedreno/vulkan/tu_shader.cc
+index 12e179e..529e68c 100644
+--- a/src/freedreno/vulkan/tu_shader.cc
++++ b/src/freedreno/vulkan/tu_shader.cc
+@@ -442,6 +442,84 @@ bindless_resource_ir3(nir_builder *b, unsigned base, nir_def *desc_offset,
+                                     static_cast<gl_access_qualifier>(0));
+ }
+ 
++static nir_def *
++tu_raw_load_address(nir_builder *b, nir_intrinsic_instr *in)
++{
++   unsigned shift = nir_intrinsic_offset_shift(in);
++   nir_def *offset = nir_ishl_imm(b, nir_u2u64(b, in->src[1].ssa), shift);
++   return nir_iadd_imm(b, nir_iadd(b, in->src[0].ssa, offset), (int64_t) nir_intrinsic_base(in) << shift);
++}
++
++/* A 16-bit read through a raw address of the pixel's own costs several times what the same read
++ * through a descriptor does (A730: 5.5 against 0.9 ms for six over a full screen at 285 MHz): one
++ * goes to memory by itself, the other through the texture unit and its cache. Give such a read the
++ * descriptor of the window of address space it lies in. Only reads the compiler may reorder, which
++ * nothing in the draw writes; a read all pixels share stays, as the preamble makes it once.
++ */
++static bool
++tu_nir_raw_loads_to_windows(nir_shader *nir, unsigned raw_set)
++{
++   unsigned moved = 0;
++
++   nir_divergence_analysis(nir);
++   nir_foreach_function_impl (impl, nir) {
++      nir_intrinsic_instr *loads[256];
++      unsigned count = 0;
++      nir_foreach_block (block, impl) {
++         nir_foreach_instr (instr, block) {
++            if (instr->type != nir_instr_type_intrinsic || count == ARRAY_SIZE(loads))
++               continue;
++            nir_intrinsic_instr *in = nir_instr_as_intrinsic(instr);
++            if (in->intrinsic == nir_intrinsic_load_global_offset && in->def.bit_size == 16 &&
++                in->def.num_components == 1 && nir_intrinsic_align(in) >= 2 &&
++                (nir_intrinsic_access(in) & ACCESS_CAN_REORDER) &&
++                !(nir_intrinsic_access(in) & ACCESS_VOLATILE) &&
++                (nir_src_is_divergent(&in->src[0]) || nir_src_is_divergent(&in->src[1])))
++               loads[count++] = in;
++         }
++      }
++
++      /* A descriptor that may differ between pixels is slow, so the pixels of a wave take the
++       * window of the first one's first read, and a read that lies in another makes the raw read.
++       */
++      nir_builder b = nir_builder_create(impl);
++      nir_block *home = NULL;
++      nir_def *first = NULL;
++      for (unsigned i = 0; i < count; i++) {
++         nir_intrinsic_instr *in = loads[i];
++         b.cursor = nir_before_instr(&in->instr);
++         nir_def *addr = tu_raw_load_address(&b, in);
++         nir_def *window = nir_u2u32(&b, nir_ushr_imm(&b, addr, TU_RAW_WINDOW_SHIFT));
++         nir_def *offset = nir_iand_imm(&b, nir_u2u32(&b, addr), (1u << TU_RAW_WINDOW_SHIFT) - 1);
++         if (in->instr.block != home)
++            first = nir_read_first_invocation(&b, window);
++
++         nir_def *fast, *raw;
++         nir_push_if(&b, nir_ieq(&b, window, first));
++         {
++            nir_def *set = bindless_resource_ir3(&b, raw_set, first, false);
++            fast = nir_load_ssbo(&b, 1, 16, set, offset,
++                                 .access = (enum gl_access_qualifier)(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER),
++                                 .align_mul = 2);
++         }
++         nir_push_else(&b, NULL);
++         {
++            nir_instr *copy = nir_instr_clone(nir, &in->instr);
++            nir_builder_instr_insert(&b, copy);
++            raw = &nir_instr_as_intrinsic(copy)->def;
++         }
++         nir_pop_if(&b, NULL);
++         nir_def *v = nir_if_phi(&b, fast, raw);
++         nir_def_replace(&in->def, v);
++         /* What followed this read now stands in the block after the if. */
++         home = nir_cursor_current_block(b.cursor);
++         moved++;
++      }
++      nir_progress(count != 0, impl, nir_metadata_none);
++   }
++   return moved != 0;
++}
++
+ static bool
+ lower_ssbo_ubo_intrinsic(struct tu_device *dev,
+                          nir_builder *b, nir_intrinsic_instr *intrin)
+@@ -3747,6 +3825,19 @@ tu_shader_create(struct tu_device *dev,
+             key->read_only_input_attachments, key->dynamic_renderpass,
+             &const_allocs);
+ 
++   if (dev->raw_window_bo && nir->info.stage == MESA_SHADER_FRAGMENT &&
++       layout->num_sets <= dev->raw_window_set) {
++      bool raw_ok = true;
++      if ((int) dev->raw_window_set == dev->physical_device->reserved_set_idx) {
++         for (unsigned i = 0; i < layout->num_sets; i++) {
++            if (shader->dynamic_descriptor_sizes[i] > 0)
++               raw_ok = false;
++         }
++      }
++      if (raw_ok)
++         tu_nir_raw_loads_to_windows(nir, dev->raw_window_set);
++   }
++
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+ 
+    struct ir3_shader_nir_options nir_options;

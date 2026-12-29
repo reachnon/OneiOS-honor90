@@ -81,7 +81,21 @@ idroid_enter_guest_regs:
     .globl idroid_fast_svc_entry
     .type idroid_fast_svc_entry, %function
 idroid_fast_svc_entry:
+    // Save guest NZCV up front (reused on both fast-time and full dispatch paths).
+    mrs x15, nzcv
+    // Zero-FP-save leaf fast path for MACH_ARM_TRAP_ABSTIME (-3) and MACH_ARM_TRAP_CONTTIME (-4):
+    // on Qualcomm hosts (CNTFRQ=19.2 MHz != 24 MHz), commpage USER_TIMEBASE is 0 so every
+    // mach_absolute_time() / CACurrentMediaTime() hits svc #0x80. Answer directly from CNTVCT_EL0
+    // without spilling 512 B of q0..q31, GPRs, sp, x18, or tpidr_el0.
+    ldr w16, [x17, #TH_TMP16]
+    cmn w16, #3
+    b.eq .Lfast_time
+    cmn w16, #4
+    b.eq .Lfast_time
+
+.Lfast_svc_slow:
     add x16, x17, #TH_FAST_MC           // x16 = &th->fast_uc.uc_mcontext
+    str x15, [x16, #MC_PSTATE]
     stp x0,  x1,  [x16, #MC_REGS + 0*8]
     stp x2,  x3,  [x16, #MC_REGS + 2*8]
     stp x4,  x5,  [x16, #MC_REGS + 4*8]
@@ -101,8 +115,6 @@ idroid_fast_svc_entry:
     stp x28, x29, [x16, #MC_REGS + 28*8]
     mov x0,  sp
     stp x30, x0,  [x16, #MC_REGS + 30*8] // regs[30] = lr, mcontext.sp = guest sp
-    mrs x0,  nzcv
-    str x0,  [x16, #MC_PSTATE]
 
     // Preserve guest SIMD/FP q0..q31 (outside sigaltstack).
     add x1,  x17, #TH_FAST_Q
@@ -181,7 +193,58 @@ idroid_fast_svc_entry:
     ldr x17, [x16, #MC_PC]              // x17 = return PC (or workqueue restart PC)
     ldr x16, [x16, #MC_REGS + 16*8]     // restore guest x16
     br  x17
+
+.Lfast_time:
+    // Check mode before touching x0 so an unsupported host frequency falls back cleanly.
+    adrp x16, idroid_fast_time_cfg
+    add  x16, x16, :lo12:idroid_fast_time_cfg
+    ldr  w16, [x16, #8]                 // mode: 1=19.2MHz, 2=24MHz, 3=38.4MHz, 0=fallback
+    cbz  w16, .Lfast_svc_slow
+    mov  w0, w16
+    adrp x16, idroid_fast_time_cfg
+    add  x16, x16, :lo12:idroid_fast_time_cfg
+    ldr  x16, [x16, #0]                 // boot_counter
+    cmp  w0, #1
+    b.eq .Lft_19m2
+    cmp  w0, #2
+    b.eq .Lft_24m
+    // mode == 3 (38.4 MHz): (elapsed >> 3) * 5 + (((elapsed & 7) * 5) >> 3)
+    isb
+    mrs  x0, cntvct_el0
+    sub  x0, x0, x16
+    lsr  x16, x0, #3
+    add  x16, x16, x16, lsl #2
+    and  x0, x0, #7
+    add  x0, x0, x0, lsl #2
+    add  x0, x16, x0, lsr #3
+    b    .Lft_ret
+.Lft_24m:
+    isb
+    mrs  x0, cntvct_el0
+    sub  x0, x0, x16
+    b    .Lft_ret
+.Lft_19m2:
+    isb
+    mrs  x0, cntvct_el0
+    sub  x0, x0, x16
+    add  x0, x0, x0, lsr #2             // elapsed + (elapsed >> 2) == exact 19.2->24 MHz
+.Lft_ret:
+    msr  nzcv, x15
+    ldr  x15, [x17, #TH_TMP15]
+    ldr  x16, [x17, #TH_TMP16]
+    ldr  x17, [x17, #(TH_FAST_MC + MC_PC)]
+    br   x17
     .size idroid_fast_svc_entry, .-idroid_fast_svc_entry
+
+    .data
+    .balign 8
+    .globl idroid_fast_time_cfg
+    .hidden idroid_fast_time_cfg
+idroid_fast_time_cfg:
+    .quad 0                             // +0: boot_counter
+    .quad 0                             // +8: mode (0=fallback, 1=19.2MHz, 2=24MHz, 3=38.4MHz)
+    .text
+    .p2align 2
 
 // void idroid_signal_entry(int sig, siginfo_t*, void* ucontext)  (SA_SIGINFO|SA_ONSTACK)
 // lr is the kernel's restorer (rt_sigreturn); it runs with whatever TPIDR_EL0 we

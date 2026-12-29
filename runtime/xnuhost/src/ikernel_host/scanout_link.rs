@@ -427,6 +427,9 @@ pub trait ScanoutBackend: Send + 'static {
     ) -> std::io::Result<ImportedFb>;
     fn destroy_buffer(&mut self, fb: ImportedFb);
     fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>>;
+    /// Reports committed frame deadline telemetry (`submit_ns` from `FRAME.time_ns`, `flip_ns`, and whether
+    /// `EBUSY` or a mailbox skip occurred) to the power controller.
+    fn on_frame_committed(&mut self, _submit_ns: u64, _flip_ns: u64, _missed_or_busy: bool) {}
     fn restore(&mut self) -> Option<OwnedFd>;
     /// Restores the panel to a clean blank framebuffer, optionally waiting briefly on `wait_fence` if KMS reports
     /// `EBUSY` while a previous flip is still latching. Defaults to [`Self::restore`].
@@ -614,11 +617,14 @@ impl ScanoutBackend for DrmScanoutBackend {
     }
 
     fn flip(&mut self, fb_id: u32, in_fence_fd: Option<RawFd>, transfer: u32) -> std::io::Result<Option<OwnedFd>> {
-        let out = display::flip_dma_buf(fb_id, in_fence_fd, transfer)?;
+        display::flip_dma_buf(fb_id, in_fence_fd, transfer)
+    }
+
+    fn on_frame_committed(&mut self, submit_ns: u64, flip_ns: u64, missed_or_busy: bool) {
         if let Some(k) = &self.kgsl {
-            k.on_frame();
+            let budget_ns = 1_000_000_000_000u64 / u64::from(self.refresh_mhz.max(1000));
+            k.on_frame_deadline(submit_ns, flip_ns, budget_ns, missed_or_busy);
         }
-        Ok(out)
     }
 
     fn restore(&mut self) -> Option<OwnedFd> {
@@ -720,6 +726,8 @@ struct PendingFrame {
     transfer: u32,
     buffer: u64,
     seq: u32,
+    submit_ns: u64,
+    had_ebusy_or_skip: bool,
     acquire_fence: Option<OwnedFd>,
 }
 
@@ -961,6 +969,7 @@ impl Connection {
                 self.waiting_busy = false;
                 self.flip_err_logged = false;
                 let now_ns = xh_core::time::monotonic_ns();
+                backend.on_frame_committed(p.submit_ns, now_ns, p.had_ebusy_or_skip);
                 self.stats.flipped += 1;
                 self.kms_owner.store(true, Ordering::Release);
                 ready.notify_once();
@@ -1002,7 +1011,9 @@ impl Connection {
                     self.kms_owner.store(false, Ordering::Release);
                 }
                 self.stats.ebusy += 1;
-                self.pending = Some(p);
+                let mut retry = p;
+                retry.had_ebusy_or_skip = true;
+                self.pending = Some(retry);
                 self.waiting_busy = true;
                 Ok(())
             }
@@ -1185,9 +1196,15 @@ impl Connection {
                 }
                 // Mailbox: if an older frame is still waiting to commit, skip and release it immediately with its
                 // own acquire fence so the GPU host never overwrites an in-progress draw.
-                if let Some(old) =
-                    self.pending.replace(PendingFrame { transfer, buffer: pkt.buffer, seq: pkt.seq, acquire_fence: fd })
-                {
+                let had_skip = self.pending.is_some();
+                if let Some(old) = self.pending.replace(PendingFrame {
+                    transfer,
+                    buffer: pkt.buffer,
+                    seq: pkt.seq,
+                    submit_ns: pkt.time_ns,
+                    had_ebusy_or_skip: had_skip,
+                    acquire_fence: fd,
+                }) {
                     self.stats.skipped += 1;
                     self.retire_forgotten_if_inactive(old.buffer, backend);
                     self.reap_retiring(backend);
@@ -2490,7 +2507,14 @@ mod tests {
             let dmabuf = dummy_fd();
             let fb = backend.import_buffer(dmabuf.as_raw_fd(), 10, 10, 40, 0, u32::from_le_bytes(*b"AB24"), 0).unwrap();
             c.buffers.insert(id, CachedBuffer { fb, _dmabuf: dmabuf });
-            c.pending = Some(PendingFrame { transfer: 0, buffer: id, seq: id as u32, acquire_fence: None });
+            c.pending = Some(PendingFrame {
+                transfer: 0,
+                buffer: id,
+                seq: id as u32,
+                submit_ns: 0,
+                had_ebusy_or_skip: false,
+                acquire_fence: None,
+            });
             c.try_commit_pending(&mut *backend, true, &mut ready).unwrap();
             if id == 1 {
                 assert_eq!(c.on_screen.as_ref().unwrap().out_fence.as_ref().unwrap().as_raw_fd(), original);

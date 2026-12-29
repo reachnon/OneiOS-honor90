@@ -85,6 +85,65 @@ const SOC_CRIT_DECI_C: i32 = 970;
 const THERMAL_HYSTERESIS_DECI_C: i32 = 20;
 const SOC_HYSTERESIS_DECI_C: i32 = 60;
 const SOC_TIER_DWELL_NS: u64 = 5_000_000_000;
+/// Closed-loop deadline Mini-CLPC (`gpu-level=deadline`) timing and hysteresis parameters.
+/// Touch/burst starts at `Peak` for `CLPC_ATTACK_NS` (eliminating cold-swipe misses), escalates
+/// instantaneously on any frame deadline miss/pressure or `>= 75%` GPU load, and steps down
+/// smoothly (`Peak -> Mid -> Low`) only after 2 consecutive calm 250 ms windows (`500 ms`).
+const CLPC_ATTACK_NS: u64 = 350_000_000;
+const CLPC_RECOVER_HOLD_NS: u64 = 400_000_000;
+const CLPC_EVAL_NS: u64 = 250_000_000;
+const CLPC_DEMOTE_WINDOWS: u8 = 2;
+const CLPC_ESCALATE_BUSY_PCT: u32 = 75;
+const CLPC_PEAK_TO_MID_BUSY_PCT: u32 = 42;
+const CLPC_MID_TO_LOW_BUSY_PCT: u32 = 32;
+const CLPC_LOG_NS: u64 = 60_000_000_000;
+
+/// Closed-loop performance tier for `gpu-level=deadline` (always bounded by [`ThermalTier`]).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum ClpcLevel {
+    /// Governor-led clocks, idle bus, lightweight compositor standby floor.
+    Low,
+    /// Mid OPP (`hot_idx`, e.g. 285 MHz on FD644), Warm bus floor, Warm UI clamp (640/448).
+    Mid,
+    /// Full interactive OPP (`boost_idx`, e.g. 443 MHz on FD644), Full bus floor, Full UI clamp (768/512).
+    #[default]
+    Peak,
+}
+
+impl ClpcLevel {
+    fn floor_index(self, floors: FloorProfile, thermal: ThermalTier, kgsl_thermal: Option<usize>) -> usize {
+        match self {
+            Self::Peak => floors.index_for(thermal, kgsl_thermal),
+            Self::Mid => floors.index_for(thermal.max(ThermalTier::Hot), kgsl_thermal),
+            Self::Low => floors.orig_idx,
+        }
+    }
+
+    fn bus_tier(self, thermal: ThermalTier) -> Option<ThermalTier> {
+        match self {
+            Self::Peak => Some(thermal),
+            Self::Mid => Some(thermal.max(ThermalTier::Warm)),
+            Self::Low => None,
+        }
+    }
+
+    fn ui_level(self, thermal: ThermalTier, gpu_only: bool, ui_standby: bool) -> UiBoostLevel {
+        if gpu_only || thermal == ThermalTier::Critical {
+            return UiBoostLevel::Off;
+        }
+        match self {
+            Self::Peak => UiBoostLevel::for_tier(thermal),
+            Self::Mid => UiBoostLevel::for_tier(thermal.max(ThermalTier::Warm)),
+            Self::Low => {
+                if ui_standby {
+                    UiBoostLevel::Standby
+                } else {
+                    UiBoostLevel::Off
+                }
+            }
+        }
+    }
+}
 
 /// Hardware-derived high interactive KGSL clock from descending `gpu_available_frequencies` (`0` = fastest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -540,6 +599,15 @@ struct State {
     refresh_pending: bool,
     /// Holds extended at their end because the GPU was still busy.
     busy_extensions: u64,
+    /// Closed-loop deadline Mini-CLPC state (active only when `Inner::deadline_clpc` is true).
+    clpc_level: ClpcLevel,
+    clpc_attack_until_ns: u64,
+    clpc_last_eval_ns: u64,
+    clpc_calm_windows: u8,
+    clpc_window_pressure: u32,
+    clpc_step_downs: u64,
+    clpc_escalations: u64,
+    clpc_last_log_ns: u64,
 }
 
 type DisplayPowerHook = Box<dyn Fn(bool) + Send + Sync>;
@@ -547,6 +615,9 @@ type DisplayPowerHook = Box<dyn Fn(bool) + Send + Sync>;
 struct Inner {
     floors: FloorProfile,
     hold_ns: u64,
+    /// When true (`gpu-level=deadline`), dynamically scales GPU/bus/uclamp across Peak/Mid/Low based on
+    /// real frame completion time vs panel frame budget and KGSL busy percentage.
+    deadline_clpc: bool,
     async_sysfs: bool,
     sysfs: Box<dyn Sysfs>,
     /// The CPU side of the bursts (None: off).
@@ -644,11 +715,12 @@ impl Inner {
         let _io = self.sysfs_lock.lock().unwrap_or_else(|e| e.into_inner());
         let boost_ui = if on {
             let sample = self.sample_thermal(now_ns);
-            let (prev_applied, needs_restore, prev_tier, new_tier, target_idx) = {
+            let (prev_applied, needs_restore, prev_tier, new_tier, clpc, target_idx) = {
                 let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 let new_tier = st.thermal_filter.step(sample, now_ns);
-                let target_idx = self.floors.index_for(new_tier, sample.kgsl_thermal_pwrlevel);
-                (st.applied_idx, st.needs_restore, st.thermal_tier, new_tier, target_idx)
+                let clpc = if self.deadline_clpc { st.clpc_level } else { ClpcLevel::Peak };
+                let target_idx = clpc.floor_index(self.floors, new_tier, sample.kgsl_thermal_pwrlevel);
+                (st.applied_idx, st.needs_restore, st.thermal_tier, new_tier, clpc, target_idx)
             };
             if new_tier != prev_tier {
                 let line = format!(
@@ -672,7 +744,7 @@ impl Inner {
                 None => target_idx != self.floors.orig_idx || needs_restore,
             };
             let written = !need_write || self.sysfs.write_min_pwrlevel(target_idx);
-            self.sysfs.set_bus_tier(Some(new_tier));
+            self.sysfs.set_bus_tier(clpc.bus_tier(new_tier));
             if !written && !self.write_failed.swap(true, Ordering::Relaxed) {
                 let line = format!(
                     "ikernel: gpu boost: min_pwrlevel {} not written (said once); the state follows anyway",
@@ -694,11 +766,7 @@ impl Inner {
                 st.needs_restore = target_idx != self.floors.orig_idx;
                 st.applied_idx = st.needs_restore.then_some(target_idx);
             }
-            if st.gpu_only {
-                UiBoostLevel::Off
-            } else {
-                UiBoostLevel::for_tier(new_tier)
-            }
+            clpc.ui_level(new_tier, st.gpu_only, self.ui_standby)
         } else {
             let (was_active, had_applied, needs_restore, can_standby) = {
                 let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -802,29 +870,44 @@ impl Inner {
             let check = self.sysfs.has_touch_wake()
                 && (!matches!(input, Input::PanelWake) || !st.want_active)
                 && self.should_poke_touch_wake(now_ns, fresh);
+            let prev_input = st.last_input_ns;
+            let prev_frame = st.last_frame_ns;
             let streaming = matches!(input, Input::Contact)
                 && st.active
                 && st.want_active
                 && st.applied_idx.is_some()
-                && st.last_frame_ns != 0
-                && st.last_input_ns != 0
-                && now_ns.saturating_sub(st.last_frame_ns) <= SMOOTH_FRAME_GAP_NS
-                && now_ns.saturating_sub(st.last_input_ns) <= SMOOTH_FRAME_GAP_NS;
+                && prev_frame != 0
+                && prev_input != 0
+                && now_ns.saturating_sub(prev_frame) <= SMOOTH_FRAME_GAP_NS
+                && now_ns.saturating_sub(prev_input) <= SMOOTH_FRAME_GAP_NS;
             let poke = check && !streaming;
             st.last_input_ns = now_ns;
             st.fast_since_ns = 0;
             st.busy_demand = st.power == PowerMode::On;
+            let mut clpc_escalated = false;
+            if self.deadline_clpc {
+                let new_gesture =
+                    fresh || !matches!(input, Input::Contact) || now_ns.saturating_sub(prev_input) > ANIMATION_GAP_NS;
+                if new_gesture {
+                    clpc_escalated = st.clpc_level != ClpcLevel::Peak;
+                    st.clpc_level = ClpcLevel::Peak;
+                    st.clpc_attack_until_ns = now_ns.saturating_add(CLPC_ATTACK_NS);
+                    st.clpc_last_eval_ns = now_ns;
+                    st.clpc_calm_windows = 0;
+                    st.clpc_window_pressure = 0;
+                }
+            }
             let restore_ui = st.arm_burst(now_ns, duration_ns);
             if self.async_sysfs {
                 st.pending_touch_wake |= poke;
-                st.refresh_pending |= restore_ui;
+                st.refresh_pending |= restore_ui || clpc_escalated;
                 let refresh = self.ui_refresh_due(&mut st, now_ns);
-                if !st.active || poke || restore_ui || refresh {
+                if !st.active || poke || restore_ui || clpc_escalated || refresh {
                     self.wake.notify_one();
                 }
                 return;
             }
-            (poke, !st.active || restore_ui)
+            (poke, !st.active || restore_ui || clpc_escalated)
         };
         if do_wake_sync {
             let _io = self.sysfs_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -837,6 +920,10 @@ impl Inner {
     }
 
     fn on_frame_at(&self, now_ns: u64) {
+        self.on_frame_deadline_at(0, now_ns, 0, false);
+    }
+
+    fn on_frame_deadline_at(&self, submit_ns: u64, now_ns: u64, budget_ns: u64, missed_or_busy: bool) {
         let (probe_sync, do_floor_sync) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.stop || !st.showing() {
@@ -855,6 +942,23 @@ impl Inner {
                 return;
             }
             st.busy_demand = true;
+            let mut clpc_escalated = false;
+            if self.deadline_clpc && budget_ns > 0 {
+                let submit_lat_ns = if submit_ns != 0 && now_ns > submit_ns { now_ns - submit_ns } else { 0 };
+                let active_gap_over =
+                    prev != 0 && gap <= ANIMATION_GAP_NS && gap > budget_ns.saturating_mul(125) / 100;
+                let lat_over = submit_lat_ns > budget_ns.saturating_mul(70) / 100;
+                if missed_or_busy || active_gap_over || lat_over {
+                    st.clpc_window_pressure = st.clpc_window_pressure.saturating_add(1);
+                    st.clpc_calm_windows = 0;
+                    st.clpc_attack_until_ns = st.clpc_attack_until_ns.max(now_ns.saturating_add(CLPC_RECOVER_HOLD_NS));
+                    if st.clpc_level < ClpcLevel::Peak {
+                        st.clpc_level = ClpcLevel::Peak;
+                        st.clpc_escalations = st.clpc_escalations.saturating_add(1);
+                        clpc_escalated = true;
+                    }
+                }
+            }
             let recent_input = st.last_input_ns != 0 && now_ns.saturating_sub(st.last_input_ns) <= INPUT_RECENT_NS;
             // #467: a single 29-40 ms gap every four seconds repeatedly restarted a
             // two-second burst plus the full hold on an otherwise continuous 120 Hz stream.
@@ -873,30 +977,42 @@ impl Inner {
                 // An isolated or slow unattended flip may come from a saturated GPU or a quiet compositor tick.
                 // Check GPU use on the watchdog, including at active hold expiry.
                 if st.want_active || st.active {
-                    if self.async_sysfs && self.ui_refresh_due(&mut st, now_ns) {
-                        self.wake.notify_one();
+                    if self.async_sysfs {
+                        st.refresh_pending |= clpc_escalated;
+                        if clpc_escalated || self.ui_refresh_due(&mut st, now_ns) {
+                            self.wake.notify_one();
+                        }
+                        return;
                     }
-                    return;
-                }
-                if self.async_sysfs {
+                    (false, clpc_escalated)
+                } else if self.async_sysfs {
                     if !st.pending_busy_probe && self.should_probe_busy(now_ns) {
                         st.pending_busy_probe = true;
                         self.wake.notify_one();
                     }
                     return;
+                } else {
+                    (true, false)
                 }
-                (true, false)
             } else {
+                let was_idle = !st.want_active && !st.active;
+                if self.deadline_clpc && was_idle {
+                    st.clpc_level = ClpcLevel::Peak;
+                    st.clpc_attack_until_ns = now_ns.saturating_add(CLPC_ATTACK_NS);
+                    st.clpc_last_eval_ns = now_ns;
+                    st.clpc_calm_windows = 0;
+                    st.clpc_window_pressure = 0;
+                }
                 let restore_ui = st.arm_burst(now_ns, self.hold_ns);
                 if self.async_sysfs {
-                    st.refresh_pending |= restore_ui;
+                    st.refresh_pending |= restore_ui || clpc_escalated;
                     let refresh = self.ui_refresh_due(&mut st, now_ns);
-                    if !st.active || restore_ui || refresh {
+                    if !st.active || restore_ui || clpc_escalated || refresh {
                         self.wake.notify_one();
                     }
                     return;
                 }
-                (false, !st.active || restore_ui)
+                (false, !st.active || restore_ui || clpc_escalated)
             }
         };
         if probe_sync {
@@ -997,6 +1113,78 @@ impl Inner {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             st.arm_from_probe(now_ns, self.hold_ns);
         }
+        // Closed-loop deadline Mini-CLPC evaluation (off scanout path, zero extra threads/idle polling):
+        // once past the initial attack window, step Peak -> Mid -> Low after 2 calm 250 ms windows, or
+        // escalate immediately on GPU saturation (`>= 75%`) or frame deadline pressure.
+        let do_clpc_eval = if self.deadline_clpc {
+            let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+            !st.stop
+                && st.showing()
+                && st.want_active
+                && st.active
+                && now_ns < st.hold_until_ns
+                && now_ns >= st.clpc_attack_until_ns
+                && now_ns.saturating_sub(st.clpc_last_eval_ns) >= CLPC_EVAL_NS
+        } else {
+            false
+        };
+        if do_clpc_eval {
+            let busy = self.sysfs.gpu_busy_pct();
+            let mut log_line = None;
+            {
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                if !st.stop && st.showing() && st.want_active && st.active && now_ns >= st.clpc_attack_until_ns {
+                    let pressure = std::mem::take(&mut st.clpc_window_pressure);
+                    st.clpc_last_eval_ns = now_ns;
+                    let prev = st.clpc_level;
+                    if pressure > 0 || busy.is_some_and(|b| b >= CLPC_ESCALATE_BUSY_PCT) {
+                        st.clpc_calm_windows = 0;
+                        st.clpc_attack_until_ns = now_ns.saturating_add(CLPC_RECOVER_HOLD_NS);
+                        if st.clpc_level < ClpcLevel::Peak {
+                            st.clpc_level = ClpcLevel::Peak;
+                            st.clpc_escalations = st.clpc_escalations.saturating_add(1);
+                            st.refresh_pending = true;
+                        }
+                    } else if let Some(b) = busy {
+                        match st.clpc_level {
+                            ClpcLevel::Peak if b <= CLPC_PEAK_TO_MID_BUSY_PCT => {
+                                st.clpc_calm_windows = st.clpc_calm_windows.saturating_add(1);
+                                if st.clpc_calm_windows >= CLPC_DEMOTE_WINDOWS {
+                                    st.clpc_level = ClpcLevel::Mid;
+                                    st.clpc_calm_windows = 0;
+                                    st.clpc_step_downs = st.clpc_step_downs.saturating_add(1);
+                                    st.refresh_pending = true;
+                                }
+                            }
+                            ClpcLevel::Mid if b <= CLPC_MID_TO_LOW_BUSY_PCT => {
+                                st.clpc_calm_windows = st.clpc_calm_windows.saturating_add(1);
+                                if st.clpc_calm_windows >= CLPC_DEMOTE_WINDOWS {
+                                    st.clpc_level = ClpcLevel::Low;
+                                    st.clpc_calm_windows = 0;
+                                    st.clpc_step_downs = st.clpc_step_downs.saturating_add(1);
+                                    st.refresh_pending = true;
+                                }
+                            }
+                            _ => {
+                                st.clpc_calm_windows = 0;
+                            }
+                        }
+                    }
+                    if st.clpc_level != prev
+                        && (st.clpc_last_log_ns == 0 || now_ns.saturating_sub(st.clpc_last_log_ns) >= CLPC_LOG_NS)
+                    {
+                        st.clpc_last_log_ns = now_ns;
+                        log_line = Some(format!(
+                            "ikernel: gpu clpc: {:?} -> {:?} (busy {:?}%, pressure {}, step_downs {}, escalations {})",
+                            prev, st.clpc_level, busy, pressure, st.clpc_step_downs, st.clpc_escalations
+                        ));
+                    }
+                }
+            }
+            if let Some(line) = log_line {
+                logi!("{}", line);
+            }
+        }
         // Qualifying flips already update the deadline. Low-load compositor ticks may continue even
         // at idle, so only measured GPU use can extend an expiring hold without those events.
         let expiring = {
@@ -1024,6 +1212,9 @@ impl Inner {
                     st.want_active = false;
                     st.gpu_only = false;
                     st.hold_until_ns = 0;
+                    st.clpc_level = ClpcLevel::Peak;
+                    st.clpc_calm_windows = 0;
+                    st.clpc_window_pressure = 0;
                 }
                 let refresh = std::mem::take(&mut st.refresh_pending);
                 let do_wake = st.showing() && std::mem::take(&mut st.pending_touch_wake);
@@ -1031,8 +1222,18 @@ impl Inner {
                 let pure_touch_wake = do_wake && target == st.active && !refresh && !expiring;
                 // Recheck the thermal tier at the original hold interval even across the two lock bursts,
                 // skipping apply_floor_now only when waking solely for a mid-burst touch_wake poke.
-                let wait =
-                    target.then(|| Duration::from_nanos(st.hold_until_ns.saturating_sub(now_ns).min(self.hold_ns)));
+                let wait = target.then(|| {
+                    let mut rem_ns = st.hold_until_ns.saturating_sub(now_ns).min(self.hold_ns);
+                    if self.deadline_clpc {
+                        let next_eval = st
+                            .clpc_attack_until_ns
+                            .max(st.clpc_last_eval_ns.saturating_add(CLPC_EVAL_NS))
+                            .saturating_sub(now_ns)
+                            .max(1);
+                        rem_ns = rem_ns.min(next_eval);
+                    }
+                    Duration::from_nanos(rem_ns)
+                });
                 (false, do_wake, target, !pure_touch_wake, wait)
             }
         };
@@ -1069,6 +1270,7 @@ impl KgslBoost {
     /// it) and is off with `IKERNEL_UI_UCLAMP=0`. Returns `None` when neither applies.
     pub fn start(level: GpuLevel, anim_hold_ms: u32) -> Option<Arc<Self>> {
         let hold_ms = if anim_hold_ms > 0 { u64::from(anim_hold_ms) } else { DEFAULT_HOLD_MS };
+        let deadline_clpc = matches!(level, GpuLevel::Deadline);
         let ui = UiClamp::start();
         let kgsl = if matches!(level, GpuLevel::Governor) {
             logi!("ikernel: gpu boost: KGSL floor off (gpu-level=governor)");
@@ -1097,8 +1299,9 @@ impl KgslBoost {
                     );
                 }
                 logi!(
-                    "ikernel: gpu boost: KGSL min_pwrlevel floor {} MHz (idx {}, warm idx {}, hot idx {}, orig {}, hold {} ms, bursts <= {} ms apart, busy >= {}% or steady {}/70%, touch_wake={}, ui uclamp {})",
+                    "ikernel: gpu boost: KGSL min_pwrlevel floor {} MHz (mode={}, idx {}, warm idx {}, hot idx {}, orig {}, hold {} ms, bursts <= {} ms apart, busy >= {}% or steady {}/70%, touch_wake={}, ui uclamp {})",
                     floor.freq_hz / 1_000_000,
+                    if deadline_clpc { "deadline-clpc" } else { "hold" },
                     floors.boost_idx,
                     floors.warm_idx,
                     floors.hot_idx,
@@ -1110,9 +1313,10 @@ impl KgslBoost {
                     if touch_wake_ok { "on" } else { "off" },
                     if ui.is_some() { "on" } else { "off" }
                 );
-                Some(Self::with_floors_standby(
+                Some(Self::with_floors_mode(
                     floors,
                     hold_ms,
+                    deadline_clpc,
                     Box::new(RealSysfs { touch_wake_ok, bus_floors }),
                     true,
                     ui,
@@ -1122,9 +1326,10 @@ impl KgslBoost {
             None => {
                 let ui = ui?;
                 logi!("ikernel: gpu boost: no KGSL floor; ui uclamp on (hold {} ms)", hold_ms);
-                Some(Self::with_floors_standby(
+                Some(Self::with_floors_mode(
                     FloorProfile::simple(0, 0),
                     hold_ms,
+                    deadline_clpc,
                     Box::new(NullSysfs),
                     true,
                     Some(ui),
@@ -1143,7 +1348,15 @@ impl KgslBoost {
         spawn_watchdog: bool,
         ui: Option<UiClamp>,
     ) -> Arc<Self> {
-        Self::with_floors_standby(FloorProfile::simple(orig_idx, boost_idx), hold_ms, sysfs, spawn_watchdog, ui, false)
+        Self::with_floors_mode(
+            FloorProfile::simple(orig_idx, boost_idx),
+            hold_ms,
+            false,
+            sysfs,
+            spawn_watchdog,
+            ui,
+            false,
+        )
     }
 
     #[cfg(test)]
@@ -1154,12 +1367,13 @@ impl KgslBoost {
         spawn_watchdog: bool,
         ui: Option<UiClamp>,
     ) -> Arc<Self> {
-        Self::with_floors_standby(floors, hold_ms, sysfs, spawn_watchdog, ui, false)
+        Self::with_floors_mode(floors, hold_ms, false, sysfs, spawn_watchdog, ui, false)
     }
 
-    fn with_floors_standby(
+    fn with_floors_mode(
         floors: FloorProfile,
         hold_ms: u64,
+        deadline_clpc: bool,
         sysfs: Box<dyn Sysfs>,
         spawn_watchdog: bool,
         ui: Option<UiClamp>,
@@ -1168,6 +1382,7 @@ impl KgslBoost {
         let inner = Arc::new(Inner {
             floors,
             hold_ns: hold_ms.saturating_mul(1_000_000),
+            deadline_clpc,
             async_sysfs: spawn_watchdog,
             sysfs,
             ui,
@@ -1205,6 +1420,14 @@ impl KgslBoost {
                 last_input_ns: 0,
                 refresh_pending: false,
                 busy_extensions: 0,
+                clpc_level: ClpcLevel::Peak,
+                clpc_attack_until_ns: 0,
+                clpc_last_eval_ns: 0,
+                clpc_calm_windows: 0,
+                clpc_window_pressure: 0,
+                clpc_step_downs: 0,
+                clpc_escalations: 0,
+                clpc_last_log_ns: 0,
             }),
             wake: Condvar::new(),
         });
@@ -1269,6 +1492,13 @@ impl KgslBoost {
     /// Scanout frame flip: holds the interactive GPU floor during active animations (not isolated idle ticks).
     pub fn on_frame(&self) {
         self.inner.on_frame_at(xh_core::time::monotonic_ns());
+    }
+
+    /// Scanout frame flip with deadline telemetry (`submit_ns` from `FRAME.time_ns`, `flip_ns`, `budget_ns`
+    /// from panel refresh rate, and whether KMS reported `EBUSY` or a mailbox skip). Drives closed-loop
+    /// Mini-CLPC escalation when `gpu-level=deadline` is active.
+    pub fn on_frame_deadline(&self, submit_ns: u64, flip_ns: u64, budget_ns: u64, missed_or_busy: bool) {
+        self.inner.on_frame_deadline_at(submit_ns, flip_ns, budget_ns, missed_or_busy);
     }
 
     /// Display power change (`IDPW`): immediately drops the floor when the panel turns off and notifies any
@@ -3472,9 +3702,10 @@ mod tests {
             ],
             None,
         );
-        let boost = KgslBoost::with_floors_standby(
+        let boost = KgslBoost::with_floors_mode(
             FloorProfile::simple(2, 0),
             2500,
+            false,
             Box::new(MockSysfs { writes, wakes }),
             false,
             Some(ui),
@@ -3492,5 +3723,100 @@ mod tests {
         // Display Off drops standby cleanly back to 0.
         k.display_power_at(10 + 4_000_000_000, PowerMode::Off);
         assert_eq!(*sets.lock().unwrap(), vec![(200, 0)]);
+    }
+
+    #[test]
+    fn deadline_clpc_scales_across_peak_mid_low_and_escalates_on_miss() {
+        struct ClpcSysfs {
+            writes: Arc<Mutex<Vec<usize>>>,
+            bus: Arc<Mutex<Vec<Option<ThermalTier>>>>,
+            busy: Arc<AtomicU64>,
+            sample: Arc<Mutex<ThermalSample>>,
+        }
+        impl Sysfs for ClpcSysfs {
+            fn write_min_pwrlevel(&self, idx: usize) -> bool {
+                self.writes.lock().unwrap().push(idx);
+                true
+            }
+            fn poke_touch_wake(&self) {}
+            fn gpu_busy_pct(&self) -> Option<u32> {
+                Some(self.busy.load(Ordering::Relaxed) as u32)
+            }
+            fn thermal_sample(&self) -> ThermalSample {
+                *self.sample.lock().unwrap()
+            }
+            fn set_bus_tier(&self, tier: Option<ThermalTier>) {
+                self.bus.lock().unwrap().push(tier);
+            }
+        }
+        // Adreno 644 3-OPP table: [443, 285, 230] MHz -> boost=0, warm=0, hot=1, orig=2.
+        let floors = FloorProfile::from_freqs(&[443_000_000, 285_000_000, 230_000_000], 2, 0);
+        assert_eq!((floors.boost_idx, floors.warm_idx, floors.hot_idx, floors.orig_idx), (0, 0, 1, 2));
+
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let bus = Arc::new(Mutex::new(Vec::new()));
+        let busy = Arc::new(AtomicU64::new(35));
+        let sample = Arc::new(Mutex::new(ThermalSample { case_deci_c: Some(360), ..Default::default() }));
+        let (ui, _, sets) = mock_ui(
+            vec![
+                tn(300, SCHED_OTHER, UI_NICE, 0, "backboardd", "backboardd"),
+                tn(301, SCHED_OTHER, APP_NICE, 0, "Safari", "Safari"),
+            ],
+            None,
+        );
+        let boost = KgslBoost::with_floors_mode(
+            floors,
+            2500,
+            true,
+            Box::new(ClpcSysfs { writes: writes.clone(), bus: bus.clone(), busy: busy.clone(), sample: sample.clone() }),
+            false,
+            Some(ui),
+            true,
+        );
+        let k = &boost.inner;
+        let budget = 11_111_111u64; // 90 Hz
+        let t0 = 1_000_000_000u64;
+
+        // Touch-down immediately starts at Peak (443 MHz idx 0, Full bus, 768/512 UI).
+        k.touch_at(t0, false);
+        assert_eq!(*writes.lock().unwrap(), vec![0]);
+        assert_eq!(*bus.lock().unwrap(), vec![Some(ThermalTier::Full)]);
+        assert_eq!(*sets.lock().unwrap(), vec![(300, 768), (301, 512)]);
+
+        // Inside the 350 ms attack window, calm frames stay at Peak.
+        k.on_frame_deadline_at(t0 + 10_000_000, t0 + 13_000_000, budget, false);
+        k.watchdog_step(t0 + 300_000_000);
+        assert_eq!(*writes.lock().unwrap(), vec![0]);
+
+        // After attack window: 1st calm window (busy=35 <= 42) stays Peak; 2nd calm window steps Peak -> Mid.
+        k.watchdog_step(t0 + 400_000_000);
+        assert_eq!(*writes.lock().unwrap(), vec![0]);
+        k.watchdog_step(t0 + 660_000_000);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 1]);
+        assert_eq!(*bus.lock().unwrap().last().unwrap(), Some(ThermalTier::Warm));
+        assert_eq!(sets.lock().unwrap().iter().rev().take(2).copied().collect::<Vec<_>>(), vec![(301, 448), (300, 640)]);
+
+        // Further low load (busy=25 <= 32) for 2 calm windows steps Mid -> Low (orig idx 2, bus None, standby 320).
+        busy.store(25, Ordering::Relaxed);
+        k.watchdog_step(t0 + 920_000_000);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 1]);
+        k.watchdog_step(t0 + 1_180_000_000);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 1, 2]);
+        assert_eq!(*bus.lock().unwrap().last().unwrap(), None);
+
+        // A single frame exceeding 70% budget (9 ms > 7.77 ms) escalates Low -> Peak IMMEDIATELY!
+        k.on_frame_deadline_at(t0 + 1_200_000_000, t0 + 1_209_000_000, budget, false);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 1, 2, 0]);
+        assert_eq!(*bus.lock().unwrap().last().unwrap(), Some(ThermalTier::Full));
+
+        // Thermal clamp (Hot case = 46.5 C) overrides Peak and caps GPU to hot_idx (1) cleanly.
+        sample.lock().unwrap().case_deci_c = Some(465);
+        k.watchdog_step(t0 + 2_300_000_000);
+        assert_eq!(*writes.lock().unwrap().last().unwrap(), 1);
+
+        // Stop restores orig_idx (2) and bus None.
+        boost.stop();
+        assert_eq!(*writes.lock().unwrap().last().unwrap(), 2);
+        assert_eq!(*bus.lock().unwrap().last().unwrap(), None);
     }
 }

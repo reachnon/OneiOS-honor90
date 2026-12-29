@@ -630,6 +630,8 @@ fn restore_replaced_words(host_dir: &CStr) {
 const kSvcInsn: u32 = 0xD4001001; // svc #0x80
 const kMrsTpidrMask: u32 = 0xFFFFFFE0;
 const kMrsTpidrEl0: u32 = 0xD53BD040; // mrs xN, tpidr_el0
+const kMrsCntpctEl0: u32 = 0xD53BE020; // mrs xN, cntpct_el0 (traps SIGILL on Android EL0)
+const kMrsCntvctEl0: u32 = 0xD53BE040; // mrs xN, cntvct_el0 (native EL0 read, identical rate)
 const kMovFromXzr: u32 = 0xAA1F03E0; // mov xN, xzr
 
 // Darwin's TPIDR_EL0 has a 12-bit CPU index and the cluster above it. The
@@ -910,7 +912,13 @@ fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) -> Vec<Vec<(u64, u32)>> 
             || name == b"/usr/lib/system/libsystem_malloc.dylib"
             || name == b"/usr/lib/system/libdispatch.dylib"
             || name == b"/usr/lib/system/libsystem_pthread.dylib";
-        if !do_tpidr {
+        let do_cntpct = do_tpidr
+            || name == b"/usr/lib/system/libsystem_c.dylib"
+            || name == b"/System/Library/Frameworks/QuartzCore.framework/QuartzCore"
+            || name == b"/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation"
+            || name == b"/System/Library/Frameworks/Metal.framework/Metal"
+            || name == b"/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore";
+        if !do_cntpct {
             continue;
         }
 
@@ -919,8 +927,11 @@ fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) -> Vec<Vec<(u64, u32)>> 
         for (saddr, words) in code_sections(address) {
             for (i, &insn) in words.iter().enumerate() {
                 let site = saddr + i as u64 * 4;
-                if (insn & kMrsTpidrMask) == kMrsTpidrEl0 {
+                if do_tpidr && (insn & kMrsTpidrMask) == kMrsTpidrEl0 {
                     reads.push((site, insn & 31));
+                } else if (insn & kMrsTpidrMask) == kMrsCntpctEl0 {
+                    // Rewrite physical counter reads directly to EL0-readable virtual counter.
+                    word_patches.push((site, kMrsCntvctEl0 | (insn & 31)));
                 } else if do_svc && insn == kSvcInsn && words.get(i + 1).is_some_and(|&next| is_safe_svc_next(next)) {
                     // Keep sigreturn (184) and indirect syscall (0) on the SIGSYS path so Linux's
                     // rt_sigreturn restores all 31 GPRs (including live x17), FPCR/FPSR, and uc_sigmask.
@@ -1353,10 +1364,12 @@ pub fn reset_and_map_shared_cache(guest_dir: &CStr) {
 
 fn thread_read(insn: u32) -> Option<u32> {
     // The guest thread pointer lives in x18. Keep ThreadHost * out of
-    // the guest by returning zero for its TPIDR_EL0 read.
+    // the guest by returning zero for its TPIDR_EL0 read, and rewrite
+    // EL0-trapping CNTPCT_EL0 reads directly to CNTVCT_EL0.
     match insn & kMrsTpidrMask {
         0xD53BD060 => Some(0xAA1203E0 | (insn & 31)),
         kMrsTpidrEl0 => Some(kMovFromXzr | (insn & 31)),
+        kMrsCntpctEl0 => Some(kMrsCntvctEl0 | (insn & 31)),
         _ => None,
     }
 }
@@ -2201,12 +2214,14 @@ mod tests {
         let mut code = [
             0xD53BD060u32 | 8, // mrs x8, tpidrro_el0 -> mov x8, x18
             0xD53BD040u32 | 9, // mrs x9, tpidr_el0   -> mov x9, xzr
+            0xD53BE020u32 | 3, // mrs x3, cntpct_el0  -> mrs x3, cntvct_el0
             0xD503201Fu32,     // nop
         ];
         rewrite_tpidrro(code.as_mut_ptr() as u64, core::mem::size_of_val(&code) as u64);
         assert_eq!(code[0], 0xAA1203E0 | 8);
         assert_eq!(code[1], 0xAA1F03E0 | 9);
-        assert_eq!(code[2], 0xD503201F);
+        assert_eq!(code[2], 0xD53BE040 | 3);
+        assert_eq!(code[3], 0xD503201F);
     }
 
     #[test]
