@@ -175,6 +175,38 @@ Host tests cover doubling, saturation, emergency reuse, reset, bounded eviction
 and extension selection. Android linked, no device comparison yet. Check repeated
 `ikernel: jetsam:` paths and intervals, memory level and the return log together.
 
+## Guest memory priority queries
+
+`memorystatus_control` command 1 reports the size required or copies the effective
+priority, user data, footprint limit and state into the caller's buffer. A list has
+24-byte entries in priority-band order and excludes launchd and exited processes.
+A PID query also accepts an unreaped process and can copy the 128-byte layout with
+priority start time. Command 1 still returns the legacy size for that single-PID
+call. Both forms require guest root or the existing memorystatus entitlement.
+[XNU 12377.121.6 ABI](https://github.com/apple-oss-distributions/xnu/blob/xnu-12377.121.6/bsd/kern/kern_memorystatus.c#L6992-L7156)
+
+The Galaxy S22 Exynos reproduction showed launchd's priority-query warning before
+the exit it attributed to JETSAM. The command 1 stub used to return zero bytes
+successfully. The call that returned errno 78, the source of the JETSAM exit and
+the cause of the sign-in failure on the S22 remain unverified.
+[Galaxy S22 Exynos retest](https://github.com/akshaynexus/OneiOS/issues/677#issuecomment-8197240270)
+
+`runtime/ikernel/test-host.sh -- --test-threads=8` checks size queries, field layout,
+priority order, guest permissions, invalid buffers and unreaped PIDs.
+
+For a retest with a matching native runtime, set `ikernel-log=memorystatus` in
+the session configuration before boot. Match `ikernel: memorystatus_control`
+and `ikernel: jetsam exit` lines by guest PID with the iOS log. A successful
+command 1 single-PID copyout reports `result 24 errno 0`. A negative JETSAM
+sender denotes iKernel's own reaper. A positive sender denotes the guest PID
+that requested termination. Keep the existing `ikernel: jetsam:` memory readings
+with the exit trace. Remove the trace setting after capturing the session.
+
+On the Galaxy S24 Ultra (SM-S928B) with iOS 27.2.1, launchd queried several
+processes with command 1 and got `result 24 errno 0`, including an unreaped
+process after a `jetsam exit` with `sender -1`. Settings still returned the
+generic verification failure for the deliberately wrong password.
+
 ## Pseudoterminal ownership
 
 [iDroid #3836](https://github.com/tiann/iDroid/commit/af98ebaa)

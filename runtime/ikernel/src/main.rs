@@ -216,7 +216,7 @@ mod main_cpp {
     }
 
     fn usage() -> ! {
-        let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path] [-e KEY=VALUE]... [--guest-env K=V]... [--system-env K=V]... \
+        let msg = b"usage: ikernel --root DIR [--log trap,missing,load,vm,path,memorystatus] [-e KEY=VALUE]... [--guest-env K=V]... [--system-env K=V]... \
 [--phone-display WxH@SCALE] [--panel-port N] [--panel-socket PATH] [--audio-socket PATH] [--panel WxH[@PPI]] [--touch-rotate DEG] [--refresh HZ] \
 [--gpu SOCKET | --gpu-record FILE] [--gpu-not PROGRAM]... [--gpu-only PROGRAM]... \
 [--avc-decoder] [--hevc-decoder] [--vp9-decoder] [--av1-decoder] \
@@ -233,7 +233,7 @@ mod main_cpp {
 
     fn parse_log(s: &CStr) -> u32 {
         let mut m = 0u32;
-        let kNames: [(&[u8], Log); 8] = [
+        let kNames: [(&[u8], Log); 9] = [
             (b"trap", Log::kTrap),
             (b"missing", Log::kMissing),
             (b"load", Log::kLoad),
@@ -242,6 +242,7 @@ mod main_cpp {
             (b"enter", Log::kEnter),
             (b"caller", Log::kCaller),
             (b"frames", Log::kFrames),
+            (b"memorystatus", Log::kMemorystatus),
         ];
         // snprintf(buf, sizeof buf, "%s", s) into char buf[256], then strtok(buf, ","): empty tokens are skipped.
         let s = s.to_bytes();
@@ -254,6 +255,13 @@ mod main_cpp {
             }
         }
         m
+    }
+
+    #[test]
+    fn log_categories_enable_memorystatus() {
+        assert_eq!(parse_log(c""), 0);
+        assert_eq!(parse_log(c"memorystatus"), Log::kMemorystatus.0);
+        assert_eq!(parse_log(c"trap,memorystatus"), Log::kTrap.0 | Log::kMemorystatus.0);
     }
 
     /// Until the guest's handlers are in place: a system call the host's own seccomp filter rejects (an Android app's

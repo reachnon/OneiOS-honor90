@@ -2801,7 +2801,10 @@ given; `display=shm` is refused).
 | `ikernel-panel-port` | `27042` | the panel link's TCP port on 127.0.0.1; the audio link is the next one |
 | `ikernel-ppi` | `505` | the panel density iOS is told |
 | `ikernel-realtime` | `1` | the bounded realtime band for threads iOS marks realtime; `0` is the rollback |
-| `ikernel-log` | empty | ikernel's own `--log` mask |
+| `ikernel-log` | empty | ikernel's own `--log` mask; `memorystatus` enables guest memory-status traces |
+
+The `memorystatus` category records memory-status command results and confirmed JETSAM exits for
+[guest priority-query diagnosis](../runtime/ikernel/PORTING.md#guest-memory-priority-queries).
 
 ikernel's command line: `ikernel --root R --scratch S --panel-port P --panel WxH@PPI --refresh HZ --battery-socket
 S/battery.sock --torch-socket S/torch.sock [--gpu @oneios-ikernel-gpu] [--log M] /sbin/launchd`; no RAM size, CPU set

@@ -879,7 +879,7 @@ const MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB: u32 = 28;
 pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     *out = match n {
         B_memorystatus_available_memory => Sys::ok(crate::mig::self_limit_bytes_remaining()),
-        B_memorystatus_control if matches!(a[0] as u32, 2 | 14..=17 | 100) => {
+        B_memorystatus_control if matches!(a[0] as u32, proc::MEMORYSTATUS_GET_PRIORITY_LIST | 2 | 14..=17 | 100) => {
             proc::memorystatus_control(a[0] as u32, a[1] as i32, a[2] as u32, a[3], a[4])
         }
         B_memorystatus_control if a[0] as u32 == MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB => {
@@ -894,7 +894,7 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
         }
         B_memorystatus_control => {
             let cmd = a[0] as u32;
-            if cmd != 1 && cmd != 3 {
+            if cmd != 3 {
                 ilog!(kTrap, "  memorystatus_control cmd %u pid %d", cmd, a[1] as c_int);
             }
             Sys::ok(0)
@@ -1079,6 +1079,18 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
         B_task_read_for_pid | B_task_inspect_for_pid => Sys::fail(d::EPERM_),
         _ => return false,
     };
+    if n == B_memorystatus_control {
+        ilog!(
+            kMemorystatus,
+            "ikernel: memorystatus_control cmd %u caller %d pid %d buffer %llu result %llu errno %d",
+            a[0] as u32,
+            proc::self_pid(),
+            a[1] as i32,
+            a[4],
+            out.v0,
+            out.err
+        );
+    }
     true
 }
 

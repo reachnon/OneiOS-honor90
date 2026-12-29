@@ -10,6 +10,8 @@ const DEFER: u32 = 4;
 const LAUNCHING: u32 = 8;
 const DEFER_ALWAYS: u32 = 16;
 const SECOND: i64 = 1_000_000_000;
+const CONTROL_BUFFER_MAX: u64 = 65_536;
+pub(crate) const GET_PRIORITY_LIST: u32 = 1;
 
 #[derive(Clone, Copy, Default)]
 #[repr(C)]
@@ -105,6 +107,7 @@ pub(crate) fn dirty_control(pid: i32, flavor: c_int, value: u32) -> Sys {
 pub(super) struct Status {
     user_data: u64,
     idle_since: i64,
+    priority_started: u64,
     requested: i16,
     effective: i16,
     assertion: i16,
@@ -123,6 +126,10 @@ impl Dirty {
 }
 
 impl Status {
+    pub(super) fn begin_priority_band(&mut self) {
+        self.priority_started = crate::commpage::absolute_time();
+    }
+
     fn normalize(priority: i32) -> Result<i16, c_int> {
         match priority {
             -2 | 0..=20 => Ok(0),
@@ -151,6 +158,9 @@ impl Status {
         }
         if target == 0 && (!self.assigned || self.effective != 0) {
             self.idle_since = now
+        }
+        if !self.assigned || self.effective != target || self.head && target == 0 {
+            self.begin_priority_band();
         }
         self.effective = target;
         self.assigned = true;
@@ -218,6 +228,138 @@ fn cookie(blob: &[u8], off: usize) -> u64 {
     u64::from_ne_bytes(blob[off..off + 8].try_into().unwrap())
 }
 
+const PRIORITY_ENTRY_SIZE: usize = 24;
+const PRIORITY_ENTRY_V2_SIZE: usize = 128;
+
+struct PriorityEntry {
+    pid: i32,
+    priority: i32,
+    user_data: u64,
+    limit: i32,
+    state: u32,
+    started: u64,
+    idle_head: bool,
+}
+
+impl PriorityEntry {
+    fn new(p: &Proc, limit: i32) -> Self {
+        let (status, dirty) = (p.memstat, p.dirty);
+        let priority = match p.pid {
+            1 => 999, // XNU's internal priority for launchd.
+            _ if status.assigned => i32::from(status.effective),
+            _ => i32::from(status.requested()),
+        };
+        let tracked = dirty.flags & TRACKED != 0;
+        let idle_exit = dirty.flags & IDLE_EXIT != 0;
+        let asserted = status.assertion != 0;
+        let suspended = p.suspend_count.load(Ordering::Acquire) > 0 || p.held_since.load(Ordering::Acquire) > 0;
+        let active = if status.elevated && priority == 40 {
+            true
+        } else if tracked {
+            dirty.dirty() || (idle_exit && priority > 0)
+        } else if status.managed {
+            asserted
+        } else {
+            priority > 0
+        };
+        let flags = [
+            (suspended, 0x001),
+            (tracked, 0x008),
+            (idle_exit, 0x010),
+            (dirty.dirty(), 0x020),
+            (asserted, 0x040),
+            (active, 0x080),
+        ];
+        let mut state = flags.into_iter().filter(|&(set, _)| set).map(|(_, flag)| flag).fold(0, |a, b| a | b);
+        if status.relaunch != 0 {
+            state |= 0x100 << (status.relaunch - 1);
+        }
+        Self {
+            pid: p.pid,
+            priority,
+            user_data: status.user_data,
+            limit,
+            state,
+            started: status.priority_started,
+            idle_head: status.head && priority == 0,
+        }
+    }
+
+    fn legacy_bytes(&self) -> [u8; PRIORITY_ENTRY_SIZE] {
+        let mut bytes = [0; PRIORITY_ENTRY_SIZE];
+        bytes[..4].copy_from_slice(&self.pid.to_ne_bytes());
+        bytes[4..8].copy_from_slice(&self.priority.to_ne_bytes());
+        bytes[8..16].copy_from_slice(&self.user_data.to_ne_bytes());
+        bytes[16..20].copy_from_slice(&self.limit.to_ne_bytes());
+        bytes[20..24].copy_from_slice(&self.state.to_ne_bytes());
+        bytes
+    }
+}
+
+fn priority_list(t: *mut Table, pid: i32, addr: u64, len: u64) -> Sys {
+    if len > CONTROL_BUFFER_MAX {
+        return Sys::fail(d::EINVAL_);
+    }
+    let len = len as usize;
+    if pid != 0 {
+        if addr == 0 {
+            return Sys::ok(PRIORITY_ENTRY_SIZE as u64);
+        }
+        if !matches!(len, PRIORITY_ENTRY_SIZE | PRIORITY_ENTRY_V2_SIZE) {
+            return Sys::fail(d::EINVAL_);
+        }
+        let limit = crate::mig::default_task_limit_mb() as i32;
+        // SAFETY: the lock protects the lookup and snapshot, including unreaped zombies.
+        let entry = unsafe {
+            let _hold = shm::Hold::new(&(*t).lock);
+            let p = by_pid(t, pid);
+            if p.is_null() {
+                return Sys::fail(d::ESRCH_);
+            }
+            PriorityEntry::new(&*p, limit)
+        };
+        // XNU accepts either layout for a single PID and returns the legacy size for command 1.
+        let mut bytes = [0; PRIORITY_ENTRY_V2_SIZE];
+        bytes[..PRIORITY_ENTRY_SIZE].copy_from_slice(&entry.legacy_bytes());
+        bytes[PRIORITY_ENTRY_SIZE..32].copy_from_slice(&entry.started.to_ne_bytes());
+        if !trap::copy_out(addr, bytes.as_ptr().cast(), len) {
+            return Sys::fail(d::EFAULT_);
+        }
+        return Sys::ok(PRIORITY_ENTRY_SIZE as u64);
+    }
+
+    let limit = crate::mig::default_task_limit_mb() as i32;
+    let mut entries = Vec::new();
+    if addr != 0 {
+        entries.reserve_exact(kMaxProcs);
+    }
+    // SAFETY: walk the guest table under its lock. The snapshot is owned before copyout.
+    unsafe {
+        let _hold = shm::Hold::new(&(*t).lock);
+        let processes = (&(*t).procs).iter().filter(|p| p.used && !p.exited && p.pid > 1);
+        if addr == 0 {
+            return Sys::ok((processes.count() * PRIORITY_ENTRY_SIZE) as u64);
+        }
+        entries.extend(processes.map(|p| PriorityEntry::new(p, limit)));
+    }
+    let size = entries.len() * PRIORITY_ENTRY_SIZE;
+    if len < size {
+        return Sys::fail(d::EINVAL_);
+    }
+    entries.sort_unstable_by_key(|e| {
+        let (band, entered) = if e.idle_head { (-1, u64::MAX - e.started) } else { (e.priority, e.started) };
+        (band, entered, e.pid)
+    });
+    let mut bytes = Vec::with_capacity(size);
+    for entry in entries {
+        bytes.extend_from_slice(&entry.legacy_bytes());
+    }
+    if size != 0 && !trap::copy_out(addr, bytes.as_ptr().cast(), size) {
+        return Sys::fail(d::EFAULT_);
+    }
+    Sys::ok(size as u64)
+}
+
 pub(crate) fn control(cmd: u32, pid: i32, flags: u32, addr: u64, len: u64) -> Sys {
     let t = table_ptr();
     // SAFETY: inspect the caller under the process lock, copy guest buffers outside it.
@@ -227,13 +369,16 @@ pub(crate) fn control(cmd: u32, pid: i32, flags: u32, addr: u64, len: u64) -> Sy
             return Sys::fail(d::EPERM_);
         }
     }
+    if cmd == GET_PRIORITY_LIST {
+        return priority_list(t, pid, addr, len);
+    }
     let mut single = [0; 16];
     let mut group = Vec::new();
     if cmd == 100 {
         if flags & 8 == 0 {
             return Sys::ok(0);
         }
-        if addr == 0 || !(1..=65536).contains(&len) || len % 56 != 0 {
+        if addr == 0 || !(1..=CONTROL_BUFFER_MAX).contains(&len) || len % 56 != 0 {
             return Sys::fail(d::EINVAL_);
         }
         group.resize(len as usize, 0u8);
@@ -499,6 +644,75 @@ mod idle_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn priority_list_copies_complete_entries_in_band_order() {
+        let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        init_first(27);
+        let page = vm::test_guest_page();
+        let request = |pid, addr, len| {
+            let mut ctx = Ctx { uc: null_mut(), th: null_mut() };
+            crate::bsd::bsd(&mut ctx, crate::gen::B_memorystatus_control, &[1, pid, 0, addr, len])
+        };
+
+        // SAFETY: the test owns its guest page and synthetic process table.
+        unsafe {
+            let addr = page + 1;
+            let bytes = addr as *mut u8;
+            let read_i32 = |i| bytes.add(i).cast::<i32>().read_unaligned();
+            let read_u64 = |i| bytes.add(i).cast::<u64>().read_unaligned();
+            let processes = &mut (*table_ptr()).procs;
+            for (slot, pid, priority, head) in
+                [(1, 31, 0, false), (2, 33, 0, true), (3, 30, 60, false), (4, 34, 40, false), (5, 1, 0, false)]
+            {
+                let p = &mut processes[slot];
+                p.used = true;
+                p.pid = pid;
+                p.memstat = Status { assigned: true, effective: priority, head, ..Status::default() };
+            }
+            processes[4].exited = true;
+            processes[3].memstat.user_data = 0x5432_10ab_cdef_9876;
+            processes[3].memstat.priority_started = 1234;
+            processes[3].dirty = Dirty { flags: TRACKED | IDLE_EXIT, own: true, ..Dirty::default() };
+            processes[3].suspend_count.store(1, Ordering::Relaxed);
+
+            assert_eq!(request(99, 0, 0), Sys::ok(24));
+            assert_eq!(request(99, addr, 24), Sys::fail(d::ESRCH_));
+            assert_eq!(request(30, addr, 23), Sys::fail(d::EINVAL_));
+            assert_eq!(request(30, 0, 65_537), Sys::fail(d::EINVAL_));
+            assert_eq!(request(30, u64::MAX, 24), Sys::fail(d::EFAULT_));
+            assert_eq!(request(34, addr, 24), Sys::ok(24)); // Unreaped PID remains queryable.
+            assert_eq!(read_i32(0), 34);
+            assert_eq!(request(1, addr, 24), Sys::ok(24));
+            assert_eq!(read_i32(4), 999);
+
+            bytes.write_bytes(0xa5, 129);
+            assert_eq!(request(30, addr, 24), Sys::ok(24));
+            assert_eq!((read_i32(0), read_i32(4)), (30, 60));
+            assert_eq!(read_u64(8), 0x5432_10ab_cdef_9876);
+            assert_eq!(read_i32(16), crate::mig::default_task_limit_mb() as i32);
+            assert_eq!(read_i32(20), 0x0b9);
+            assert_eq!(bytes.add(24).read(), 0xa5);
+            assert_eq!(request(30, addr, 128), Sys::ok(24));
+            assert_eq!(read_u64(24), 1234);
+            assert!((32..128).all(|i| bytes.add(i).read() == 0));
+            assert_eq!(bytes.add(128).read(), 0xa5);
+
+            assert_eq!(request(0, 0, 0), Sys::ok(96));
+            assert_eq!(request(0, addr, 95), Sys::fail(d::EINVAL_));
+            assert_eq!(read_i32(0), 30);
+            assert_eq!(request(0, addr, 97), Sys::ok(96));
+            assert_eq!([0, 24, 48, 72].map(read_i32), [33, 31, 30, 27]);
+            assert_eq!(read_i32(4), 0); // Idle-head placement is separate from reported priority.
+
+            (*self_ptr()).cred.euid = 501;
+            assert_eq!(request(0, 0, 0), Sys::fail(d::EPERM_));
+            (*self_ptr()).memorystatus_entitled = true;
+            assert_eq!(request(30, addr, 24), Sys::ok(24));
+            libc::munmap(page as *mut c_void, vm::kPage as usize);
+        }
+    }
 
     #[test]
     fn jetsam_launch_dirty_and_inactive_transitions() {

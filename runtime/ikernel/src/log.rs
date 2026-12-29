@@ -27,6 +27,7 @@ impl Log {
     pub const kCaller: Log = Log(1 << 6); // with trap: the guest return address of each call
     pub const kFrames: Log = Log(1 << 7); // the display: swaps a second and how long each waited for its picture;
                                           // a moving finger's samples a second and how they were spaced
+    pub const kMemorystatus: Log = Log(1 << 10); // memory status requests and confirmed jetsam exits
 }
 
 // Silent by default (pass --log missing,trap,... to enable): unbuffered kMissing writes
@@ -51,7 +52,12 @@ pub fn log_program(base: &CStr) {
     if g_full.load(Ordering::Relaxed) == 0 {
         g_full.store(g_log_mask.load(Ordering::Relaxed), Ordering::Relaxed);
     }
-    const kDetail: u32 = Log::kTrap.0 | Log::kEnter.0 | Log::kVm.0 | Log::kPath.0 | Log::kCaller.0;
+    const kDetail: u32 = Log::kTrap.0
+        | Log::kEnter.0
+        | Log::kVm.0
+        | Log::kPath.0
+        | Log::kCaller.0
+        | Log::kMemorystatus.0;
     let base = base.to_bytes();
     let only = cbuf(only).to_bytes();
     let mut matched = false;
