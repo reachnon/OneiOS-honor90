@@ -839,8 +839,14 @@ do_start() {
             # trigger a NULL vertex-buffer dereference in QuartzCore (0x18439cb7c) on iOS 27.2.1,
             # and CA_DISABLE_THROTTLE=1 without frame-info phase-lock causes swap-queue backlog
             # during Today View -> Home transitions plus 90 fps idle redraws.
-            # Keep only the verified crash-free 4x heap expansion (~45 MiB transient + persistent).
+            # Keep the verified crash-free 4x heap expansion (~45 MiB transient + persistent)
+            # plus verified Liquid Glass compositor cuts (10 Hz luma compute while keeping
+            # filtered luma enabled, and disabling Apple TBDR in-place/tile shaders that cause
+            # GMEM render-pass restarts on Adreno 644 Turnip: -90% boot restarts, -44..62% active).
             CA_ENV_DEFAULT="CA_TRANSIENT_HEAP_FACTOR=4;CA_PERSISTENT_HEAP_FACTOR=4"
+            if [ "${HONOR90_GLASS_OPT:-1}" != "0" ]; then
+                CA_ENV_DEFAULT="${CA_ENV_DEFAULT};CA_BACKDROP_LUMA_RATE_OVERRIDE=0.10;CA_DISABLE_INPLACE_SHADERS=1;CA_DISABLE_TILE_SHADERS=1"
+            fi
             CA_ENV_VAL="${HONOR90_CA_ENV-$CA_ENV_DEFAULT}"
             if [ -n "$CA_ENV_VAL" ] && [ "$CA_ENV_VAL" != "none" ]; then
                 export IKERNEL_CA_ENV="$CA_ENV_VAL"
@@ -856,6 +862,9 @@ do_start() {
             SKIP_RT_ZERO="${HONOR90_SKIP_PRIVATE_RT_ZERO:-2}"
             if [ -n "$SKIP_RT_ZERO" ] && [ "$SKIP_RT_ZERO" != "0" ]; then
                 export M2V_SKIP_PRIVATE_RT_ZERO="$SKIP_RT_ZERO"
+            fi
+            if [ -n "${HONOR90_TRACE_PASSES:-}" ] && [ "${HONOR90_TRACE_PASSES:-0}" != "0" ]; then
+                export M2V_TRACE_PASSES="$HONOR90_TRACE_PASSES"
             fi
             if [ -n "${HONOR90_HOME_CACHE:-}" ]; then
                 export IKERNEL_HOME_CACHE="$HONOR90_HOME_CACHE"
@@ -882,6 +891,19 @@ do_start() {
                 export IKERNEL_HEIC_VT="$HONOR90_HEIC_VT"
                 export ONEIOS_HEIC_VT="$HONOR90_HEIC_VT"
             fi
+            if [ -n "${HONOR90_GLASS_OPT:-}" ]; then
+                export IKERNEL_GLASS_OPT="$HONOR90_GLASS_OPT"
+                export ONEIOS_GLASS_OPT="$HONOR90_GLASS_OPT"
+            fi
+            if [ "${HONOR90_GLASS_LOG:-0}" = "1" ]; then
+                export ONEIOS_GLASS_LOG=1
+            fi
+            for gl_sub in SCALE MIP_CUT RADIUS MAX_BLUR GROUP_OP BLUR NO_ABERR NO_BLEED; do
+                eval "gl_val=\${HONOR90_GLASS_${gl_sub}:-}"
+                if [ -n "$gl_val" ]; then
+                    export "ONEIOS_GLASS_${gl_sub}=$gl_val"
+                fi
+            done
             if [ "${HONOR90_GPU_WARMUP:-auto}" != "0" ]; then
                 if [ -n "${HONOR90_GPU_WARMUP_DIR:-}" ]; then
                     export REIMS_VGPU_PRECOMPILE="$HONOR90_GPU_WARMUP_DIR"

@@ -706,7 +706,7 @@ fn only_matches(gpath: &CStr) -> bool {
     only_buf[0] == 0 || program_matches(gpath.to_bytes(), cbuf(only_buf).to_bytes())
 }
 
-const kGuestEnvCap: usize = 40;
+const kGuestEnvCap: usize = 48;
 
 fn is_program_base(path: &[u8], target: &[u8]) -> bool {
     program_base(path) == target
@@ -865,6 +865,17 @@ fn guest_env(gpath: &CStr, out: &mut [*const c_char; kGuestEnvCap]) -> usize {
             }
         }
     }
+    if wants_glass_opt_dylib(gpath.to_bytes(), true).is_some() {
+        for entry in glass_opt_forwarded_envs() {
+            let bytes = entry.as_bytes();
+            if let Some(eq) = bytes.iter().position(|&b| b == b'=') {
+                if !env_has_key(&out[..n], &bytes[..=eq]) && n < out.len() {
+                    out[n] = entry.as_ptr();
+                    n += 1;
+                }
+            }
+        }
+    }
     n
 }
 
@@ -913,6 +924,38 @@ fn kb_cache_log_env() -> Option<&'static CString> {
             CString::new(format!("ONEIOS_KB_CACHE_LOG={trimmed}")).ok()
         })
         .as_ref()
+}
+
+fn glass_opt_forwarded_envs() -> &'static [CString] {
+    static ENTRIES: OnceLock<Vec<CString>> = OnceLock::new();
+    ENTRIES.get_or_init(|| {
+        const KEYS: &[&str] = &[
+            "ONEIOS_GLASS_OPT",
+            "ONEIOS_GLASS_SCALE",
+            "ONEIOS_GLASS_MIP_CUT",
+            "ONEIOS_GLASS_RADIUS",
+            "ONEIOS_GLASS_MAX_BLUR",
+            "ONEIOS_GLASS_GROUP_OP",
+            "ONEIOS_GLASS_BLUR",
+            "ONEIOS_GLASS_NO_ABERR",
+            "ONEIOS_GLASS_NO_BLEED",
+            "ONEIOS_GLASS_LOG",
+        ];
+        let mut out = Vec::new();
+        for key in KEYS {
+            let Ok(val) = std::env::var(key) else {
+                continue;
+            };
+            let trimmed = val.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(entry) = CString::new(format!("{key}={trimmed}")) {
+                out.push(entry);
+            }
+        }
+        out
+    })
 }
 
 static g_ca_extra_env_logged: AtomicBool = AtomicBool::new(false);
@@ -1012,13 +1055,17 @@ const kHomeCacheDylibPath: &CStr = c"/usr/local/lib/liboneios-home-cache.dylib";
 const kKbCacheDylibPath: &CStr = c"/usr/local/lib/liboneios-kb-cache.dylib";
 // Optional CMPhoto HEIC VideoToolbox software decode shim for UIKit apps.
 const kHeicVtDylibPath: &CStr = c"/usr/local/lib/liboneios-heic-vt.dylib";
+// Optional system-wide Liquid Glass backdrop caching & animation optimization dylib.
+const kGlassOptDylibPath: &CStr = c"/usr/local/lib/liboneios-glass-opt.dylib";
 // Managed Camera.app zoom shim; only supported-model preparation installs this file.
 const kCameraZoomDylibPath: &CStr = c"/usr/local/lib/liboneios-camera-zoom.dylib";
 const kDyldInsertPrefix: &[u8] = b"DYLD_INSERT_LIBRARIES=";
+const kMaxServiceDylibs: usize = 6;
 static g_ultra_island_logged: AtomicBool = AtomicBool::new(false);
 static g_home_cache_logged: AtomicBool = AtomicBool::new(false);
 static g_kb_cache_logged: AtomicBool = AtomicBool::new(false);
 static g_heic_vt_logged: AtomicBool = AtomicBool::new(false);
+static g_glass_opt_logged: AtomicBool = AtomicBool::new(false);
 
 // xnuhost publishes this only with both session mounts in place. Resolve it once before fork.
 // Keep the catalog client separate from account authentication, provisioning and protected media.
@@ -1103,6 +1150,7 @@ struct CompatAvail {
     home_cache: bool,
     kb_cache: bool,
     heic_vt: bool,
+    glass_opt: bool,
 }
 
 fn guest_regular_file_exists(cpath: &CStr) -> bool {
@@ -1126,7 +1174,7 @@ fn classify_service_dylibs(
     sapd_on: bool,
     compat_on: bool,
     avail: CompatAvail,
-    out: &mut [&'static [u8]; 4],
+    out: &mut [&'static [u8]; kMaxServiceDylibs],
 ) -> usize {
     let mut n = 0usize;
     let mut matched_primary = false;
@@ -1236,10 +1284,16 @@ fn classify_service_dylibs(
             n += 1;
         }
     }
+    if n < out.len() {
+        if let Some(glass) = wants_glass_opt_dylib(path, avail.glass_opt) {
+            out[n] = glass;
+            n += 1;
+        }
+    }
     n
 }
 
-fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 4]) -> usize {
+fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kMaxServiceDylibs]) -> usize {
     let path = program.to_bytes();
     let sapd_on = NATIVE_SAPD.load(Ordering::Relaxed);
     let compat_on = APPLEID_COMPAT.load(Ordering::Relaxed);
@@ -1254,6 +1308,7 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 4]) -> usize {
         home_cache: is_program_base(path, b"SpringBoard") && home_cache_enabled() && home_cache_dylib_exists(),
         kb_cache: wants_kb_cache_dylib(path, true).is_some() && kb_cache_enabled() && kb_cache_dylib_exists(),
         heic_vt: wants_heic_vt_dylib(path, true).is_some() && heic_vt_enabled() && heic_vt_dylib_exists(),
+        glass_opt: wants_glass_opt_dylib(path, true).is_some() && glass_opt_enabled() && glass_opt_dylib_exists(),
     };
     let n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
     if n != 0 {
@@ -1266,12 +1321,16 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; 4]) -> usize {
         if out[..n].contains(&kHeicVtDylibPath.to_bytes()) && !g_heic_vt_logged.swap(true, Ordering::Relaxed) {
             logf!("ikernel: heic-vt: injecting /usr/local/lib/liboneios-heic-vt.dylib into UIKit apps (first: %s)", program.as_ptr());
         }
+        if out[..n].contains(&kGlassOptDylibPath.to_bytes()) && !g_glass_opt_logged.swap(true, Ordering::Relaxed) {
+            logf!("ikernel: glass-opt: injecting /usr/local/lib/liboneios-glass-opt.dylib into UIKit apps (first: %s)", program.as_ptr());
+        }
         if sapd_on
             && out[0] != kCameraZoomDylibPath.to_bytes()
             && out[0] != kUltraIslandDylibPath.to_bytes()
             && out[0] != kHomeCacheDylibPath.to_bytes()
             && out[0] != kKbCacheDylibPath.to_bytes()
             && out[0] != kHeicVtDylibPath.to_bytes()
+            && out[0] != kGlassOptDylibPath.to_bytes()
         {
             logf!("ikernel: sapd-compat: injecting %zu shim(s) into %s", n, program.as_ptr());
         }
@@ -1319,6 +1378,19 @@ fn wants_heic_vt_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
     let is_uikit_app = find(path, b".app/").is_some() && find(path, b".appex/").is_none();
     let is_webkit_media = matches!(program_base(path), b"com.apple.WebKit.WebContent" | b"com.apple.WebKit.GPU");
     (is_uikit_app || is_webkit_media).then_some(kHeicVtDylibPath.to_bytes())
+}
+
+fn glass_opt_enabled() -> bool {
+    std::env::var("IKERNEL_GLASS_OPT").map(|v| v != "0").unwrap_or(true)
+}
+
+fn glass_opt_dylib_exists() -> bool {
+    guest_regular_file_exists(kGlassOptDylibPath)
+}
+
+fn wants_glass_opt_dylib(path: &[u8], exists: bool) -> Option<&'static [u8]> {
+    (exists && find(path, b".app/").is_some() && find(path, b".appex/").is_none())
+        .then_some(kGlassOptDylibPath.to_bytes())
 }
 
 fn ultra_island_dylib_exists() -> bool {
@@ -3363,7 +3435,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(a[3], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 4] = [b"", b"", b"", b""];
+    let mut dylib_slots: [&'static [u8]; kMaxServiceDylibs] = [b""; kMaxServiceDylibs];
     let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: a[4] is guest envp; added[..nadded] are valid C strings.
@@ -3892,7 +3964,7 @@ pub fn execve(_c: &mut Ctx, a: &[u64]) -> Sys {
     let argv = unsafe { script_argv(copy_strings(a[1], &[]), &target) };
     let mut added: [*const c_char; kGuestEnvCap] = [null(); kGuestEnvCap];
     let nadded = guest_env(effective_gpath, &mut added);
-    let mut dylib_slots: [&'static [u8]; 4] = [b"", b"", b"", b""];
+    let mut dylib_slots: [&'static [u8]; kMaxServiceDylibs] = [b""; kMaxServiceDylibs];
     let ndylibs = service_dylibs(effective_gpath, &mut dylib_slots);
     let inserts = &dylib_slots[..ndylibs];
     // SAFETY: a[2] is guest envp; added[..nadded] are valid C strings.
@@ -5942,8 +6014,9 @@ pub(crate) mod tests {
             home_cache: true,
             kb_cache: false,
             heic_vt: false,
+            glass_opt: false,
         };
-        let mut slots: [&'static [u8]; 4] = [b"", b"", b"", b""];
+        let mut slots: [&'static [u8]; kMaxServiceDylibs] = [b""; kMaxServiceDylibs];
 
         // Store + Apple ID daemons get colon-joined Mescal + AppleID shims, and the opt-in store-download env.
         for path in [
@@ -6959,32 +7032,42 @@ pub(crate) mod tests {
             home_cache: true,
             kb_cache: true,
             heic_vt: true,
+            glass_opt: true,
         };
-        let mut slots: [&'static [u8]; 4] = [b"", b"", b"", b""];
+        let mut slots: [&'static [u8]; kMaxServiceDylibs] = [b""; kMaxServiceDylibs];
         assert_eq!(
             classify_service_dylibs(b"/Applications/AppStore.app/AppStore", true, true, all, &mut slots),
-            4
+            5
         );
         assert_eq!(slots[0], kMescalDylibPath.to_bytes());
         assert_eq!(slots[1], kAppleIdDylibPath.to_bytes());
         assert_eq!(slots[2], kKbCacheDylibPath.to_bytes());
         assert_eq!(slots[3], kHeicVtDylibPath.to_bytes());
+        assert_eq!(slots[4], kGlassOptDylibPath.to_bytes());
 
         assert_eq!(
             classify_service_dylibs(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", true, true, all, &mut slots),
-            4
+            5
         );
         assert_eq!(slots[0], kUltraIslandDylibPath.to_bytes());
         assert_eq!(slots[1], kHomeCacheDylibPath.to_bytes());
         assert_eq!(slots[2], kKbCacheDylibPath.to_bytes());
         assert_eq!(slots[3], kHeicVtDylibPath.to_bytes());
+        assert_eq!(slots[4], kGlassOptDylibPath.to_bytes());
 
         assert_eq!(
             classify_service_dylibs(b"/Applications/MobileSafari.app/MobileSafari", true, true, all, &mut slots),
-            2
+            3
         );
         assert_eq!(slots[0], kKbCacheDylibPath.to_bytes());
         assert_eq!(slots[1], kHeicVtDylibPath.to_bytes());
+        assert_eq!(slots[2], kGlassOptDylibPath.to_bytes());
+
+        assert_eq!(
+            wants_glass_opt_dylib(b"/Applications/Weather.app/PlugIns/WeatherWidget.appex/WeatherWidget", true),
+            None
+        );
+        assert_eq!(wants_glass_opt_dylib(b"/usr/libexec/backboardd", true), None);
 
         assert_eq!(
             wants_heic_vt_dylib(
