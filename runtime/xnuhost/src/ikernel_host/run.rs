@@ -20,7 +20,7 @@ use std::sync::Arc;
 use onebridges::hw::host_device::host_read;
 use xh_core::{loge, logi};
 
-use super::bridge::{Bridge, Paths, TorchMode};
+use super::bridge::{Bridge, Paths, ReturnHook, TorchMode};
 use super::childlog::{self, Event};
 use super::control_link::{self, ControlLink, Display as ControlDisplay, Reports as ControlReports};
 use super::gpu_warmup;
@@ -374,9 +374,13 @@ pub fn main(config: &Config) -> i32 {
         .find(|(prefix, _)| model.starts_with(*prefix))
         .map(|(_, name)| format!("{name} ({model})"))
         .unwrap_or_else(|| if model.is_empty() { config.host_device.clone() } else { model.clone() });
-    let session = Path::new(&config.session).to_owned();
-    let on_return = (!config.session.is_empty()).then(|| {
-        Box::new(move || control_link::request_session_return(&session)) as Box<dyn Fn() -> std::io::Result<()> + Send>
+    let return_hook = (!config.session.is_empty()).then(|| {
+        let session = Path::new(&config.session).to_owned();
+        ReturnHook(Arc::new(move || control_link::request_session_return(&session)))
+    });
+    let on_return = return_hook.as_ref().map(|hook| {
+        let cb = hook.0.clone();
+        Box::new(move || cb()) as Box<dyn Fn() -> std::io::Result<()> + Send>
     });
     let mut control = match ControlLink::start(
         Path::new(&s.root),
@@ -440,6 +444,8 @@ pub fn main(config: &Config) -> i32 {
         s24_ultra: model.starts_with("SM-S928"),
         s25_ultra,
         honor_90: config.host.as_ref().is_some_and(|h| h.0.name == "honor-90") || model.starts_with("REA-"),
+        takeover: config.session_mode == crate::config::SessionMode::Takeover,
+        on_return: return_hook,
         touch_wake: super::touch::WakePolicy::for_host(
             config.touch_wake_gesture && super::touch::wake_gesture_policy_from_env(),
             &model,

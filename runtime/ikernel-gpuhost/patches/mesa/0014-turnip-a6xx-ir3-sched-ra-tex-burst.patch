@@ -1,3 +1,7 @@
+From: Honor90 Port <honor90@localhost>
+Date: Mon, 28 Dec 2026 13:01:00 +0100
+Subject: [PATCH] turnip: a6xx ir3 sched pressure, RA retry, and separable blur tex burst
+
 diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
 index e42660f..77ed824 100644
 --- a/src/freedreno/ir3/ir3_compiler.c

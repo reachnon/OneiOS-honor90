@@ -77,6 +77,8 @@ pub struct ThreadHost {
     // Published with a suspended pthread's port. Its final resume clears
     // eligibility under the same guard used to hand vouchers to a peer.
     unstarted: AtomicBool,
+    /// Stable guest CPU number for this thread, including a reused host block.
+    pub(crate) cpu_register: u64,
 }
 
 impl ThreadHost {
@@ -1634,6 +1636,7 @@ pub fn thread_prepare() -> *mut ThreadHost {
         core::ptr::write_bytes(th.cast::<u8>(), 0, offset_of!(ThreadHost, fast_q));
         (*th).thread_port_key.store(0, Ordering::Relaxed);
         (*th).unstarted.store(false, Ordering::Relaxed);
+        (*th).cpu_register = crate::loader::next_cpu_register();
         (*th).fast_uc.uc_mcontext.fault_address = 0;
         (*th).magic = ThreadHost::kMagic;
         (*th).host_x18 = x18;

@@ -13,7 +13,7 @@
 //! copies. A run of them comes from a memory file instead, mapped privately and executable.
 
 use super::{
-    alloc_trampoline_near, cbuf, code_sections, encode_b, g_cache_dir, kMrsTpidrEl0, keep_with_cache, map_code,
+    alloc_in_span, cbuf, code_sections, encode_b, g_cache_dir, kMovFromXzr, kMrsTpidrEl0, keep_with_cache, map_code,
     patch_pages_words, vm, CacheDir, Global, ThreadHost,
 };
 use crate::features::{on, Feature};
@@ -118,25 +118,31 @@ fn read_index(dir: &core::ffi::CStr, map: &ExecMap) -> Option<Vec<(u64, u32)>> {
     parse_index(&b, map)
 }
 
-/// The stub at `at` for the read of the thread pointer into x`rd` at `site`, and the site's branch to it. Nothing but
-/// x`rd` changes.
-fn emit_stub(at: u64, site: u64, rd: u32) -> Option<([u32; 3], u32)> {
-    const OFF: u32 = core::mem::offset_of!(ThreadHost, tsd) as u32;
-    const _: () = assert!(OFF % 8 == 0 && OFF / 8 < 4096);
+const TSD_OFFSET: u32 = core::mem::offset_of!(ThreadHost, tsd) as u32;
+const CPU_OFFSET: u32 = core::mem::offset_of!(ThreadHost, cpu_register) as u32;
+const _: () = assert!(TSD_OFFSET % 8 == 0 && TSD_OFFSET / 8 < 4096);
+const _: () = assert!(CPU_OFFSET % 8 == 0 && CPU_OFFSET / 8 < 4096);
+
+/// Read one ThreadHost field. Only the destination changes. Register 31
+/// as a load base would mean SP, not the result of the preceding MRS.
+fn emit_stub(at: u64, site: u64, rd: u32, offset: u32) -> Option<([u32; 3], u32)> {
+    if rd >= 31 {
+        return None;
+    }
     let (mut there, mut back) = (0, 0);
     if !encode_b(site, at, &mut there) || !encode_b(at + 8, site + 4, &mut back) {
         return None;
     }
-    let load = 0xF9400000 | ((OFF / 8) << 10) | (rd << 5) | rd; // ldr xN, [xN, #tsd]
+    let load = 0xF9400000 | ((offset / 8) << 10) | (rd << 5) | rd; // ldr xN, [xN, #offset]
     Some(([kMrsTpidrEl0 | rd, load, back], there))
 }
 
 /// The code of a stub region at `region` for `sites`, and the sites' branches. None: one is out of reach.
-fn stub_region(region: u64, sites: &[(u64, u32)]) -> Option<(Vec<u8>, Vec<(u64, u32)>)> {
+fn stub_region(region: u64, sites: &[(u64, u32)], offset: u32) -> Option<(Vec<u8>, Vec<(u64, u32)>)> {
     let mut code = Vec::with_capacity(sites.len() * STUB_BYTES);
     let mut branches = Vec::with_capacity(sites.len());
     for &(site, rd) in sites {
-        let (stub, branch) = emit_stub(region + code.len() as u64, site, rd)?;
+        let (stub, branch) = emit_stub(region + code.len() as u64, site, rd, offset)?;
         stub.iter().for_each(|w| code.extend_from_slice(&w.to_le_bytes()));
         branches.push((site, branch));
     }
@@ -210,24 +216,54 @@ fn map_run(patches: &[(u64, u32)], bounds: &vm::Range, keep: &vm::Range) -> bool
     true
 }
 
+// A free gap may be over 120 MiB away. Check both branches of every stub
+// before changing any site or retaining a region across exec.
+fn host_reads(sites: &[(u64, u32)], offset: u32) -> Option<Vec<(u64, u32)>> {
+    let (first, last) = (sites.first()?, sites.last()?);
+    // SAFETY: cache setup is single-threaded.
+    if unsafe { *super::g_nro_ranges.get() } >= super::kMaxRoRanges {
+        return None;
+    }
+    let len = vm::round_up((sites.len() * STUB_BYTES) as u64);
+    let region = alloc_in_span(first.0, last.0 + 4, len, vm::kSharedRegionBase, vm::kNestingStart, 1 << 27);
+    if region == 0 {
+        return None;
+    }
+    let (code, branches) = stub_region(region, sites, offset)?;
+    if !map_code(region, &code, len) {
+        return None;
+    }
+    keep_with_cache(region, len);
+    Some(branches)
+}
+
+// Images may be too far apart to share a stub region. An unreachable
+// image must still return zero rather than exposing ThreadHost pointers.
+pub(super) fn patch_cpu_reads(images: &[Vec<(u64, u32)>]) {
+    let mut words = Vec::new();
+    let mut zero = 0usize;
+    for sites in images {
+        if let Some(branches) = host_reads(sites, CPU_OFFSET) {
+            words.extend(branches);
+        } else {
+            zero += sites.len();
+            words.extend(sites.iter().map(|&(pc, rd)| (pc, kMovFromXzr | rd)));
+        }
+    }
+    patch_pages_words(&mut words);
+    ilog!(kLoad, "patched %zu tpidr_el0 reads in shared cache, %zu of them to 0", words.len(), zero);
+}
+
 /// Gives each of `sites` (sorted) its stub, in one region or, where no free range is near all of them, in several.
 /// Returns how many have one.
 fn patch(sites: &[(u64, u32)], map: Option<&ExecMap>, keep: &vm::Range) -> usize {
-    let (Some(first), Some(last)) = (sites.first(), sites.last()) else { return 0 };
-    let len = vm::round_up((sites.len() * STUB_BYTES) as u64);
-    let region = alloc_trampoline_near(first.0, last.0 + 4, len);
-    let made = (region != 0).then(|| stub_region(region, sites)).flatten();
-    let Some((code, branches)) = made else {
+    let Some(branches) = host_reads(sites, TSD_OFFSET) else {
         if sites.len() < 64 {
             return 0;
         }
         let (a, b) = sites.split_at(sites.len() / 2);
         return patch(a, map, keep) + patch(b, map, keep);
     };
-    if !map_code(region, &code, len) {
-        return 0;
-    }
-    keep_with_cache(region, len);
     let mut left = Vec::new();
     match map {
         Some(map) => {
@@ -327,14 +363,29 @@ mod tests {
     #[test]
     fn a_stub_changes_the_read_s_register_only() {
         let (site, at) = (0x1_8000_1000u64, 0x1_8400_0000u64);
-        let (stub, there) = emit_stub(at, site, 9).unwrap();
+        let (stub, there) = emit_stub(at, site, 9, TSD_OFFSET).unwrap();
         let target = |pc: u64, w: u32| pc.wrapping_add_signed(i64::from((w << 6) as i32 >> 6) * 4);
         assert_eq!((there >> 26, target(site, there)), (5, at));
         // mrs x9, tpidr_el0; ldr x9, [x9, #16]; b site + 4
         assert_eq!(stub[..2], [0xD53BD049, 0xF9400929]);
         assert_eq!((stub[2] >> 26, target(at + 8, stub[2])), (5, site + 4));
-        assert_eq!(emit_stub(site + (1 << 27), site, 9), None);
-        assert_eq!(stub_region(at, &[(site, 1), (site + 8, 2)]).unwrap().0.len(), 24);
+        assert_eq!(emit_stub(site + (1 << 27), site, 9, TSD_OFFSET), None);
+        assert_eq!(stub_region(at, &[(site, 1), (site + 8, 2)], TSD_OFFSET).unwrap().0.len(), 24);
+    }
+
+    #[test]
+    fn cpu_stubs_use_the_typed_offset_and_check_both_branches() {
+        let site = 0x1_8010_0000;
+        let at = site + (125 << 20);
+        let (stub, _) = emit_stub(at, site, 10, CPU_OFFSET).unwrap();
+        assert_eq!(stub[0], kMrsTpidrEl0 | 10);
+        assert_eq!(stub[1] & !(0xfff << 10), 0xf940_014a);
+        assert_eq!(((stub[1] >> 10) & 0xfff) as usize * 8, core::mem::offset_of!(ThreadHost, cpu_register));
+        assert_eq!(emit_stub(at, site, 31, CPU_OFFSET), None);
+        assert_eq!(emit_stub(site + (1 << 27), site, 9, CPU_OFFSET), None);
+        let sites = [(site, 1), (site + 8, 31)];
+        assert!(stub_region(at, &sites, CPU_OFFSET).is_none());
+        assert_eq!(sites, [(site, 1), (site + 8, 31)], "fallback needs the original registers");
     }
 
     #[test]

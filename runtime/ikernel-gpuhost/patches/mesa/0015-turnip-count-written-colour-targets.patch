@@ -1,0 +1,35 @@
+From: OneiOS <oneios@localhost>
+Date: Tue, 22 Dec 2026 04:28:19 -0800
+Subject: [PATCH] turnip: count colour targets up to the last one a draw writes
+
+iOS attaches two more colour targets to nearly every full-screen pass and
+most draws write only the first. The blend state still counted all three.
+On the Adreno 730 a counted target costs fill rate even with an empty
+write mask: a plain full-screen draw took 2.5 times as long with two.
+
+Count targets up to the last one the draw writes. A target below it keeps
+its place and its own write mask. Alpha-to-coverage keeps counting every
+target because it needs one to be there.
+
+Ported from upstream OneiOS b8c366fb6 for Honor 90 Adreno 644 (FD644).
+
+diff --git a/src/freedreno/vulkan/tu_pipeline.cc b/src/freedreno/vulkan/tu_pipeline.cc
+index 0b58e9adfd13..4c837603a6aa 100644
+--- a/src/freedreno/vulkan/tu_pipeline.cc
++++ b/src/freedreno/vulkan/tu_pipeline.cc
+@@ -3416,8 +3416,14 @@ tu6_emit_blend(struct tu_cs *cs,
+       if (cal->color_map[i] == MESA_VK_ATTACHMENT_UNUSED)
+          continue;
+       unsigned remapped_idx = cal->color_map[i];
+-      num_remapped_rts = MAX2(num_remapped_rts, remapped_idx + 1);
+       const struct vk_color_blend_attachment_state *att = &cb->attachments[i];
++      /* An attachment past the last one this draw writes still costs fill rate
++       * when it is counted (A730: 2.5x per pixel with two of them), so count up
++       * to the last written one. Alpha-to-coverage needs one to be there.
++       */
++      if (alpha_to_coverage_enable || i >= cb->attachment_count ||
++          ((cb->color_write_enables & (1u << i)) && att->write_mask != 0))
++         num_remapped_rts = MAX2(num_remapped_rts, remapped_idx + 1);
+       if ((cb->color_write_enables & (1u << i)) && i < cb->attachment_count) {
+          const enum a3xx_rb_blend_opcode color_op = tu6_blend_op(att->color_blend_op);
+          const enum adreno_rb_blend_factor src_color_factor =

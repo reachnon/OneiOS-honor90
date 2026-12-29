@@ -632,6 +632,18 @@ const kMrsTpidrMask: u32 = 0xFFFFFFE0;
 const kMrsTpidrEl0: u32 = 0xD53BD040; // mrs xN, tpidr_el0
 const kMovFromXzr: u32 = 0xAA1F03E0; // mov xN, xzr
 
+// Darwin's TPIDR_EL0 has a 12-bit CPU index and the cluster above it. The
+// commpage currently describes one cluster. Give each thread a stable index
+// in that cluster without querying or changing the host scheduler on reads.
+fn cpu_register(ordinal: u32, ncpu: c_int) -> u64 {
+    u64::from(ordinal % ncpu.clamp(1, 1 << 12) as u32)
+}
+
+pub(crate) fn next_cpu_register() -> u64 {
+    static ORDINAL: AtomicU32 = AtomicU32::new(0);
+    cpu_register(ORDINAL.fetch_add(1, Ordering::Relaxed), crate::bsd_sysctl::ncpu())
+}
+
 fn encode_b(from: u64, to: u64, out: &mut u32) -> bool {
     let delta = to.wrapping_sub(from) as i64;
     if (delta & 3) != 0 {
@@ -653,27 +665,20 @@ fn is_safe_svc_next(next: u32) -> bool {
         || (next & 0xFF00001F) == 0x54000002 // b.hs
 }
 
-// Finds a free guest range of `len` bytes in the shared region within ARM64 `b` range
-// (±120 MiB) of every address in [lo, hi).
-fn alloc_trampoline_near(lo: u64, hi: u64, len: u64) -> u64 {
-    const kMaxSpan: u64 = 0x07800000; // 120 MiB (< 128 MiB B limit)
-    let mut up_start = vm::round_up(hi);
-    let up_end = lo.saturating_add(kMaxSpan);
-    if up_start < vm::kSharedRegionBase {
-        up_start = vm::kSharedRegionBase;
-    }
+// Finds a free guest range of `len` bytes in `[min_addr, max_addr)` within ARM64 `b` range
+// (±`span`) of every address in `[lo, hi)`.
+fn alloc_in_span(lo: u64, hi: u64, len: u64, min_addr: u64, max_addr: u64, span: u64) -> u64 {
+    let up_start = vm::round_up(hi).max(min_addr);
+    let up_end = lo.saturating_add(span).min(max_addr);
     let mut a = up_start;
-    while a.checked_add(len).is_some_and(|e| e <= up_end && e <= vm::kNestingStart) {
+    while a.checked_add(len).is_some_and(|e| e <= up_end) {
         if vm::is_free(a, len) {
             return a;
         }
         a += vm::kPage;
     }
-    let mut dn_end = if hi > kMaxSpan { hi - kMaxSpan } else { vm::kSharedRegionBase };
-    if dn_end < vm::kSharedRegionBase {
-        dn_end = vm::kSharedRegionBase;
-    }
-    let dn_start = vm::round_down(lo);
+    let dn_end = hi.saturating_sub(span).max(min_addr);
+    let dn_start = vm::round_down(lo).min(max_addr);
     if dn_start >= len.saturating_add(dn_end) {
         let mut a = dn_start - len;
         while a >= dn_end {
@@ -687,6 +692,12 @@ fn alloc_trampoline_near(lo: u64, hi: u64, len: u64) -> u64 {
         }
     }
     0
+}
+
+// Finds a free guest range of `len` bytes in the shared region within ARM64 `b` range
+// (±120 MiB) of every address in [lo, hi).
+fn alloc_trampoline_near(lo: u64, hi: u64, len: u64) -> u64 {
+    alloc_in_span(lo, hi, len, vm::kSharedRegionBase, vm::kNestingStart, 0x07800000)
 }
 
 // Builds a userspace fast-svc trampoline page at `tramp` (size `tramp_len`) for `sites`.
@@ -886,13 +897,12 @@ fn keep_with_cache(lo: u64, len: u64) {
     }
 }
 
-// Rewrites `mrs xN, tpidr_el0` -> `mov xN, xzr` (so TPIDR_EL0 can hold ThreadHost* in
-// guest mode) and redirects `svc #0x80` in libsystem_kernel.dylib and in-cache dyld to
-// userspace trampolines, bypassing seccomp/SIGSYS on >99% of guest traps.
-fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) {
+// Redirect svc in libsystem_kernel and dyld. Collect TPIDR_EL0 reads on
+// the same scan, but leave the gaps after subcaches free for reserved pools.
+fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) -> Vec<Vec<(u64, u32)>> {
     let mut word_patches: Vec<(u64, u32)> = Vec::new();
     let mut total_svc: usize = 0;
-    let mut total_tpidr: usize = 0;
+    let mut cpu_reads = Vec::new();
 
     for &(address, name) in images {
         let do_svc = name == b"/usr/lib/system/libsystem_kernel.dylib" || name == b"/usr/lib/dyld";
@@ -905,12 +915,12 @@ fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) {
         }
 
         let mut svc_sites: Vec<u64> = Vec::new();
+        let mut reads = Vec::new();
         for (saddr, words) in code_sections(address) {
             for (i, &insn) in words.iter().enumerate() {
                 let site = saddr + i as u64 * 4;
                 if (insn & kMrsTpidrMask) == kMrsTpidrEl0 {
-                    word_patches.push((site, kMovFromXzr | (insn & 31)));
-                    total_tpidr += 1;
+                    reads.push((site, insn & 31));
                 } else if do_svc && insn == kSvcInsn && words.get(i + 1).is_some_and(|&next| is_safe_svc_next(next)) {
                     // Keep sigreturn (184) and indirect syscall (0) on the SIGSYS path so Linux's
                     // rt_sigreturn restores all 31 GPRs (including live x17), FPCR/FPSR, and uc_sigmask.
@@ -926,6 +936,11 @@ fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) {
             }
         }
 
+        if !reads.is_empty() {
+            reads.sort_unstable();
+            reads.dedup();
+            cpu_reads.push(reads);
+        }
         if !svc_sites.is_empty() {
             let tramp_len = vm::round_up(0x20 + svc_sites.len() as u64 * 24);
             let tramp = alloc_trampoline_near(svc_sites[0], *svc_sites.last().unwrap() + 4, tramp_len);
@@ -943,7 +958,8 @@ fn patch_shared_cache_fast_svc(images: &[(u64, &[u8])]) {
     }
 
     patch_pages_words(&mut word_patches);
-    ilog!(kLoad, "fast-svc: patched %zu svc + %zu tpidr_el0 sites in shared cache", total_svc, total_tpidr);
+    ilog!(kLoad, "fast-svc: patched %zu svc sites in shared cache", total_svc);
+    cpu_reads
 }
 
 // The images that have PACGA (iOS 27.2.1's: 732 of them). Not corecrypto's, which checks its own code.
@@ -1203,10 +1219,11 @@ pub fn map_shared_cache(guest_dir: &CStr) {
     }
     // SAFETY: all readable mappings are live and stable during single-threaded cache setup.
     let images = unsafe { cache_images((*g_cache.get()).base, &readable) };
-    patch_shared_cache_fast_svc(&images);
+    let cpu_reads = patch_shared_cache_fast_svc(&images);
     patch_shared_cache_pacga(&images);
-    tsd::patch_shared_cache(&images);
     make_dynamic_region(guest_dir);
+    tsd::patch_cpu_reads(&cpu_reads);
+    tsd::patch_shared_cache(&images);
     // SAFETY: single-threaded cache finalization sorts and merges RO ranges.
     let (cache, nro, nwr_maps, nwr_files) = unsafe {
         let cache = *g_cache.get();
@@ -2190,6 +2207,36 @@ mod tests {
         assert_eq!(code[0], 0xAA1203E0 | 8);
         assert_eq!(code[1], 0xAA1F03E0 | 9);
         assert_eq!(code[2], 0xD503201F);
+    }
+
+    #[test]
+    fn thread_numbers_rotate_within_the_advertised_cluster() {
+        assert_eq!((0..7).map(|i| cpu_register(i, 3)).collect::<Vec<_>>(), [0, 1, 2, 0, 1, 2, 0]);
+        assert_eq!(cpu_register(u32::MAX, 0), 0);
+        assert_eq!(cpu_register(u32::MAX, 1), 0);
+        assert_eq!(cpu_register(u32::MAX, 8192), 0xfff);
+        assert!(next_cpu_register() < crate::bsd_sysctl::ncpu() as u64);
+    }
+
+    #[test]
+    fn prepared_threads_overwrite_retired_cpu_numbers() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let ncpu = crate::bsd_sysctl::ncpu() as u64;
+        for _ in 0..3 {
+            std::thread::spawn(move || {
+                let th = crate::signals::thread_prepare();
+                assert_eq!(th, crate::signals::current_thread());
+                // SAFETY: this thread owns the block. Poison it before retirement
+                // so an uninitialized reuse is visible to the next worker.
+                unsafe {
+                    assert!((*th).cpu_register < ncpu);
+                    (*th).cpu_register = u64::MAX;
+                }
+                crate::signals::thread_retire();
+            })
+            .join()
+            .unwrap();
+        }
     }
 
     #[test]

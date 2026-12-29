@@ -144,19 +144,32 @@ pub fn thermal_bg_uclamp_max(level: u32) -> u32 {
     }
 }
 
-/// Whether a descendant `ikernel-gpuhost` thread is a background shader-compile or housekeeping worker that may be
-/// paced under thermal/boot background backoff (never hot per-frame render/submit/scanout threads).
-pub fn is_thermal_bg_gpuhost_thread(thread_comm: &str) -> bool {
-    thread_comm.starts_with("rvg-compile-")
-        || thread_comm.starts_with("reims-vgpu.grap")
-        || thread_comm.starts_with("rvg-pool-")
-        || thread_comm.starts_with("disk_cache")
+/// Minimum nice threshold for post-boot proactive SoC background pacing (`thermal_link.rs`).
+/// Matches `ikernel/src/threads.rs`: `Default` Utility=5 / Background=10 / Maintenance=15, `ForegroundApp`
+/// Background=10 / Maintenance=14, and `BackgroundPoster` Utility=8+; leaves all foreground app threads
+/// (`-4..=4`), `MercuryPosterEx`/`PosterBoard` interactive threads (`4`), and app-launch daemons (`-2..=0`)
+/// completely uncapped so rapid app opening/closing stays smooth.
+pub const PROACTIVE_SOC_BG_MIN_NICE: i32 = 5;
+
+/// Whether a descendant `ikernel-gpuhost` thread is a background housekeeping worker (never a hot per-frame
+/// render/submit/scanout thread and never an on-demand `rvg-compile-*` shader compiler needed during app launches).
+pub fn is_thermal_bg_gpuhost_housekeeping_thread(thread_comm: &str) -> bool {
+    thread_comm.starts_with("disk_cache")
         || thread_comm.starts_with("rgfx-q-bg")
         || thread_comm.starts_with("rgfx-lane-bg")
         || thread_comm.starts_with("rvg-views-age")
         || thread_comm.starts_with("rvg-views-let-g")
         || thread_comm.starts_with("reims-vgpu.prec")
         || thread_comm.starts_with("reims-vgpu.heap")
+}
+
+/// Whether a descendant `ikernel-gpuhost` thread may be paced during the cold-boot storm (includes `rvg-compile-*`
+/// shader compilers and pool threads in addition to housekeeping workers).
+pub fn is_thermal_bg_gpuhost_thread(thread_comm: &str) -> bool {
+    is_thermal_bg_gpuhost_housekeeping_thread(thread_comm)
+        || thread_comm.starts_with("rvg-compile-")
+        || thread_comm.starts_with("reims-vgpu.grap")
+        || thread_comm.starts_with("rvg-pool-")
 }
 
 /// Whether a descendant thread may receive a background-only `uclamp.max` thermal ceiling.
@@ -166,22 +179,48 @@ pub fn is_thermal_bg_backoff_eligible(policy: u32, nice: i32, util_min: u32, pro
     policy == SCHED_OTHER && nice >= 0 && util_min == 0 && !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
 }
 
-/// Thread-aware version of [`is_thermal_bg_backoff_eligible`]: keeps all protected processes uncapped except
-/// `ikernel-gpuhost`'s background shader-compile/housekeeping workers (`rvg-compile-*`, `disk_cache*`, etc.).
+/// Thread-aware version of [`is_thermal_bg_backoff_eligible`] for sustained thermal pressure or cold-boot pacing.
+/// Keeps all protected processes uncapped; on `ikernel-gpuhost`, only paces shader compilers during the cold-boot
+/// storm (`include_gpu_compilers == true`), leaving on-demand app-launch shader compilation uncapped post-boot.
 pub fn is_thermal_bg_backoff_eligible_thread(
     policy: u32,
     nice: i32,
     util_min: u32,
     proc_comm: &str,
     thread_comm: &str,
+    include_gpu_compilers: bool,
 ) -> bool {
     if policy != SCHED_OTHER || nice < 0 || util_min != 0 {
         return false;
     }
     if proc_comm == "ikernel-gpuhost" {
-        return is_thermal_bg_gpuhost_thread(thread_comm);
+        return if include_gpu_compilers {
+            is_thermal_bg_gpuhost_thread(thread_comm)
+        } else {
+            is_thermal_bg_gpuhost_housekeeping_thread(thread_comm)
+        };
     }
     !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
+}
+
+/// Post-boot proactive SoC background pacing eligibility: strictly limited to genuine low-priority background/utility
+/// threads (`nice >= PROACTIVE_SOC_BG_MIN_NICE`, `util_min == 0`) and `ikernel-gpuhost` housekeeping workers.
+/// Never touches foreground apps (`nice -4..=4`), `MercuryPosterEx`/`PosterBoard` interactive threads (`nice 4`),
+/// app-launch daemons (`nice -2..=0`), or `rvg-compile-*` shader compilers.
+pub fn is_proactive_soc_bg_eligible_thread(
+    policy: u32,
+    nice: i32,
+    util_min: u32,
+    proc_comm: &str,
+    thread_comm: &str,
+) -> bool {
+    if policy != SCHED_OTHER || util_min != 0 {
+        return false;
+    }
+    if proc_comm == "ikernel-gpuhost" {
+        return is_thermal_bg_gpuhost_housekeeping_thread(thread_comm);
+    }
+    nice >= PROACTIVE_SOC_BG_MIN_NICE && !THERMAL_BG_PROTECTED_COMMS.contains(&proc_comm)
 }
 
 // Android libc does not expose this resource ID. Match the NDK's asm-generic/resource.h.

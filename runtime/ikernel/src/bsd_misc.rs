@@ -873,29 +873,14 @@ fn iopolicysys(cmd: u64, addr: u64) -> Sys {
     Sys::ok(0)
 }
 
-const MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES: u32 = 2;
 const MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB: u32 = 28;
-
-fn set_priority_properties(pid: i32, flags: u32, addr: u64, size: u64) -> Sys {
-    // Darwin memorystatus_priority_properties_t on arm64 has an i32 band, four
-    // bytes of padding and a u64 user_data cookie. Only the band controls reclaim.
-    const MEMORYSTATUS_SET_PRIORITY_ASSERTION: u32 = 1;
-    let mut properties = [0i32; 4];
-    if pid == 0 || flags & !MEMORYSTATUS_SET_PRIORITY_ASSERTION != 0 || addr == 0 || size != 16 {
-        return Sys::fail(d::EINVAL_);
-    }
-    if !crate::trap::copy_in(properties.as_mut_ptr().cast(), addr, size_of_val(&properties)) {
-        return Sys::fail(d::EFAULT_);
-    }
-    proc::set_jetsam_priority(pid, properties[0])
-}
 
 /// Returns true if n is one of the calls here, with its result in *out (declared in bsd.cpp).
 pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
     *out = match n {
         B_memorystatus_available_memory => Sys::ok(crate::mig::self_limit_bytes_remaining()),
-        B_memorystatus_control if a[0] as u32 == MEMORYSTATUS_CMD_SET_PRIORITY_PROPERTIES => {
-            set_priority_properties(a[1] as i32, a[2] as u32, a[3], a[4])
+        B_memorystatus_control if matches!(a[0] as u32, 2 | 14..=17 | 100) => {
+            proc::memorystatus_control(a[0] as u32, a[1] as i32, a[2] as u32, a[3], a[4])
         }
         B_memorystatus_control if a[0] as u32 == MEMORYSTATUS_CMD_CONVERT_MEMLIMIT_MB => {
             // RunningBoard passes the signed MiB limit in flags. Non-positive
@@ -1098,9 +1083,9 @@ pub fn misc_call(c: &mut Ctx, n: c_int, a: &[u64], out: &mut Sys) -> bool {
 }
 
 const _: () = {
-    assert!(size_of::<PersonaTable>() == 22284);
+    assert!(size_of::<PersonaTable>() == 22288);
     assert!(size_of::<AuditSession>() == 56);
-    assert!(size_of::<AuditTable>() == 7176);
+    assert!(size_of::<AuditTable>() == 7184);
     assert!(size_of::<FileportChannel>() <= 64 * 1024);
     assert!(size_of::<CreateParams>() == 16);
 };

@@ -275,11 +275,7 @@ pub(crate) fn begin_launch() {
     // also keeps ownership across an exec in that process.
     // SAFETY: getpid and gettid have no preconditions.
     let (pid, tid) = unsafe { (libc::getpid(), libc::gettid()) };
-    if pid != tid
-        || POLICY.get().is_some()
-        || OWNER.load(Ordering::Acquire) == pid as u32
-        || LAUNCH_PID.load(Ordering::Acquire) != 0
-    {
+    if pid != tid || OWNER.load(Ordering::Acquire) == pid as u32 || LAUNCH_PID.load(Ordering::Acquire) != 0 {
         return;
     }
     let Some(own) = affinity(tid) else { return };
@@ -287,6 +283,9 @@ pub(crate) fn begin_launch() {
         return;
     }
     let mut p = placement();
+    if p.image.is_some() {
+        return;
+    }
     let epoch = LAUNCH_EPOCH.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
     LAUNCH_END.store(now_ms().wrapping_add(LAUNCH_MS), Ordering::Release);
     let mut thread = 0;

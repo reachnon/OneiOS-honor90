@@ -2176,15 +2176,9 @@ fn send_space(fd: c_int) -> c_int {
     (buf / 2).saturating_sub(queued).max(1)
 }
 
-/// Produces an event when the knote is still active.
-/// Called with g_lock held; may drop it to receive a message.
+/// Produce an event while the knote is active. May drop g_lock to receive a message.
+/// The caller must finish_busy before releasing g_lock; it also synchronizes readiness.
 fn produce(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64, stack_data: bool) -> bool {
-    let ok = produce_inner(i, out, data_top, data_bottom, stack_data);
-    sync_active(i);
-    ok
-}
-
-fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_bottom: u64, stack_data: bool) -> bool {
     let k = kn(i);
     *out = k.kev;
     out.flags = k.kev.flags & (EV_EOF | EV_ONESHOT | EV_CLEAR | EV_DISPATCH | EV_UDATA_SPECIFIC);
@@ -2409,6 +2403,64 @@ fn produce_inner(i: c_int, out: &mut Kev, data_top: Option<&mut u64>, data_botto
     true
 }
 
+// Delivery is protected by g_lock, including after produce reacquires it. Sample
+// one in 64 events and report only sustained, unusually high per-process rates.
+// This keeps the clock and logging off the usual event delivery path.
+#[derive(Default)]
+struct DeliveryRate {
+    count: u32,
+    start_ns: u64,
+    last_report_ns: u64,
+    filters: [u32; 18],
+}
+
+static DELIVERY_RATE: Global<DeliveryRate> =
+    Global::new(DeliveryRate { count: 0, start_ns: 0, last_report_ns: 0, filters: [0; 18] });
+
+impl DeliveryRate {
+    fn sample(&mut self, filter: i16, now: impl FnOnce() -> u64) -> Option<(u64, i16)> {
+        self.count += 1;
+        if self.count % 64 == 0 {
+            if let Some(slot) = self.filters.get_mut(usize::from(filter.unsigned_abs())) {
+                *slot += 1;
+            }
+        }
+        if self.count != 4096 {
+            return None;
+        }
+        let end = now();
+        let elapsed = end.saturating_sub(self.start_ns);
+        let busiest = self.filters.iter().enumerate().max_by_key(|(_, n)| *n).map_or(0, |(i, _)| i);
+        self.count = 0;
+        self.filters.fill(0);
+        self.start_ns = end;
+        if elapsed != 0 && elapsed <= 1_000_000_000 && end.saturating_sub(self.last_report_ns) >= 30_000_000_000 {
+            self.last_report_ns = end;
+            Some((elapsed, -(busiest as i16)))
+        } else {
+            None
+        }
+    }
+}
+
+fn track_delivery(filter: i16, ident: u64, flags: u16) {
+    // SAFETY: collect holds g_lock. Each guest process has its own counters.
+    let rate = unsafe { &mut *DELIVERY_RATE.get() };
+    if rate.start_ns == 0 {
+        rate.start_ns = monotonic_ns();
+    }
+    if let Some((elapsed, busiest)) = rate.sample(filter, monotonic_ns) {
+        logf!(
+            "ikernel: kevent high rate: pid %d, 4096 events in %llu ns, sampled filter %d, last ident %#llx flags %#x",
+            proc::self_pid(),
+            elapsed,
+            busiest as c_int,
+            ident,
+            flags as c_uint
+        );
+    }
+}
+
 /// `manager`: -1 any knote, 0 the others, 1 the event manager's.
 #[allow(clippy::too_many_arguments)]
 fn collect(
@@ -2475,6 +2527,7 @@ fn collect(
             if got {
                 kn(i).delivered = kn(i).delivered.wrapping_add(1);
                 record(b'E', kq, &out[n as usize], 0);
+                track_delivery(out[n as usize].filter, out[n as usize].ident, out[n as usize].flags);
                 n += 1;
             }
             finish_busy(i);
@@ -3973,6 +4026,24 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn delivery_rate_reports_only_sustained_high_rates_and_limits_reports() {
+        let mut rate = DeliveryRate { start_ns: 1_000_000_000, ..Default::default() };
+        let batch = |rate: &mut DeliveryRate, end| {
+            let mut report = None;
+            for _ in 0..4096 {
+                report = rate.sample(EVFILT_MACHPORT, || end);
+            }
+            report
+        };
+        assert_eq!(batch(&mut rate, 3_000_000_000), None);
+        assert_eq!(batch(&mut rate, 32_000_000_000), None);
+        assert_eq!(batch(&mut rate, 32_500_000_000), Some((500_000_000, EVFILT_MACHPORT)));
+        assert_eq!(batch(&mut rate, 33_000_000_000), None);
+        assert_eq!(batch(&mut rate, 64_000_000_000), None);
+        assert_eq!(batch(&mut rate, 64_500_000_000), Some((500_000_000, EVFILT_MACHPORT)));
+    }
+
+    #[test]
     fn stale_check() {
         let word: u64 = 0x10;
         let mut c = Kev { ext: [0, &word as *const u64 as u64, 0xff, 0x10], ..Kev::ZERO };
@@ -4736,7 +4807,9 @@ pub(crate) mod tests {
             assert!(i >= 0);
             kn(i).active = true;
             kn(i).in_epoll = false;
-            produce(i, &mut ev[0], None, 0, false)
+            let produced = produce(i, &mut ev[0], None, 0, false);
+            finish_busy(i);
+            produced
         };
         // SAFETY: peer is owned by this test and the event is a complete header.
         assert_eq!(unsafe { libc::write(peer, [0u8; 24].as_ptr().cast(), 24) }, 24);

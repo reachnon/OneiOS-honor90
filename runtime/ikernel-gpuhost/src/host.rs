@@ -522,6 +522,7 @@ impl PlacementScan {
         self.last = Some(now);
         if refresh_plan() {
             self.placed.clear();
+            self.background.clear();
         }
         let Ok(threads) = discover() else { return };
         let mut next_placed = HashMap::new();
@@ -587,18 +588,22 @@ impl GpuPerf {
         }
     }
 
-    fn deprioritize_compile_tid(tid: i32) -> Result<(), i32> {
-        // SAFETY: setpriority on a live thread id has no memory safety preconditions.
-        if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, K_COMPILE_NICE) } == 0 {
-            Ok(())
-        } else {
-            Err(crate::scanout::errno())
+    fn deprioritize_compile_tid(&self, tid: i32) -> Result<(), i32> {
+        // SAFETY: setpriority and sched_setaffinity on a live thread id have no memory safety preconditions.
+        if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, K_COMPILE_NICE) } != 0 {
+            return Err(crate::scanout::errno());
         }
+        if let Some(mask) = self.plan.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.e_mask) {
+            unsafe {
+                let _ = libc::sched_setaffinity(tid, std::mem::size_of_val(&mask), &mask);
+            }
+        }
+        Ok(())
     }
 
     /// Each thread of this process whose work is a frame's: its window draw, its submissions and their completions.
-    /// Background shader compile workers (`rvg-compile-*`) receive `nice +4` without P-core pinning; `"reims-vgpu.grap"`
-    /// is left untouched before its `rvg-*` rename.
+    /// Background shader compile workers (`rvg-compile-*`) receive `nice +4` and E-core affinity pinning so shader
+    /// compiles never steal Prime/Big cores from UI frames; `"reims-vgpu.grap"` is left untouched before rename.
     fn apply_placement(&self) {
         let mut scan = self.scan_lock.lock().unwrap_or_else(|e| e.into_inner());
         scan.refresh(
@@ -613,7 +618,7 @@ impl GpuPerf {
                 }))
             },
             |tid| self.boost_tid(tid, -8, 768, true),
-            Self::deprioritize_compile_tid,
+            |tid| self.deprioritize_compile_tid(tid),
             |tid, comm, err| {
                 let name = String::from_utf8_lossy(strip_comm_newline(comm));
                 (self.say)(&format!(

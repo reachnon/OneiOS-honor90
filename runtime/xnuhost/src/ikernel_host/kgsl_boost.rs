@@ -51,7 +51,8 @@ const INPUT_RECENT_NS: u64 = 500_000_000;
 const DEFAULT_HOLD_MS: u64 = 2500;
 /// At hold expiry (or an idle probe), real load must justify boosting a slow unattended scene. Boot #21 held the
 /// floor through low-load 20 Hz ticks from `CA_DISABLE_APT=1`. A slow saturated poster still raises the floor.
-const BUSY_KEEP_PCT: u32 = 25;
+const BUSY_KEEP_PCT: u32 = 10;
+const STEADY_BUSY_KEEP_PCT: u32 = 20;
 /// Minimum interval between KGSL/PMIC thermal sysfs reads inside `KgslBoost`.
 const THERMAL_CACHE_NS: u64 = 1_000_000_000;
 /// Sentinel for an unset pushed temperature in tenths of a degree C.
@@ -64,21 +65,26 @@ const BUSY_PATH: &str = "/sys/class/kgsl/kgsl-3d0/gpu_busy_percentage";
 const UI_REFRESH_NS: u64 = 5_000_000_000;
 /// Target interactive floor for Adreno 750 Liquid Glass / Control Center animations: pin to peak `idx 0`
 /// (~1000 MHz on S24 Ultra) while cool/nominal (`ThermalTier::Full`, always bounded by KGSL `thermal_pwrlevel`).
-/// Smooth thermal step-down targets (% of top GPU frequency) under real case/battery thermal pressure.
-const WARM_TARGET_PCT: u64 = 78;
-const HOT_TARGET_PCT: u64 = 58;
-/// Thermal step-down thresholds (tenths of a degree C) with 2.0 C case/battery and 5.0 C SoC cool-down hysteresis.
+/// Smooth thermal step-down targets (% of top GPU frequency) under real case/battery or sustained SoC pressure:
+/// 84% (~834 MHz on Adreno 750; keeps 3-OPP Adreno 644 at 443 MHz) keeps Liquid Glass animations smooth;
+/// 68% (~680 MHz on Adreno 750; 285 MHz on Adreno 644) holds smooth motion without halving GPU clocks.
+const WARM_TARGET_PCT: u64 = 84;
+const HOT_TARGET_PCT: u64 = 68;
+/// Thermal step-down thresholds (tenths of a degree C). Enclosure (case/battery) steps immediately with 2.0 C
+/// cool-down hysteresis; SoC-only steps require [`SOC_TIER_DWELL_NS`] (5 s sustained) with 6.0 C hysteresis so
+/// brief app-launch CPU junction bursts never drop the GPU floor or oscillate UiClamp.
 const CASE_WARM_DECI_C: i32 = 430;
 const CASE_HOT_DECI_C: i32 = 460;
 const CASE_CRIT_DECI_C: i32 = 490;
 const BATT_WARM_DECI_C: i32 = 460;
 const BATT_HOT_DECI_C: i32 = 490;
 const BATT_CRIT_DECI_C: i32 = 520;
-const SOC_WARM_DECI_C: i32 = 740;
-const SOC_HOT_DECI_C: i32 = 800;
-const SOC_CRIT_DECI_C: i32 = 850;
+const SOC_WARM_DECI_C: i32 = 860;
+const SOC_HOT_DECI_C: i32 = 920;
+const SOC_CRIT_DECI_C: i32 = 970;
 const THERMAL_HYSTERESIS_DECI_C: i32 = 20;
-const SOC_HYSTERESIS_DECI_C: i32 = 40;
+const SOC_HYSTERESIS_DECI_C: i32 = 60;
+const SOC_TIER_DWELL_NS: u64 = 5_000_000_000;
 
 /// Hardware-derived high interactive KGSL clock from descending `gpu_available_frequencies` (`0` = fastest).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -111,43 +117,100 @@ enum ThermalTier {
 }
 
 impl ThermalTier {
-    fn raw_for(sample: ThermalSample, env_margin: i32, soc_margin: i32) -> Self {
+    fn raw_enclosure(sample: ThermalSample, env_margin: i32) -> Self {
         let case = sample.case_deci_c.unwrap_or(i32::MIN / 2);
         let batt = sample.batt_deci_c.unwrap_or(i32::MIN / 2);
-        let soc = sample.soc_deci_c.unwrap_or(i32::MIN / 2);
-        if case >= CASE_CRIT_DECI_C - env_margin
-            || batt >= BATT_CRIT_DECI_C - env_margin
-            || soc >= SOC_CRIT_DECI_C - soc_margin
-        {
+        if case >= CASE_CRIT_DECI_C - env_margin || batt >= BATT_CRIT_DECI_C - env_margin {
             Self::Critical
-        } else if case >= CASE_HOT_DECI_C - env_margin
-            || batt >= BATT_HOT_DECI_C - env_margin
-            || soc >= SOC_HOT_DECI_C - soc_margin
-        {
+        } else if case >= CASE_HOT_DECI_C - env_margin || batt >= BATT_HOT_DECI_C - env_margin {
             Self::Hot
-        } else if case >= CASE_WARM_DECI_C - env_margin
-            || batt >= BATT_WARM_DECI_C - env_margin
-            || soc >= SOC_WARM_DECI_C - soc_margin
-        {
+        } else if case >= CASE_WARM_DECI_C - env_margin || batt >= BATT_WARM_DECI_C - env_margin {
             Self::Warm
         } else {
             Self::Full
         }
     }
 
-    fn step(self, sample: ThermalSample) -> Self {
-        let up = Self::raw_for(sample, 0, 0);
+    fn raw_soc(soc_deci_c: Option<i32>, soc_margin: i32) -> Self {
+        let soc = soc_deci_c.unwrap_or(i32::MIN / 2);
+        if soc >= SOC_CRIT_DECI_C - soc_margin {
+            Self::Critical
+        } else if soc >= SOC_HOT_DECI_C - soc_margin {
+            Self::Hot
+        } else if soc >= SOC_WARM_DECI_C - soc_margin {
+            Self::Warm
+        } else {
+            Self::Full
+        }
+    }
+
+    fn step_enclosure(self, sample: ThermalSample) -> Self {
+        let up = Self::raw_enclosure(sample, 0);
         if up > self {
             return up;
         }
         if up < self {
-            // Only step down once enclosure temps are >= 2.0 C and SoC is >= 5.0 C below the current tier.
-            let cool = Self::raw_for(sample, THERMAL_HYSTERESIS_DECI_C, SOC_HYSTERESIS_DECI_C);
+            let cool = Self::raw_enclosure(sample, THERMAL_HYSTERESIS_DECI_C);
             if cool < self {
                 return cool;
             }
         }
         self
+    }
+
+    fn step_soc(self, soc_deci_c: Option<i32>) -> Self {
+        let up = Self::raw_soc(soc_deci_c, 0);
+        if up > self {
+            return up;
+        }
+        if up < self {
+            let cool = Self::raw_soc(soc_deci_c, SOC_HYSTERESIS_DECI_C);
+            if cool < self {
+                return cool;
+            }
+        }
+        self
+    }
+
+    #[cfg(test)]
+    fn step(self, sample: ThermalSample) -> Self {
+        self.step_enclosure(sample).max(self.step_soc(sample.soc_deci_c))
+    }
+}
+
+/// Combines immediate enclosure (case/battery) thermal steps with a 5 s sustained-dwell filter for SoC-only steps
+/// so brief 1-2 s app-launch CPU junction bursts never bounce the GPU floor or UiClamp.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct ThermalTierFilter {
+    enclosure: ThermalTier,
+    soc: ThermalTier,
+    soc_pending: Option<(ThermalTier, u64)>,
+}
+
+impl ThermalTierFilter {
+    fn effective(self) -> ThermalTier {
+        self.enclosure.max(self.soc)
+    }
+
+    fn step(&mut self, sample: ThermalSample, now_ns: u64) -> ThermalTier {
+        self.enclosure = self.enclosure.step_enclosure(sample);
+        let want_soc = self.soc.step_soc(sample.soc_deci_c);
+        if want_soc == self.soc {
+            self.soc_pending = None;
+        } else {
+            match self.soc_pending {
+                Some((pending, since_ns)) if (pending > self.soc) == (want_soc > self.soc) => {
+                    if now_ns.saturating_sub(since_ns) >= SOC_TIER_DWELL_NS {
+                        self.soc = want_soc;
+                        self.soc_pending = None;
+                    }
+                }
+                _ => {
+                    self.soc_pending = Some((want_soc, now_ns));
+                }
+            }
+        }
+        self.effective()
     }
 }
 
@@ -452,6 +515,7 @@ struct State {
     /// True whenever a non-orig `min_pwrlevel` has been written and not yet confirmed restored.
     needs_restore: bool,
     thermal_tier: ThermalTier,
+    thermal_filter: ThermalTierFilter,
     want_active: bool,
     /// An expired burst can still warrant a GPU floor, without another UI thread boost.
     gpu_only: bool,
@@ -581,8 +645,8 @@ impl Inner {
         let boost_ui = if on {
             let sample = self.sample_thermal(now_ns);
             let (prev_applied, needs_restore, prev_tier, new_tier, target_idx) = {
-                let st = self.state.lock().unwrap_or_else(|e| e.into_inner());
-                let new_tier = st.thermal_tier.step(sample);
+                let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                let new_tier = st.thermal_filter.step(sample, now_ns);
                 let target_idx = self.floors.index_for(new_tier, sample.kgsl_thermal_pwrlevel);
                 (st.applied_idx, st.needs_restore, st.thermal_tier, new_tier, target_idx)
             };
@@ -651,6 +715,8 @@ impl Inner {
                 if force_restore {
                     self.sysfs.set_bus_tier(None);
                 }
+                // Release KGSL sysfs lock before the /proc walk so touch_wake never waits on UiClamp scans.
+                drop(_io);
                 if let Some(ui) = &self.ui {
                     if idle_ui == UiBoostLevel::Off {
                         ui.set_level(UiBoostLevel::Off, xh_core::time::monotonic_ns());
@@ -685,6 +751,8 @@ impl Inner {
             }
             idle_ui
         };
+        // Release KGSL sysfs lock before the /proc walk so touch_wake never waits on UiClamp scans.
+        drop(_io);
         // The /proc walk and hundreds of scheduler updates can take several frame periods.
         // Apply the thermally checked floor (or restore it) first, even if the CPU scan is slow.
         if let Some(ui) = &self.ui {
@@ -728,12 +796,21 @@ impl Inner {
                 return;
             }
             let fresh = !st.want_active && !st.active;
-            // Only poke touch_wake on fresh burst entry/wake when hardware touch_wake exists.
-            // Never wake xh-ik-kgsl at 20 Hz during an already-running burst just to poll PMIC thermistors.
-            let poke = self.sysfs.has_touch_wake()
-                && (!st.active || !st.want_active)
+            // Wake Adreno GMU out of IFPC immediately on fresh taps/gestures (rate-limited to 50 ms) while
+            // skipping redundant pokes mid-stream at 120 Hz. Watchdog handles pure touch_wake pokes without
+            // re-running apply_floor_now or PMIC thermal reads.
+            let check = self.sysfs.has_touch_wake()
                 && (!matches!(input, Input::PanelWake) || !st.want_active)
                 && self.should_poke_touch_wake(now_ns, fresh);
+            let streaming = matches!(input, Input::Contact)
+                && st.active
+                && st.want_active
+                && st.applied_idx.is_some()
+                && st.last_frame_ns != 0
+                && st.last_input_ns != 0
+                && now_ns.saturating_sub(st.last_frame_ns) <= SMOOTH_FRAME_GAP_NS
+                && now_ns.saturating_sub(st.last_input_ns) <= SMOOTH_FRAME_GAP_NS;
+            let poke = check && !streaming;
             st.last_input_ns = now_ns;
             st.fast_since_ns = 0;
             st.busy_demand = st.power == PowerMode::On;
@@ -901,7 +978,7 @@ impl Inner {
         // stream let the governor choose the clock, with hysteresis for the higher
         // busy percentage at lower clocks. Touch and wake always bypass this.
         let threshold = match (steady, active) {
-            (true, true) => BUSY_KEEP_PCT,
+            (true, true) => STEADY_BUSY_KEEP_PCT,
             (true, false) => 70,
             _ => BUSY_KEEP_PCT,
         };
@@ -935,33 +1012,37 @@ impl Inner {
                 st.busy_extensions += 1;
             }
         }
-        let (stop, do_touch_wake, target_on, wait) = {
+        let (stop, do_touch_wake, target_on, need_floor, wait) = {
             let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
             if st.stop {
                 st.want_active = false;
                 st.pending_touch_wake = false;
                 st.pending_busy_probe = false;
-                (true, false, false, None)
+                (true, false, false, true, None)
             } else {
                 if st.want_active && (!st.showing() || now_ns >= st.hold_until_ns) {
                     st.want_active = false;
                     st.gpu_only = false;
                     st.hold_until_ns = 0;
                 }
-                st.refresh_pending = false; // apply_floor_now below refreshes when due
+                let refresh = std::mem::take(&mut st.refresh_pending);
                 let do_wake = st.showing() && std::mem::take(&mut st.pending_touch_wake);
                 let target = st.want_active && st.showing();
-                // Recheck the thermal tier at the original hold interval even across the two lock bursts.
+                let pure_touch_wake = do_wake && target == st.active && !refresh && !expiring;
+                // Recheck the thermal tier at the original hold interval even across the two lock bursts,
+                // skipping apply_floor_now only when waking solely for a mid-burst touch_wake poke.
                 let wait =
                     target.then(|| Duration::from_nanos(st.hold_until_ns.saturating_sub(now_ns).min(self.hold_ns)));
-                (false, do_wake, target, wait)
+                (false, do_wake, target, !pure_touch_wake, wait)
             }
         };
         if do_touch_wake {
             let _io = self.sysfs_lock.lock().unwrap_or_else(|e| e.into_inner());
             self.sysfs.poke_touch_wake();
         }
-        self.apply_floor_now(target_on, false, now_ns);
+        if need_floor {
+            self.apply_floor_now(target_on, false, now_ns);
+        }
         if stop {
             None
         } else {
@@ -1025,7 +1106,7 @@ impl KgslBoost {
                     hold_ms,
                     SMOOTH_FRAME_GAP_NS / 1_000_000,
                     BUSY_KEEP_PCT,
-                    BUSY_KEEP_PCT,
+                    STEADY_BUSY_KEEP_PCT,
                     if touch_wake_ok { "on" } else { "off" },
                     if ui.is_some() { "on" } else { "off" }
                 );
@@ -1108,6 +1189,7 @@ impl KgslBoost {
                 applied_idx: None,
                 needs_restore: false,
                 thermal_tier: ThermalTier::Full,
+                thermal_filter: ThermalTierFilter::default(),
                 want_active: false,
                 gpu_only: false,
                 pending_touch_wake: false,
@@ -1211,16 +1293,27 @@ impl KgslBoost {
     }
 
     /// Pushes cached SoC/case/battery readings (tenths of a degree C) from `ThermalAlsLink` so `KgslBoost`
-    /// evaluates thermal step-downs with zero redundant PMIC sysfs reads, waking `xh-ik-kgsl` immediately if an
-    /// active boost needs to step down.
+    /// evaluates thermal step-downs with zero redundant PMIC sysfs reads, waking `xh-ik-kgsl` only when the
+    /// dwell-filtered thermal tier actually changes.
     pub fn update_thermal(&self, soc_deci_c: Option<i32>, case_deci_c: Option<i32>, batt_deci_c: Option<i32>) {
+        self.update_thermal_at(soc_deci_c, case_deci_c, batt_deci_c, xh_core::time::monotonic_ns());
+    }
+
+    fn update_thermal_at(
+        &self,
+        soc_deci_c: Option<i32>,
+        case_deci_c: Option<i32>,
+        batt_deci_c: Option<i32>,
+        now_ns: u64,
+    ) {
         self.inner.pushed_soc_deci_c.store(soc_deci_c.unwrap_or(THERMAL_UNKNOWN_DECI_C), Ordering::Relaxed);
         self.inner.pushed_case_deci_c.store(case_deci_c.unwrap_or(THERMAL_UNKNOWN_DECI_C), Ordering::Relaxed);
         self.inner.pushed_batt_deci_c.store(batt_deci_c.unwrap_or(THERMAL_UNKNOWN_DECI_C), Ordering::Relaxed);
         self.inner.pushed_enclosure.store(true, Ordering::Release);
         let sample = ThermalSample { kgsl_thermal_pwrlevel: None, soc_deci_c, case_deci_c, batt_deci_c };
         let mut st = self.inner.state.lock().unwrap_or_else(|e| e.into_inner());
-        if st.active && st.thermal_tier.step(sample) != st.thermal_tier {
+        let next_tier = st.thermal_filter.step(sample, now_ns);
+        if st.active && next_tier != st.thermal_tier {
             st.refresh_pending = true;
             self.inner.wake.notify_one();
         }
@@ -1722,16 +1815,16 @@ impl UiBoostLevel {
             Self::Full => base,
             Self::Warm => {
                 if base >= UI_UCLAMP {
-                    512
+                    640
                 } else {
-                    320
+                    448
                 }
             }
             Self::Hot => {
                 if base >= UI_UCLAMP {
-                    320
+                    512
                 } else {
-                    0
+                    320
                 }
             }
         }
@@ -1878,12 +1971,12 @@ impl UiClamp {
                         }
                     }
                 }
-                Err(e @ (libc::EPERM | libc::E2BIG | libc::EOPNOTSUPP)) => {
+                Err(err @ (libc::EPERM | libc::E2BIG | libc::EOPNOTSUPP | libc::ENOSYS)) => {
                     st.disabled = true;
                     self.last_scan_ns.store(u64::MAX, Ordering::Relaxed);
                     logi!(
-                        "ikernel: ui uclamp: refused (errno {}: unsupported or no CAP_SYS_NICE): off for this session",
-                        e
+                        "ikernel: ui uclamp: kernel refused utilization clamps (errno {}), keeping CFS nice priorities and GPU floor",
+                        err
                     );
                     return ControlFlow::Break(());
                 }
@@ -1985,15 +2078,17 @@ mod tests {
         // Active burst already holds the floor: zero redundant touch_wake or 20 Hz thermal reads during drag.
         assert_eq!(wakes.load(Ordering::Relaxed), 1);
         assert_eq!(thermal_reads.load(Ordering::Relaxed), 1);
-        // Even if scanout pauses while the burst is still active, no redundant wake storm.
+        // When scanout pauses (> 25 ms) during touches, touch_wake pokes once per 50 ms to keep Adreno GMU out
+        // of IFPC without triggering any redundant PMIC thermal reads.
         for frame in 1..=8 {
             k.touch_at(start + 1_000_000_000 + frame * 8_333_333, false);
         }
-        assert_eq!(wakes.load(Ordering::Relaxed), 1);
+        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert_eq!(thermal_reads.load(Ordering::Relaxed), 1);
         // After the hold expires, a fresh touch pokes touch_wake once again.
         assert_eq!(k.watchdog_step(start + 3_000_000_000), Some(None));
         k.touch_at(start + 3_100_000_000, false);
-        assert_eq!(wakes.load(Ordering::Relaxed), 2);
+        assert_eq!(wakes.load(Ordering::Relaxed), 3);
         assert_eq!(thermal_reads.load(Ordering::Relaxed), 2);
     }
 
@@ -3116,7 +3211,14 @@ mod tests {
             231_000_000,
         ];
         let profile = FloorProfile::from_freqs(&s24_freqs, 13, 0);
-        assert_eq!((profile.boost_idx, profile.warm_idx, profile.hot_idx, profile.orig_idx), (0, 3, 8, 13));
+        assert_eq!((profile.boost_idx, profile.warm_idx, profile.hot_idx, profile.orig_idx), (0, 2, 5, 13));
+        // Honor 90 3-OPP Adreno 644 ([443, 285, 230] MHz): Warm keeps peak 443 MHz (idx 0), Hot steps to 285 MHz (idx 1).
+        let h90_freqs = [443_000_000, 285_000_000, 230_000_000];
+        let h90_profile = FloorProfile::from_freqs(&h90_freqs, 2, 0);
+        assert_eq!(
+            (h90_profile.boost_idx, h90_profile.warm_idx, h90_profile.hot_idx, h90_profile.orig_idx),
+            (0, 0, 1, 2)
+        );
 
         let writes = Arc::new(Mutex::new(Vec::new()));
         let busy = Arc::new(AtomicU64::new(40));
@@ -3138,39 +3240,39 @@ mod tests {
         boost.inner.touch_at(1_000_000_000, false);
         assert_eq!(*writes.lock().unwrap(), vec![0]);
 
-        // Case warms to 43.5 C: hold extends (busy 40%) and steps smoothly to warm idx 3 (770 MHz).
+        // Case warms to 43.5 C: hold extends (busy 40%) and steps smoothly to warm idx 2 (850 MHz).
         thermal.lock().unwrap().case_deci_c = Some(435);
         assert!(boost.inner.watchdog_step(2_100_000_000).unwrap().is_some());
-        assert_eq!(*writes.lock().unwrap(), vec![0, 3]);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 2]);
 
-        // Hysteresis: case dips to 42.0 C (only 1 C below 43.0 C): holds warm idx 3 without bouncing.
+        // Hysteresis: case dips to 42.0 C (only 1 C below 43.0 C): holds warm idx 2 without bouncing.
         boost.inner.on_frame_at(3_150_000_000);
         thermal.lock().unwrap().case_deci_c = Some(420);
         assert!(boost.inner.watchdog_step(3_200_000_000).unwrap().is_some());
-        assert_eq!(*writes.lock().unwrap(), vec![0, 3]);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 2]);
 
         // Kernel thermal_pwrlevel caps at idx 7: floor clamps down to idx 7 immediately.
         boost.inner.on_frame_at(4_250_000_000);
         thermal.lock().unwrap().kgsl_thermal_pwrlevel = Some(7);
         assert!(boost.inner.watchdog_step(4_300_000_000).unwrap().is_some());
-        assert_eq!(*writes.lock().unwrap(), vec![0, 3, 7]);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 2, 7]);
 
         // Critical case 49.5 C: releases floor completely back to orig idx 13.
         boost.inner.on_frame_at(5_350_000_000);
         thermal.lock().unwrap().kgsl_thermal_pwrlevel = Some(0);
         thermal.lock().unwrap().case_deci_c = Some(495);
         assert!(boost.inner.watchdog_step(5_400_000_000).unwrap().is_some());
-        assert_eq!(*writes.lock().unwrap(), vec![0, 3, 7, 13]);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 2, 7, 13]);
 
         // Cools below 41.0 C: recovers smoothly to full idx 0, then stop() restores idx 13.
         boost.inner.on_frame_at(6_450_000_000);
         thermal.lock().unwrap().case_deci_c = Some(390);
         assert!(boost.inner.watchdog_step(6_500_000_000).unwrap().is_some());
-        assert_eq!(*writes.lock().unwrap(), vec![0, 3, 7, 13, 0]);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 2, 7, 13, 0]);
         boost.stop();
-        assert_eq!(*writes.lock().unwrap(), vec![0, 3, 7, 13, 0, 13]);
+        assert_eq!(*writes.lock().unwrap(), vec![0, 2, 7, 13, 0, 13]);
 
-        // SoC-aware step-down (74 / 80 / 85 C) with 4.0 C recovery hysteresis while enclosure stays cool.
+        // SoC-aware step-down (86 / 92 / 97 C) with 6.0 C recovery hysteresis while enclosure stays cool.
         let soc_sample = |soc: i32| ThermalSample {
             soc_deci_c: Some(soc),
             case_deci_c: Some(350),
@@ -3178,25 +3280,25 @@ mod tests {
             kgsl_thermal_pwrlevel: Some(0),
         };
         let mut tier = ThermalTier::Full;
-        tier = tier.step(soc_sample(739));
+        tier = tier.step(soc_sample(859));
         assert_eq!(tier, ThermalTier::Full);
-        tier = tier.step(soc_sample(740));
+        tier = tier.step(soc_sample(860));
         assert_eq!(tier, ThermalTier::Warm);
-        tier = tier.step(soc_sample(710)); // only 3.0 C below 74 C: holds Warm
+        tier = tier.step(soc_sample(810)); // only 5.0 C below 86 C: holds Warm
         assert_eq!(tier, ThermalTier::Warm);
-        tier = tier.step(soc_sample(699)); // > 4.0 C below 74 C: recovers to Full
+        tier = tier.step(soc_sample(799)); // > 6.0 C below 86 C: recovers to Full
         assert_eq!(tier, ThermalTier::Full);
-        tier = tier.step(soc_sample(800));
+        tier = tier.step(soc_sample(920));
         assert_eq!(tier, ThermalTier::Hot);
-        tier = tier.step(soc_sample(770)); // holds Hot
+        tier = tier.step(soc_sample(870)); // holds Hot
         assert_eq!(tier, ThermalTier::Hot);
-        tier = tier.step(soc_sample(850));
+        tier = tier.step(soc_sample(970));
         assert_eq!(tier, ThermalTier::Critical);
-        tier = tier.step(soc_sample(820)); // holds Critical
+        tier = tier.step(soc_sample(920)); // holds Critical
         assert_eq!(tier, ThermalTier::Critical);
-        tier = tier.step(soc_sample(805)); // > 4.0 C below 85 C, >= 76 C: steps to Hot
+        tier = tier.step(soc_sample(905)); // > 6.0 C below 97 C, >= 86 C: steps to Hot
         assert_eq!(tier, ThermalTier::Hot);
-        tier = tier.step(soc_sample(690)); // below 70 C: back to Full
+        tier = tier.step(soc_sample(790)); // below 80 C: back to Full
         assert_eq!(tier, ThermalTier::Full);
     }
 
@@ -3228,28 +3330,36 @@ mod tests {
         assert!(sets.lock().unwrap().is_empty());
         assert_eq!(wakes.load(Ordering::Relaxed), 0);
 
-        // Once the first frame arrives and a burst starts, UiClamp scales down smoothly with SoC tier.
+        // Once the first frame arrives and a burst starts, brief 1-2 s SoC app-launch bursts (88 C) do NOT step down!
         k.on_frame_at(13_600_000_000);
         k.touch_at(13_700_000_000, false);
         assert_eq!(*sets.lock().unwrap(), vec![(100, 768), (101, 512)]);
         sets.lock().unwrap().clear();
 
-        // Warm SoC (75 C): UiClamp steps down to 512 / 320.
-        boost.update_thermal(Some(750), Some(300), Some(250));
-        k.apply_floor_now(true, false, 14_000_000_000);
+        boost.update_thermal_at(Some(880), Some(370), Some(300), 14_000_000_000);
+        k.apply_floor_now(true, false, 15_000_000_000);
+        assert!(sets.lock().unwrap().is_empty(), "brief 1 s SoC burst must keep Full 768/512 UiClamp");
+
+        // Sustained Warm SoC (88 C for 5 s): UiClamp steps smoothly to 640 / 448 (keeps foreground apps boosted!).
+        boost.update_thermal_at(Some(880), Some(370), Some(300), 19_000_000_000);
+        k.apply_floor_now(true, false, 19_000_000_000);
+        assert_eq!(*sets.lock().unwrap(), vec![(100, 640), (101, 448)]);
+        sets.lock().unwrap().clear();
+
+        // Sustained Hot SoC (93 C for 5 s): UiClamp steps to 512 / 320 (still never drops apps to 0).
+        boost.update_thermal_at(Some(930), Some(370), Some(300), 20_000_000_000);
+        boost.update_thermal_at(Some(930), Some(370), Some(300), 25_000_000_000);
+        k.apply_floor_now(true, false, 25_000_000_000);
         assert_eq!(*sets.lock().unwrap(), vec![(100, 512), (101, 320)]);
         sets.lock().unwrap().clear();
 
-        // Hot SoC (81 C): UiClamp steps down to 320 / 0 (releases app clamp, keeps compositor priority).
-        boost.update_thermal(Some(810), Some(300), Some(250));
-        k.apply_floor_now(true, false, 14_500_000_000);
-        assert_eq!(*sets.lock().unwrap(), vec![(100, 320), (101, 0)]);
-        sets.lock().unwrap().clear();
-
-        // Critical SoC (86 C): releases remaining compositor clamp cleanly.
-        boost.update_thermal(Some(860), Some(300), Some(250));
-        k.apply_floor_now(true, false, 15_000_000_000);
-        assert_eq!(*sets.lock().unwrap(), vec![(100, 0)]);
+        // Sustained Critical SoC (98 C for 5 s): releases remaining clamps cleanly.
+        boost.update_thermal_at(Some(980), Some(370), Some(300), 26_000_000_000);
+        boost.update_thermal_at(Some(980), Some(370), Some(300), 31_000_000_000);
+        k.apply_floor_now(true, false, 31_000_000_000);
+        let mut released = sets.lock().unwrap().clone();
+        released.sort_unstable();
+        assert_eq!(released, vec![(100, 0), (101, 0)]);
     }
 
     #[test]

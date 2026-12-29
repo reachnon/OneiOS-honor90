@@ -797,6 +797,17 @@ do_start() {
             --set gpu-level=hold \
             --set gpu-anim-hold-ms=2500
     fi
+    # Cluster isolation on 1+3+4 SM7450-AB (4x A710 P-cores + 4x A510 E-cores):
+    # keep backboardd/SpringBoard on A710 P-cores and quarantine noisy background daemons onto A510 E-cores.
+    # Unlisted foreground apps (Safari, Photos, Settings) retain all 8 cores plus 1.5 s P-core launch boosts.
+    H90_P_CORES="${HONOR90_P_CORES-backboardd,SpringBoard}"
+    H90_E_CORES="${HONOR90_E_CORES-logd,bird,cloudd,fileproviderd,nsurlsessiond,apsd,mediaanalysisd,photoanalysisd,suggestd,biomed,spotlightknowledged,siriknowledged,duetexpertd,dasd,mobileassetd,searchd,trustd,symptomsd}"
+    if [ -n "$H90_P_CORES" ] && [ "$H90_P_CORES" != "none" ]; then
+        set -- "$@" --set ikernel-p-cores="$H90_P_CORES"
+    fi
+    if [ -n "$H90_E_CORES" ] && [ "$H90_E_CORES" != "none" ]; then
+        set -- "$@" --set ikernel-e-cores="$H90_E_CORES"
+    fi
 
     # Ensure wpa_supplicant (HIDL ISupplicant@1.4 on Honor 90) is running; keep audioserver untouched.
     setprop ctl.start wpa_supplicant 2>/dev/null || true
@@ -863,6 +874,14 @@ do_start() {
             if [ -n "$SKIP_RT_ZERO" ] && [ "$SKIP_RT_ZERO" != "0" ]; then
                 export M2V_SKIP_PRIVATE_RT_ZERO="$SKIP_RT_ZERO"
             fi
+            # Compile away unused XR/pixel-coord texture branches via specialization
+            # constants (551->131 insts on 9-tap blur) and CSE [[color(n)]] reads.
+            if [ "${HONOR90_PLAIN_TEXTURES:-1}" != "0" ]; then
+                export METAL2VULKAN_PLAIN_TEXTURES=1
+            fi
+            if [ "${HONOR90_FETCH_ONCE:-1}" != "0" ]; then
+                export METAL2VULKAN_FETCH_ONCE=1
+            fi
             if [ -n "${HONOR90_TRACE_PASSES:-}" ] && [ "${HONOR90_TRACE_PASSES:-0}" != "0" ]; then
                 export M2V_TRACE_PASSES="$HONOR90_TRACE_PASSES"
             fi
@@ -906,8 +925,12 @@ do_start() {
             done
             if [ "${HONOR90_GPU_WARMUP:-auto}" != "0" ]; then
                 if [ -n "${HONOR90_GPU_WARMUP_DIR:-}" ]; then
+                    mkdir -p "$HONOR90_GPU_WARMUP_DIR" 2>/dev/null || true
                     export REIMS_VGPU_PRECOMPILE="$HONOR90_GPU_WARMUP_DIR"
-                elif [ -s "$STAGE/data/.cache/gpu-warmup/hot.list" ]; then
+                else
+                    # Export the warmup dir even on cold bootstrap (before hot.list exists)
+                    # so Boot 1 immediately records pipeline journal entries for subsequent boots.
+                    mkdir -p "$STAGE/data/.cache/gpu-warmup" 2>/dev/null || true
                     export REIMS_VGPU_PRECOMPILE="$STAGE/data/.cache/gpu-warmup"
                 fi
             fi

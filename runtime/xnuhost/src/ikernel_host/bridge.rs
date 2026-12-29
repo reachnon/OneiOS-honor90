@@ -43,10 +43,20 @@ use super::panel::Panel;
 use super::pen_link::{PenConfig, PenMode, PenReader};
 use super::scanout_link::ScanoutReceiver;
 use super::sensors::{Rates, Sensors};
-use super::thermal_link::{AlsCallback, Environment, ThermalAlsLink, ThermalConfig};
+use super::thermal_link::{AlsCallback, Environment, ReturnCallback, ThermalAlsLink, ThermalConfig};
 use super::touch::{Reader, WakePolicy};
 use super::unixlink::{self, Watch};
 use super::wire::{self, TorchRequest, TorchStatus};
+
+/// Cloneable/Debug wrapper around [`ReturnCallback`] so [`Paths`] remains `Clone + Debug`.
+#[derive(Clone)]
+pub struct ReturnHook(pub ReturnCallback);
+
+impl std::fmt::Debug for ReturnHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReturnHook(..)")
+    }
+}
 
 /// Where the bridge finds its helpers and ikernel's sockets.
 #[derive(Clone, Debug)]
@@ -64,6 +74,10 @@ pub struct Paths {
     pub s24_ultra: bool,
     pub s25_ultra: bool,
     pub honor_90: bool,
+    /// Session runs in Android takeover (`SessionMode::Takeover`), enabling the mandatory 55 °C battery safeguard.
+    pub takeover: bool,
+    /// Optional return callback for the mandatory 55 °C battery safeguard (standalone GSI falls back to SIGTERM).
+    pub on_return: Option<ReturnHook>,
     pub touch_wake: WakePolicy,
     /// Host-served haptics socket (`<parent of ikernel-root>/haptic.sock`, empty to disable in tests)
     pub haptic_socket: String,
@@ -139,6 +153,8 @@ impl Default for Paths {
             s24_ultra: false,
             s25_ultra: false,
             honor_90: false,
+            takeover: false,
+            on_return: None,
             touch_wake: WakePolicy::Disabled,
             haptic_socket: String::new(),
             mic_dir: String::new(),
@@ -518,6 +534,9 @@ impl Bridge {
             case_first: (self.paths.s24_ultra || self.paths.honor_90)
                 && std::env::var_os("ONEIOS_THERMAL_SOC").is_none(),
             s25_ultra: self.paths.s25_ultra,
+            takeover: self.paths.takeover,
+            battery_safeguard: true,
+            on_return: self.paths.on_return.as_ref().map(|h| h.0.clone()),
             pressure_file: (!self.paths.thermal_level_file.is_empty()).then(|| self.paths.thermal_level_file.clone()),
             guest_pressure_file: (!self.paths.guest_thermal_level_file.is_empty())
                 .then(|| self.paths.guest_thermal_level_file.clone()),

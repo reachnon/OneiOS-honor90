@@ -1662,6 +1662,7 @@ pub fn method(
             // the handoff, without reporting an unlock to IOSurface clients (iDroid #4469).
             let mut l = Local::default();
             if on_gpu && local(id, &mut l) && l.writers != 0 {
+                core::sync::atomic::fence(Ordering::Release);
                 gpu::surface_publish(id);
             }
             if out.is_empty() {

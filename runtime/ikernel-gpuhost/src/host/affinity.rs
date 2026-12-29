@@ -178,10 +178,46 @@ fn performance(allowed: Option<&Cpus>, policies: impl Iterator<Item = (u64, Cpus
     }
 }
 
+/// Selects the efficiency (LITTLE) CPU cluster on heterogeneous SoCs so background shader
+/// compilation workers (`rvg-compile-*`) stay quarantined off Prime/Big cores when at least
+/// two live efficiency cores are available.
+fn efficiency(allowed: Option<&Cpus>, policies: impl Iterator<Item = (u64, Cpus)>) -> Option<libc::cpu_set_t> {
+    let valid: Vec<_> = policies.filter(|(khz, cpus)| *khz != 0 && !cpus.is_empty()).take(16).collect();
+    if valid.len() <= 1 {
+        return None;
+    }
+    let hw_min = valid.iter().map(|p| p.0).min()?;
+    let hw_max = valid.iter().map(|p| p.0).max()?;
+    if hw_max <= hw_min.saturating_add(hw_min / 10) {
+        return None;
+    }
+    let hw_e_set: Cpus = valid
+        .iter()
+        .filter(|(khz, _)| *khz <= hw_min.saturating_add(hw_min / 20))
+        .flat_map(|(_, cpus)| cpus.iter().copied())
+        .collect();
+    let e_set: Cpus = match allowed {
+        Some(allowed) => hw_e_set.intersection(allowed).copied().collect(),
+        None => hw_e_set,
+    };
+    if e_set.len() < 2 {
+        return None;
+    }
+    // SAFETY: all policy members came from the bounded cpu_list parser.
+    unsafe {
+        let mut out = std::mem::zeroed();
+        for cpu in e_set {
+            libc::CPU_SET(cpu, &mut out);
+        }
+        Some(out)
+    }
+}
+
 pub(super) struct Plan {
     allowed: Option<Cpus>,
     observed_policies: Vec<(u64, Cpus)>,
     pub(super) mask: Option<libc::cpu_set_t>,
+    pub(super) e_mask: Option<libc::cpu_set_t>,
 }
 
 impl Plan {
@@ -190,7 +226,8 @@ impl Plan {
         let mut observed_policies = Vec::new();
         merge_policies(&mut observed_policies, policies());
         let mask = performance(allowed.as_ref(), observed_policies.iter().cloned());
-        Self { mask, allowed, observed_policies }
+        let e_mask = efficiency(allowed.as_ref(), observed_policies.iter().cloned());
+        Self { mask, e_mask, allowed, observed_policies }
     }
 
     /// Called on the existing throttled discovery path. No reads on present.
@@ -201,6 +238,7 @@ impl Plan {
         }
         merge_policies(&mut self.observed_policies, policies());
         self.mask = performance(allowed.as_ref(), self.observed_policies.iter().cloned());
+        self.e_mask = efficiency(allowed.as_ref(), self.observed_policies.iter().cloned());
         self.allowed = allowed;
         true
     }
@@ -331,5 +369,11 @@ mod tests {
         for c in 0..8 {
             assert_eq!(unsafe { libc::CPU_ISSET(c, &mask) }, (4..=6).contains(&c));
         }
+        // Efficiency mask selects 0..=3 on 1+3+4 SoCs and requires at least 2 live E-cores.
+        let e_mask = efficiency(Some(&cpu_list("0-7")), soc_1_3_4()).unwrap();
+        for c in 0..8 {
+            assert_eq!(unsafe { libc::CPU_ISSET(c, &e_mask) }, c < 4);
+        }
+        assert!(efficiency(Some(&cpu_list("0,4-7")), soc_1_3_4()).is_none());
     }
 }

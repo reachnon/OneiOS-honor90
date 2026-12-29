@@ -29,7 +29,7 @@ use crate::{
 
 mod memory;
 mod retention;
-pub(crate) use memory::dirty_control;
+pub(crate) use memory::{control as memorystatus_control, dirty_control};
 
 const kMaxProcs: usize = 512;
 
@@ -366,8 +366,7 @@ struct Proc {
     udp_rx_packets: AtomicU64,
     udp_tx_packets: AtomicU64,
     dirty: memory::Dirty,
-    jetsam_band: i16,
-    jetsam_assigned: bool,
+    memstat: memory::Status,
     memorystatus_entitled: bool,
     // RUSAGE_CHILDREN: the guest children its wait calls collected (kept across exec, as XNU's p_cru; a new process
     // starts with none).
@@ -1617,6 +1616,7 @@ pub fn shared_slot(name: &CStr, size: usize) -> *mut c_void {
 
 /// Sets up the process table with the first process (pid 1, task 0).
 pub fn init_first(pid: i32) {
+    memory::begin_session();
     let sapd = pid == 1 && std::env::var("ONEIOS_NATIVE_SAPD").as_deref() == Ok("1");
     NATIVE_SAPD.store(sapd, Ordering::Relaxed);
     APPLEID_COMPAT.store(
@@ -1835,7 +1835,8 @@ fn classify_ui_sched_tier(path: &[u8]) -> UiSchedTier {
     let is_app_bundle = path.starts_with(b"/Applications/")
         || path.starts_with(b"/var/containers/Bundle/Application/")
         || path.starts_with(b"/private/var/containers/Bundle/Application/");
-    if is_app_bundle && find(path, b".appex/").is_none() {
+    let is_webkit_fg = base.starts_with(b"com.apple.WebKit.GPU") || base.starts_with(b"com.apple.WebKit.WebContent");
+    if (is_app_bundle && find(path, b".appex/").is_none()) || is_webkit_fg {
         return UiSchedTier::ForegroundApp;
     }
     UiSchedTier::Default
@@ -2345,6 +2346,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         }
         log_program(base_cstr);
     }
+    threads::select_process_tier(path_cstr.to_bytes());
     apply_ui_sched_tier(path_cstr.to_bytes());
 
     // SAFETY: fcntl(0, F_GETFD) has no preconditions.
@@ -2673,44 +2675,9 @@ struct Victim {
     path: [u8; 512],
 }
 
-/// RunningBoard sends both ordinary and assertion-driven priority changes.
-/// Keep its latest band for the lifetime of this guest pid. It only orders
-/// eligible victims, never grants protection from host memory pressure.
-pub(crate) fn set_jetsam_priority(pid: i32, priority: i32) -> Sys {
-    // XNU kern_memorystatus.h: idle-head precedes idle, -1 is the default.
-    // The aging bands up to 20 are reserved and map to idle for normal callers.
-    let band = match priority {
-        -2 => -2,
-        -1 => 180,
-        0..=20 => 0,
-        21..=210 => priority as i16,
-        _ => return Sys::fail(d::EINVAL_),
-    };
-    let t = table_ptr();
-    // SAFETY: the process lock protects credentials, the executable's entitlement
-    // and the target slot. New children get fresh zeroed slots.
-    unsafe {
-        let _h = shm::Hold::new(&(*t).lock);
-        let caller = self_ptr();
-        if (*caller).cred.euid != 0 && !(*caller).memorystatus_entitled {
-            return Sys::fail(d::EPERM_);
-        }
-        let p = by_pid(t, pid);
-        if p.is_null() || (*p).exited {
-            return Sys::fail(d::ESRCH_);
-        }
-        if pid == 1 {
-            return Sys::fail(d::EPERM_);
-        }
-        (*p).jetsam_band = band;
-        (*p).jetsam_assigned = true;
-    }
-    Sys::ok(0)
-}
-
 fn reclaim_band(p: &Proc) -> i16 {
-    if p.jetsam_assigned {
-        return p.jetsam_band;
+    if let Some(band) = p.memstat.band() {
+        return band;
     }
     // Until the first priority update, use the task role already recorded
     // by setpriority(PRIO_DARWIN_ROLE) or task_policy_set.
@@ -3006,6 +2973,7 @@ fn shed_under_pressure() {
     }
     if identity::ios() {
         retention::shed(now, total_kb as i64, pct as i64);
+        memory::reap_idle(now);
     }
     if pct >= 12 {
         return;
@@ -3021,7 +2989,7 @@ fn shed_under_pressure() {
             let _h = shm::Hold::new(&(*t).lock);
             for k in 0..kMaxProcs {
                 let p = addr_of!((*t).procs[k]);
-                if !(*p).used || (*p).exited || (*p).host_pid <= 0 || (*p).pid == 1 {
+                if !(*p).used || (*p).exited || (*p).host_pid <= 0 || (*p).pid == 1 || (*p).kill_request.sender != 0 {
                     continue;
                 }
                 let gp = cbuf(&(*p).path).to_bytes();
@@ -3295,6 +3263,9 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
     let mut sigdefault: u32 = 0;
     let mut sigmask: u32 = 0;
     let mut spawn_pgroup: i32 = 0;
+    let mut spawn_proc_type: u32 = 0;
+    let mut spawn_jetsam_flags: u16 = 0;
+    let mut spawn_priority: i32 = 0;
     let mut persona: [u32; 4] = [0; 4];
     let mut have_persona = false;
     let mut spawn_coal: [u64; 2] = [0; 2];
@@ -3366,11 +3337,20 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
                 have_persona = true;
             }
             if attr != 0 {
-                // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12).
+                // Darwin _posix_spawnattr: psa_flags (+0), psa_sigdefault (+4), psa_sigmask (+8), psa_pgroup (+12),
+                // psa_pcontrol/proc_type (+36), psa_jetsam_flags (+64), psa_priority (+68).
+                let attr_size = *desc;
                 flags = ptr::read_unaligned(attr as *const i16);
                 sigdefault = ptr::read_unaligned((attr + 4) as *const u32);
                 sigmask = ptr::read_unaligned((attr + 8) as *const u32);
                 spawn_pgroup = ptr::read_unaligned((attr + 12) as *const i32);
+                if attr_size >= 40 && vm::range_in_guest(attr, 40) {
+                    spawn_proc_type = ptr::read_unaligned((attr + 36) as *const u32) & 0xf00;
+                }
+                if attr_size >= 72 && vm::range_in_guest(attr, 72) {
+                    spawn_jetsam_flags = ptr::read_unaligned((attr + 64) as *const u16);
+                    spawn_priority = ptr::read_unaligned((attr + 68) as *const i32);
+                }
             }
         }
         if have_persona {
@@ -3496,6 +3476,16 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             pid = (*s).pid;
             slot = (*s).task;
             pslot = g_self.load(Ordering::Relaxed) as usize;
+            {
+                let _hold = shm::Hold::new(&(*t).lock);
+                (*s).memstat.apply_spawn(
+                    spawn_proc_type,
+                    spawn_jetsam_flags,
+                    spawn_priority,
+                    (*s).dirty,
+                    steady_now_ns(),
+                );
+            }
             if have_persona {
                 let _h = shm::Hold::new(&(*t).lock);
                 adopt_persona(s, &persona);
@@ -3550,6 +3540,7 @@ pub fn posix_spawn(_c: &mut Ctx, a: &[u64]) -> Sys {
             ptr::write_bytes(p, 0, 1);
             (*p).used = true;
             (*p).pid = new_pid;
+            (*p).memstat.apply_spawn(spawn_proc_type, spawn_jetsam_flags, spawn_priority, (*p).dirty, steady_now_ns());
             (*p).started_us = start_time_us();
             (*p).ppid = (*s).pid;
             (*p).pgid = if (*s).pgid != 0 { (*s).pgid } else { kProcessGroup };
@@ -5601,7 +5592,13 @@ pub(crate) mod tests {
             (*p).task_role = 1;
             assert_eq!(reclaim_band(&*p), 100);
             let addr = page + 1; // guest buffer need not be aligned
-            for (priority, flags, band) in [(0i32, 1, 0), (90, 1, 90), (20, 0, 0), (-1, 0, 180), (-2, 0, -2)] {
+            assert_eq!(request(27, 1, addr, 16), Sys::fail(d::EPERM_));
+            assert_eq!(memorystatus_control(17, 27, 0, 0, 0), Sys::ok(0));
+            assert_eq!(memorystatus_control(16, 27, 1, 0, 0), Sys::ok(0));
+            assert_eq!(memorystatus_control(17, 27, 0, 0, 0), Sys::ok(1));
+            for (priority, flags, band) in
+                [(0i32, 1, 0), (90, 1, 90), (30, 0, 90), (0, 1, 0), (20, 0, 0), (-1, 0, 180), (-2, 0, -2)]
+            {
                 (addr as *mut i32).write_unaligned(priority);
                 assert_eq!(request(27, flags, addr, 16), Sys::ok(0));
                 assert_eq!(reclaim_band(&*p), band);
@@ -6368,7 +6365,9 @@ pub(crate) mod tests {
             }
             assert_eq!(child_exit_reason(133), Err(d::ENOENT_));
             assert_eq!(send_kill(133, Some(host + 1), KillRequest::jetsam()), Err(d::ESRCH_));
-            assert_eq!(set_jetsam_priority(133, 100), Sys::ok(0));
+            // SAFETY: guest buffer is mapped and belongs to this test.
+            unsafe { buf.cast::<i32>().write(100) };
+            assert_eq!(memorystatus_control(2, 133, 0, buf as u64, 16), Sys::ok(0));
             assert_eq!(
                 send_kill_if(133, Some(host), KillRequest::jetsam(), |p| reclaim_band(p) <= 30),
                 Err(d::EAGAIN_)

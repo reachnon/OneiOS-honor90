@@ -64,6 +64,10 @@ pub struct Settings {
     pub log: String,
     /// ikernel-features=LIST: comma-separated iKernel feature switches (`-name` disables a default-on feature)
     pub features: String,
+    /// ikernel-p-cores=PROGRAMS: comma-separated guest basenames pinned to P-cores at exec (`ikernel --p-cores`)
+    pub p_cores: String,
+    /// ikernel-e-cores=PROGRAMS: comma-separated guest basenames pinned to E-cores at exec (`ikernel --e-cores`)
+    pub e_cores: String,
     /// ikernel-vsync=1|0 (1): vsync pacing in `ikernel` (`0` sets `IKERNEL_VSYNC=0`)
     pub vsync: bool,
     /// ikernel-swap-release=1|0 (1): swap-release pacing in `ikernel` (`0` sets `IKERNEL_SWAP_RELEASE=0`)
@@ -103,6 +107,8 @@ const KEYS: &[&str] = &[
     "ikernel-realtime",
     "ikernel-log",
     "ikernel-features",
+    "ikernel-p-cores",
+    "ikernel-e-cores",
     "ikernel-vsync",
     "ikernel-swap-release",
     "ikernel-swap-pacing",
@@ -133,6 +139,8 @@ impl Default for Settings {
             realtime: true,
             log: String::new(),
             features: String::new(),
+            p_cores: String::new(),
+            e_cores: String::new(),
             vsync: true,
             swap_release: true,
             swap_pacing: true,
@@ -219,6 +227,18 @@ impl Settings {
                 }
                 self.features = value.to_owned();
             }
+            "ikernel-p-cores" | "ikernel-e-cores" => {
+                if !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b',' | b'-' | b'_' | b'.'))
+                    || value.len() > 512
+                {
+                    return Err(KeyError::Bad);
+                }
+                if key == "ikernel-p-cores" {
+                    self.p_cores = value.to_owned();
+                } else {
+                    self.e_cores = value.to_owned();
+                }
+            }
             "ikernel-vsync" => self.vsync = parse_bool(value)?,
             "ikernel-swap-release" => self.swap_release = parse_bool(value)?,
             "ikernel-swap-pacing" => self.swap_pacing = parse_bool(value)?,
@@ -272,6 +292,8 @@ impl Settings {
                 "ikernel-realtime" => self.realtime = lower.realtime,
                 "ikernel-log" => self.log.clone_from(&lower.log),
                 "ikernel-features" => self.features.clone_from(&lower.features),
+                "ikernel-p-cores" => self.p_cores.clone_from(&lower.p_cores),
+                "ikernel-e-cores" => self.e_cores.clone_from(&lower.e_cores),
                 "ikernel-vsync" => self.vsync = lower.vsync,
                 "ikernel-swap-release" => self.swap_release = lower.swap_release,
                 "ikernel-swap-pacing" => self.swap_pacing = lower.swap_pacing,
@@ -475,6 +497,14 @@ pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
         a.push("--gpu".into());
         a.push(GPU_SOCKET.into());
     }
+    if !s.p_cores.is_empty() {
+        a.push("--p-cores".into());
+        a.push(s.p_cores.clone());
+    }
+    if !s.e_cores.is_empty() {
+        a.push("--e-cores".into());
+        a.push(s.e_cores.clone());
+    }
     if !s.log.is_empty() {
         a.push("--log".into());
         a.push(s.log.clone());
@@ -541,6 +571,8 @@ mod tests {
         assert_eq!(s.set("ikernel-program", "sbin/launchd"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-realtime", "maybe"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-log", "trap;rm"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-p-cores", "backboardd;rm"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-e-cores", "logd bird"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-gpu-driver", ""), Err(KeyError::Bad));
         assert_eq!(s, Settings::default(), "a refused value changes nothing");
         s.set("ikernel-panel-port", "28000").unwrap();
@@ -650,6 +682,10 @@ mod tests {
         off.resolve("/rt", "/data/image", "", &|_| false);
         assert_eq!(off.gpu_host(), None);
         assert!(!argv(&off, Panel { width: 1, height: 1, hz: 60 }).iter().any(|a| a == "--gpu"));
+        off.set("ikernel-p-cores", "backboardd,SpringBoard").unwrap();
+        off.set("ikernel-e-cores", "logd,bird").unwrap();
+        let cluster_line = argv(&off, Panel { width: 1, height: 1, hz: 60 }).join(" ");
+        assert!(cluster_line.contains("--p-cores backboardd,SpringBoard --e-cores logd,bird"));
     }
 
     #[test]

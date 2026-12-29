@@ -18,8 +18,7 @@ use crate::sys::{errno, FUTEX_WAIT_PRIVATE, FUTEX_WAKE_PRIVATE};
 // (large blocks are kept on their own free list by exact page count).
 const kArenaSize: u64 = 8u64 << 30; // virtual; pages are allocated on touch
 const kClasses: usize = 16; // 32 << 0 .. 32 << 15 (1 MiB)
-const kReclaimClassMin: u64 = 65_536; // >= 64 KiB size-class blocks reclaim tail pages on free
-const kPunched: u64 = 1; // low bit of a queued block whose tail pages were discarded
+const kPunched: u64 = 1; // low bit of a queued large block whose tail pages were discarded
 
 /// Header in front of every allocation.
 #[repr(C)]
@@ -57,8 +56,8 @@ fn class_of(n: usize) -> c_int {
     -1
 }
 
-const kWaiters: u32 = crate::sys::FUTEX_WAITERS;
-const kTid: u32 = crate::sys::FUTEX_TID_MASK;
+const kWaiters: u64 = crate::sys::FUTEX_WAITERS as u64;
+const kTid: u64 = crate::sys::FUTEX_TID_MASK as u64;
 // How long a locker sleeps before it looks whether the owner still exists.
 const kOwnerCheckNs: c_long = 100 * 1000 * 1000;
 const kLookUs: u64 = 4; // brief spin for short critical sections without starving preempted holders
@@ -106,11 +105,43 @@ fn cpu_yield() {
     core::hint::spin_loop();
 }
 
-/// Does thread `tid` (of any process) still run? /proc/<tid>/stat: "pid (comm) state ...";
-/// a zombie (a main thread that ended, a process nobody has reaped yet) holds nothing.
-fn thread_alive(tid: u32) -> bool {
+// Linux exports /proc/<tid>/stat field 22 as 100 ticks per second since
+// boot on our hosts. Record when this thread first observed its TID, once.
+fn owner_key(tid: u32) -> u64 {
+    let key = OWNER.get();
+    if key as u32 == tid {
+        return key;
+    }
+    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: clock_gettime writes a local timespec.
+    unsafe { libc::clock_gettime(libc::CLOCK_BOOTTIME, &mut ts) };
+    let seen = ts.tv_sec as u64 * 100 + ts.tv_nsec as u64 / 10_000_000;
+    let key = (seen << 32) | u64::from(tid);
+    OWNER.set(key);
+    key
+}
+
+// The comm field may contain spaces or ')'. A truncated or unfamiliar
+// record cannot justify taking a live owner's lock.
+fn same_owner(stat: &[u8], seen: u32) -> bool {
+    let Some(end) = stat.iter().rposition(|&b| b == b')') else { return true };
+    let mut fields = stat[end + 1..].split(|b| b.is_ascii_whitespace()).filter(|field| !field.is_empty());
+    match fields.next() {
+        Some(b"Z" | b"X") => return false,
+        Some([_]) => (),
+        _ => return true,
+    }
+    let Some(start) = fields.nth(18).and_then(|s| core::str::from_utf8(s).ok()?.parse::<u64>().ok()) else {
+        return true;
+    };
+    // Compare the low 32 bits across wrap. A new thread in the same
+    // 10 ms tick remains indistinguishable, so keep waiting in that case.
+    seen == 0 || (start as u32).wrapping_sub(seen) as i32 <= 0
+}
+
+fn thread_alive(tid: u32, seen: u32) -> bool {
     let mut path = [0u8; 40];
-    let mut buf = [0u8; 256];
+    let mut buf = [0u8; 512];
     // SAFETY: snprintf/open/read/close on local buffers of the stated sizes.
     unsafe {
         libc::snprintf(path.as_mut_ptr().cast(), path.len(), c"/proc/%u/stat".as_ptr(), tid);
@@ -119,16 +150,13 @@ fn thread_alive(tid: u32) -> bool {
             let e = errno();
             return e != libc::ENOENT && e != libc::ESRCH; // cannot tell: assume it runs
         }
-        let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len() - 1);
+        let n = libc::read(fd, buf.as_mut_ptr().cast(), buf.len());
+        let err = errno();
         libc::close(fd);
         if n <= 0 {
-            return false;
+            return n == 0 || err != libc::ESRCH;
         }
-        let s = &buf[..n as usize];
-        match s.iter().rposition(|&b| b == b')') {
-            Some(i) => !(s.get(i + 1) == Some(&b' ') && matches!(s.get(i + 2), Some(b'Z') | Some(b'X'))),
-            None => true,
-        }
+        same_owner(&buf[..n as usize], seen)
     }
 }
 
@@ -147,12 +175,14 @@ pub static DRAIN_STARTED: AtomicU32 = AtomicU32::new(0);
 #[cfg(test)]
 pub static PARKED: AtomicU32 = AtomicU32::new(0);
 thread_local! {
+    static OWNER: Cell<u64> = const { Cell::new(0) };
     static DEPTH: Cell<u32> = const { Cell::new(0) };
 }
 
 pub fn reset_after_fork() {
     ACTIVE.store(0, Ordering::Relaxed);
     DEPTH.set(0);
+    OWNER.set(0);
 }
 
 #[cold]
@@ -167,7 +197,7 @@ pub fn park_for_exit() -> ! {
 }
 
 #[inline]
-fn enter_lock(tid: u32, relay: Option<&AtomicU32>) {
+fn enter_lock(tid: u32, relay: Option<*const AtomicU32>) {
     let depth = DEPTH.get();
     if depth == 0 {
         let old = ACTIVE.fetch_add(1, Ordering::AcqRel);
@@ -175,7 +205,7 @@ fn enter_lock(tid: u32, relay: Option<&AtomicU32>) {
             // Hand a consumed wake to another process while this thread is
             // still counted, before the exiting thread can call exit_group.
             if let Some(word) = relay {
-                futex_wake_one(word);
+                futex(word, libc::FUTEX_WAKE, 1, ptr::null());
             }
             leave_outer_lock();
         }
@@ -251,27 +281,41 @@ pub fn quiesce_others() {
 #[repr(C)]
 #[derive(Default)]
 pub struct Lock {
-    pub s_: AtomicU32,
+    pub s_: AtomicU64,
 }
 
 static kLimit: AtomicU64 = AtomicU64::new(0);
 
 impl Lock {
     pub const fn new() -> Self {
-        Self { s_: AtomicU32::new(0) }
+        Self { s_: AtomicU64::new(0) }
+    }
+
+    // Linux futexes compare the low word only. Keep every Rust access to
+    // the owner and waiters together in a single 64-bit atomic operation.
+    fn futex_word(&self) -> *const AtomicU32 {
+        #[cfg(target_endian = "little")]
+        {
+            self.s_.as_ptr().cast()
+        }
+        #[cfg(target_endian = "big")]
+        {
+            self.s_.as_ptr().cast::<AtomicU32>().wrapping_add(1)
+        }
     }
 
     pub fn lock(&self) {
         // SAFETY: gettid has no precondition.
         let tid = unsafe { libc::gettid() } as u32;
         enter_lock(tid, None);
+        let owner = owner_key(tid);
         let mut waited = false;
         let mut looked = false;
         loop {
             let mut v = self.s_.load(Ordering::Relaxed);
             if (v & kTid) == 0 {
                 // Free: take it. After a wait keep the waiters bit, others may still sleep on it.
-                let nv = tid | if waited || (v & kWaiters) != 0 { kWaiters } else { 0 };
+                let nv = owner | if waited || (v & kWaiters) != 0 { kWaiters } else { 0 };
                 if self.s_.compare_exchange_weak(v, nv, Ordering::Acquire, Ordering::Relaxed).is_ok() {
                     return;
                 }
@@ -310,17 +354,17 @@ impl Lock {
                 leave_lock();
             }
             let ts = libc::timespec { tv_sec: 0, tv_nsec: kOwnerCheckNs };
-            let r = futex(&self.s_, libc::FUTEX_WAIT, v, &ts);
+            let r = futex(self.futex_word(), libc::FUTEX_WAIT, v as u32, &ts);
             let timed_out = r < 0 && errno() == libc::ETIMEDOUT;
             if suspend {
-                enter_lock(tid, (r == 0).then_some(&self.s_));
+                enter_lock(tid, (r == 0).then_some(self.futex_word()));
             }
             waited = true;
-            if timed_out && !thread_alive(v & kTid) {
+            if timed_out && !thread_alive((v & kTid) as u32, (v >> 32) as u32) {
                 // The owner died holding it (SIGKILL from launchd, a crash inside the kernel):
                 // whoever replaces the dead owner's word has the lock.
-                if self.s_.compare_exchange(v, tid | kWaiters, Ordering::Acquire, Ordering::Relaxed).is_ok() {
-                    logf!("ikernel: recovered a lock whose owner (thread %u) died", v & kTid);
+                if self.s_.compare_exchange(v, owner | kWaiters, Ordering::Acquire, Ordering::Relaxed).is_ok() {
+                    logf!("ikernel: recovered a lock whose owner (thread %u) died", (v & kTid) as u32);
                     return;
                 }
             }
@@ -330,7 +374,7 @@ impl Lock {
     pub fn unlock(&self) {
         let v = self.s_.swap(0, Ordering::Release);
         if (v & kWaiters) != 0 {
-            futex(&self.s_, libc::FUTEX_WAKE, 1, ptr::null());
+            futex(self.futex_word(), libc::FUTEX_WAKE, 1, ptr::null());
         }
         leave_lock();
     }
@@ -697,10 +741,6 @@ fn alloc_impl(n: usize, zero_fill: bool) -> *mut c_void {
             if b.is_null() {
                 let batch: u64 = if size <= 1024 { 4 } else { 1 };
                 let _h = Hold::new(&(*hdr).lock);
-                if size >= kReclaimClassMin && size > page {
-                    let mask = page - 1;
-                    (*hdr).bump = ((*hdr).bump + mask) & !mask;
-                }
                 let mut total = size * batch;
                 if (*hdr).bump + total > kArenaSize {
                     total = size;
@@ -831,12 +871,11 @@ fn free_with(p: *mut c_void, discard: impl FnOnce(*mut c_void, usize) -> bool) {
         let c = class_of(raw_size as usize);
         let small = c >= 0 && (32u64 << c) == raw_size;
         // Give tail pages back to the memfd (before the lock: the block is still the caller's
-        // alone) for large blocks and page-aligned >= 64 KiB size-class blocks.
-        let reclaim_small =
-            small && raw_size >= kReclaimClassMin && raw_size > page && ((b as usize) & (page as usize - 1)) == 0;
-        let punched = (!small || reclaim_small)
-            && raw_size > page
-            && discard(b.cast::<u8>().add(page as usize).cast(), (raw_size - page) as usize);
+        // alone) only for large (> 1 MiB) blocks. Size-class blocks (<= 1 MiB) stay warm on their
+        // sharded freelists so hot Mach OOL / graphics / IPC churn never triggers MADV_REMOVE TLB
+        // shootdowns or minor page-fault storms mid-frame.
+        let punched =
+            !small && raw_size > page && discard(b.cast::<u8>().add(page as usize).cast(), (raw_size - page) as usize);
         let hdr = *g_hdr.get();
         if small {
             let ci = c as usize;
@@ -868,6 +907,26 @@ pub static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lock_recovery_distinguishes_recycled_thread_ids() {
+        let stat = |state: char, start: u64| {
+            format!("31 (a ) b) {state} 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 {start} 23")
+        };
+        assert!(same_owner(stat('S', 91).as_bytes(), 92));
+        assert!(same_owner(stat('R', 92).as_bytes(), 92));
+        assert!(!same_owner(stat('S', 93).as_bytes(), 92));
+        assert!(!same_owner(stat('R', (1u64 << 32) + 2).as_bytes(), u32::MAX));
+        assert!(same_owner(stat('R', u32::MAX as u64).as_bytes(), 2));
+        assert!(!same_owner(stat('Z', 1).as_bytes(), 92));
+        assert!(!same_owner(stat('X', 1).as_bytes(), 92));
+        assert!(same_owner(b"31 (thread) S 0 0", 92));
+        let lock = Lock::new();
+        let _hold = Hold::new(&lock);
+        let key = lock.s_.load(Ordering::Relaxed);
+        assert_eq!(key as u32, unsafe { libc::gettid() } as u32);
+        assert!(thread_alive(key as u32, (key >> 32) as u32));
+    }
 
     #[test]
     fn classes() {
@@ -943,30 +1002,22 @@ mod tests {
     }
 
     #[test]
-    fn arena_reuse_reclaims_medium_class_tail_pages() {
+    fn arena_reuse_keeps_size_class_blocks_warm_without_madvise_faults() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         init();
-        const N: usize = 200 * 1024; // 256 KiB size class (>= 64 KiB)
-        let page = g_page.load(Ordering::Relaxed) as usize;
+        const N: usize = 200 * 1024; // 256 KiB size class (<= 1 MiB)
         let m1 = alloc(N);
-        assert_eq!((m1 as usize - size_of::<Block>()) & (page - 1), 0);
+        let mut discard_called = false;
         // SAFETY: m1 owns N bytes of arena memory.
         unsafe {
             ptr::write_bytes(m1.cast::<u8>(), 0xa5, N);
-            free(m1);
-            let tail = m1.cast::<Block>().sub(1).cast::<u8>().add(page);
-            let tail_len = (256 * 1024) - page;
-            let resident = || {
-                let mut pages = vec![0u8; tail_len / page];
-                assert_eq!(libc::mincore(tail.cast(), tail_len, pages.as_mut_ptr()), 0);
-                pages.iter().filter(|p| **p & 1 != 0).count()
-            };
-            let discarded = resident() == 0;
+            free_with(m1, |_, _| {
+                discard_called = true;
+                true
+            });
+            assert!(!discard_called, "hot size-class blocks must stay warm without MADV_REMOVE");
             let m2 = alloc(N);
             assert_eq!(m2, m1);
-            if discarded {
-                assert_eq!(resident(), 0);
-            }
             assert!(std::slice::from_raw_parts(m2.cast::<u8>(), N).iter().all(|&v| v == 0));
             free(m2);
         }

@@ -1,0 +1,596 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Honor90 Port <honor90@localhost>
+Date: Tue, 29 Dec 2026 15:24:00 +0100
+Subject: [PATCH] metal2vulkan: backport METAL2VULKAN_PLAIN_TEXTURES and METAL2VULKAN_FETCH_ONCE
+
+Backport upstream OneiOS cf387cf5c (0010 + 0011) onto e57bd01c.
+---
+ crates/metal2vulkan-runtime/src/device.rs          |  2 +
+ crates/metal2vulkan-runtime/src/floor.rs           | 57 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/render.rs          | 70 ++++++++++++++++++++--
+ crates/metal2vulkan-runtime/src/render_encoder.rs  | 26 +++++++-
+ crates/metal2vulkan-runtime/src/tests/one_path.rs  | 10 ++++
+ crates/metal2vulkan/src/cache/codec.rs             |  1 +
+ crates/metal2vulkan/src/device/derive.rs           |  2 +
+ crates/metal2vulkan/src/device/description.rs      | 13 ++++
+ crates/metal2vulkan/src/device/profile.rs          |  6 ++
+ crates/metal2vulkan/src/lower/emit.rs              | 18 ++++++
+ crates/metal2vulkan/src/lower/fragment/color.rs    | 12 +++-
+ crates/metal2vulkan/src/lower/fragment/mod.rs      |  3 +
+ crates/metal2vulkan/src/lower/sampler/emit.rs      |  3 +-
+ .../src/lower/texture/extended_unorm.rs            | 29 ++++++++-
+ crates/metal2vulkan/src/lower/texture/mod.rs       |  3 +
+ crates/metal2vulkan/src/lower/texture/slot.rs      |  3 +
+ crates/metal2vulkan/src/metal/resource_word.rs     |  8 +++
+ crates/metal2vulkan/src/pipeline/sym.rs            |  8 +++
+ 18 files changed, 263 insertions(+), 11 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/device.rs b/crates/metal2vulkan-runtime/src/device.rs
+index 8c57e8a..992e704 100644
+--- a/crates/metal2vulkan-runtime/src/device.rs
++++ b/crates/metal2vulkan-runtime/src/device.rs
+@@ -2279,6 +2279,8 @@ unsafe fn description(
+             // A host of the small floor takes raster order groups unordered on a device
+             // without the fragment interlock ([`floor::small`]).
+             description.unordered_raster_order_groups = floor::small();
++            description.ordinary_textures = floor::ordinary_textures();
++            description.fetch_once = floor::fetch_once();
+             description
+         })
+         .map_err(Error::translation)
+diff --git a/crates/metal2vulkan-runtime/src/floor.rs b/crates/metal2vulkan-runtime/src/floor.rs
+index 9bb9be6..ae9a122 100644
+--- a/crates/metal2vulkan-runtime/src/floor.rs
++++ b/crates/metal2vulkan-runtime/src/floor.rs
+@@ -1018,6 +1018,63 @@ pub(crate) fn small() -> bool {
+     *SMALL.get_or_init(|| std::env::var_os("M2V_SMALL_FLOOR").is_some())
+ }
+ 
++/// OneiOS: whether a render content's plain `VkPipeline`s take only ordinary textures and samplers,
++/// for a device A/B, from `METAL2VULKAN_PLAIN_TEXTURES=1` in the host's environment, read once
++/// (`SpecKey::UnusualTextures`): a draw whose fragment function's slots hold an extended-range
++/// texture or a sampler of pixel coordinates then runs the content's words twin, made at its first
++/// such draw. The pixels are the same. It is a field of the translator's device profile, whose
++/// fingerprint every cached translation and pipeline is keyed by.
++pub(crate) fn ordinary_textures() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let asked = std::env::var("METAL2VULKAN_PLAIN_TEXTURES").unwrap_or_default();
++        let on = asked == "1";
++        if !asked.is_empty() {
++            let chose = if on { "on" } else { "unknown, read as unset: off" };
++            eprintln!("metal2vulkan: METAL2VULKAN_PLAIN_TEXTURES={asked:?}: {chose}");
++        }
++        on
++    })
++}
++
++/// OneiOS: whether a fragment function reads each `[[color(n)]]` input's attachment once, not at each
++/// use, for a device A/B, from `METAL2VULKAN_FETCH_ONCE=1` in the host's environment, read once
++/// (`DeviceDescription::fetch_once`). The pixels are the same. It is a field of the translator's
++/// device profile, whose fingerprint every cached translation and pipeline is keyed by.
++pub(crate) fn fetch_once() -> bool {
++    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ON.get_or_init(|| {
++        let asked = std::env::var("METAL2VULKAN_FETCH_ONCE").unwrap_or_default();
++        let on = asked == "1";
++        if !asked.is_empty() {
++            let chose = if on { "on" } else { "unknown, read as unset: off" };
++            eprintln!("metal2vulkan: METAL2VULKAN_FETCH_ONCE={asked:?}: {chose}");
++        }
++        on
++    })
++}
++
++/// OneiOS: counts a draw of a content with both kinds of `VkPipeline` under
++/// [`ordinary_textures`], and says every 100,000 draws how many took which: a run whose draws
++/// mostly take the general one gains nothing from the switch.
++pub(crate) fn count_ordinary(extended: bool, pixel: bool) {
++    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
++    static DRAWS: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
++    let all = DRAWS[0].fetch_add(1, Relaxed) + 1;
++    for (n, held) in [(1, extended), (2, pixel)] {
++        if held {
++            DRAWS[n].fetch_add(1, Relaxed);
++        }
++    }
++    if all % 100_000 == 0 {
++        eprintln!(
++            "metal2vulkan: plain textures: {all} draws, {} with an extended-range texture, {} with a pixel sampler",
++            DRAWS[1].load(Relaxed),
++            DRAWS[2].load(Relaxed),
++        );
++    }
++}
++
+ /// A compute workgroup's threads, in all and along each of the first two axes, under the
+ /// small floor ([`small`]).
+ pub(crate) const SMALL_WORKGROUP: u32 = 512;
+diff --git a/crates/metal2vulkan-runtime/src/render.rs b/crates/metal2vulkan-runtime/src/render.rs
+index 58c5195..132b196 100644
+--- a/crates/metal2vulkan-runtime/src/render.rs
++++ b/crates/metal2vulkan-runtime/src/render.rs
+@@ -511,6 +511,27 @@ pub(crate) struct Draws {
+     pub(crate) stencil_bit: Option<u32>,
+ }
+ 
++impl Draws {
++    /// The fragment function's texture slots and its sampler slots, each once.
++    fn fragment_slots(&self) -> (Vec<u32>, Vec<u32>) {
++        let mut textures: Vec<u32> = (self.textures.iter())
++            .filter(|&&(table, ..)| table == FRAGMENT)
++            .map(|&(_, slot, _)| slot)
++            .collect();
++        let mut samplers: Vec<u32> = (self.fields.iter())
++            .filter_map(|&(_, table, value)| match value {
++                FieldValue::SamplerId(slot) if table == FRAGMENT => Some(slot),
++                _ => None,
++            })
++            .collect();
++        for slots in [&mut textures, &mut samplers] {
++            slots.sort_unstable();
++            slots.dedup();
++        }
++        (textures, samplers)
++    }
++}
++
+ /// The state Vulkan 1.3 lets a draw set, which every render `VkPipeline` takes as dynamic.
+ const DYNAMIC: [vk::DynamicState; 17] = [
+     vk::DynamicState::VIEWPORT_WITH_COUNT,
+@@ -1007,6 +1028,13 @@ struct RenderWords {
+     /// A stage reaches a texture buffer through a handle (an argument buffer's texture), which no
+     /// slot names.
+     handles: bool,
++    /// OneiOS: the fragment function's texture and sampler slots, where its plain module takes
++    /// ordinary textures and samplers alone (`SpecKey::UnusualTextures`): a draw that binds
++    /// another at one runs the twin.
++    ordinary: Option<(Vec<u32>, Vec<u32>)>,
++    /// Whether the twin is made beside the plain `VkPipeline`: where a stage declares
++    /// `SpecKey::TexelBufferWords`. A twin for unusual textures alone waits for a draw of one.
++    eager: bool,
+ }
+ 
+ /// A render content's `VkPipeline`s of the no inputs form, on a device without the attachment
+@@ -2991,8 +3019,10 @@ impl RenderCompiled {
+         // Where a stage declares `SpecKey::TexelBufferWords`, whether one reaches a texture buffer
+         // through a handle: the content's words twin is made beside it.
+         let mut handles = None;
++        let mut ordinary = false;
+         for stage in &pipeline.stages {
+             for constant in &stage.specialization.constants {
++                ordinary |= matches!(constant.key, SpecKey::UnusualTextures { .. });
+                 if let SpecKey::TexelBufferWords { handles: h, .. } = constant.key {
+                     handles = Some(handles.unwrap_or(false) | h);
+                 }
+@@ -3007,9 +3037,11 @@ impl RenderCompiled {
+             notes.extend(stage.precision_notes.iter().copied());
+         }
+         // The words twin's modules: each stage's specialized with the constant true.
+-        let words = match handles {
+-            Some(handles) => {
+-                core.counters.count(Metric::WordContents);
++        let words = match (handles, ordinary) {
++            (Some(_), _) | (None, true) => {
++                if handles.is_some() {
++                    core.counters.count(Metric::WordContents);
++                }
+                 let mut twin = Vec::new();
+                 for stage in &pipeline.stages {
+                     match stage_module(core, stage, (samples, mesh), true) {
+@@ -3024,10 +3056,12 @@ impl RenderCompiled {
+                 Some(Box::new(RenderWords {
+                     stages: twin,
+                     cells: Cells::default(),
+-                    handles,
++                    handles: handles.unwrap_or(false),
++                    ordinary: ordinary.then(|| draws.fragment_slots()),
++                    eager: handles.is_some(),
+                 }))
+             }
+-            None => None,
++            (None, false) => None,
+         };
+         notes.sort_unstable();
+         notes.dedup();
+@@ -3405,6 +3439,25 @@ impl RenderCompiled {
+             || twin.handles && self.core.counters.live(Gauge::WordTextureBuffers) > 0
+     }
+ 
++    /// OneiOS: whether a draw binds a texture or a sampler the content's plain `VkPipeline`s do not
++    /// take (`SpecKey::UnusualTextures`), so runs the twin: `extended` answers whether a texture
++    /// slot of the fragment function holds an extended-range texture, `pixel` whether a sampler
++    /// slot of it holds a sampler of pixel coordinates.
++    pub(crate) fn binds_unusual(
++        &self,
++        extended: impl Fn(u32) -> bool,
++        pixel: impl Fn(u32) -> bool,
++    ) -> bool {
++        let Some((textures, samplers)) = self.words.as_ref().and_then(|t| t.ordinary.as_ref())
++        else {
++            return false;
++        };
++        let extended = textures.iter().any(|&slot| extended(slot));
++        let pixel = samplers.iter().any(|&slot| pixel(slot));
++        crate::floor::count_ordinary(extended, pixel);
++        extended || pixel
++    }
++
+     /// The `VkPipeline` of `cells` for `class` under `raster`, made by `make` where it is not, by
+     /// [`Main::pipeline`]: a main one's cell, or another's ([`Cells::later`]), made by the first
+     /// draw that takes it, a first-use wait, as [`RenderCompiled::pipeline`] counts them.
+@@ -3465,6 +3518,9 @@ impl RenderCompiled {
+         let (_, Some(cells)) = self.cells_of(inputs) else {
+             return Ok(plain);
+         };
++        if !self.words.as_ref().is_some_and(|twin| twin.eager) {
++            return Ok(plain);
++        }
+         let make = || self.make_twin(class, raster, inputs);
+         combine_companion(Ok(plain), self.ahead(cells, (class, raster), make), |p| {
+             (self.core.reaper).give(Job::Free(Free::Pipeline(p)));
+@@ -4220,7 +4276,9 @@ fn stage_module(
+         let value: u32 = match (constant.key, constant.size) {
+             (SpecKey::SampleCount, 4) => samples,
+             (SpecKey::AmplificationCount, 4) => 1,
+-            (SpecKey::TexelBufferWords { .. }, 4) => u32::from(words),
++            (SpecKey::TexelBufferWords { .. } | SpecKey::UnusualTextures { .. }, 4) => {
++                u32::from(words)
++            }
+             (SpecKey::ObjectLocalSize(Axis::X) | SpecKey::ObjectFlatLocalSize, 4) if object > 0 => {
+                 object
+             }
+diff --git a/crates/metal2vulkan-runtime/src/render_encoder.rs b/crates/metal2vulkan-runtime/src/render_encoder.rs
+index 35d24ec..1d21d6c 100644
+--- a/crates/metal2vulkan-runtime/src/render_encoder.rs
++++ b/crates/metal2vulkan-runtime/src/render_encoder.rs
+@@ -173,6 +173,8 @@ use crate::visibility::Results;
+ use ash::vk;
+ use metal2vulkan::bind::alpha_test_code;
+ use metal2vulkan::metal::format::{integer_channels_word, FormatEmulation, BICUBIC_TEXELS_UNBOUND};
++use metal2vulkan::metal::resource_word::TextureWord;
++use metal2vulkan::metal::sampler::SamplerWord;
+ use metal2vulkan::metal::state::{self, input_assembly, DepthStencilDescriptor};
+ use metal2vulkan::metal::{
+     CullMode, DepthClipMode, IndexType, PrimitiveType, TessellationControlPointIndexType,
+@@ -750,6 +752,20 @@ impl Tables {
+         self.textures.get(slot as usize)?.as_deref()
+     }
+ 
++    /// Whether the texture bound at `slot` is of an extended-range format held as UNORM codes, as
++    /// the word of its resource ID a shader tests says.
++    fn extended_range(&self, slot: u32) -> bool {
++        self.texture(slot)
++            .is_some_and(|t| TextureWord(t.gpu_resource_id().word).names_extended_range())
++    }
++
++    /// Whether the sampler bound at `slot` reads pixel coordinates, as the word of its resource ID
++    /// a shader tests says.
++    fn pixel_sampler(&self, slot: u32) -> bool {
++        (self.samplers.get(slot as usize).and_then(Option::as_ref))
++            .is_some_and(|s| s.gpu_resource_id().word & SamplerWord::PIXEL_COORDINATES != 0)
++    }
++
+     /// The address of buffer slot `slot`: the buffer's plus its offset, or the bytes' copy; `nil`
+     /// where none is bound.
+     fn address(&self, slot: u32, nil: u64) -> u64 {
+@@ -5229,7 +5245,10 @@ impl RenderCommandEncoder {
+         // Points Metal does not rasterize: the vertex function runs, behind an empty scissor.
+         let hidden = topology == vk::PrimitiveTopology::POINT_LIST && !compiled.rasterizes_points();
+         let tables = &self.tables;
+-        let words = compiled.binds_words(|table, slot| {
++        let words = compiled.binds_unusual(
++            |slot| tables[FRAGMENT].extended_range(slot),
++            |slot| tables[FRAGMENT].pixel_sampler(slot),
++        ) || compiled.binds_words(|table, slot| {
+             tables[table]
+                 .texture(slot)
+                 .is_some_and(|t| t.held_as_words())
+@@ -6106,7 +6125,10 @@ impl RenderCommandEncoder {
+         let kinds = (buffer.draws()).executed(state, indirect.limits.tessellation_stages)?;
+         let (topology, _) = self.executed_topology();
+         let tables = &self.tables;
+-        let words = compiled.binds_words(|table, slot| {
++        let words = compiled.binds_unusual(
++            |slot| tables[FRAGMENT].extended_range(slot),
++            |slot| tables[FRAGMENT].pixel_sampler(slot),
++        ) || compiled.binds_words(|table, slot| {
+             tables[table]
+                 .texture(slot)
+                 .is_some_and(|t| t.held_as_words())
+diff --git a/crates/metal2vulkan-runtime/src/tests/one_path.rs b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+index b68e1f2..fb6db9e 100644
+--- a/crates/metal2vulkan-runtime/src/tests/one_path.rs
++++ b/crates/metal2vulkan-runtime/src/tests/one_path.rs
+@@ -220,6 +220,16 @@ const ALLOWED: &[(&str, &str)] = &[
+         "DriverId(i32) = \"VkDriverId\" {",
+     ),
+     ("metal2vulkan/src/ash_interop/convert.rs", "DriverId,"),
++    // OneiOS: a device A/B the host asks for by name (floor.rs). It names no device.
++    (
++        "metal2vulkan-runtime/src/floor.rs",
++        "let asked = std::env::var(\"METAL2VULKAN_PLAIN_TEXTURES\").unwrap_or_default();",
++    ),
++    // OneiOS: a device A/B the host asks for by name (floor.rs). It names no device.
++    (
++        "metal2vulkan-runtime/src/floor.rs",
++        "let asked = std::env::var(\"METAL2VULKAN_FETCH_ONCE\").unwrap_or_default();",
++    ),
+     // The registry of the `METAL2VULKAN_*` variables: tool paths, operational settings and
+     // diagnostics, never a translation's branch.
+     (
+diff --git a/crates/metal2vulkan/src/cache/codec.rs b/crates/metal2vulkan/src/cache/codec.rs
+index 3ece674..31687a1 100644
+--- a/crates/metal2vulkan/src/cache/codec.rs
++++ b/crates/metal2vulkan/src/cache/codec.rs
+@@ -858,6 +858,7 @@ codec_enum! {
+         DeepThreadgroup,
+         WorkgroupSize(f0), TexelBufferWords { stage, handles },
+         TextureRows { stage },
++        UnusualTextures { stage },
+     }
+     PushField {
+         DispatchRegion, BaseVertexInstance,
+diff --git a/crates/metal2vulkan/src/device/derive.rs b/crates/metal2vulkan/src/device/derive.rs
+index 4f9e5c7..fcfcdbb 100644
+--- a/crates/metal2vulkan/src/device/derive.rs
++++ b/crates/metal2vulkan/src/device/derive.rs
+@@ -201,6 +201,8 @@ fn derive_fields(desc: &DeviceDescription) -> ProfileFields {
+         pixel_interlock: has(VkFeature::FragmentShaderPixelInterlock),
+         unordered_raster_order: desc.unordered_raster_order_groups
+             && !has(VkFeature::FragmentShaderPixelInterlock),
++        ordinary_textures: desc.ordinary_textures,
++        fetch_once: desc.fetch_once,
+         barycentric: has(VkFeature::FragmentShaderBarycentric),
+         stencil_export: ext(VkExtension::ExtShaderStencilExport),
+         sample_rate_shading: has(VkFeature::SampleRateShading),
+diff --git a/crates/metal2vulkan/src/device/description.rs b/crates/metal2vulkan/src/device/description.rs
+index ed9a4bf..47d810a 100644
+--- a/crates/metal2vulkan/src/device/description.rs
++++ b/crates/metal2vulkan/src/device/description.rs
+@@ -71,6 +71,17 @@ pub struct DeviceDescription {
+     /// the two choices differ.
+     #[cfg_attr(feature = "serde", serde(default))]
+     pub unordered_raster_order_groups: bool,
++    /// OneiOS: the consumer specializes a fragment function's pipelines for draws that bind only
++    /// ordinary textures and samplers (`SpecKey::UnusualTextures`): false (the default), no
++    /// function declares the constant. A choice of the consumer, read into the profile
++    /// ([`FragmentCaps::ordinary_textures`](crate::device::FragmentCaps)), so artifacts of the two
++    /// choices differ.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub ordinary_textures: bool,
++    /// OneiOS: a fragment function reads a `[[color(n)]]` input's attachment once where one read
++    /// dominates the input's other uses. False (the default): at each use.
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub fetch_once: bool,
+ }
+ 
+ /// A device's allocation sizes, [`DeviceDescription::allocation`]: device facts that size
+@@ -118,6 +129,8 @@ impl DeviceDescription {
+             rgba4_opaque_black_swizzled: false,
+             khr_format_feature_flags2: false,
+             unordered_raster_order_groups: false,
++            ordinary_textures: false,
++            fetch_once: false,
+             allocation: AllocationLimits::default(),
+         }
+     }
+diff --git a/crates/metal2vulkan/src/device/profile.rs b/crates/metal2vulkan/src/device/profile.rs
+index ba677f6..eea5f0c 100644
+--- a/crates/metal2vulkan/src/device/profile.rs
++++ b/crates/metal2vulkan/src/device/profile.rs
+@@ -651,6 +651,12 @@ pub struct FragmentCaps {
+     /// [`unordered_raster_order_groups`](crate::device::DeviceDescription), on a device without
+     /// `pixel_interlock` (false where it has one, which orders the groups).
+     pub unordered_raster_order: bool,
++    /// Not a Vulkan feature: the description's
++    /// [`ordinary_textures`](crate::device::DeviceDescription).
++    pub ordinary_textures: bool,
++    /// Not a Vulkan feature: the description's
++    /// [`fetch_once`](crate::device::DeviceDescription).
++    pub fetch_once: bool,
+     pub barycentric: bool,
+     pub stencil_export: bool,
+     pub sample_rate_shading: bool,
+diff --git a/crates/metal2vulkan/src/lower/emit.rs b/crates/metal2vulkan/src/lower/emit.rs
+index 6e12874..4595fd5 100644
+--- a/crates/metal2vulkan/src/lower/emit.rs
++++ b/crates/metal2vulkan/src/lower/emit.rs
+@@ -232,6 +232,8 @@ pub struct EmitCx<'a> {
+ /// (`dispatch::emit_entry`).
+ #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+ enum Invariant {
++    /// The value of color input `[[color(n)]]` ([`EmitCx::color_input`]).
++    Color(u32),
+     Push(PushField),
+     /// A fragment function's tile's first word in the pass's tile memory buffer
+     /// (`access::tile_memory::base`), computed at entry (`access::tile_memory::emit_entry`).
+@@ -687,6 +689,22 @@ impl<'a> EmitCx<'a> {
+         Ok(named)
+     }
+ 
++    /// The value of color input `color`, made by `make` where no read made before dominates here.
++    pub(crate) fn color_input(
++        &mut self,
++        fb: &mut FunctionBuilder<'_>,
++        color: u32,
++        make: impl FnOnce(&mut Self, &mut FunctionBuilder<'_>) -> BResult<SValue>,
++    ) -> BResult<SValue> {
++        let key = Invariant::Color(color);
++        if let Some(value) = self.recall(fb, key) {
++            return Ok(value);
++        }
++        let value = make(self, fb)?;
++        self.remember(fb, key, value);
++        Ok(value)
++    }
++
+     /// Value `part` of the pixel-coordinate scaling of texture slot `texture` sampled through
+     /// runtime sampler slot `sampler`, for sites of `lanes` plane lanes
+     /// (`lower::sampler::emit::pair_scaling`): made by `make` once, in the function's first block,
+diff --git a/crates/metal2vulkan/src/lower/fragment/color.rs b/crates/metal2vulkan/src/lower/fragment/color.rs
+index 2c943f3..6d246d2 100644
+--- a/crates/metal2vulkan/src/lower/fragment/color.rs
++++ b/crates/metal2vulkan/src/lower/fragment/color.rs
+@@ -499,12 +499,22 @@ pub(crate) fn texture_decl(class: ImageHandleClass) -> ImageDecl {
+ 
+ /// The value of color input `c` in its lowered representation, at the invocation's sample for a
+ /// per-sample function: a read at each use (the use may sit in a construct whose values do not
+-/// dominate the rest of the block).
++/// dominate the rest of the block), or, under `FragmentPlan::fetch_once`, the value an earlier
++/// read left where it dominates this one ([`EmitCx::color_input`]): the parameter is one value for
++/// the whole call, and the function writes its attachment only as it returns.
+ pub(super) fn value(
+     cx: &mut EmitCx<'_>,
+     fb: &mut FunctionBuilder<'_>,
+     c: ColorInput,
+ ) -> BResult<SValue> {
++    match cx.plan.families.fragment.fetch_once {
++        true => cx.color_input(fb, c.color, |cx, fb| read(cx, fb, c)),
++        false => read(cx, fb, c),
++    }
++}
++
++/// [`value`]'s read.
++fn read(cx: &mut EmitCx<'_>, fb: &mut FunctionBuilder<'_>, c: ColorInput) -> BResult<SValue> {
+     let texel = input_texel(cx, fb, c.color)?;
+     let texel = match c.codes {
+         Some(fields) => extended_unorm::fetched(fb, fields, texel)?,
+diff --git a/crates/metal2vulkan/src/lower/fragment/mod.rs b/crates/metal2vulkan/src/lower/fragment/mod.rs
+index bbfabab..a6a6db0 100644
+--- a/crates/metal2vulkan/src/lower/fragment/mod.rs
++++ b/crates/metal2vulkan/src/lower/fragment/mod.rs
+@@ -160,6 +160,9 @@ pub enum InPlaceSwizzle {
+ /// The fragment family's part of the per-function plan (`select::FamilyPlans`).
+ #[derive(Clone, Debug, Default, PartialEq, Eq)]
+ pub struct FragmentPlan {
++    /// Whether a color input's read is kept for the uses it dominates ([`color::value`]): the
++    /// profile's `FragmentCaps::fetch_once`.
++    pub fetch_once: bool,
+     /// Each discard site's form, by instruction; filled by [`finish`].
+     pub discards: BTreeMap<InstId, DiscardForm>,
+     /// The non-quad subgroup operations before which a quad whose every invocation is discarded
+diff --git a/crates/metal2vulkan/src/lower/sampler/emit.rs b/crates/metal2vulkan/src/lower/sampler/emit.rs
+index 59b4fb7..dcd1fd1 100644
+--- a/crates/metal2vulkan/src/lower/sampler/emit.rs
++++ b/crates/metal2vulkan/src/lower/sampler/emit.rs
+@@ -1262,7 +1262,8 @@ fn pair_test(
+ ) -> BResult<SValue> {
+     cx.pixel_pair(fb, (texture, n, 0, part), |cx, fb| {
+         let word = sampler_word(cx, fb, Pixel::Spec(n))?;
+-        word_states(fb, word, mask)
++        let states = word_states(fb, word, mask)?;
++        crate::lower::texture::extended_unorm::unusual(cx, fb, states)
+     })
+ }
+ 
+diff --git a/crates/metal2vulkan/src/lower/texture/extended_unorm.rs b/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
+index ae572ca..a6f2e50 100644
+--- a/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
++++ b/crates/metal2vulkan/src/lower/texture/extended_unorm.rs
+@@ -397,7 +397,8 @@ pub(crate) fn decoded<'c>(
+     let named = match word {
+         Word::Slot(index) => cx.extended_slot(fb, index, |cx, fb| {
+             let w = super::identity_word(cx, fb, index)?;
+-            slot_named(fb, w)
++            let named = slot_named(fb, w)?;
++            unusual(cx, fb, named)
+         })?,
+         Word::Heap(h) => heap_named(fb, h)?,
+     };
+@@ -1047,3 +1048,29 @@ mod tests {
+         assert_eq!(emitted(super::heap_marks), heap, "a heap element's decode");
+     }
+ }
++
++/// Whether a word's format code `format` is of a format held as UNORM codes: [`named`]'s test.
++pub(crate) const fn names(format: u32) -> bool {
++    format.wrapping_sub(FIRST) <= SPAN
++}
++
++/// `test`, a test of a slot's word that holds of no ordinary texture or sampler, and, where the
++/// plan gates such tests ([`TexturePlan::ordinary`](super::TexturePlan)), the stage's
++/// `SpecKey::UnusualTextures`: false at pipeline creation for a draw that binds none, so the arm
++/// it guards is dead code there.
++pub(crate) fn unusual(
++    cx: &EmitCx<'_>,
++    fb: &mut FunctionBuilder<'_>,
++    test: SValue,
++) -> BResult<SValue> {
++    if !cx.plan.families.texture.ordinary {
++        return Ok(test);
++    }
++    let ty = fb.module().ty(SType::Bool)?;
++    let key = crate::pipeline::sym::SpecKey::UnusualTextures {
++        stage: cx.plan.stage,
++    };
++    let may = fb.module().spec(key, ty, ConstBits(1))?;
++    let may = fb.module().const_value(may)?;
++    fb.binary(BinOp::LogicalAnd, may, test)
++}
+diff --git a/crates/metal2vulkan/src/lower/texture/mod.rs b/crates/metal2vulkan/src/lower/texture/mod.rs
+index 137659f..604aa4a 100644
+--- a/crates/metal2vulkan/src/lower/texture/mod.rs
++++ b/crates/metal2vulkan/src/lower/texture/mod.rs
+@@ -906,6 +906,9 @@ pub struct TexturePlan {
+     /// Guard set-1 and set-2 accesses against the occupancy bitset because the device lacks
+     /// `VK_EXT_robustness2::nullDescriptor`.
+     pub check_occupancy: bool,
++    /// Whether the function's tests of its slots' words are gated by `SpecKey::UnusualTextures`
++    /// ([`extended_unorm::unusual`]): a fragment function's, where the profile asks.
++    pub ordinary: bool,
+ }
+ 
+ impl TexturePlan {
+diff --git a/crates/metal2vulkan/src/lower/texture/slot.rs b/crates/metal2vulkan/src/lower/texture/slot.rs
+index b2a5969..fa9dd41 100644
+--- a/crates/metal2vulkan/src/lower/texture/slot.rs
++++ b/crates/metal2vulkan/src/lower/texture/slot.rs
+@@ -1209,6 +1209,9 @@ pub(crate) fn depth_comparison(cx: &mut SelectCx<'_>) {
+ /// queries, or whose faces it fetches, and contribute its descriptors and runtime facts.
+ pub fn finish(cx: &mut SelectCx<'_>) -> Result<(), Error> {
+     cx.families.texture.check_occupancy = !cx.profile.fields().descriptors.null_descriptor;
++    cx.families.fragment.fetch_once = cx.profile.fields().fragment.fetch_once;
++    cx.families.texture.ordinary =
++        cx.stage == Stage::Fragment && cx.profile.fields().fragment.ordinary_textures;
+     let mut facts = Vec::new();
+     let mut push = Vec::new();
+     let mut decls = Vec::new();
+diff --git a/crates/metal2vulkan/src/metal/resource_word.rs b/crates/metal2vulkan/src/metal/resource_word.rs
+index 3a4aeec..79545b0 100644
+--- a/crates/metal2vulkan/src/metal/resource_word.rs
++++ b/crates/metal2vulkan/src/metal/resource_word.rs
+@@ -98,6 +98,14 @@ impl TextureWord {
+     /// The pixel format's bits.
+     pub const PIXEL_FORMAT: u32 = 0xffff << Self::PIXEL_FORMAT_SHIFT;
+ 
++    /// Whether it names an extended-range format held as UNORM codes, whose texels a shader decodes
++    /// (`lower::texture::extended_unorm`).
++    pub const fn names_extended_range(self) -> bool {
++        crate::lower::texture::extended_unorm::names(
++            (self.0 & Self::PIXEL_FORMAT) >> Self::PIXEL_FORMAT_SHIFT,
++        )
++    }
++
+     /// The word of a texture of `pixel_format` made with `swizzle`. `None` for the placeholders
+     /// (`Invalid`, `Unspecialized`) and the formats of which the translator holds no texture or
+     /// which it only copies, which no shader reads.
+diff --git a/crates/metal2vulkan/src/pipeline/sym.rs b/crates/metal2vulkan/src/pipeline/sym.rs
+index 33587eb..2f7e53a 100644
+--- a/crates/metal2vulkan/src/pipeline/sym.rs
++++ b/crates/metal2vulkan/src/pipeline/sym.rs
+@@ -425,6 +425,14 @@ pub enum SpecKey {
+     /// of a `sample` or `read` slot) or storage one (a `write` or `read_write` slot, or a storage
+     /// handle) at the texture's index, at texel `y * pitch + x`.
+     TextureRows { stage: Stage },
++    /// Boolean: a draw may bind an extended-range texture held as UNORM codes
++    /// (`TextureWord::names_extended_range`) or a sampler of pixel coordinates
++    /// (`SamplerWord::PIXEL_COORDINATES`) at a slot of the stage (default true). Declared only by a
++    /// fragment function on a profile of `FragmentCaps::ordinary_textures` that tests a slot's word
++    /// for either. Where it is false each such test is false and its arm is dead code at pipeline
++    /// creation: a binder sets it false only for a draw that binds neither at the stage's slots.
++    /// Argument buffers' textures and samplers are tested at run time whatever it is.
++    UnusualTextures { stage: Stage },
+ }
+ 
+ impl SpecKey {

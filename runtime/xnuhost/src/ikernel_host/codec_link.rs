@@ -16,7 +16,8 @@
 //!   `O_RDONLY` file descriptor (via `/proc/self/fd/<fd>`, with private-memfd fallback) to its OWN sparse memfd
 //!   (`oneios-codec-client-<id>`). Decoded pictures are transferred from the private host pool to the client's
 //!   isolated pool across parallel row strips (`super::strips::Strips`, never single-threaded per-frame copies),
-//!   immediately returning the host CAPTURE buffer to `MediaCodec`.
+//!   returning a host CAPTURE buffer on each guest release. A burst can fill the pool without losing the
+//!   subsequent pictures or blocking the server thread.
 //! - **Causal reset-safe format reconfiguration:** on `DecEvent::Format`, previous-generation host pool slices are
 //!   quarantined until the helper's causal fence (first new-generation frame, `DecEvent::Eos`, or session close)
 //!   proves `DEC_MSG_RESET` has been processed, eliminating stale-write races on reallocated pool offsets while
@@ -620,7 +621,8 @@ struct HostBuf {
 struct ClientBuf {
     offset: u64,
     size: u64,
-    held: bool,
+    /// While the guest holds this picture, reserve one CAPTURE buffer in the same format generation.
+    capture: Option<usize>,
     retired: bool,
     gone: bool,
 }
@@ -1350,12 +1352,14 @@ impl Loop {
     fn release(&mut self, conn_id: u64, session: u32, index: usize) {
         let release_range = {
             let Some(s) = self.sessions.get_mut(&session).filter(|s| s.conn == conn_id) else { return };
-            let Some(b) = s.client_bufs.get_mut(index).filter(|b| b.held && !b.gone) else { return };
-            b.held = false;
+            let Some(b) = s.client_bufs.get_mut(index) else { return };
+            let Some(capture) = b.capture.take() else { return };
             if b.retired {
                 b.gone = true;
                 Some((b.offset, b.size))
             } else {
+                let host = &s.host_bufs[capture];
+                s.decoder.capture(capture as u32, host.offset, host.size);
                 None
             }
         };
@@ -1530,18 +1534,15 @@ impl Loop {
         // Choose a free client slot (preserving `host_index` when available for wire-index stability).
         let client_slot = {
             let s = self.sessions.get_mut(&session).unwrap();
-            let chosen = if s
-                .client_bufs
-                .get(host_index)
-                .is_some_and(|b| !b.held && !b.retired && !b.gone && b.size >= u64::from(bytes))
-            {
+            let available = |b: &ClientBuf| b.capture.is_none() && !b.retired && !b.gone && b.size >= u64::from(bytes);
+            let chosen = if s.client_bufs.get(host_index).is_some_and(available) {
                 Some(host_index)
             } else {
-                s.client_bufs.iter().position(|b| !b.held && !b.retired && !b.gone && b.size >= u64::from(bytes))
+                s.client_bufs.iter().position(available)
             };
             chosen.map(|idx| {
                 let b = &mut s.client_bufs[idx];
-                b.held = true;
+                b.capture = Some(host_index);
                 (idx, b.offset)
             })
         };
@@ -1566,11 +1567,11 @@ impl Loop {
             return;
         };
 
-        // Transfer decoded pixels from private host pool -> client's isolated pool using parallel row strips,
-        // then immediately return the host pool buffer to MediaCodec so a slow guest never starves the decoder.
+        // Copy in parallel. Requeuing the host buffer before MSG_RELEASE would let the helper produce
+        // more pictures than the guest has free slots, turning a full pool into decode errors (#666).
         let copy_ok = if let Some(c) = self.conns.get(&conn_id) {
             if let Some(client_pool) = c.pool.as_ref() {
-                // SAFETY: `host_offset` is exclusively held by us until `s.decoder.capture` below;
+                // SAFETY: `host_offset` is exclusively held by us until we requeue its CAPTURE buffer;
                 // `client_offset` is exclusively held by us until `MSG_FRAME` is sent below.
                 unsafe {
                     match (
@@ -1592,13 +1593,10 @@ impl Loop {
         };
 
         let s = self.sessions.get_mut(&session).unwrap();
-        // Always return the host CAPTURE buffer to the decoder immediately after the parallel strip copy.
-        s.decoder.capture(host_index as u32, host_offset, host_size);
-
         if !copy_ok {
-            if let Some(b) = s.client_bufs.get_mut(client_idx) {
-                b.held = false;
-            }
+            // The guest only releases successful frames.
+            s.client_bufs[client_idx].capture = None;
+            s.decoder.capture(host_index as u32, host_offset, host_size);
             s.dropped += 1;
             self.counters.dropped.fetch_add(1, Ordering::Relaxed);
             let m = FrameMsg {
@@ -1656,25 +1654,13 @@ impl Loop {
             s.conn
         };
 
-        // Allocate fresh private host pool slices for the new generation.
-        let mut host_given = 0usize;
-        {
-            let s = self.sessions.get_mut(&session).unwrap();
-            for i in 0..CAPTURE_BUFFERS {
-                let Some(at) = self.alloc.alloc(size) else { break };
-                s.host_bufs.push(HostBuf { offset: at, size });
-                s.decoder.capture(i as u32, at, size);
-                host_given += 1;
-            }
-        }
-
         // Reconfigure the client's isolated pool slots while keeping held buffers' indices alive.
-        let mut client_given = 0usize;
+        let mut given = 0usize;
         let mut client_free_ranges = Vec::new();
         {
             let s = self.sessions.get_mut(&session).unwrap();
             for b in s.client_bufs.iter_mut().filter(|b| !b.gone) {
-                if b.held {
+                if b.capture.is_some() {
                     b.retired = true;
                 } else {
                     b.gone = true;
@@ -1693,20 +1679,26 @@ impl Loop {
                 c.pool_alloc.release(offset, old_size);
             }
             let s = self.sessions.get_mut(&session).unwrap();
+            // Each host CAPTURE buffer needs a destination, even when either pool is nearly full.
             for _ in 0..CAPTURE_BUFFERS {
-                let Some(at) = c.pool_alloc.alloc(size) else { break };
+                let Some(host) = self.alloc.alloc(size) else { break };
+                let Some(at) = c.pool_alloc.alloc(size) else {
+                    self.alloc.release(host, size);
+                    break;
+                };
                 let idx = s.client_bufs.iter().position(|b| b.gone).unwrap_or(s.client_bufs.len());
-                let b = ClientBuf { offset: at, size, held: false, retired: false, gone: false };
+                let b = ClientBuf { offset: at, size, capture: None, retired: false, gone: false };
                 if idx == s.client_bufs.len() {
                     s.client_bufs.push(b);
                 } else {
                     s.client_bufs[idx] = b;
                 }
-                client_given += 1;
+                s.host_bufs.push(HostBuf { offset: host, size });
+                s.decoder.capture(given as u32, host, size);
+                given += 1;
             }
         }
 
-        let given = host_given.min(client_given);
         if given < 2 {
             loge!(
                 "codec: session {}: only {} buffers of {} KiB in pool ({} of {} MiB host used)",
@@ -2039,6 +2031,49 @@ mod tests {
     }
 
     #[test]
+    fn a_decode_burst_waits_for_guest_buffers_before_signalling_eos() {
+        let srv = server("burst", 1);
+        let mut p = Peer::connect(&srv.path);
+        p.hello();
+        let (session, 0) = p.open(0, 720, 1280) else { panic!("open failed") };
+        // Fill every client slot. The stand-in holds one more picture until the drain.
+        for pts in 0..=CAPTURE_BUFFERS {
+            p.feed(session, pts as i64, &[pts as u8 + 1]);
+        }
+        let mut held = Vec::new();
+        for pts in 0..CAPTURE_BUFFERS {
+            let (h, data) = p.recv();
+            assert_eq!((h.kind, h.session), (MSG_FRAME, session));
+            let frame = FrameMsg::decode(&data).unwrap();
+            assert_eq!((frame.pts, frame.error), (pts as i64, 0));
+            held.push(frame);
+        }
+        p.send(MSG_DRAIN, session, &[]);
+        // The decoder can wait for a release without blocking the socket or another session.
+        let (other, 0) = p.open(0, 64, 48) else { panic!("second open failed") };
+        p.feed(other, 42, &[1]);
+        p.send(MSG_DRAIN, other, &[]);
+        let (h, data) = p.recv();
+        assert_eq!((h.kind, h.session), (MSG_FRAME, other));
+        let frame = FrameMsg::decode(&data).unwrap();
+        assert_eq!((frame.pts, frame.error), (42, 0));
+        let (h, _) = p.recv();
+        assert_eq!((h.kind, h.session), (MSG_EOS, other));
+        p.send(MSG_RELEASE, other, &frame.index.to_le_bytes());
+        p.send(MSG_CLOSE, other, &[]);
+        let released = held.swap_remove(3);
+        p.send(MSG_RELEASE, session, &released.index.to_le_bytes());
+        let (h, data) = p.recv();
+        assert_eq!((h.kind, h.session), (MSG_FRAME, session));
+        let last = FrameMsg::decode(&data).unwrap();
+        assert_eq!((last.pts, last.error), (CAPTURE_BUFFERS as i64, 0));
+        assert_eq!((last.index, last.offset), (released.index, released.offset));
+        assert_eq!(p.recv().0.kind, MSG_EOS);
+        assert_eq!(srv.counters.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(srv.counters.pictures.load(Ordering::Relaxed), CAPTURE_BUFFERS as u32 + 2);
+    }
+
+    #[test]
     fn clients_get_isolated_readonly_pools() {
         let srv = server("isolated-pools", 0xf);
         let mut a = Peer::connect(&srv.path);
@@ -2139,6 +2174,7 @@ mod tests {
         }
 
         fn capture(&mut self, index: u32, _: u64, _: u64) {
+            assert!(!self.captures.contains(&index), "CAPTURE {index} was queued twice");
             self.captures.push(index);
         }
 
