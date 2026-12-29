@@ -5014,6 +5014,16 @@ one value to `cpufreq_max_limit` and the driver keeps a freq QoS max request per
 unlimited and WALT's `sched_fmax_cap` only on cluster 0 (1804800). The fork now releases `cpufreq_limit` first and puts
 it back last (fork 2nd commit; tested against a fake sysfs, not yet on the phone). xnuhost itself writes none of them.
 
+The return no longer writes every saved value back. `scaling_max_freq` and `scaling_min_freq` read the effective limits,
+so a switch from a throttled or boosted One UI saved a passing value and the return made it One UI's limit until a
+reboot (SM-S918B, One UI 9, 2026-12-29: `policy0/3/7/scaling_max_freq` back at 1555200/1286400/1593600 of
+2016000/2803200/3360000, and the floors at the same values). The return now releases the floors
+(`cpuinfo_min_freq`, `cpufreq_min_limit` -1) on every phone. With `clocks-top=hardware` it also releases the
+ceilings (`cpuinfo_max_freq`, `cpufreq_max_limit` -1, the top of the GPU tables; marker
+`control/base/clocks-release`), and One UI's own services limit again from there. `clocks-top=oneui` keeps One UI's saved
+ceilings. Host-tested in `runtime/scripts/test-cpu-cap.sh`. Run on the SM-S918B:
+boosted floors were released and the limits moved again; a throttled ceiling is not yet proven on a phone.
+
 ### Missing, unknown
 
 - Run on the phone: the thermal bridge in xnuhost (`thermal: on: 29 zones; case 32.7 C (lrp), SoC 48.1 C (cpu-1-2-0),

@@ -165,25 +165,85 @@ failsafe() {
 # Android takeover whose CPU cap was in force (level 1 or more): a policy's
 # scaling_max_freq left at the cap would slow One UI until a restart, so that is
 # the restart.
+#
+# Not every saved value is One UI's setting: scaling_max_freq and scaling_min_freq read the effective limits, so
+# the baseline can hold a throttle or a boost of the moment, and written back that stays until a reboot (an
+# SM-S918B kept 1593600 of 3360000 on policy7). So a floor always goes back to the session's released value (the
+# third column: cpuinfo_min_freq, -1), and a ceiling does where the switch marked it (base/clocks-release,
+# clocks-top=hardware): One UI's own services limit again from there. Otherwise the saved value.
+clocks_value() { # <node> <saved> <session's>: CV, CV_FROM
+    CV=$2 CV_FROM="One UI's"
+    case "${3#-}" in ''|*[!0-9]*) return 0 ;; esac
+    case "$1" in
+        */scaling_min_freq|*/cpufreq_min_limit) ;;
+        *) [ -e "$CTL/base/clocks-release" ] || return 0 ;;
+    esac
+    CV=$3 CV_FROM="released; One UI's read $2"
+}
 clocks_restore() {
-    rm -f "$CTL/clocks.unwritten"
+    rm -f "$CTL/clocks.unwritten" "$CTL/clocks.pending"
     if [ -e "$CTL/clocks.set" ]; then
-        awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }' "$CTL/base/clocks" 2>/dev/null | while read -r node old new; do
-            case "$node" in /sys/devices/system/cpu/cpufreq/policy*/scaling_m??_freq|/sys/kernel/gpu/gpu_max_clock|/sys/class/kgsl/kgsl-3d0/max_gpuclk) ;;
-                /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit|/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit) ;; *) continue ;; esac
-            case "$node" in *..*) continue ;; esac
-            case "${old#-}" in ''|*[!0-9]*) continue ;; esac
-            was=$(cat "$T$node" 2>/dev/null)
-            if echo "$old" > "$T$node" 2>/dev/null; then say "clocks: $node $was -> $old (One UI's)"
-            elif [ "$TAKEOVER" = 1 ] && [ "$CAP_LEVEL" != 0 ]; then
-                say "clocks: $node could not be written back to $old (it reads $was; the Android takeover's CPU cap was at level $CAP_LEVEL)"
-                echo "$node" >> "$CTL/clocks.unwritten"
-            else say "clocks: $node could not be written back to $old (logged only)"; fi
-        done
-        rm -f "$CTL/clocks.set"
+        if [ -f "$CTL/base/clocks" ]; then
+            # Restore Samsung's global cpufreq_limit nodes first so lifting any takeover global cap unblocks
+            # per-policy scaling_max_freq writes and effective readbacks (#449).
+            while read -r node old new; do
+                case "$node" in /sys/devices/system/cpu/cpufreq_limit/cpufreq_max_limit|/sys/devices/system/cpu/cpufreq_limit/cpufreq_min_limit) ;; *) continue ;; esac
+                case "$node" in *..*) continue ;; esac
+                case "${old#-}" in ''|*[!0-9]*) continue ;; esac
+                was=$(cat "$T$node" 2>/dev/null)
+                clocks_value "$node" "$old" "$new"
+                if echo "$CV" 2>/dev/null > "$T$node"; then
+                    say "clocks: $node $was -> $CV ($CV_FROM)"
+                else
+                    say "clocks: $node could not be written back to $CV (logged only)"
+                fi
+            done 2>/dev/null < "$CTL/base/clocks"
+            awk '{ l[NR] = $0 } END { for (i = NR; i > 0; i--) print l[i] }' "$CTL/base/clocks" 2>/dev/null | while read -r node old new; do
+                case "$node" in /sys/devices/system/cpu/cpufreq/policy*/scaling_m??_freq|/sys/kernel/gpu/gpu_max_clock|/sys/class/kgsl/kgsl-3d0/max_gpuclk) ;; *) continue ;; esac
+                case "$node" in *..*) continue ;; esac
+                case "${old#-}" in ''|*[!0-9]*) continue ;; esac
+                was=$(cat "$T$node" 2>/dev/null)
+                clocks_value "$node" "$old" "$new"
+                if echo "$CV" 2>/dev/null > "$T$node"; then
+                    say "clocks: $node $was -> $CV ($CV_FROM)"
+                else
+                    case "$node" in
+                        */scaling_max_freq) echo "$node $CV" >> "$CTL/clocks.pending" ;;
+                        *) say "clocks: $node could not be written back to $CV (logged only)" ;;
+                    esac
+                fi
+            done
+        fi
+        if [ -s "$CTL/clocks.pending" ]; then
+            while read -r node value; do
+                was=$(cat "$T$node" 2>/dev/null)
+                if echo "$value" 2>/dev/null > "$T$node"; then
+                    say "clocks: $node $was -> $value (retry)"
+                    continue
+                fi
+                now_val=$(cat "$T$node" 2>/dev/null)
+                verified=0
+                case "$now_val" in
+                    ''|*[!0-9]*) verified=0 ;;
+                    *)
+                        if [ "$now_val" -gt 0 ] && [ "$now_val" -ge "$value" ]; then
+                            verified=1
+                        fi ;;
+                esac
+                if [ "$verified" = 1 ]; then
+                    say "clocks: $node could not be written back to $value, but reads $now_val (>= target $value; no takeover cap remains)"
+                elif [ "$TAKEOVER" = 1 ] && [ "$CAP_LEVEL" != 0 ]; then
+                    say "clocks: $node could not be written back to $value (it reads ${now_val:-unreadable}; the Android takeover's CPU cap was at level $CAP_LEVEL)"
+                    echo "$node" >> "$CTL/clocks.unwritten"
+                else
+                    say "clocks: $node could not be written back to $value (logged only)"
+                fi
+            done < "$CTL/clocks.pending"
+        fi
+        rm -f "$CTL/clocks.pending" "$CTL/clocks.set"
     fi
     if [ "$TAKEOVER" = 1 ] && grep -q '/scaling_max_freq$' "$CTL/clocks.unwritten" 2>/dev/null; then
-        failsafe "the Android takeover's CPU cap is still in force: $(grep '/scaling_max_freq$' "$CTL/clocks.unwritten" | tr '\n' ' ')could not be written back to One UI's value"
+        failsafe "the Android takeover's CPU cap is still in force: $(grep '/scaling_max_freq$' "$CTL/clocks.unwritten" | tr '\n' ' ')could not be restored"
     fi
 }
 # The shmem THP mode back to the bare mode the switch saved ($BASE/shmem_enabled;

@@ -576,3 +576,60 @@ grep -F 'policy0/scaling_max_freq' "$FIXTURE/data/local/tmp/oneios/return.log" >
     fail 'return clocks restore did not log the restored policy0'
 cleanup
 echo 'S26 thermal test: pass (boot ceilings verify and the return restores One UI values)'
+
+# A throttle or a boost of the moment in the baseline must not become One UI's limit after the return (#683):
+# floors are always released, ceilings with clocks-top=hardware.
+return_after_throttled_switch() { # <hardware|oneui>
+    new_fixture 350 300
+    mkdir -p "$FIXTURE/proc" "$FIXTURE/sys/fs/cgroup"
+    cpu="$FIXTURE/sys/devices/system/cpu"
+    gpu="$FIXTURE/sys/kernel/gpu"
+    kgsl="$FIXTURE/sys/class/kgsl/kgsl-3d0"
+    mkdir -p "$cpu/cpufreq/policy7" "$cpu/cpufreq_limit" "$gpu" "$kgsl"
+    for spec in '0 307200 2016000 1555200' '7 595200 3360000 1593600'; do
+        set -- "$1" $spec
+        echo "$3" > "$cpu/cpufreq/policy$2/cpuinfo_min_freq"
+        echo "$4" > "$cpu/cpufreq/policy$2/cpuinfo_max_freq"
+        echo "$5" > "$cpu/cpufreq/policy$2/scaling_min_freq"
+        echo "$5" > "$cpu/cpufreq/policy$2/scaling_max_freq"
+    done
+    echo 1593600 > "$cpu/cpufreq_limit/cpufreq_max_limit"
+    echo 3360000 > "$cpu/cpufreq_limit/cpufreq_min_limit"
+    echo 295 > "$gpu/gpu_max_clock"
+    echo '719 680 295 220' > "$gpu/gpu_freq_table"
+    echo 295000000 > "$kgsl/max_gpuclk"
+    echo '719000000 680000000 295000000 220000000' > "$kgsl/gpu_available_frequencies"
+    for step in --clocks-save --clocks-tops; do
+        ONEIOS_TEST_ROOT="$FIXTURE" ONEIOS_TEST_CLOCKS_TOP="$1" "$TEST_SH" "$SWITCH" "$step" \
+            > "$FIXTURE/throttled.log" 2>&1 || fail "$step ($1) failed on a throttled baseline"
+    done
+    echo 1209600 > "$cpu/cpufreq/policy0/scaling_max_freq"
+    echo 2016000 > "$cpu/cpufreq/policy7/scaling_max_freq"
+    echo 960000 > "$cpu/cpufreq/policy0/scaling_min_freq"
+    echo 1190400 > "$cpu/cpufreq/policy7/scaling_min_freq"
+    echo 1843200 > "$cpu/cpufreq_limit/cpufreq_max_limit"
+    echo 1190400 > "$cpu/cpufreq_limit/cpufreq_min_limit"
+    echo 420 > "$gpu/gpu_max_clock"
+    echo 420000000 > "$kgsl/max_gpuclk"
+    OUTPUT=$(ONEIOS_TEST_ROOT="$FIXTURE" "$TEST_SH" "$ROOT/runtime/scripts/oneios_return.sh" --clocks-restore 2>&1) ||
+        fail "return clocks_restore ($1) failed on a throttled baseline"
+    equals_file "$cpu/cpufreq/policy0/scaling_min_freq" 307200
+    equals_file "$cpu/cpufreq/policy7/scaling_min_freq" 595200
+    equals_file "$cpu/cpufreq_limit/cpufreq_min_limit" -1
+}
+return_after_throttled_switch hardware
+equals_file "$cpu/cpufreq/policy0/scaling_max_freq" 2016000
+equals_file "$cpu/cpufreq/policy7/scaling_max_freq" 3360000
+equals_file "$cpu/cpufreq_limit/cpufreq_max_limit" -1
+equals_file "$gpu/gpu_max_clock" 719
+equals_file "$kgsl/max_gpuclk" 719000000
+contains "policy7/scaling_max_freq 2016000 -> 3360000 (released; One UI's read 1593600)"
+cleanup
+return_after_throttled_switch oneui
+equals_file "$cpu/cpufreq/policy0/scaling_max_freq" 1555200
+equals_file "$cpu/cpufreq/policy7/scaling_max_freq" 1593600
+equals_file "$cpu/cpufreq_limit/cpufreq_max_limit" 1593600
+equals_file "$gpu/gpu_max_clock" 295
+equals_file "$kgsl/max_gpuclk" 295000000
+cleanup
+echo 'return clocks-release test: pass'

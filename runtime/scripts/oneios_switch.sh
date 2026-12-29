@@ -561,7 +561,8 @@ check_list() {
 # Ultra, 2026-11-12; OneiOS docs/hardware.md 7d). These nodes are saved while One
 # UI is whole (clocks_save, into control/base/clocks: node, One UI's value, the
 # session's) and the hardware's range is written once system_server is gone
-# (clocks_tops); the return writes One UI's values back before its zygote starts,
+# (clocks_tops); before its zygote starts, the return releases the floors (and with
+# clocks-top=hardware the ceilings too; clocks-top=oneui writes One UI's saved ceilings back),
 # on every path that stopped One UI, a killed xnuhost's too. The kernel's thermal
 # zones, trips and cooling devices are never written: they, LMh and xnuhost's own
 # thermal step (OneiOS runtime/bridges/thermal) cap the session. Nothing under
@@ -602,6 +603,11 @@ clock_top() { # <list of numbers>: the largest
 clocks_save() {
     out="$CTL/base/clocks"
     true > "$out"
+    rm -f "$CTL/base/clocks-release"
+    # What One UI's ceilings read here can be a passing limit (heat, Power saving): scaling_max_freq reads the
+    # effective one. Where the session runs to the hardware's top the return releases them to it as well
+    # (oneios_return.sh, clocks_value); clocks-top=oneui keeps One UI's.
+    [ "$CLOCKS_TOP" != hardware ] || [ "${S26_SOC_POLICY:-0}" = 1 ] || echo 1 > "$CTL/base/clocks-release"
     if [ "${S26_SOC_POLICY:-0}" = 1 ]; then
         echo 1 > "$CTL/base/s26-soc-policy"
     fi
@@ -654,7 +660,7 @@ clocks_save() {
     echo "Clocks of One UI: $(awk '{ printf "%s %s, ", $1, $2 }' "$out" | sed 's/, $//')$pl"
 }
 clocks_tops() {
-    # The mark first: from here the return writes One UI's values back.
+    # The mark first: from here the return restores/releases the clock limits.
     echo "$(date +%s)" > "$CTL/clocks.set"
     while read -r node old new; do
         case "$node" in /sys/devices/system/cpu/cpufreq/policy*/scaling_m??_freq|/sys/kernel/gpu/gpu_max_clock|/sys/class/kgsl/kgsl-3d0/max_gpuclk) ;;
