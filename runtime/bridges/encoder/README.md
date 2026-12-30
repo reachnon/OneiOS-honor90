@@ -253,12 +253,14 @@ onecamera's. The commands are at the top of this file.
 The decoder's (2026-11-24): `decoder=auto|off` and `decoder-codecs=h264,hevc,vp9,av1`, set once by xnuhost
 (`switches::set_decoder`); the device reads them (its card, ENUM_FMT, S_FMT), the helper never sees them.
 `decoder-open-async=0|1` (2026-12-13, default 0): `switches::set_decoder_open_async`, read at each decoder open.
-`decoder-place-threads=0..8` (rt-spam3, 2026-12-13, default 0: one thread): `switches::set_decoder_place_threads`, passed
-to the helper as the word `place-threads=N` (`helper_args`, `from_helper_args`); each picture's copy into the CAPTURE
-buffer (`OutLayout::place_split`) runs in N strips of rows, the first on the caller's thread, the rest on scoped
-threads. The helper's DEC_MSG_FRAME payload carries 12 bytes since: the decode time, the wait for a CAPTURE buffer
-and the copy (us; a device reads an older helper's 4). Tests: `decoder::tests::a_picture_placed_in_strips_is_the_same_picture`
-(the one-copy, cropped and 10-bit layouts at 2-64 threads), `switches::tests::words`, the 60 s line's test.
+The MediaCodec output copy uses the caller and one persistent worker per decoder by default.
+`switches::set_decoder_place_threads` selects the count before opening a session.
+The helper argument `place-threads=N` accepts 2–8 threads. Values 0 and 1 retain the serial path.
+`OutLayout::place_split` sends both planes to the same workers and waits for all
+strips before returning the buffer. The helper's DEC_MSG_FRAME payload records
+decode time, wait for a CAPTURE buffer and copy time in microseconds.
+`decoder::tests::a_picture_placed_in_strips_is_the_same_picture` checks tight,
+padded, cropped, odd-height and 10-bit sources with two to eight threads.
 `decoder-capture-buffers=0..12` (2026-12-13, default 0: 4, as before): `switches::set_decoder_capture_buffers`, the
 device's only (the helper never sees it): G_CTRL `V4L2_CID_MIN_BUFFERS_FOR_CAPTURE` answers N less two
 (`dec_min_capture`), and a decoder's CAPTURE REQBUFS takes at most N, no more than fit in a third of the pool, never

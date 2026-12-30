@@ -56,11 +56,9 @@ static DECODER_CODECS: AtomicU32 = AtomicU32::new(ALL_CODECS);
 /// held. blob0's Instagram: 56 AV1 opens of 20-33 ms each, 49 of the 72 vCPU stalls "in futex" within 60 ms of one.
 static DECODER_OPEN_ASYNC: AtomicBool = AtomicBool::new(false);
 
-/// decoder-place-threads=N (rt-spam3, 2026-12-13; 0, the default: one thread, as before): a decoded picture's copy
-/// from MediaCodec's output buffer into the guest's CAPTURE buffer in N strips of rows on N threads (2..=8), so the
-/// frame path never has one thread copy a whole picture (decoder.rs OutLayout::place_split). Passed to the helper as
-/// `place-threads=N`.
-static DECODER_PLACE_THREADS: AtomicU32 = AtomicU32::new(0);
+/// The caller and one reusable worker share the MediaCodec output copy by default.
+/// Forward explicit overrides to the helper, including the old single-thread mode.
+static DECODER_PLACE_THREADS: AtomicU32 = AtomicU32::new(2);
 const PLACE_WORDS: [&str; 9] = [
     "place-threads=0",
     "place-threads=1",
@@ -266,7 +264,7 @@ pub fn helper_args() -> Vec<&'static str> {
         a.push("no-warmup");
     }
     let n = decoder_place_threads() as usize;
-    if n > 1 {
+    if n != 2 {
         a.push(PLACE_WORDS[n.min(8)]);
     }
     if decoder_fallback() {
@@ -345,13 +343,17 @@ mod tests {
         assert_eq!(codecs_text(0b1010), "hevc,av1");
         assert_eq!(codecs_text(ALL_CODECS), "h264,hevc,vp9,av1");
         // decoder-place-threads: to the helper as a word, read back there
+        assert_eq!(decoder_place_threads(), 2);
+        assert!(!helper_args().iter().any(|w| w.starts_with("place-threads")));
         set_decoder_place_threads(4);
         assert!(helper_args().contains(&"place-threads=4"));
         set_decoder_place_threads(0);
-        assert!(!helper_args().iter().any(|w| w.starts_with("place-threads")));
+        assert!(helper_args().contains(&"place-threads=0"));
+        set_decoder_place_threads(1);
+        assert!(helper_args().contains(&"place-threads=1"));
         from_helper_args(["place-threads=12"].into_iter());
         assert_eq!(decoder_place_threads(), 8);
-        set_decoder_place_threads(0);
+        set_decoder_place_threads(2);
         // decoder-fallback: a word too
         set_decoder_fallback(true);
         assert!(helper_args().contains(&"fallback"));

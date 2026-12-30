@@ -2356,7 +2356,7 @@ mod tests {
         (st.stats.dec_wait_us, st.stats.dec_place_us, st.stats.dec_split) = (60 * 3000, 60 * 1500, 60);
         assert!(dec_report_text(&st.dec_report.from, &st.stats, 0, 0, "x", 2_400).ends_with(
             "; of the decode time (60 pictures): waiting for the guest's capture buffers avg 3.0 ms, copying into them \
-             avg 1.50 ms (max 2.4 ms, decoder-place-threads=0)"
+             avg 1.50 ms (max 2.4 ms, decoder-place-threads=2)"
         ));
         // 2026-12-13: the CAPTURE buffers a session had and how many the guest held as each picture left
         (st.stats.dec_capture_made, st.stats.dec_capture_asks) = (8, 2);

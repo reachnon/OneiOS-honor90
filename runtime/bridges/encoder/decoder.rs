@@ -22,6 +22,7 @@ use std::collections::VecDeque;
 use std::ptr::NonNull;
 use std::sync::Arc;
 use std::time::Instant;
+use xh_core::strips::Strips;
 
 /// The CAPTURE layout the device tells the guest (G_FMT): NV12, `stride` bytes a row, `height` luma rows, then
 /// `(height + 1) / 2` chroma rows at `stride * height`, as DroidVMVTHost.cpp's copyFrame reads it.
@@ -217,59 +218,52 @@ impl OutLayout {
         Some(used)
     }
 
-    /// [`OutLayout::place`] in `threads` strips of rows (decoder-place-threads, rt-spam3, 2026-12-13): each strip's luma
-    /// and chroma rows copied on a thread of its own (the first on the caller's), so a 1080x1920 picture (3 MiB, read
-    /// from MediaCodec's output buffer) is never one thread's copy on the frame path. Each row's `width` samples, as
-    /// `place` copies them (its one-copy path also copies the rows' padding, which the picture does not use). One thread
-    /// or fewer: `place`.
-    pub fn place_split(&self, src: &[u8], dst: &mut [u8], threads: usize) -> Option<usize> {
-        if threads <= 1 {
+    /// Use the same workers for the lifetime of a decoder. The caller owns one
+    /// strip and returns the MediaCodec buffer only after the last strip is done.
+    fn place_split(&self, src: &[u8], dst: &mut [u8], pool: &Strips) -> Option<usize> {
+        if pool.threads() == 1 {
             return self.place(src, dst);
         }
         let cap = self.capture();
-        let used = cap.bytes() as usize;
+        let used = usize::try_from(cap.bytes()).ok()?;
         if dst.len() < used || src.len() < self.source_bytes() {
             return None;
         }
         let (stride, cstride) = (self.stride as usize, cap.stride as usize);
-        let (w, h, ch) = (self.width as usize, self.height as usize, self.height.div_ceil(2) as usize);
+        let (w, h) = (self.width as usize, self.height as usize);
         let (left, top, sample) = ((self.left * self.sample) as usize, self.top as usize, self.sample as usize);
         let chroma_src = stride * self.slice as usize;
-        let (luma, chroma) = dst[..used].split_at_mut(cstride * h);
-        // rows `first..` of a plane (`plane`: its first source byte, `y0`: its first source row) into `to`
-        let rows = |plane: usize, y0: usize, first: usize, to: &mut [u8]| {
-            for (r, out) in to.chunks_mut(cstride).enumerate() {
-                let at = plane + (y0 + first + r) * stride + left;
-                let from = &src[at..at + w * sample];
-                if sample == 1 {
-                    out[..w].copy_from_slice(from);
-                } else {
-                    for (t, s) in out[..w].iter_mut().zip(from.as_chunks::<2>().0) {
-                        *t = s[1]; // the 10-bit sample's top 8 bits
+        let target = dst.as_mut_ptr() as usize;
+        pool.run(h + h.div_ceil(2), &|range| {
+            // SAFETY: run partitions the checked CAPTURE allocation into disjoint
+            // rows and joins all workers before the mutable borrow ends.
+            let dest = unsafe {
+                std::slice::from_raw_parts_mut((target as *mut u8).add(range.start * cstride), range.len() * cstride)
+            };
+            let (luma, chroma) = dest.split_at_mut(h.saturating_sub(range.start).min(range.len()) * cstride);
+            let rows = |offset: usize, first: usize, out: &mut [u8]| {
+                if out.is_empty() {
+                    return;
+                }
+                let at = offset + first * stride + left;
+                if sample == 1 && stride == w && cstride == w {
+                    out.copy_from_slice(&src[at..at + out.len()]);
+                    return;
+                }
+                for (r, row) in out.chunks_exact_mut(cstride).enumerate() {
+                    let start = at + r * stride;
+                    let from = &src[start..start + w * sample];
+                    if sample == 1 {
+                        row[..w].copy_from_slice(from);
+                    } else {
+                        for (t, s) in row[..w].iter_mut().zip(from.as_chunks::<2>().0) {
+                            *t = s[1];
+                        }
                     }
                 }
-            }
-        };
-        let (per_l, per_c) = (h.div_ceil(threads).max(1), ch.div_ceil(threads).max(1));
-        let mut lumas: Vec<_> = luma.chunks_mut(per_l * cstride).map(Some).collect();
-        let mut chromas: Vec<_> = chroma.chunks_mut(per_c * cstride).map(Some).collect();
-        let strip = |k: usize, l: Option<&mut [u8]>, c: Option<&mut [u8]>| {
-            if let Some(l) = l {
-                rows(0, top, k * per_l, l);
-            }
-            if let Some(c) = c {
-                rows(chroma_src, top / 2, k * per_c, c);
-            }
-        };
-        let strip = &strip;
-        std::thread::scope(|s| {
-            for k in 1..threads {
-                let (l, c) = (lumas.get_mut(k).and_then(Option::take), chromas.get_mut(k).and_then(Option::take));
-                if l.is_some() || c.is_some() {
-                    s.spawn(move || strip(k, l, c));
-                }
-            }
-            strip(0, lumas.first_mut().and_then(Option::take), chromas.first_mut().and_then(Option::take));
+            };
+            rows(0, top + range.start, luma);
+            rows(chroma_src, top / 2 + range.start.saturating_sub(h), chroma);
         });
         Some(used)
     }
@@ -609,6 +603,7 @@ fn micros(d: std::time::Duration) -> u32 {
 /// The decoding logic every backend shares (`dec_core`).
 pub struct Core {
     codec: u32,
+    placement: Strips,
     pool: PoolMem,
     sink: DecodeSink,
     /// the codec's input buffers free to fill, and the frames waiting for one (data, pts, flags)
@@ -653,6 +648,7 @@ impl Core {
     pub fn new(codec: u32, pool: PoolMem, sink: DecodeSink) -> Core {
         Core {
             codec,
+            placement: Strips::new("dec-copy", crate::switches::decoder_place_threads().saturating_sub(1) as usize),
             pool,
             sink,
             free_inputs: VecDeque::new(),
@@ -886,14 +882,13 @@ impl Core {
             let ((index, info, out_at), (capture, offset, size)) =
                 (self.ready.pop_front().unwrap(), self.captures.pop_front().unwrap());
             let wait_us = micros(out_at.elapsed());
-            let threads = crate::switches::decoder_place_threads() as usize;
             let placing = Instant::now();
             // SAFETY: a CAPTURE buffer the guest queued: nobody touches it until the DQBUF this frame becomes.
             let dst = unsafe { self.pool.slice(offset, size) };
             let placed = match (self.layout, c.output_buffer(index), dst) {
-                (Some(layout), Some(out), Some(dst)) => {
-                    out.get(info.offset..info.offset + info.size).and_then(|src| layout.place_split(src, dst, threads))
-                }
+                (Some(layout), Some(out), Some(dst)) => out
+                    .get(info.offset..info.offset + info.size)
+                    .and_then(|src| layout.place_split(src, dst, &self.placement)),
                 _ => None,
             };
             let place_us = micros(placing.elapsed());
@@ -1202,12 +1197,15 @@ mod tests {
     #[test]
     fn a_picture_placed_in_strips_is_the_same_picture() {
         let layouts = [
+            layout(1280, 720, 1280, 736),
+            layout(640, 359, 640, 360),
             layout(1080, 1920, 1088, 1920),
             OutLayout::from_format(64, 36, Some(96), Some(40), Some(21), Some((6, 4, 59, 33))).unwrap(),
             OutLayout::from_format(70, 18, Some(160), Some(20), Some(crate::backend_ndk::COLOR_FORMAT_P010), None)
                 .unwrap(),
             layout(4, 4, 8, 6),
         ];
+        let pools = [2, 3, 4, 8].map(|n| Strips::new("test-copy", n - 1));
         for l in layouts {
             let mut src = vec![0u8; l.source_bytes()];
             for (i, b) in src.iter_mut().enumerate() {
@@ -1218,17 +1216,18 @@ mod tests {
             let mut one = vec![0u8; used];
             assert_eq!(l.place(&src, &mut one), Some(used));
             let rows = (l.height + l.height.div_ceil(2)) as usize;
-            for threads in [2, 3, 4, 8, 64] {
+            for pool in &pools {
+                let threads = pool.threads();
                 let mut many = vec![0u8; used];
-                assert_eq!(l.place_split(&src, &mut many, threads), Some(used));
+                assert_eq!(l.place_split(&src, &mut many, pool), Some(used));
                 for r in 0..rows {
                     let at = r * cap.stride as usize;
                     let w = l.width as usize;
                     assert_eq!(many[at..at + w], one[at..at + w], "{l:?} at {threads} threads, row {r}");
                 }
             }
-            assert_eq!(l.place_split(&src[..src.len() - 1], &mut one, 4), None);
-            assert_eq!(l.place_split(&src, &mut one[..used - 1], 4), None);
+            assert_eq!(l.place_split(&src[..src.len() - 1], &mut one, &pools[0]), None);
+            assert_eq!(l.place_split(&src, &mut one[..used - 1], &pools[0]), None);
         }
     }
 

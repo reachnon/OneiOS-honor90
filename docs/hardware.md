@@ -5627,7 +5627,11 @@ decoder"):
 - The helper writes each picture **straight into the guest's CAPTURE buffer**, in the media pool, which it maps from
   xnuhost's RAM memfd (sent by SCM_RIGHTS after the HELLO).
 - The guest copies it once into the IOSurface.
-- No thread polls: MediaCodec's callbacks drive the copy, and the device's worker is woken by each result.
+- MediaCodec's callbacks drive the copy. The decoder and one reusable worker
+  divide the luma and chroma rows between them by default. The worker blocks
+  between pictures. The helper releases the output buffer after both finish.
+  The host tests compare the visible bytes with the serial reference at two,
+  three, four and eight threads. See the [decoder switches](../runtime/bridges/encoder/README.md#switches-2026-11-23-docsswitchesmd).
 
 **The lines.**
 - xnuhost: `decoder: on: mediacodec-helper backend, H.264, HEVC, VP9, AV1 (decoder-codecs=)`,
