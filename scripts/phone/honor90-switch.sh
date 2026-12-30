@@ -279,7 +279,7 @@ do_stop() {
     rm -f "$STAGE/session/xnuhost.pid" "$STAGE/session/ready" "$STAGE/session/return.request"
     rm -rf "$STAGE/session/boot-status"
 
-    # Prune older closed logd .tracev3 archives after iOS has stopped (keeping the 3 newest per
+    # Prune older closed logd .tracev3 archives after iOS has stopped (keeping the 3 newest pe
     # folder) so Persist/Special/Signpost never grow past ~1-2 GiB on /data (opt-out: HONOR90_PRUNE_TRACEV3=0).
     if [ "${HONOR90_PRUNE_TRACEV3:-1}" != "0" ]; then
         prune_old_tracev3
@@ -549,7 +549,7 @@ do_start() {
 
     # Prime AudioFlinger's FastMixer HAL write path while system_server (scheduling_policy) is still up.
     # A fresh audioserver has not yet called StreamOutHalHidl::prepareForWriting -> android::requestPriority();
-    # if its first write happens after zygote stops, FastMixer loops forever in sleep(1) waiting for
+    # if its first write happens after zygote stops, FastMixer loops forever in sleep(1) waiting fo
     # scheduling_policy, silencing speaker playback and breaking duplex recording (Voice Memos).
     if [ -x "$STAGE/runtime/bin/bridgectl" ] && [ -x "$STAGE/runtime/bin/oneios-audio" ]; then
         fm_written=$(dumpsys media.audio_flinger 2>/dev/null | awk '
@@ -589,11 +589,19 @@ do_start() {
 
     # Ensure display + Honor THP0 touch IC are awake (not in AOD/sleep) before stopping MagicOS.
     if command -v input >/dev/null 2>&1; then
-        input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
-        for _ in 1 2 3; do
-            dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake' && break
+        woke=0
+        for _ in 1 2 3 4 5; do
+            if dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake'; then
+                woke=1
+                break
+            fi
+            input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
             sleep 1
         done
+        if [ "$woke" = "1" ]; then
+            # Give SurfaceFlinger / dsi_panel_enable / Honor THP0 touch resume time to settle.
+            sleep 1
+        fi
     fi
 
     # Stop MagicOS userspace, SurfaceFlinger, and QTI display composer so xnuhost acquires DRM master.
@@ -814,9 +822,11 @@ do_start() {
             --set gpu-anim-hold-ms=2500
     fi
     # Cluster isolation on 1+3+4 SM7450-AB (4x A710 P-cores + 4x A510 E-cores):
-    # keep backboardd/SpringBoard on A710 P-cores and quarantine noisy background daemons onto A510 E-cores.
-    # Unlisted foreground apps (Safari, Photos, Settings) retain all 8 cores plus 1.5 s P-core launch boosts.
-    H90_P_CORES="${HONOR90_P_CORES-backboardd,SpringBoard}"
+    # keep backboardd/SpringBoard/runningboardd on A710 P-cores (avoiding 15-50 ms synchronous
+    # RBSAssertion XPC stalls on 956 MHz A510s during CC dismiss and app open/close) and quarantine
+    # noisy background daemons onto A510 E-cores. Unlisted foreground apps retain all 8 cores plus
+    # 1.5 s P-core launch boosts.
+    H90_P_CORES="${HONOR90_P_CORES-backboardd,SpringBoard,runningboardd}"
     H90_E_CORES="${HONOR90_E_CORES-logd,bird,cloudd,fileproviderd,nsurlsessiond,apsd,mediaanalysisd,photoanalysisd,suggestd,biomed,spotlightknowledged,siriknowledged,duetexpertd,dasd,mobileassetd,searchd,trustd,symptomsd}"
     if [ -n "$H90_P_CORES" ] && [ "$H90_P_CORES" != "none" ]; then
         set -- "$@" --set ikernel-p-cores="$H90_P_CORES"
@@ -910,7 +920,7 @@ do_start() {
             if [ "${HONOR90_HOME_CACHE_LOG:-0}" = "1" ]; then
                 export ONEIOS_HOME_CACHE_LOG=1
             fi
-            for hc_sub in CC CC_BARS BLUR POD_BLUR LB_FREEZE IDLE TODAY_WARM TORCH; do
+            for hc_sub in CC CC_LIST CC_BG CC_BD_GROUP CC_BARS BLUR POD_BLUR LB_FREEZE LB_SLIDE HOME_OCC HS_BG GLASS_KEEP IDLE TODAY_WARM TODAY_KEEP TODAY_VC APPLIB_KEEP TORCH; do
                 eval "hc_val=\${HONOR90_HOME_CACHE_${hc_sub}:-}"
                 if [ -n "$hc_val" ]; then
                     export "ONEIOS_HOME_CACHE_${hc_sub}=$hc_val"

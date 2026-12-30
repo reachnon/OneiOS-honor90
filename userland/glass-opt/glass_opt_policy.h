@@ -13,7 +13,7 @@
 #include <string.h>
 
 /*
- * Computes the safe maximum CABackdropLayer capture scale for a PURE frosted-blur
+ * Computes the safe maximum CABackdropLayer capture scale for a PURE frosted-blu
  * (non-Liquid-Glass, non-captureOnly) backdrop of size (width x height) in points:
  *   - Full-screen sheets/overlays (>= 350x600 or >= 600x350): <= 0.25 (16x fewer pixels)
  *   - Medium pods/cards/popovers (>= 120x120): <= 0.50 (4x fewer pixels)
@@ -27,7 +27,7 @@ static inline double glass_opt_pure_blur_scale_cap(double width, double height, 
         return current_scale;
 
     double cap = current_scale;
-    if ((width >= 350.0 && height >= 600.0) || (width >= 600.0 && height >= 350.0)) {
+    if ((width >= 300.0 && height >= 500.0) || (width >= 500.0 && height >= 300.0)) {
         cap = 0.25;
     } else if (width >= 120.0 && height >= 120.0) {
         cap = 0.50;
@@ -70,6 +70,13 @@ static inline double glass_opt_glass_scale_cap_ex(double width,
 
     if (is_sdf_backdrop && blur_radius >= 0.5 && isfinite(sdf_scale_cap) &&
         sdf_scale_cap > 0.0 && sdf_scale_cap < current_scale) {
+        /* is_sdf_backdrop == 2: Control Centre SDF tiles (>= 56x56, e.g. 70x70 circular toggles)
+         * sitting over a heavily Gaussian-blurred CC backdrop.
+         * is_sdf_backdrop == 1: Home / Today / App Library SDF group layers (>= 120x60), leaving
+         * small sharp Home icon buttons untouched. */
+        if (is_sdf_backdrop >= 2 && width >= 56.0 && height >= 56.0) {
+            return sdf_scale_cap;
+        }
         if ((width >= 120.0 && height >= 60.0) || (width >= 60.0 && height >= 120.0)) {
             return sdf_scale_cap;
         }
@@ -86,7 +93,7 @@ static inline double glass_opt_glass_scale_cap(double width,
 }
 
 /*
- * Returns 1 when a glassBackground filter is frosted enough (`blur_radius >= 2.0`) for
+ * Returns 1 when a glassBackground filter is frosted enough (`blur_radius >= 2.0`) fo
  * multi-mip blur collapse without introducing visible pixelization in clear refracted glass.
  */
 static inline int glass_opt_is_frosted_glass(double blur_radius)
@@ -188,7 +195,7 @@ static inline double glass_opt_folded_blur_opacity0(double op0, double op1)
 }
 
 /*
- * Fast-path check for CAFilter input keys that drive extra multi-fetch / offscreen blur
+ * Fast-path check for CAFilter input keys that drive extra multi-fetch / offscreen blu
  * sub-passes inside QuartzCore's glassBackground shader.
  */
 static inline int glass_opt_is_glass_trim_key(const char *key, int no_aberr, int no_bleed)

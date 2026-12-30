@@ -15,6 +15,7 @@ int main(void)
     /* Pure-blur scale caps: full-screen -> 0.25, medium pods -> 0.50, small untouched. */
     assert(approx(glass_opt_pure_blur_scale_cap(400.0, 888.0, 1.0), 0.25));
     assert(approx(glass_opt_pure_blur_scale_cap(888.0, 400.0, 1.0), 0.25));
+    assert(approx(glass_opt_pure_blur_scale_cap(324.0, 577.0, 1.0), 0.25));
     assert(approx(glass_opt_pure_blur_scale_cap(400.0, 888.0, 0.15), 0.15));
     assert(approx(glass_opt_pure_blur_scale_cap(160.0, 160.0, 1.0), 0.50));
     assert(approx(glass_opt_pure_blur_scale_cap(160.0, 160.0, 0.35), 0.35));
@@ -45,6 +46,9 @@ int main(void)
     assert(approx(glass_opt_glass_scale_cap_ex(400.0, 400.0, 0.50, 0.75, 1, 0.33), 0.33));
     assert(approx(glass_opt_glass_scale_cap_ex(400.0, 400.0, 0.25, 1.00, 1, 0.25), 0.25));
     assert(approx(glass_opt_glass_scale_cap_ex(44.0, 44.0, 0.50, 0.75, 1, 0.25), 0.50));
+    assert(approx(glass_opt_glass_scale_cap_ex(70.0, 70.0, 0.50, 0.50, 1, 0.25), 0.50));
+    assert(approx(glass_opt_glass_scale_cap_ex(70.0, 70.0, 0.50, 0.50, 2, 0.25), 0.25));
+    assert(approx(glass_opt_glass_scale_cap_ex(44.0, 44.0, 0.50, 0.50, 2, 0.25), 0.50));
     assert(approx(glass_opt_glass_scale_cap_ex(400.0, 400.0, 0.50, 0.25, 1, 0.25), 0.50));
     assert(approx(glass_opt_glass_scale_cap_ex(400.0, 888.0, 0.50, 0.75, 0, 0.25), 0.50));
     assert(glass_opt_should_collapse_glass_mips(0.75, 1) == 1);

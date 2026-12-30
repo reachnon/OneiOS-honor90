@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: MIT */
 /*
- * GlassOptTweak.m — Glitch-free system-wide Liquid Glass ("Solarium") GPU pass-cutter
+ * GlassOptTweak.m — Glitch-free system-wide Liquid Glass ("Solarium") GPU pass-cutte
  * dylib for Honor 90 (iOS 27.2.1 / arm64e).
  *
  * v5 (Track 2 pass-cutter):
@@ -93,11 +93,12 @@ typedef struct {
     BOOL isProtected;
     BOOL isSdfBackdrop;
     BOOL isCoverSheetWin;
+    BOOL isControlCenterWin;
 } LayerOwnerInfo;
 
 static LayerOwnerInfo inspectLayerOwner(CALayer *layer)
 {
-    LayerOwnerInfo info = {NO, NO, NO, NO};
+    LayerOwnerInfo info = {NO, NO, NO, NO, NO};
     if (!layer)
         return info;
 
@@ -134,6 +135,8 @@ static LayerOwnerInfo inspectLayerOwner(CALayer *layer)
             info.isProtected = YES;
         if (wcls && strstr(wcls, "CoverSheet") != NULL)
             info.isCoverSheetWin = YES;
+        if (wcls && strstr(wcls, "ControlCenter") != NULL)
+            info.isControlCenterWin = YES;
     }
     /* Protect any non-SDF backdrop inside SBCoverSheetWindow (e.g. Lock Screen clock). */
     if (info.isCoverSheetWin && !info.isSdfBackdrop)
@@ -556,7 +559,9 @@ static void clampBackdropScaleForCurrentBounds(CALayer *bd, BackdropKind kind, C
         if (owner.isProtected)
             return;
         double br = glassBackgroundBlurRadius(filters);
-        int allowSdf = (gSdfScaleOpt && owner.isSdfBackdrop && !owner.isCoverSheetWin) ? 1 : 0;
+        int allowSdf = (gSdfScaleOpt && owner.isSdfBackdrop && !owner.isCoverSheetWin)
+                           ? (owner.isControlCenterWin ? 2 : 1)
+                           : 0;
         cap = glass_opt_glass_scale_cap_ex(b.size.width, b.size.height, curScale, br, allowSdf, gSdfScaleCap);
         if (cap < curScale - 0.01) {
             BOOL prev = gInGlassOpt;
@@ -989,7 +994,9 @@ static double clampScaleForBackdrop(CALayer *bd, double scale)
         if (owner.isProtected)
             return scale;
         double br = glassBackgroundBlurRadius(filters);
-        int allowSdf = (gSdfScaleOpt && owner.isSdfBackdrop && !owner.isCoverSheetWin) ? 1 : 0;
+        int allowSdf = (gSdfScaleOpt && owner.isSdfBackdrop && !owner.isCoverSheetWin)
+                           ? (owner.isControlCenterWin ? 2 : 1)
+                           : 0;
         double cap = glass_opt_glass_scale_cap_ex(b.size.width, b.size.height, scale, br, allowSdf, gSdfScaleCap);
         if (cap < scale - 0.01) {
             gStatGlassScaleClamps++;
@@ -1197,7 +1204,7 @@ static void initializeGlassOpt(void)
                                         (IMP)hookBackdropSetBounds, (IMP *)&origBackdropSetBounds);
         }
 
-        glassLog("glass-opt v10 init proc=%s sb=%d hooks(fval=%d lkp=%d lfilt=%d lanim=%d op=%d scale=%d bounds=%d sdf=%d/%d) "
+        glassLog("glass-opt v11 init proc=%s sb=%d hooks(fval=%d lkp=%d lfilt=%d lanim=%d op=%d scale=%d bounds=%d sdf=%d/%d) "
                  "cfg(gScale=%d sdfScale=%d(%.2f) sdfCull=%d sbAnim=%d mipCut=%d maxBlur=%.1f grpOp=%d blur=%d)",
                  prog ? prog : "?", (int)gIsSpringBoard,
                  gotFilterVal, gotLayerKP, gotLayerFilters, gotLayerAnim, gotOpacity, gotScale, gotBounds,
