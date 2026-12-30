@@ -1763,6 +1763,25 @@ PowerState|restarting"`) which of the two it was.
   `docs/laurel_sprout/bluetooth.md`, last section) are not done: they matter for headsets.
 - SCO audio goes through the HAL as HCI; A2DP is iOS's own stack over ACL. LE Audio (ISO) only with a 1.1 HAL.
 - UniXNU QcaBluetooth is a radio driver for a bare-metal WCN7850: not needed here.
+- **Native iKernel Spatial Audio & Smart Routing (2026-12-30, 24C69):**
+  - `runtime/ikernel/src/loader.rs` `guard_spatial_audio_support`: 24C69 `/usr/sbin/bluetoothd` checks `isPhone()` then
+    rejects `ControllerChipset` outside `[12, 2000)`, `[3000, 4000)`, and `[5000, 6000)` for Spatial Audio (feature 1);
+    virtual HCI mode (`vsc_empty`) selects `APPLE_VIRTUAL` (`6000`), making `SpatialSupport`/`SpatialAllowed`/CloudKit
+    Spatial Profile load and `BTAccessoryManagerGetSpatialAudioPlatformSupport` return unsupported (error 108) for AirPods
+    Max. The SHA-256-verified 6-instruction guard NOPs that chipset branch for 24C69 `bluetoothd` when `bt::is_available()`,
+    enabling Spatial Audio, Personalized Spatial Audio, Head Tracking, and Dolby Atmos over AirPods (alongside the
+    already-active 16-channel `SpatializationManager` path for built-in speakers).
+  - `runtime/ikernel/src/loader.rs` `guard_smart_routing_support`: 24C69 `/usr/libexec/audioaccessoryd` gates Phase 3 Smart
+    Routing (`SmartRoutingEnabledPhase3` and `srCapable` sent to `bluetoothd`) on `_totalCloudDeviceCount > 1` in addition
+    to `_isHSA2Account` and `_pairedDeviceSupportsSmartRouting`; without hardware NAC for IDS device enumeration,
+    `_totalCloudDeviceCount` stays at 1 even when AirPods TiPi AACP sees both the Mac and phone connected. The SHA-256-verified
+    guard relaxes both `cmp x8, #1` checks to `cmp x8, #0` while preserving the `>= 1` cloud device, HSA2, and paired-device
+    checks.
+  - Host tests: `spatial_audio_support_requires_exact_check` and `smart_routing_support_requires_exact_checks` pass against
+    the real 24C69 `bluetoothd` and `audioaccessoryd` binaries. Phone-verified on Galaxy S24 Ultra (SM-S928B, iOS 27.3
+    `24C69`, 2026-12-30): `BTAudioCloudSyncMonitor: fetched Spatial Profile:Error: (null)`,
+    `StackManager Get Spatial Mode with Bundle ID: global=>1,1`, `AccessibilityHeadtracking: headTrackStatus:3, newHT:1`,
+    and `Sending CK XPC message: (smartRoutingCapable)`.
 
 ## 4a. AirDrop (airdrop, 2026-11-22; corrected by quick-share-airdrop, 2026-11-23)
 
@@ -3836,6 +3855,18 @@ with `sent` going up; the guest's `ONEIOS AUDIO: ... N captured; virtio-snd ... 
 `speaker running: ... overflows` at the start of the recording. After the recording stops: `oneios-audio: microphone
 stopped: ...` and `virtio-snd: microphone capture ended (the guest stopped it) after N s: N periods to the guest`. If the
 guest still gets 0 periods, the capture line's `reads from the helper` and `no free buffer` counts say which side to fix.
+
+- **Voice Memos instant-stop (`CaptureSessionRecorderError Code=5`, 2026-12-30):** V54AP DeviceTrees carry
+  `/product/supports-spatial-audio-capture`, making MobileGestalt answer `DeviceSupportsSpatialAudioCapture = YES`,
+  while `oneios-fwprep` disables `cinematicAudioCaptureSupported` in `V54/AVCaptureSession.plist` (because
+  `/dev/idroid-mic-pcm` is a single 48 kHz input duplicated to stereo and the 4-mic BNNS Audio Remix graph crashes
+  `cameracaptured`). That mismatch made Voice Memos pick `CaptureSessionRecorder` and fail immediately when
+  `-[AVCaptureDeviceInput isMultichannelAudioModeSupported:FirstOrderAmbisonics]` returned `NO`. `runtime/ikernel/src/iokit.rs`
+  `sanitize_audio_capture()` strips `/product/supports-spatial-audio-capture` at registry load and invalidates
+  `com.apple.MobileGestalt.plist` (does not affect Spatial Audio or Dolby Atmos playback). Host test:
+  `sanitize_audio_capture_strips_spatial_capture_from_product_only`. Note: phone retest on Galaxy S24 Ultra (SM-S928B,
+  iOS 27.3 `24C69`, 2026-12-30) confirmed `VoiceMemos` still enters `CaptureSessionRecorder` and throws `Code=5` on
+  `iPhone18,2` (`isMultichannelAudioModeSupported:2` returns `NO`), so a follow-up fix is still needed.
 
 ### Missing, unknown
 

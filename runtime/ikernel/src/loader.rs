@@ -1540,6 +1540,68 @@ fn macho_header(fd: c_int, guest_path: &CStr, filetype: u32, file_size: u64) -> 
     macho::commands_in_file(header.sizeofcmds, limit).then_some((base, limit, header))
 }
 
+// 24C69's bluetoothd platform feature check for Spatial Audio (feature 1)
+// verifies isPhone() and then rejects ControllerChipset outside [12, 2000),
+// [3000, 4000), and [5000, 6000). Virtual HCI mode (vsc_empty) selects
+// APPLE_VIRTUAL (6000), making SpatialSupport/SpatialAllowed/Spatial Profile
+// and BTAccessoryManagerGetSpatialAudioPlatformSupport return unsupported for
+// AirPods even after AACP and CloudKit spatial profile sync succeed.
+// Match the exact 6-instruction check before NOPing the chipset branch.
+fn guard_spatial_audio_support(text: &mut [u32]) -> bool {
+    use sha2::{Digest, Sha256};
+    const START: usize = 0x123290 / 4;
+    let Some(check) = text.get_mut(START..START + 6) else { return false };
+    let mut hash = Sha256::new();
+    for word in check.iter() {
+        hash.update(word.to_le_bytes());
+    }
+    if hash.finalize()[..]
+        != [
+            0xc8, 0x50, 0x13, 0xea, 0x52, 0xc7, 0x3d, 0xcf, 0xba, 0x76, 0x68, 0xa3, 0x32, 0x28, 0x86, 0x62, 0xa9, 0x86,
+            0x88, 0xc5, 0xab, 0xdb, 0x0d, 0x95, 0x00, 0x3c, 0x1b, 0x0a, 0xb8, 0x2f, 0xc6, 0xe5,
+        ]
+    {
+        return false;
+    }
+    check[3] = 0xd503201f; // nop (allow virtual BT chipset on iPhone)
+    true
+}
+
+// 24C69's audioaccessoryd gates Phase 3 Smart Routing (`SmartRoutingEnabledPhase3`
+// and `srCapable` sent to bluetoothd) on `_totalCloudDeviceCount > 1` (in addition
+// to `_isHSA2Account` and `_pairedDeviceSupportsSmartRouting`). Because IDS device
+// enumeration depends on hardware NAC, `_totalCloudDeviceCount` stays at 1 even
+// after iCloud HSA2 + MagicPairing + AirPods TiPi AACP link succeed. Match the
+// exact two 6-instruction checks in `-[BTSmartRoutingDaemon _prefsChanged]` before
+// relaxing `cmp x8, #1` to `cmp x8, #0` (still requiring >= 1 cloud device, HSA2,
+// and a Smart-Routing-capable paired AirPods device).
+fn guard_smart_routing_support(text: &mut [u32]) -> bool {
+    use sha2::{Digest, Sha256};
+    const FIRST: usize = 0x1a2f4 / 4;
+    const SECOND: usize = 0x1a3c4 / 4;
+    if text.len() < SECOND + 6 {
+        return false;
+    }
+    let mut hash = Sha256::new();
+    for word in &text[FIRST..FIRST + 6] {
+        hash.update(word.to_le_bytes());
+    }
+    for word in &text[SECOND..SECOND + 6] {
+        hash.update(word.to_le_bytes());
+    }
+    if hash.finalize()[..]
+        != [
+            0x3f, 0x38, 0x6b, 0x48, 0xfc, 0xd3, 0x05, 0x51, 0x38, 0x34, 0x72, 0xae, 0xd0, 0xf9, 0xfc, 0x87, 0x22, 0x51,
+            0x90, 0xfa, 0xe4, 0xa4, 0x4f, 0xb3, 0x9a, 0xfd, 0xa3, 0xbb, 0x98, 0x77, 0xce, 0x2f,
+        ]
+    {
+        return false;
+    }
+    text[FIRST + 1] = 0xf100011f; // cmp x8, #0
+    text[SECOND + 1] = 0xf100011f; // cmp x8, #0
+    true
+}
+
 fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     let mut host = [0u8; path::kMax];
     let mut canonical = [0u8; path::kMax];
@@ -1709,6 +1771,33 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                         // SAFETY: mmap just returned a writable, page-aligned private
                         // mapping of this slice. Ignore any trailing partial instruction.
                         let text = unsafe { core::slice::from_raw_parts_mut(r.cast::<u32>(), (filesize / 4) as usize) };
+                        if filetype == 2
+                            && fileoff == 0
+                            && vmaddr == 0x100000000
+                            && guest_path == c"/usr/sbin/bluetoothd"
+                            && identity::get().os_build() == c"24C69"
+                            && crate::bt::is_available()
+                        {
+                            if guard_spatial_audio_support(text) {
+                                clear_cache(vmaddr + 0x12329c, vmaddr + 0x1232a0);
+                                logf!("ikernel: bt: enabled Spatial Audio platform support for virtual BT (24C69)");
+                            }
+                        }
+                        if filetype == 2
+                            && fileoff == 0
+                            && vmaddr == 0x100000000
+                            && guest_path == c"/usr/libexec/audioaccessoryd"
+                            && identity::get().os_build() == c"24C69"
+                            && crate::bt::is_available()
+                        {
+                            if guard_smart_routing_support(text) {
+                                clear_cache(vmaddr + 0x1a2f8, vmaddr + 0x1a2fc);
+                                clear_cache(vmaddr + 0x1a3c8, vmaddr + 0x1a3cc);
+                                logf!(
+                                    "ikernel: bt: enabled AirPods Smart Routing Phase 3 for single-IDS HSA2 session (24C69)"
+                                );
+                            }
+                        }
                         let candidates = if LinkerIndex::eligible(filetype, cbuf(&host)) {
                             LinkerIndex::candidates(&DYLD, LinkerSegment::new(&st, base + fileoff, filesize), text)
                         } else {
@@ -2035,6 +2124,57 @@ pub fn build_stack(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spatial_audio_support_requires_exact_check() {
+        assert!(!guard_spatial_audio_support(&mut []));
+        let mut words = vec![0; 0x1232b0 / 4];
+        assert!(!guard_spatial_audio_support(&mut words));
+        assert!(words.iter().all(|&w| w == 0));
+        let start = 0x123290 / 4;
+        words[start..start + 6]
+            .copy_from_slice(&[0x340004e0, 0x510032c8, 0x711f111f, 0x54000482, 0x52800034, 0xaa1403e0]);
+        assert!(guard_spatial_audio_support(&mut words));
+        assert_eq!(words[start + 3], 0xd503201f);
+        assert!(!guard_spatial_audio_support(&mut words));
+        if let Some(path) = std::env::var_os("ONEIOS_TEST_BLUETOOTHD_24C69") {
+            let file = File::open(path).unwrap();
+            let mut bytes = vec![0u8; 0x1232b0];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            let mut text: Vec<_> = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
+            assert!(guard_spatial_audio_support(&mut text));
+            assert!(!guard_spatial_audio_support(&mut text));
+            assert_eq!(text[0x12329c / 4], 0xd503201f);
+        }
+    }
+
+    #[test]
+    fn smart_routing_support_requires_exact_checks() {
+        assert!(!guard_smart_routing_support(&mut []));
+        let mut words = vec![0; 0x1a3e0 / 4];
+        assert!(!guard_smart_routing_support(&mut words));
+        assert!(words.iter().all(|&w| w == 0));
+        let first = 0x1a2f4 / 4;
+        let second = 0x1a3c4 / 4;
+        words[first..first + 6]
+            .copy_from_slice(&[0xf942ce68, 0xf100051f, 0x5400008c, 0x394c2268, 0x7100051f, 0x54000101]);
+        words[second..second + 6]
+            .copy_from_slice(&[0xf942ce68, 0xf100051f, 0x5400008c, 0x394c2268, 0x7100051f, 0x54000081]);
+        assert!(guard_smart_routing_support(&mut words));
+        assert_eq!(words[first + 1], 0xf100011f);
+        assert_eq!(words[second + 1], 0xf100011f);
+        assert!(!guard_smart_routing_support(&mut words));
+        if let Some(path) = std::env::var_os("ONEIOS_TEST_AUDIOACCESSORYD_24C69") {
+            let file = File::open(path).unwrap();
+            let mut bytes = vec![0u8; 0x1a3e0];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            let mut text: Vec<_> = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
+            assert!(guard_smart_routing_support(&mut text));
+            assert!(!guard_smart_routing_support(&mut text));
+            assert_eq!(text[0x1a2f8 / 4], 0xf100011f);
+            assert_eq!(text[0x1a3c8 / 4], 0xf100011f);
+        }
+    }
 
     #[test]
     fn each_pacga_site_gets_a_branch_to_its_own_stub() {

@@ -436,10 +436,12 @@ fn prepare_registry() {
             }
         }
     }
-    // Older V54AP registries carry a 270 degree camera rotation. Force MobileGestalt to
-    // refresh once after sanitize_camera_orientation strips it from the in-memory tree.
-    const NEEDLE: &[u8] = b"front-cam-rotation-isp";
-    if !buf.windows(NEEDLE.len()).any(|w| w == NEEDLE) {
+    // Older V54AP registries carry a 270 degree camera rotation and advertise 4-mic
+    // spatial audio capture that is disabled in V54/AVCaptureSession.plist because
+    // /dev/idroid-mic-pcm is a single 48 kHz input. Force MobileGestalt to refresh
+    // once after sanitize_camera_orientation / sanitize_audio_capture strip them.
+    const NEEDLES: &[&[u8]] = &[b"front-cam-rotation-isp", b"supports-spatial-audio-capture"];
+    if !NEEDLES.iter().any(|needle| buf.windows(needle.len()).any(|w| w == *needle)) {
         return;
     }
     let mut cache_hp = [0u8; path::kMax];
@@ -452,7 +454,7 @@ fn prepare_registry() {
     );
     // SAFETY: NUL-terminated host path inside the guest root.
     if unsafe { libc::unlink(cache_hp.as_ptr().cast()) } == 0 {
-        logf!("ikernel: camera: cleared MobileGestalt cache for stripped /product/front-cam-rotation-isp");
+        logf!("ikernel: audio/camera: cleared MobileGestalt cache for stripped /product capture keys");
     }
 }
 
@@ -2189,6 +2191,28 @@ fn sanitize_camera_orientation() {
     }
 }
 
+// V54AP DeviceTrees set `/product/supports-spatial-audio-capture` for the 4-mic iPhone array,
+// making MobileGestalt report `DeviceSupportsSpatialAudioCapture = YES`. `oneios-fwprep`
+// disables `cinematicAudioCaptureSupported` in `V54/AVCaptureSession.plist` because
+// `/dev/idroid-mic-pcm` carries a single 48 kHz input duplicated to stereo and the 4-mic
+// BNNS Audio Remix graph crashes `cameracaptured`. Leaving `/product/supports-spatial-audio-capture`
+// set makes Voice Memos enter `CaptureSessionRecorder` and immediately fail with
+// `CaptureSessionRecorderError Code=5` (`multichannelAudioModeNotSupported`) when
+// `-[AVCaptureDeviceInput isMultichannelAudioModeSupported:FirstOrderAmbisonics]` returns NO.
+// Strip it at load time so MobileGestalt stays consistent with `V54/AVCaptureSession.plist`
+// (does not affect Spatial Audio / Dolby Atmos playback on speakers or AirPods).
+fn sanitize_audio_capture() {
+    let mut stripped = 0usize;
+    for n in building_nodes().iter_mut() {
+        if n.name == b"product" && del_prop(&mut n.props, b"supports-spatial-audio-capture") {
+            stripped += 1;
+        }
+    }
+    if stripped != 0 {
+        ilog!(kLoad, "audio: stripped /product/supports-spatial-audio-capture from %zu node(s)", stripped);
+    }
+}
+
 fn load() {
     load_registry_once(build_registry);
 }
@@ -2263,6 +2287,7 @@ fn build_registry() {
     }
     sanitize_display_services(identity::get().machine().to_bytes());
     sanitize_camera_orientation();
+    sanitize_audio_capture();
     sync_display_timing();
     prune_unbacked_display_subsystems();
     size_disk();
@@ -11339,6 +11364,26 @@ mod tests {
         check(1, b"oled-display", 1);
         check(2, b"aot-mode", 9);
         assert!(g_nodes()[3].props.dict.is_empty());
+        building_registry().g_nodes = saved_nodes;
+        building_registry().g_dt_root = saved_root;
+    }
+
+    #[test]
+    fn sanitize_audio_capture_strips_spatial_capture_from_product_only() {
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let saved_root = reg().g_dt_root;
+        let mut product = Node::default();
+        product.name = b"product".to_vec();
+        set_prop(&mut product.props, b"supports-spatial-audio-capture", vbytes(&1u32.to_le_bytes()));
+        set_prop(&mut product.props, b"oled-display", vbytes(&1u32.to_le_bytes()));
+        let mut other = Node::default();
+        other.name = b"audio".to_vec();
+        set_prop(&mut other.props, b"supports-spatial-audio-capture", vbytes(&1u32.to_le_bytes()));
+        let saved_nodes = std::mem::replace(&mut building_registry().g_nodes, vec![product, other]);
+        sanitize_audio_capture();
+        assert!(g_nodes()[0].props.get(b"supports-spatial-audio-capture").is_none());
+        assert!(g_nodes()[0].props.get(b"oled-display").is_some());
+        assert!(g_nodes()[1].props.get(b"supports-spatial-audio-capture").is_some());
         building_registry().g_nodes = saved_nodes;
         building_registry().g_dt_root = saved_root;
     }
