@@ -4491,7 +4491,10 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
             return advisory_option(a, get);
         }
         if level == 0xffff && opt == DARWIN_SO_NECP_CLIENTUUID {
-            if domain != AF_INET {
+            // Network.framework registers before connectx, when even an IPv4
+            // destination can have an AF_INET6 socket. The UUID identifies the
+            // socket. Only sample() can assign a path from its connected tuple.
+            if !matches!(domain, AF_INET | AF_INET6) {
                 return Sys::fail(d::ENOPROTOOPT_);
             }
             let stream = match (get_socket_int(fd, SO_TYPE), get_socket_int(fd, SO_PROTOCOL)) {
@@ -7971,14 +7974,32 @@ mod tests {
         false
     }
 
+    fn necp_test_destination(ip: Ipv4Addr, port: u16, mapped: bool) -> [u8; 28] {
+        let mut dst = [0; 28];
+        dst[2..4].copy_from_slice(&port.to_be_bytes());
+        if mapped {
+            dst[..2].copy_from_slice(&[28, 30]);
+            dst[8..24].copy_from_slice(&ip.to_ipv6_mapped().octets());
+        } else {
+            dst[..2].copy_from_slice(&[16, 2]);
+            dst[4..8].copy_from_slice(&ip.octets());
+        }
+        dst
+    }
+
     #[test]
     fn necp_udp_flow_reports_only_assigned_endpoints_and_preserves_unread_results() {
-        use std::os::fd::AsRawFd;
         if !isolated_necp_monitor() {
             return;
         }
         let _guard = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let sender = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        necp_udp_fixture(Ipv4Addr::LOCALHOST.into());
+        necp_udp_fixture(Ipv6Addr::UNSPECIFIED.into());
+    }
+
+    fn necp_udp_fixture(bind_ip: IpAddr) {
+        use std::os::fd::AsRawFd;
+        let sender = UdpSocket::bind((bind_ip, 0)).unwrap();
         let peer = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
         let fd = sender.as_raw_fd();
         let monitor = necp_open();
@@ -8008,10 +8029,13 @@ mod tests {
             assert!(base.v0 <= NECP_RESULT_MAX as u64);
             assert_eq!(action(16, flow, out as u64, 512), Sys::ok(0));
             let dst = page.add(96);
-            let [hi, lo] = peer.local_addr().unwrap().port().to_be_bytes();
-            dst.cast::<[u8; 8]>().write([16, 2, hi, lo, 127, 0, 0, 1]);
+            let port = peer.local_addr().unwrap().port();
+            let [hi, lo] = port.to_be_bytes();
+            let address = necp_test_destination(Ipv4Addr::LOCALHOST, port, bind_ip.is_ipv6());
+            dst.cast::<[u8; 28]>().write(address);
+            let dst_len = u32::from(address[0]);
             let ep = page.add(144).cast::<ConnectxEndpoints>();
-            ep.write(ConnectxEndpoints { srcif: 0, src: 0, src_len: 0, dst: dst as u64, dst_len: 16 });
+            ep.write(ConnectxEndpoints { srcif: 0, src: 0, src_len: 0, dst: dst as u64, dst_len });
             let mut result = Sys::fail(d::EINVAL_);
             assert!(net_call(B_connectx, &[fd as u64, ep as u64, 0, 0, 0, 0, 0, 0], &mut result));
             assert_eq!(result, Sys::ok(0));
@@ -8057,6 +8081,13 @@ mod tests {
     }
 
     #[test]
+    fn necp_stream_assigns_ipv4_mapped_ipv6_socket() {
+        if isolated_necp_monitor() {
+            necp_tcp_fixture_family(Ipv4Addr::LOCALHOST, bsd_if::IFINDEX_LO, AF_INET6);
+        }
+    }
+
+    #[test]
     fn necp_tcp_assigns_only_connected_owned_streams() {
         if isolated_necp_monitor() {
             necp_tcp_fixture(Ipv4Addr::LOCALHOST, bsd_if::IFINDEX_LO);
@@ -8064,6 +8095,10 @@ mod tests {
     }
 
     fn necp_tcp_fixture(ip: Ipv4Addr, interface: u32) {
+        necp_tcp_fixture_family(ip, interface, AF_INET);
+    }
+
+    fn necp_tcp_fixture_family(ip: Ipv4Addr, interface: u32, family: c_int) {
         use std::net::{TcpListener, TcpStream};
         use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
         #[derive(PartialEq)]
@@ -8110,7 +8145,7 @@ mod tests {
                 assert_eq!(action(17, client, request, 36), Sys::ok(0));
                 let blocking = matches!(mode, Completion::Synchronous | Completion::LateRegistration);
                 let flags = SOCK_STREAM | SOCK_CLOEXEC | if blocking { 0 } else { SOCK_NONBLOCK };
-                let fd = socket(AF_INET, flags, 0);
+                let fd = socket(family, flags, 0);
                 assert!(fd >= 0);
                 let sock = OwnedFd::from_raw_fd(fd);
                 let attach =
@@ -8143,10 +8178,10 @@ mod tests {
                 } else {
                     listener.local_addr().unwrap().port()
                 };
-                let [hi, lo] = port.to_be_bytes();
-                dst.cast::<[u8; 4]>().write([16, 2, hi, lo]);
-                dst.add(4).cast::<[u8; 4]>().write(ip.octets());
-                ep.write(ConnectxEndpoints { srcif: 0, src: 0, src_len: 0, dst: dst as u64, dst_len: 16 });
+                let address = necp_test_destination(ip, port, family == AF_INET6);
+                dst.cast::<[u8; 28]>().write(address);
+                let dst_len = u32::from(address[0]);
+                ep.write(ConnectxEndpoints { srcif: 0, src: 0, src_len: 0, dst: dst as u64, dst_len });
                 let mut r = Sys::ok(0);
                 assert!(net_call(B_connectx, &[fd as u64, ep as u64, 0, 0, 0, 0, 0, 0], &mut r));
                 assert_eq!(r, if blocking { Sys::ok(0) } else { Sys::fail(d::EINPROGRESS_) });
