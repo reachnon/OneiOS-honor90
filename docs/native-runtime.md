@@ -715,6 +715,11 @@ It converts the visible area to video-range NV12 on the existing parallel worker
 surface only when the worker needs pixels. A host H.264 round trip verifies the NV12 input and
 guest reply. AirPlay mirroring still needs a compatible receiver test.
 
+On decode, iKernel copies the luma and chroma planes into the guest IOSurface
+in a single dispatch to its persistent workers. Each tightly packed strip
+uses a bulk copy. Padded rows retain their original stride. The host tests
+cover odd heights, gaps between planes and rejection of overlapping planes.
+
 ### iDroid backports
 
 The [second pass](port-handoff/idroid-next.md) covers kqueue teardown, socket

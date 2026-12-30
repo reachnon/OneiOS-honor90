@@ -578,15 +578,34 @@ struct PlaneCopyCtx {
     row_bytes: usize,
 }
 
-fn copy_plane_rows(ctx: usize, start: usize, end: usize) {
-    // SAFETY: `ctx` points to a stack-pinned `PlaneCopyCtx` alive for the entire `run_rows` barrier;
-    // disjoint `[start, end)` row ranges never alias across worker threads.
-    let c = unsafe { &*(ctx as *const PlaneCopyCtx) };
-    for y in start..end {
-        unsafe {
-            ptr::copy_nonoverlapping(c.src.add(y * c.src_stride), c.dst.add(y * c.dst_stride), c.row_bytes);
+struct Nv12Copy {
+    luma_rows: usize,
+    y: PlaneCopyCtx,
+    uv: PlaneCopyCtx,
+}
+
+fn copy_nv12_rows(ctx: usize, start: usize, end: usize) {
+    // SAFETY: the frame and both planes live until the pool barrier. The caller
+    // checked that the planes are disjoint and the pool partitions all rows once.
+    let frame = unsafe { &*(ctx as *const Nv12Copy) };
+    let copy = |c: &PlaneCopyCtx, first: usize, limit: usize| {
+        if first >= limit {
+            return;
         }
-    }
+        // SAFETY: each worker writes only the checked rows of its own strip.
+        unsafe {
+            if c.src_stride == c.row_bytes && c.dst_stride == c.row_bytes {
+                let at = first * c.row_bytes;
+                ptr::copy_nonoverlapping(c.src.add(at), c.dst.add(at), (limit - first) * c.row_bytes);
+            } else {
+                for y in first..limit {
+                    ptr::copy_nonoverlapping(c.src.add(y * c.src_stride), c.dst.add(y * c.dst_stride), c.row_bytes);
+                }
+            }
+        }
+    };
+    copy(&frame.y, start, end.min(frame.luma_rows));
+    copy(&frame.uv, start.saturating_sub(frame.luma_rows), end.saturating_sub(frame.luma_rows));
 }
 
 /// Copies a decoded NV12 frame from the `O_RDONLY` host pool into a guest `420v` `IOSurface` using
@@ -618,7 +637,14 @@ fn copy_nv12_to_surface(
     }
     let dst_p0_end = (p0.offset as usize).saturating_add((p0.bytes_per_row as usize).saturating_mul(copy_h));
     let dst_p1_end = (p1.offset as usize).saturating_add((p1.bytes_per_row as usize).saturating_mul(chroma_h));
-    if dst_p0_end > surface.alloc_size as usize || dst_p1_end > surface.alloc_size as usize {
+    if copy_w == 0
+        || copy_h == 0
+        || chroma_w == 0
+        || chroma_h == 0
+        || dst_p0_end > surface.alloc_size as usize
+        || dst_p1_end > surface.alloc_size as usize
+        || (p0.offset < dst_p1_end as u64 && p1.offset < dst_p0_end as u64)
+    {
         return false;
     }
 
@@ -629,8 +655,6 @@ fn copy_nv12_to_surface(
         dst_stride: p0.bytes_per_row as usize,
         row_bytes: copy_w,
     };
-    with_strip_pool_rows(copy_h, (&y_ctx as *const PlaneCopyCtx) as usize, copy_plane_rows);
-
     let uv_ctx = PlaneCopyCtx {
         src: unsafe { src.as_ptr().add(src_luma_bytes) },
         src_stride,
@@ -638,7 +662,8 @@ fn copy_nv12_to_surface(
         dst_stride: p1.bytes_per_row as usize,
         row_bytes: chroma_w,
     };
-    with_strip_pool_rows(chroma_h, (&uv_ctx as *const PlaneCopyCtx) as usize, copy_plane_rows);
+    let frame = Nv12Copy { luma_rows: copy_h, y: y_ctx, uv: uv_ctx };
+    with_strip_pool_rows(copy_h + chroma_h, ptr::from_ref(&frame) as usize, copy_nv12_rows);
     true
 }
 
@@ -6694,6 +6719,33 @@ mod tests {
         assert!(!copy_surface_to_encoder(&mut dst, 1, 4, 4, &layout, src.as_ptr(), 1, 1, 3, 3));
         layout.planes[0] = SurfacePlane { width: 4, height: 4, offset: 8, bytes_per_row: 15 };
         assert!(!copy_surface_to_encoder(&mut dst, 1, 4, 4, &layout, src.as_ptr(), 1, 1, 3, 3));
+    }
+
+    #[test]
+    fn decoded_nv12_strips_cross_the_plane_boundary_without_touching_padding() {
+        let (stride, height) = (128usize, 73usize);
+        let chroma = height.div_ceil(2);
+        let gap = 37;
+        let split = stride * height;
+        let src: Vec<_> = (0..stride * (height + chroma)).map(|i| (i ^ (i >> 7)) as u8).collect();
+        let mut dst = vec![0xaa; src.len() + gap];
+        let mut layout = SurfaceLayout {
+            alloc_size: dst.len() as u64,
+            pixel_format: cc(b"420v"),
+            plane_count: 2,
+            planes: [
+                SurfacePlane { width: 128, height: 73, offset: 0, bytes_per_row: 128 },
+                SurfacePlane { width: 64, height: 37, offset: (split + gap) as u64, bytes_per_row: 128 },
+            ],
+        };
+        assert!(copy_nv12_to_surface(&src, 128, 73, 128, &layout, dst.as_mut_ptr()));
+        assert_eq!(&dst[..split], &src[..split]);
+        assert_eq!(&dst[split..split + gap], &[0xaa; 37]);
+        assert_eq!(&dst[split + gap..], &src[split..]);
+        dst.fill(0xaa);
+        layout.planes[1].offset = (split - 1) as u64;
+        assert!(!copy_nv12_to_surface(&src, 128, 73, 128, &layout, dst.as_mut_ptr()));
+        assert!(dst.iter().all(|&b| b == 0xaa));
     }
 
     #[test]
