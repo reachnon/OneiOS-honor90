@@ -110,6 +110,9 @@ const NL80211_ATTR_SCAN_SSIDS: u16 = 45;
 const NL80211_ATTR_BSS: u16 = 47;
 const NL80211_ATTR_SSID: u16 = 52;
 const NL80211_ATTR_PS_STATE: u16 = 93;
+const NL80211_ATTR_SCAN_FLAGS: u16 = 158;
+const NL80211_SCAN_FLAG_LOW_PRIORITY: u32 = 1 << 0;
+const NL80211_SCAN_FLAG_LOW_SPAN: u32 = 1 << 8;
 const NL80211_BSS_BSSID: u16 = 1;
 const NL80211_BSS_FREQUENCY: u16 = 2;
 const NL80211_BSS_BEACON_INTERVAL: u16 = 4;
@@ -2972,10 +2975,23 @@ fn wait_nl80211_scan_done(events: &OwnedFd, family: u16, ifindex: u32, timeout: 
     }
 }
 
+/// While joined, try low-impact scan flags first so the driver can pause or shorten off-channel dwells for active
+/// traffic (`runtime/bridges/wifi/wlan.rs` `JOINED_SCAN_FLAGS`), falling back if the driver rejects a flag.
+const JOINED_SCAN_FLAGS: [u32; 3] =
+    [NL80211_SCAN_FLAG_LOW_PRIORITY | NL80211_SCAN_FLAG_LOW_SPAN, NL80211_SCAN_FLAG_LOW_PRIORITY, 0];
+
+fn joined_scan_flags(joined: bool, mode: onebridges::switches::JoinedScan) -> &'static [u32] {
+    if joined && mode != onebridges::switches::JoinedScan::Plain {
+        &JOINED_SCAN_FLAGS
+    } else {
+        &[0]
+    }
+}
+
 /// One active nl80211 scan on `ifindex` (the wildcard probe, plus each of `ssids` for hidden networks), waited for
 /// on the nl80211 `"scan"` multicast group (no polling), then every BSS the kernel holds, strongest first. A scan
 /// already running (EBUSY, another client's) is waited for and its results taken. -ETIMEDOUT when no result came.
-fn nl80211_active_scan(ifindex: u32, ssids: &[&[u8]]) -> Result<Vec<ScannedBss>, i32> {
+fn nl80211_active_scan(ifindex: u32, ssids: &[&[u8]], flags_order: &[u32]) -> Result<Vec<ScannedBss>, i32> {
     let mut g = Genl::open_nl80211().ok_or(-libc::ENOENT)?;
     // Subscribe to nl80211 "scan" multicast group BEFORE triggering the scan so NEW_SCAN_RESULTS cannot race.
     let events = g.open_scan_events().ok_or(-libc::ENOTSUP)?;
@@ -2985,13 +3001,33 @@ fn nl80211_active_scan(ifindex: u32, ssids: &[&[u8]]) -> Result<Vec<ScannedBss>,
         probe.attr(2 + i as u16, s);
     }
     let probe = probe.finish().ok_or(-libc::EMSGSIZE)?;
-    let mut w = nl::Writer::new(224);
-    w.u32(NL80211_ATTR_IFINDEX, ifindex).attr(NL80211_ATTR_SCAN_SSIDS, probe);
-    let attrs = w.finish().ok_or(-libc::EMSGSIZE)?;
-    match g.call(NL80211_CMD_TRIGGER_SCAN, NLM_F_ACK, attrs, |_| {}) {
-        Ok(()) => {}
-        Err(e) if e == -libc::EBUSY => {}
-        Err(e) => return Err(e),
+    let candidates = if flags_order.is_empty() { &[0u32][..] } else { flags_order };
+    let mut last_err = 0;
+    let mut triggered = false;
+    for &flags in candidates {
+        let mut w = nl::Writer::new(240);
+        w.u32(NL80211_ATTR_IFINDEX, ifindex).attr(NL80211_ATTR_SCAN_SSIDS, probe);
+        if flags != 0 {
+            w.u32(NL80211_ATTR_SCAN_FLAGS, flags);
+        }
+        let attrs = w.finish().ok_or(-libc::EMSGSIZE)?;
+        match g.call(NL80211_CMD_TRIGGER_SCAN, NLM_F_ACK, attrs, |_| {}) {
+            Ok(()) => {
+                triggered = true;
+                break;
+            }
+            Err(e) if e == -libc::EBUSY => {
+                triggered = true;
+                break;
+            }
+            Err(e) if flags != 0 && (e == -libc::EOPNOTSUPP || e == -libc::EINVAL) => {
+                last_err = e;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    if !triggered {
+        return Err(last_err);
     }
     let done = wait_nl80211_scan_done(&events, g.family, ifindex, ACTIVE_SCAN_TIMEOUT);
     let scanned = nl80211_dump_scan(&mut g, ifindex);
@@ -3102,6 +3138,18 @@ pub const ASSOC_EVENT27_SIZE: usize = 540;
 
 /// A request within this long of the end of the last good scan gets its records again (`OneiOSWifi.cpp` 8 s).
 const SCAN_REUSE: Duration = Duration::from_secs(8);
+/// While joined under `wifi-joined-scan=cache`, wildcard scans reuse the last good scan for 120 s (matching hosted
+/// XNU `runtime/bridges/wifi/wlan.rs` `JOINED_SCAN_REUSE_S`) so `locationd`'s 6 s scans do not force 5+ s off-channel
+/// full-band active scans every ~17.5 s during active traffic.
+const JOINED_SCAN_REUSE: Duration = Duration::from_secs(120);
+
+fn scan_reuse_window(joined: bool, mode: onebridges::switches::JoinedScan) -> Duration {
+    if joined && mode == onebridges::switches::JoinedScan::Cache {
+        JOINED_SCAN_REUSE
+    } else {
+        SCAN_REUSE
+    }
+}
 /// The reused scan's SCAN_DONE comes this long after the request (IO80211 marks its scan pending around the ioctl).
 const SCAN_REUSE_DELAY: Duration = Duration::from_millis(20);
 /// A join with no result in this long fails as a timeout (DHCP is after the result).
@@ -3515,8 +3563,8 @@ impl KevFilter {
 trait Radio: Send {
     /// Power on: the interface up, ready to scan. Power off: leave the network, drop its address and route.
     fn power(&mut self, on: bool) -> Result<(), i32>;
-    /// One active scan (probing `ssid` too when given); every BSS seen.
-    fn scan(&mut self, ssid: Option<&[u8]>) -> Result<Vec<ScannedBss>, i32>;
+    /// One active scan (probing `ssid` too when given); every BSS seen. `joined` is whether the station is associated.
+    fn scan(&mut self, ssid: Option<&[u8]>, joined: bool) -> Result<Vec<ScannedBss>, i32>;
     /// Starts a join; the result comes as `SupEvent::Joined` / `JoinFailed`.
     fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32>;
     /// Identifies callbacks for the most recent selection, independent of the AP.
@@ -3561,7 +3609,7 @@ trait Radio: Send {
 
 enum Cmd {
     Power(bool),
-    Scan(Option<Vec<u8>>),
+    Scan,
     ScanReused,
     Join(JoinRequest),
     Disconnect,
@@ -3590,9 +3638,23 @@ struct ScanCache {
     good_until: Option<Instant>,
     /// A scan is queued or running: another request gets its SCAN_DONE.
     busy: bool,
+    /// Directed hidden-SSID probe requested for the pending/next scan.
+    directed: Option<Vec<u8>>,
 }
 
 impl ScanCache {
+    /// Whether a wildcard scan request at `now` can reuse the last good scan without taking the radio off-channel.
+    fn can_reuse(&self, now: Instant, joined: bool, mode: onebridges::switches::JoinedScan) -> bool {
+        if self.directed.is_some() || self.good_until.is_none() {
+            return false;
+        }
+        if self.good_until.is_some_and(|t| now < t) {
+            return true;
+        }
+        let window = scan_reuse_window(joined, mode);
+        self.stored_at.is_some_and(|t| now.saturating_duration_since(t) < window)
+    }
+
     /// Persist neither a network nor an AP here. Scope selection to this
     /// iOS request, keeping the chosen BSSID and its security IEs together.
     fn association<'a>(&'a self, req: &JoinRequest, now: Instant) -> (Option<&'a ScannedBss>, bool) {
@@ -3888,7 +3950,10 @@ impl Ctl {
                 Some((0, Vec::new()))
             }
             CTL_OP_SCAN => {
-                if !self.with_live(|l| l.powered) {
+                // Order admission with power changes and scan publication.
+                let mut queue = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+                let (powered, joined) = self.with_live(|l| (l.powered, l.link == LINK_UP));
+                if !powered {
                     return Some((-libc::ENETDOWN, Vec::new()));
                 }
                 let ssid = payload
@@ -3897,13 +3962,19 @@ impl Ctl {
                     .filter(|&n| n > 0 && payload.len() > n)
                     .map(|n| payload[1..1 + n].to_vec());
                 let mut cache = self.scan.lock().unwrap_or_else(PoisonError::into_inner);
+                if ssid.is_some() {
+                    cache.directed = ssid;
+                }
                 if cache.busy {
                     return Some((0, Vec::new())); // gets the running scan's SCAN_DONE
                 }
                 cache.busy = true;
-                let reuse = ssid.is_none() && cache.good_until.is_some_and(|t| Instant::now() < t);
+                let mode = onebridges::switches::wifi().joined_scan;
+                let reuse = cache.can_reuse(Instant::now(), joined, mode);
                 drop(cache);
-                self.enqueue(if reuse { Cmd::ScanReused } else { Cmd::Scan(ssid) });
+                queue.push_back(if reuse { Cmd::ScanReused } else { Cmd::Scan });
+                drop(queue);
+                self.cv.notify_all();
                 Some((0, Vec::new()))
             }
             CTL_OP_CURRENT_BSS => {
@@ -4039,7 +4110,7 @@ impl Worker {
     fn handle(&mut self, cmd: Cmd) {
         // Discard work made obsolete while the worker was doing radio I/O.
         // A new scan or join *after* power-on is behind the power commands.
-        if matches!(cmd, Cmd::Scan(_) | Cmd::ScanReused | Cmd::Join(_)) {
+        if matches!(cmd, Cmd::Scan | Cmd::ScanReused | Cmd::Join(_)) {
             let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if queue.iter().any(|c| matches!(c, Cmd::Power(false)))
                 || (matches!(cmd, Cmd::Join(_)) && queue.iter().any(Cmd::ends_association))
@@ -4049,14 +4120,20 @@ impl Worker {
         }
         match cmd {
             Cmd::Power(on) => self.power(on),
-            Cmd::Scan(ssid) => self.scan(ssid.as_deref()),
+            Cmd::Scan => self.scan(),
             Cmd::ScanReused => {
-                // A queued off-on cycle may have invalidated the scan since admission.
-                let expiry = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).good_until;
-                if expiry.is_some_and(|t| Instant::now() < t) {
+                // A queued off-on cycle or disconnect may have invalidated reuse since admission.
+                let joined = self.ctl.with_live(|l| l.link == LINK_UP);
+                let mode = onebridges::switches::wifi().joined_scan;
+                let reuse = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).can_reuse(
+                    Instant::now(),
+                    joined,
+                    mode,
+                );
+                if reuse {
                     self.reuse_done_at = Some(Instant::now() + SCAN_REUSE_DELAY);
                 } else {
-                    self.scan(None);
+                    self.scan();
                 }
             }
             Cmd::Join(req) => self.join(req),
@@ -4088,13 +4165,21 @@ impl Worker {
         }
         if self.reuse_done_at.is_some_and(|t| t <= now) {
             self.reuse_done_at = None;
-            let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
             if !queue.iter().any(|c| matches!(c, Cmd::Power(false))) {
+                let joined = self.ctl.with_live(|l| l.link == LINK_UP);
+                let mode = onebridges::switches::wifi().joined_scan;
                 let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
-                cache.busy = false;
-                cache.generation = cache.generation.wrapping_add(1); // every reader starts the list again
-                drop(cache);
-                self.ctl.post_80211(APPLE80211_M_SCAN_DONE, &[]);
+                // The guest can clear the cache, disconnect, or ask for a specific network
+                // during the delayed completion. Do not announce stale results.
+                if !cache.can_reuse(now, joined, mode) {
+                    queue.push_back(Cmd::Scan);
+                } else {
+                    cache.busy = false;
+                    cache.generation = cache.generation.wrapping_add(1);
+                    drop(cache);
+                    self.ctl.post_80211(APPLE80211_M_SCAN_DONE, &[]);
+                }
             }
         }
         if self.next_sample.is_some_and(|t| t <= now) {
@@ -4189,18 +4274,31 @@ impl Worker {
         n
     }
 
-    fn scan(&mut self, ssid: Option<&[u8]>) {
+    fn scan(&mut self) {
+        // Take the target under the same power fence as admission. A stale
+        // worker must not consume a target from a subsequent off/on cycle.
+        let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        if queue.iter().any(|c| matches!(c, Cmd::Power(false))) {
+            return;
+        }
         if !self.ctl.with_live(|l| l.powered) {
             self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).busy = false;
             return;
         }
-        self.ctl.with_live(|l| {
+        let joined = self.ctl.with_live(|l| {
             if l.link == LINK_IDLE {
                 l.link = LINK_SCANNING;
             }
+            l.link == LINK_UP
         });
-        let result = self.radio.scan(ssid);
-        let queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        let ssid = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner).directed.take();
+        drop(queue);
+        let result = self.radio.scan(ssid.as_deref(), joined);
+        self.finish_scan(ssid, result);
+    }
+
+    fn finish_scan(&self, ssid: Option<Vec<u8>>, result: Result<Vec<ScannedBss>, i32>) {
+        let mut queue = self.ctl.queue.lock().unwrap_or_else(PoisonError::into_inner);
         if queue.iter().any(|c| matches!(c, Cmd::Power(false))) {
             return;
         }
@@ -4209,6 +4307,16 @@ impl Worker {
                 l.link = LINK_IDLE;
             }
         });
+        {
+            let mut cache = self.ctl.scan.lock().unwrap_or_else(PoisonError::into_inner);
+            if cache.directed.is_some() && cache.directed != ssid {
+                // The current radio call did not probe the requested SSID.
+                // Queue behind pending link changes and coalesce repeated requests.
+                queue.push_back(Cmd::Scan);
+                return;
+            }
+            cache.directed = None;
+        }
         let (n, summary, err) = match result {
             Ok(list) => {
                 let summary = scan_summary(&list);
@@ -4609,7 +4717,7 @@ impl Radio for NoRadio {
     fn power(&mut self, _on: bool) -> Result<(), i32> {
         Err(-libc::ENODEV)
     }
-    fn scan(&mut self, _ssid: Option<&[u8]>) -> Result<Vec<ScannedBss>, i32> {
+    fn scan(&mut self, _ssid: Option<&[u8]>, _joined: bool) -> Result<Vec<ScannedBss>, i32> {
         Err(-libc::ENODEV)
     }
     fn join(&mut self, _join: &OwJoin, _ies: Option<&[u8]>) -> Result<(), i32> {
@@ -5097,10 +5205,11 @@ impl Radio for RealRadio {
         Ok(())
     }
 
-    fn scan(&mut self, ssid: Option<&[u8]>) -> Result<Vec<ScannedBss>, i32> {
+    fn scan(&mut self, ssid: Option<&[u8]>, joined: bool) -> Result<Vec<ScannedBss>, i32> {
         let ifindex = ifindex_of(&self.ifname).ok_or(-libc::ENODEV)?;
         let ssids: Vec<&[u8]> = ssid.into_iter().filter(|s| !s.is_empty() && s.len() <= 32).collect();
-        nl80211_active_scan(ifindex, &ssids)
+        let flags = joined_scan_flags(joined, onebridges::switches::wifi().joined_scan);
+        nl80211_active_scan(ifindex, &ssids, flags)
     }
 
     fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32> {
@@ -6398,8 +6507,12 @@ unreachable default dev lo table 254 metric 4278198272\n";
             self.note(format!("power {}", u8::from(on)));
             Ok(())
         }
-        fn scan(&mut self, ssid: Option<&[u8]>) -> Result<Vec<ScannedBss>, i32> {
-            self.note(format!("scan {}", ssid.map_or(0, <[u8]>::len)));
+        fn scan(&mut self, ssid: Option<&[u8]>, joined: bool) -> Result<Vec<ScannedBss>, i32> {
+            if joined {
+                self.note(format!("scan {} joined", ssid.map_or(0, <[u8]>::len)));
+            } else {
+                self.note(format!("scan {}", ssid.map_or(0, <[u8]>::len)));
+            }
             Ok(self.scan.clone())
         }
         fn join(&mut self, join: &OwJoin, ies: Option<&[u8]>) -> Result<(), i32> {
@@ -7374,5 +7487,106 @@ unreachable default dev lo table 254 metric 4278198272\n";
         radio.teardown();
         assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("teardown"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn joined_scan_policy_honors_wifi_joined_scan_switch_and_flags() {
+        use onebridges::switches::JoinedScan;
+
+        assert_eq!(scan_reuse_window(true, JoinedScan::Cache), JOINED_SCAN_REUSE);
+        assert_eq!(scan_reuse_window(true, JoinedScan::Low), SCAN_REUSE);
+        assert_eq!(scan_reuse_window(true, JoinedScan::Plain), SCAN_REUSE);
+        assert_eq!(scan_reuse_window(false, JoinedScan::Cache), SCAN_REUSE);
+        assert_eq!(scan_reuse_window(false, JoinedScan::Low), SCAN_REUSE);
+        assert_eq!(scan_reuse_window(false, JoinedScan::Plain), SCAN_REUSE);
+
+        assert_eq!(joined_scan_flags(true, JoinedScan::Cache), &JOINED_SCAN_FLAGS);
+        assert_eq!(joined_scan_flags(true, JoinedScan::Low), &JOINED_SCAN_FLAGS);
+        assert_eq!(joined_scan_flags(true, JoinedScan::Plain), &[0]);
+        assert_eq!(joined_scan_flags(false, JoinedScan::Cache), &[0]);
+        assert_eq!(joined_scan_flags(false, JoinedScan::Low), &[0]);
+
+        let now = Instant::now();
+        let cache = ScanCache { stored_at: Some(now), good_until: Some(now + SCAN_REUSE), ..Default::default() };
+        let after_short = now + SCAN_REUSE + Duration::from_secs(10);
+        assert!(cache.can_reuse(after_short, true, JoinedScan::Cache));
+        assert!(!cache.can_reuse(after_short, true, JoinedScan::Low));
+        assert!(!cache.can_reuse(after_short, true, JoinedScan::Plain));
+        assert!(!cache.can_reuse(after_short, false, JoinedScan::Cache));
+        assert!(!cache.can_reuse(now + JOINED_SCAN_REUSE, true, JoinedScan::Cache));
+
+        let directed = ScanCache { directed: Some(b"Hidden".to_vec()), ..cache };
+        assert!(!directed.can_reuse(now + Duration::from_secs(1), true, JoinedScan::Cache));
+    }
+
+    #[test]
+    fn joined_wildcard_scan_reuses_cache_beyond_8s_until_directed_or_disconnected() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let scan = vec![ScannedBss {
+            bssid: [2; 6],
+            ssid: b"Home".to_vec(),
+            rssi_dbm: -35,
+            freq_mhz: 5220,
+            beacon_interval: 100,
+            capability: 0x0411,
+            age_ms: 0,
+            ies: vec![0, 4, b'H', b'o', b'm', b'e'],
+        }];
+        let ctl = Arc::new(Ctl::new(LiveWifi::from_link(true, None, false, None, *b"US")));
+        let sink = SupSink::new();
+        sink.forward_to(&ctl);
+        let mut worker = Worker {
+            ctl: ctl.clone(),
+            radio: Box::new(FakeRadio { log: log.clone(), sink, scan, selection: 0, address_ready: None }),
+            pending: None,
+            reuse_done_at: None,
+            next_sample: None,
+            signal_sent: None,
+        };
+
+        // Initial scan populates cache, then simulate association (LINK_UP) and age cache past 8 s (SCAN_REUSE).
+        worker.scan();
+        assert_eq!(log.lock().unwrap().iter().filter(|l| l.starts_with("scan ")).count(), 1);
+        ctl.with_live(|l| l.link = LINK_UP);
+        {
+            let mut cache = ctl.scan.lock().unwrap();
+            let older = Instant::now() - Duration::from_secs(30);
+            cache.stored_at = Some(older);
+            cache.good_until = Some(older + SCAN_REUSE);
+        }
+
+        // Wildcard scan while joined reuses cache (no second radio scan).
+        assert_eq!(ctl.request(0, CTL_OP_SCAN, &[0; 33]), Some((0, Vec::new())));
+        let cmd = ctl.queue.lock().unwrap().pop_front();
+        assert!(matches!(cmd, Some(Cmd::ScanReused)));
+        worker.handle(Cmd::ScanReused);
+        assert!(worker.reuse_done_at.is_some());
+        worker.reuse_done_at = Some(Instant::now() - Duration::from_millis(1));
+        worker.timers();
+        assert_eq!(log.lock().unwrap().iter().filter(|l| l.starts_with("scan ")).count(), 1);
+
+        // Directed SSID scan still triggers a real scan with joined=1.
+        let mut directed_req = vec![0u8; 33];
+        directed_req[0] = 4;
+        directed_req[1..5].copy_from_slice(b"Cafe");
+        assert_eq!(ctl.request(0, CTL_OP_SCAN, &directed_req), Some((0, Vec::new())));
+        let cmd = ctl.queue.lock().unwrap().pop_front();
+        assert!(matches!(cmd, Some(Cmd::Scan)));
+        worker.handle(Cmd::Scan);
+        assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("scan 4 joined"));
+
+        // After disconnect (LINK_IDLE), a 30 s old scan is no longer reused and triggers a real scan with joined=0.
+        ctl.with_live(|l| l.link = LINK_IDLE);
+        {
+            let mut cache = ctl.scan.lock().unwrap();
+            let older = Instant::now() - Duration::from_secs(30);
+            cache.stored_at = Some(older);
+            cache.good_until = Some(older + SCAN_REUSE);
+        }
+        assert_eq!(ctl.request(0, CTL_OP_SCAN, &[0; 33]), Some((0, Vec::new())));
+        let cmd = ctl.queue.lock().unwrap().pop_front();
+        assert!(matches!(cmd, Some(Cmd::Scan)));
+        worker.handle(Cmd::Scan);
+        assert_eq!(log.lock().unwrap().last().map(String::as_str), Some("scan 0"));
     }
 }

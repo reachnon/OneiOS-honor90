@@ -61,6 +61,7 @@ const DARWIN_IPV6_LEAVE_GROUP: c_int = 13;
 const DARWIN_IPV6_RECVTCLASS: c_int = 35;
 const DARWIN_IPV6_TCLASS: c_int = 36;
 const DARWIN_IPV6_RECVHOPLIMIT: c_int = 37;
+const DARWIN_IPV6_USE_MIN_MTU: c_int = 42;
 const DARWIN_IPV6_PKTINFO: c_int = 46;
 const DARWIN_IPV6_HOPLIMIT: c_int = 47;
 const DARWIN_IPV6_RECVPKTINFO: c_int = 61;
@@ -72,6 +73,7 @@ const LINUX_IPV6_PKTINFO: c_int = 50;
 const LINUX_IPV6_RECVHOPLIMIT: c_int = 51;
 const LINUX_IPV6_HOPLIMIT: c_int = 52;
 const LINUX_IPV6_DONTFRAG: c_int = 62;
+const LINUX_IPV6_USE_MIN_MTU: c_int = 63;
 const LINUX_IPV6_RECVTCLASS: c_int = 66;
 const LINUX_IPV6_TCLASS: c_int = 67;
 // Per-fd IPv4 receive ancillary flags requested by Darwin guests (backed by Linux IP_PKTINFO).
@@ -2147,10 +2149,15 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                     let r = getpeername(fd, addr.ptr(), &mut addr.len) as ssize_t;
                     if r >= 0 {
                         tcp_endpoints::connected(fd);
+                        necp_socket_path(fd, SocketCheck::StreamReady);
                     }
                     r
                 } else {
-                    getsockname(fd, addr.ptr(), &mut addr.len) as ssize_t
+                    let r = getsockname(fd, addr.ptr(), &mut addr.len) as ssize_t;
+                    if r >= 0 {
+                        necp_socket_path(fd, SocketCheck::StreamReady);
+                    }
+                    r
                 };
                 if r >= 0 && !is_recv {
                     unmap_multipath(fd, &mut addr.storage, &mut addr.len);
@@ -3828,6 +3835,7 @@ fn translate_simple_ipv6_opt(darwin_opt: c_int) -> Option<c_int> {
         DARWIN_IPV6_RECVTCLASS => Some(LINUX_IPV6_RECVTCLASS),
         DARWIN_IPV6_TCLASS => Some(LINUX_IPV6_TCLASS),
         DARWIN_IPV6_RECVHOPLIMIT => Some(LINUX_IPV6_RECVHOPLIMIT),
+        DARWIN_IPV6_USE_MIN_MTU => Some(LINUX_IPV6_USE_MIN_MTU),
         DARWIN_IPV6_RECVPKTINFO => Some(LINUX_IPV6_RECVPKTINFO),
         DARWIN_IPV6_DONTFRAG => Some(LINUX_IPV6_DONTFRAG),
         _ => None,
@@ -4180,6 +4188,12 @@ unsafe fn get_darwin_tcp_info(fd: c_int, a: &[u64]) -> Sys {
     let mut raw_len = size_of::<LinuxTcpInfoRaw>() as socklen_t;
     if getsockopt(fd, IPPROTO_TCP, libc::TCP_INFO, ptr::from_mut(&mut raw).cast(), &mut raw_len) < 0 {
         return Sys::fail(d::err(errno()));
+    }
+    // EVFILT_SOCK NOTE_CONNECTED can transition a TCP socket to connected without reading SO_ERROR;
+    // assign the NECP stream flow when Network.framework queries TCP_CONNECTION_INFO / TCP_INFO.
+    if raw.tcpi_state == 1 {
+        tcp_endpoints::connected(fd);
+        necp_socket_path(fd, SocketCheck::StreamReady);
     }
     let mut queued: c_int = 0;
     let _ = ioctl(fd, TIOCOUTQ, ptr::from_mut(&mut queued));
@@ -4556,13 +4570,14 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                     }
                     nosigpipe = true;
                 }
-                // Advisory Darwin network-policy options used by Network.framework / CFNetwork / mDNSResponder / configd / lockdownd:
-                // SO_RESTRICTIONS (0x1081), SO_RANDOMPORT (0x1082), SO_TRAFFIC_CLASS (0x1086), SO_DEFUNCTOK (0x1100),
-                // SO_OPPORTUNISTIC (0x1102), SO_RECV_ANYIF (0x1104), 0x1106, SO_DELEGATED_UUID (0x1108),
-                // SO_NECP_ATTRIBUTES (0x1109), SO_CFIL_SOCK_ID (0x1110), SO_MARK_CELLFALLBACK (0x1115),
-                // SO_NET_SERVICE_TYPE (0x1116), SO_NOWAKEFROMSLEEP (0x10000), SO_NOAPNFALLBK (0x20000).
-                0x1081 | 0x1082 | 0x1086 | 0x1100 | 0x1102 | 0x1104 | 0x1106 | 0x1108 | 0x1109 | 0x1110 | 0x1115
-                | 0x1116 | 0x10000 | 0x20000 => {
+                // Advisory Darwin network-policy options used by Network.framework / CFNetwork / mDNSResponder / configd / rapportd / symptomsd / lockdownd:
+                // SO_NOADDRERR (0x1023), SO_RESTRICTIONS (0x1081), SO_RANDOMPORT (0x1082), SO_TRAFFIC_CLASS (0x1086),
+                // SO_DEFUNCTOK (0x1100), SO_OPPORTUNISTIC (0x1102), SO_RECV_ANYIF (0x1104), 0x1106,
+                // SO_DELEGATED_UUID (0x1108), SO_NECP_ATTRIBUTES (0x1109), SO_CFIL_SOCK_ID (0x1110),
+                // SO_MARK_CELLFALLBACK (0x1115), SO_NET_SERVICE_TYPE (0x1116), SO_NECP_LISTENUUID (0x1120),
+                // SO_WANT_KEV_SOCKET_CLOSED (0x1124), SO_NOWAKEFROMSLEEP (0x10000), SO_NOAPNFALLBK (0x20000).
+                0x1023 | 0x1081 | 0x1082 | 0x1086 | 0x1100 | 0x1102 | 0x1104 | 0x1106 | 0x1108 | 0x1109 | 0x1110
+                | 0x1115 | 0x1116 | 0x1120 | 0x1124 | 0x10000 | 0x20000 => {
                     if !get {
                         return Sys::ok(0);
                     }
@@ -5914,8 +5929,29 @@ unsafe fn stop_unused_route_watch() {
     }
 }
 
+// During takeover boot, DHCP assigns an IPv4 address to wlan0 ~500-700 ms before NetUplink
+// finishes publishing network-v4 and network-dns. Hold NECP primary satisfaction until the live
+// publisher's network-v4 matches the active uplink IP so early daemons (e.g. amsaccountsd) do not
+// start DNS resolution against an empty resolver table and stall for 30 s. Standalone hosts and
+// unit tests without a live network-dns.lock publisher are unaffected.
+fn necp_uplink_ready(routes: &NecpRoutes, root: &Path) -> bool {
+    if routes.primary == 0 || !dns_publisher_alive(root) {
+        return true;
+    }
+    let active_ip = match routes.primary {
+        INTERFACE_INDEX => routes.wifi_addr,
+        CELL_INTERFACE_INDEX => routes.cell_route_addr,
+        _ => return true,
+    };
+    active_ip != 0 && network_v4_matches_source(root, active_ip)
+}
+
 unsafe fn refresh_route() {
-    let routes = bsd_if::net_necp_interfaces();
+    let mut routes = bsd_if::net_necp_interfaces();
+    let root = Path::new(OsStr::from_bytes(path::root().to_bytes()));
+    if !necp_uplink_ready(&routes, root) {
+        routes.primary = 0;
+    }
     // Compute the DNS digest once outside descriptor locks so clients re-evaluate immediately.
     let dns_hash = if routes.primary != 0 { host_dns4_hash() } else { 0 };
     unsafe {
@@ -6278,6 +6314,7 @@ fn necp_copy_result(
 }
 
 const NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST: u32 = 0x0200;
+const NECP_INTERFACE_FLAG_IPV6_ROUTABLE: u32 = 0x2000;
 
 // struct necp_interface_details (XNU bsd/net/necp.h): the name is IFXNAMSIZ (24) bytes.
 // type is the functional type (IFRTYPE_FUNCTIONAL_*: 1 loopback, 3 Wi-Fi).
@@ -6334,16 +6371,12 @@ fn necp_action(a: &[u64]) -> Sys {
             }
             let req_index = id.cast::<u32>().read_unaligned();
             let iface = if req_index == INTERFACE_INDEX {
-                // Keep COPY_INTERFACE consistent with en0's IFF_MULTICAST for Bonjour browsers.
-                necp_interface(
-                    b"en0",
-                    INTERFACE_INDEX,
-                    1,
-                    3,
-                    0,
-                    0x1400 | NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST,
-                    bsd_if::net_if_mtu(INTERFACE_INDEX),
-                )
+                // Keep COPY_INTERFACE consistent with en0's IFF_MULTICAST and IPv6 routability.
+                let mut flags = 0x1400 | NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST;
+                if bsd_if::net_necp_interfaces().wifi_ipv6_routable {
+                    flags |= NECP_INTERFACE_FLAG_IPV6_ROUTABLE;
+                }
+                necp_interface(b"en0", INTERFACE_INDEX, 1, 3, 0, flags, bsd_if::net_if_mtu(INTERFACE_INDEX))
             } else if req_index == CELL_INTERFACE_INDEX {
                 // IFRTYPE_FUNCTIONAL_CELLULAR (5), EXPENSIVE | HAS_DNS | IPV4_ROUTABLE (0x1401)
                 necp_interface(
@@ -10217,8 +10250,10 @@ mod tests {
             assert!(sampled.viable(INTERFACE_INDEX, dual_routes));
         }
 
-        // Advisory Darwin SOL_SOCKET options (SO_RANDOMPORT, SO_DEFUNCTOK, SO_NOWAKEFROMSLEEP, SO_NOAPNFALLBK)
-        // succeed on inet and inet6 sockets instead of returning ENOPROTOOPT.
+        // Advisory Darwin SOL_SOCKET options (SO_NOADDRERR, SO_RANDOMPORT, SO_DEFUNCTOK, SO_NECP_LISTENUUID,
+        // SO_WANT_KEV_SOCKET_CLOSED, SO_NOWAKEFROMSLEEP, SO_NOAPNFALLBK) succeed on inet and inet6 sockets instead
+        // of returning ENOPROTOOPT, and DARWIN_IPV6_USE_MIN_MTU maps cleanly to LINUX_IPV6_USE_MIN_MTU.
+        assert_eq!(translate_simple_ipv6_opt(DARWIN_IPV6_USE_MIN_MTU), Some(LINUX_IPV6_USE_MIN_MTU));
         with_guest_page(|buf| unsafe {
             let val = buf.cast::<c_int>();
             let len = buf.add(16).cast::<u32>();
@@ -10228,7 +10263,7 @@ mod tests {
                     continue;
                 }
                 clear_fd_type_cache(fd);
-                for opt in [0x1082u64, 0x1100, 0x10000, 0x20000] {
+                for opt in [0x1023u64, 0x1082, 0x1100, 0x1120, 0x1124, 0x10000, 0x20000] {
                     val.write(1);
                     let set = socket_option(fd, &[fd as u64, 0xffff, opt, val as u64, 4], false);
                     assert_eq!(set, Sys::ok(0), "setsockopt opt=0x{opt:x} domain={domain}");
@@ -10241,6 +10276,176 @@ mod tests {
                 net_fd_closed(fd);
                 close(fd);
             }
+        });
+    }
+
+    #[test]
+    fn necp_uplink_ready_gates_boot_race_only_while_publisher_is_alive() {
+        let dir = std::env::temp_dir().join(format!("oneios-necp-ready-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let root = dir.join("root");
+        std::fs::create_dir_all(&root).unwrap();
+
+        let wifi_ip = u32::from_ne_bytes([192, 168, 1, 39]);
+        let routes = NecpRoutes { primary: INTERFACE_INDEX, wifi_addr: wifi_ip, ..Default::default() };
+
+        // Without a live network-dns.lock publisher (standalone / unit test), NECP is immediately ready.
+        assert!(necp_uplink_ready(&routes, &root));
+
+        let lock_file = dir.join("network-dns.lock");
+        let v4_file = dir.join("network-v4");
+        let lock_c = CString::new(lock_file.as_os_str().as_bytes()).unwrap();
+        // Hold an exclusive POSIX lock from a forked child using async-signal-safe syscalls only.
+        unsafe {
+            let mut ready = [-1 as c_int; 2];
+            let mut stop = [-1 as c_int; 2];
+            assert_eq!(pipe(ready.as_mut_ptr()), 0);
+            assert_eq!(pipe(stop.as_mut_ptr()), 0);
+            let child = fork();
+            assert!(child >= 0);
+            if child == 0 {
+                close(ready[0]);
+                close(stop[1]);
+                let lfd = open(lock_c.as_ptr(), O_RDWR | O_CREAT | O_CLOEXEC, 0o600);
+                let mut fl: flock = zeroed();
+                fl.l_type = F_WRLCK as _;
+                fl.l_whence = SEEK_SET as _;
+                let ok: u8 = if lfd >= 0 && fcntl(lfd, F_SETLK, &fl) == 0 { 1 } else { 0 };
+                let _ = write(ready[1], ptr::from_ref(&ok).cast(), 1);
+                let mut dummy = 0u8;
+                let _ = read(stop[0], ptr::from_mut(&mut dummy).cast(), 1);
+                _exit(0);
+            }
+            close(ready[1]);
+            close(stop[0]);
+            let mut ok = 0u8;
+            assert_eq!(read(ready[0], ptr::from_mut(&mut ok).cast(), 1), 1);
+            assert_eq!(ok, 1);
+            close(ready[0]);
+
+            // Before network-v4 is published (or while it holds another IP), NECP holds primary unsatisfied.
+            assert!(!necp_uplink_ready(&routes, &root));
+            let mut wrong = [0u8; 16];
+            wrong[..4].copy_from_slice(&[192, 168, 1, 99]);
+            std::fs::write(&v4_file, wrong).unwrap();
+            assert!(!necp_uplink_ready(&routes, &root));
+
+            // Once network-v4 publishes the active Wi-Fi address, NECP becomes ready immediately.
+            let mut matching = [0u8; 16];
+            matching[..4].copy_from_slice(&wifi_ip.to_ne_bytes());
+            std::fs::write(&v4_file, matching).unwrap();
+            assert!(necp_uplink_ready(&routes, &root));
+
+            // Unsatisfied routes always pass through unchanged.
+            let down = NecpRoutes { primary: 0, wifi_addr: wifi_ip, ..Default::default() };
+            assert!(necp_uplink_ready(&down, &root));
+
+            close(stop[1]);
+            let mut status = 0;
+            libc::waitpid(child, &mut status, 0);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tcp_getsockname_and_getpeername_assign_necp_stream_flow_without_so_error() {
+        if !isolated_necp_monitor() {
+            return;
+        }
+        use std::net::{TcpListener, TcpStream};
+        use std::os::fd::AsRawFd;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+
+        with_guest_page(|buf| unsafe {
+            let necp = necp_open();
+            assert_eq!(necp.err, 0);
+            let necp_fd = necp.v0 as c_int;
+            let client_ptr = buf as u64;
+            let params_ptr = buf.add(64) as u64;
+            let out_ptr = buf.add(256) as u64;
+            // Minimal valid NECP client parameters (flags=0).
+            buf.add(64).write(250);
+            buf.add(65).cast::<u32>().write_unaligned(4);
+            buf.add(69).cast::<u32>().write_unaligned(0);
+            assert_eq!(necp_action(&[necp_fd as u64, 1, client_ptr, 16, params_ptr, 9]), Sys::ok(0));
+
+            let stream = TcpStream::connect(peer_addr).unwrap();
+            let _accepted = listener.accept().unwrap();
+            let fd = stream.as_raw_fd();
+            clear_fd_type_cache(fd);
+            // Register the connected socket via SO_NECP_CLIENTUUID before clearing its path to simulate
+            // a nonblocking EINPROGRESS connect that later receives EVFILT_SOCK NOTE_CONNECTED.
+            assert_eq!(
+                socket_option(fd, &[fd as u64, 0xffff, DARWIN_SO_NECP_CLIENTUUID as u64, client_ptr, 16], false),
+                Sys::ok(0)
+            );
+            {
+                let _lock = lock::Hold::new(&G_NECP_LOCK);
+                let desc = necp_descriptor(necp_fd).unwrap();
+                let _hold = shm::Hold::new(&(*desc.state.0).lock);
+                let state = &mut (*desc.state.0).inner;
+                state.flow[0].path = NecpSocketPath::default();
+                state.flow[0].updated = false;
+                state.flow_updates = false;
+            }
+            // Querying getsockname (as Network.framework does on NOTE_CONNECTED) assigns the stream flow.
+            let sa_ptr = buf.add(512) as u64;
+            let slen_ptr = buf.add(600) as u64;
+            buf.add(600).cast::<u32>().write(128);
+            let mut res = Sys::ok(0);
+            assert!(net_call(B_getsockname, &[fd as u64, sa_ptr, slen_ptr], &mut res));
+            assert_eq!(res, Sys::ok(0));
+
+            let copy = necp_action(&[necp_fd as u64, 16, client_ptr, 16, out_ptr, 1024]);
+            assert_eq!(copy.err, 0);
+            assert!(copy.v0 as usize >= NECP_SOCKET_FLOW_LEN);
+
+            // Repeat for getpeername (without calling SO_ERROR or getsockname).
+            {
+                let _lock = lock::Hold::new(&G_NECP_LOCK);
+                let desc = necp_descriptor(necp_fd).unwrap();
+                let _hold = shm::Hold::new(&(*desc.state.0).lock);
+                let state = &mut (*desc.state.0).inner;
+                state.flow[0].path = NecpSocketPath::default();
+                state.flow[0].updated = false;
+                state.flow_updates = false;
+            }
+            buf.add(600).cast::<u32>().write(128);
+            assert!(net_call(B_getpeername, &[fd as u64, sa_ptr, slen_ptr], &mut res));
+            assert_eq!(res, Sys::ok(0));
+            let copy_peer = necp_action(&[necp_fd as u64, 16, client_ptr, 16, out_ptr, 1024]);
+            assert_eq!(copy_peer.err, 0);
+            assert!(copy_peer.v0 as usize >= NECP_SOCKET_FLOW_LEN);
+
+            // Repeat for TCP_CONNECTION_INFO (without calling SO_ERROR or getsockname).
+            {
+                let _lock = lock::Hold::new(&G_NECP_LOCK);
+                let desc = necp_descriptor(necp_fd).unwrap();
+                let _hold = shm::Hold::new(&(*desc.state.0).lock);
+                let state = &mut (*desc.state.0).inner;
+                state.flow[0].path = NecpSocketPath::default();
+                state.flow[0].updated = false;
+                state.flow_updates = false;
+            }
+            let info_ptr = buf.add(1024) as u64;
+            let info_len_ptr = buf.add(1536) as u64;
+            buf.add(1536).cast::<u32>().write(size_of::<crate::carplay::DarwinTcpConnectionInfo>() as u32);
+            assert_eq!(
+                socket_option(
+                    fd,
+                    &[fd as u64, IPPROTO_TCP as u64, DARWIN_TCP_CONNECTION_INFO as u64, info_ptr, info_len_ptr],
+                    true
+                ),
+                Sys::ok(0)
+            );
+            let copy2 = necp_action(&[necp_fd as u64, 16, client_ptr, 16, out_ptr, 1024]);
+            assert_eq!(copy2.err, 0);
+            assert!(copy2.v0 as usize >= NECP_SOCKET_FLOW_LEN);
+
+            net_fd_closed(fd);
+            net_fd_closed(necp_fd);
+            close(necp_fd);
         });
     }
 }

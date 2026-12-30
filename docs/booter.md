@@ -2913,12 +2913,24 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `fe80::/64` and `ff00::/8` (refreshed non-disruptively as SLAAC Router Advertisements
   arrive, and torn down cleanly on leave/return; IPv4-only links are unchanged).
   `bsd_if.rs` (`NecpRoutes`, `net_necp_interfaces`, `netsrc_source`) and `bsd_net.rs`
-  (`necp_result`, `NecpSocketPath::sample`, `necp_socket_result`) align `HAS_IPV6` (`0x2c`),
-  `netsrc_source`, and native `AF_INET6` NECP flow assignment (`sockaddr_in6` TLVs 200/201
-  and viability), eliminating `Connection has no local endpoint` and multi-endpoint QUIC
-  races on dual-stack networks; `socket_option` also accepts Darwin advisory `SOL_SOCKET`
-  options `SO_RANDOMPORT` (`0x1082`), `SO_DEFUNCTOK` (`0x1100`), `SO_NOWAKEFROMSLEEP`
-  (`0x10000`), and `SO_NOAPNFALLBK` (`0x20000`).
+  (`necp_result`, `NecpSocketPath::sample`, `necp_socket_result`, `COPY_INTERFACE`) align
+  `HAS_IPV6` (`0x2c`), `NECP_INTERFACE_FLAG_IPV6_ROUTABLE` (`0x2000`), `netsrc_source`, and
+  native `AF_INET6` NECP flow assignment (`sockaddr_in6` TLVs 200/201 and viability),
+  assigning `EVFILT_SOCK`-connected TCP flows on `getsockname`, `getpeername`, and
+  `TCP_CONNECTION_INFO`/`TCP_INFO` as well as `SO_ERROR` and `IP_OUT_IF` so connected TCP
+  flows report a local endpoint and viable state; `refresh_route` (`necp_uplink_ready`) holds
+  NECP primary satisfaction while a live `network-dns.lock` publisher has not yet matched
+  `network-v4` to the active uplink IP so early boot clients do not race ahead of DNS
+  publication; `socket_option` also accepts verified Darwin options `SO_NOADDRERR` (`0x1023`),
+  `SO_RANDOMPORT` (`0x1082`), `SO_DEFUNCTOK` (`0x1100`), `SO_NECP_LISTENUUID` (`0x1120`),
+  `SO_WANT_KEV_SOCKET_CLOSED` (`0x1124`), `SO_NOWAKEFROMSLEEP` (`0x10000`),
+  `SO_NOAPNFALLBK` (`0x20000`), and maps `IPV6_USE_MIN_MTU` (`42` -> Linux `63`).
+  Native `net_uplink.rs` also honors `wifi-joined-scan` (`cache` reuses the last good wildcard
+  scan for 120 s while `LINK_UP` and passes `NL80211_SCAN_FLAG_LOW_PRIORITY | LOW_SPAN` with
+  fallback on active scans; `low` keeps the 8 s reuse window with low-impact flags; `plain`
+  omits scan flags; host-tested and phone-verified on Galaxy S24 Ultra SM-S928B, iOS 27.3
+  `24C69`, 2026-12-30), preventing `locationd`'s 6 s scans from forcing 5+ s off-channel
+  full-band active scans every ~17.5 s while associated.
   In `userland/ikernel-dns/lease.inc`, when `idroid-dns` mirrors the routed Wi-Fi lease
   onto `State:/Network/Service/dev.idroid.en0/IPv4`, it marks the configured DHCP UUID
   service with `PrimaryRank=Never` while keeping its full address/router/DNS keys for

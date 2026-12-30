@@ -707,6 +707,7 @@ pub fn main() -> i32 {
         })
     );
     oneencoder::switches::set_decoder(config.decoder == config::Decoder::Auto, config.decoder_codecs);
+    set_switches(&config);
     // engine=ikernel (`--mode ikernel`): no XNU, no vCPUs, no guest RAM; xnuhost supervises ikernel and bridges the
     // phone's drivers to it (ikernel_host/run.rs). Nothing of the hosted machine below runs.
     if config.engine == config::Engine::Ikernel {
@@ -731,7 +732,6 @@ pub fn main() -> i32 {
         config.thermal_cap_dwell_ms,
         config.thermal_cap_uclamp_max.map_or_else(|| "off".to_owned(), |n| n.to_string()),
     );
-    set_switches(&config);
     // virtio's health lines (docs/booter.md 2.9b)
     xh_core::virtio::set_log(true);
     // who holds a device, in its "held by" line
