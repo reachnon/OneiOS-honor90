@@ -30,7 +30,7 @@
 
 use std::collections::VecDeque;
 use std::ffi::{CStr, CString};
-use std::net::Ipv4Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -174,6 +174,17 @@ pub struct ScannedBss {
     /// Beacon interval (TU) and capability field (ESS, privacy, short slot ...) of the BSS.
     pub beacon_interval: u16,
     pub capability: u16,
+}
+
+/// Global IPv6 routing parameters learned from Linux Router Advertisements / kernel routes on a Wi-Fi interface.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct WifiIpv6Route {
+    /// On-link global/ULA prefix routes (`prefix/len`, e.g. `2401:4900:...::/64`) present on the interface.
+    pub prefixes: Vec<(Ipv6Addr, u8)>,
+    /// Default IPv6 gateway (typically link-local `fe80::...`) if present, or `None` for an on-link default.
+    pub gateway: Option<Ipv6Addr>,
+    /// Whether a global IPv6 default route (`default ... dev <ifname>`) exists on the interface.
+    pub has_default: bool,
 }
 
 /// Chosen uplink routing and DNS plan for the session.
@@ -416,6 +427,7 @@ impl NetUplink {
             sink: sink.clone(),
             root_parent: root_parent.filter(|p| !p.is_empty()).map(str::to_owned),
             extra_dns,
+            wifi_ipv6: WifiIpv6Route::default(),
             lease: None,
             acquiring: None,
             plan,
@@ -1048,16 +1060,24 @@ pub fn plan_ip_commands(plan: &RoutePlan) -> Vec<Vec<String>> {
     cmds
 }
 
-/// Produces the exact `ip -6` invocations to route IPv6 link-local (`fe80::/64`) and multicast (`ff00::/8`,
-/// including Bonjour/mDNS `ff02::fb:5353`) out the active Wi-Fi interface in [`TABLE_IKERNEL`] above Android `netd`'s
-/// rules. Returns an empty list while Wi-Fi is idle/unassociated.
+/// Produces the exact `ip -6` invocations to route IPv6 link-local (`fe80::/64`), multicast (`ff00::/8`,
+/// including Bonjour/mDNS `ff02::fb:5353`), and any learned global Wi-Fi IPv6 prefixes/default route out the active
+/// Wi-Fi interface in [`TABLE_IKERNEL`] above Android `netd`'s rules. Returns an empty list while Wi-Fi is
+/// idle/unassociated.
 pub fn plan_ip6_commands(plan: &RoutePlan) -> Vec<Vec<String>> {
+    plan_ip6_commands_with_routes(plan, None)
+}
+
+/// Like [`plan_ip6_commands`], additionally installing any global/ULA IPv6 on-link prefixes and default route
+/// learned on `wlan0` into [`TABLE_IKERNEL`] so global IPv6 matches IPv4 policy routing instead of falling through
+/// to Android `netd`'s tables.
+pub fn plan_ip6_commands_with_routes(plan: &RoutePlan, ipv6: Option<&WifiIpv6Route>) -> Vec<Vec<String>> {
     let Some(w) = &plan.wifi else {
         return Vec::new();
     };
     let table = TABLE_IKERNEL.to_string();
     let pref = RULE_PRIORITY.to_string();
-    vec![
+    let mut cmds = vec![
         vec!["-6".into(), "route".into(), "flush".into(), "table".into(), table.clone()],
         vec![
             "-6".into(),
@@ -1085,29 +1105,127 @@ pub fn plan_ip6_commands(plan: &RoutePlan) -> Vec<Vec<String>> {
             "table".into(),
             table.clone(),
         ],
-        vec![
-            "-6".into(),
-            "rule".into(),
-            "del".into(),
-            "from".into(),
-            "all".into(),
-            "lookup".into(),
-            table.clone(),
-            "pref".into(),
-            pref.clone(),
-        ],
-        vec![
-            "-6".into(),
-            "rule".into(),
-            "add".into(),
-            "from".into(),
-            "all".into(),
-            "lookup".into(),
-            table,
-            "pref".into(),
-            pref,
-        ],
-    ]
+    ];
+    if let Some(v6) = ipv6 {
+        for &(net, prefix) in &v6.prefixes {
+            cmds.push(vec![
+                "-6".into(),
+                "route".into(),
+                "replace".into(),
+                format!("{net}/{prefix}"),
+                "dev".into(),
+                w.ifname.clone(),
+                "proto".into(),
+                "kernel".into(),
+                "metric".into(),
+                "256".into(),
+                "table".into(),
+                table.clone(),
+            ]);
+        }
+        if v6.has_default {
+            let mut def = vec!["-6".into(), "route".into(), "replace".into(), "default".into()];
+            if let Some(gw) = v6.gateway {
+                def.push("via".into());
+                def.push(gw.to_string());
+            }
+            def.extend([
+                "dev".into(),
+                w.ifname.clone(),
+                "metric".into(),
+                WIFI_ROUTE_METRIC.to_string(),
+                "table".into(),
+                table.clone(),
+            ]);
+            cmds.push(def);
+        }
+    }
+    cmds.push(vec![
+        "-6".into(),
+        "rule".into(),
+        "del".into(),
+        "from".into(),
+        "all".into(),
+        "lookup".into(),
+        table.clone(),
+        "pref".into(),
+        pref.clone(),
+    ]);
+    cmds.push(vec![
+        "-6".into(),
+        "rule".into(),
+        "add".into(),
+        "from".into(),
+        "all".into(),
+        "lookup".into(),
+        table,
+        "pref".into(),
+        pref,
+    ]);
+    cmds
+}
+
+/// Parses `ip -6 route show table all dev <ifname>` output for global/ULA on-link prefixes and the default route,
+/// skipping link-local/multicast/special entries and our own [`TABLE_IKERNEL`] table so expired RAs never loop back.
+pub fn parse_ip6_routes(output: &str, ifname: &str) -> WifiIpv6Route {
+    let mut out = WifiIpv6Route::default();
+    let own_table = TABLE_IKERNEL.to_string();
+    for line in output.lines() {
+        let words: Vec<&str> = line.split_whitespace().collect();
+        let Some(&first) = words.first() else { continue };
+        if matches!(
+            first,
+            "local"
+                | "broadcast"
+                | "anycast"
+                | "multicast"
+                | "unreachable"
+                | "blackhole"
+                | "prohibit"
+                | "throw"
+                | "nat"
+        ) {
+            continue;
+        }
+        if let Some(tbl) = words.iter().position(|&w| w == "table").and_then(|i| words.get(i + 1)) {
+            if *tbl == own_table || *tbl == "local" {
+                continue;
+            }
+        }
+        let dev_matches =
+            words.iter().position(|&w| w == "dev").and_then(|i| words.get(i + 1)).is_none_or(|&d| d == ifname);
+        if !dev_matches {
+            continue;
+        }
+        if first == "default" || first == "::/0" {
+            out.has_default = true;
+            if out.gateway.is_none() {
+                if let Some(gw) = words.iter().position(|&w| w == "via").and_then(|i| words.get(i + 1)) {
+                    if let Ok(ip) = gw.parse::<Ipv6Addr>() {
+                        if !ip.is_unspecified() && !ip.is_loopback() && !ip.is_multicast() {
+                            out.gateway = Some(ip);
+                        }
+                    }
+                }
+            }
+            continue;
+        }
+        if let Some((addr_str, prefix_str)) = first.split_once('/') {
+            if let (Ok(ip), Ok(prefix)) = (addr_str.parse::<Ipv6Addr>(), prefix_str.parse::<u8>()) {
+                if (1..=128).contains(&prefix)
+                    && !ip.is_unspecified()
+                    && !ip.is_loopback()
+                    && !ip.is_multicast()
+                    && !ip.is_unicast_link_local()
+                    && ip.to_ipv4_mapped().is_none()
+                    && !out.prefixes.contains(&(ip, prefix))
+                {
+                    out.prefixes.push((ip, prefix));
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Produces the exact `ip` cleanup commands to undo [`plan_ip_commands`], [`plan_ip6_commands`], and any DHCP address
@@ -1776,6 +1894,12 @@ fn query_iface_gateway(ifname: &str) -> Option<Ipv4Addr> {
     parse_ip_route_gateway(&out, ifname)
 }
 
+fn query_iface_ipv6_route(ifname: &str) -> WifiIpv6Route {
+    run_cmd_stdout("ip", &["-6", "route", "show", "table", "all", "dev", ifname])
+        .map(|out| parse_ip6_routes(&out, ifname))
+        .unwrap_or_default()
+}
+
 fn assign_ipv4(ifname: &str, ip: Ipv4Addr, prefix: u8) -> bool {
     run_ip(&["-4".into(), "addr".into(), "replace".into(), format!("{ip}/{prefix}"), "dev".into(), ifname.into()])
 }
@@ -2106,8 +2230,8 @@ fn reconcile_v4(
     (build_route_plan(None, None, &[]), !active && !*touched)
 }
 
-fn apply_ip6_route_plan(plan: &RoutePlan) -> bool {
-    let cmds = plan_ip6_commands(plan);
+fn apply_ip6_route_plan(plan: &RoutePlan, ipv6: Option<&WifiIpv6Route>) -> bool {
+    let cmds = plan_ip6_commands_with_routes(plan, ipv6);
     if cmds.is_empty() {
         return false;
     }
@@ -4777,6 +4901,8 @@ struct RealRadio {
     root_parent: Option<String>,
     // Legacy takeover DNS belongs only to the captured interface AND address.
     extra_dns: Option<(String, Ipv4Addr, Vec<Ipv4Addr>)>,
+    // Last Wi-Fi global IPv6 route state installed into table 208 (refreshed non-disruptively as RAs arrive).
+    wifi_ipv6: WifiIpv6Route,
     // Desired live interfaces (used for lease renewal/cleanup); only installed routes are published.
     plan: RoutePlan,
     lease: Option<LeaseTimer>,
@@ -4853,9 +4979,11 @@ impl RealRadio {
             (self.installed.clone(), true) // only a generated file failed/was replaced
         };
         if plan.wifi.is_some() {
-            if ((!dns_only && self.plan.wifi != plan.wifi) || !self.restore.installed_rule_v6)
-                && apply_ip6_route_plan(&plan)
+            let ipv6 = query_iface_ipv6_route(&self.ifname);
+            if ((!dns_only && self.plan.wifi != plan.wifi) || self.wifi_ipv6 != ipv6 || !self.restore.installed_rule_v6)
+                && apply_ip6_route_plan(&plan, Some(&ipv6))
             {
+                self.wifi_ipv6 = ipv6;
                 self.restore.installed_rule_v6 = true;
             }
         } else if self.restore.installed_rule_v6 {
@@ -4873,6 +5001,7 @@ impl RealRadio {
                 pref,
             ]);
             run_ip(&["-6".into(), "route".into(), "flush".into(), "table".into(), table]);
+            self.wifi_ipv6 = WifiIpv6Route::default();
             self.restore.installed_rule_v6 = false;
         }
         if self.installed != installed || self.retry_files || files_changed {
@@ -4946,6 +5075,14 @@ impl Radio for RealRadio {
             )
         {
             self.replan(self.plan.wifi.clone());
+        } else if self.plan.wifi.is_some() {
+            // SLAAC Router Advertisements often arrive after DHCPv4 succeeds; mirror global IPv6 routes into
+            // table 208 without flushing IPv4 routes or interrupting active IPv4 sockets.
+            let ipv6 = query_iface_ipv6_route(&self.ifname);
+            if ipv6 != self.wifi_ipv6 && apply_ip6_route_plan(&self.plan, Some(&ipv6)) {
+                self.wifi_ipv6 = ipv6;
+                self.restore.installed_rule_v6 = true;
+            }
         }
     }
 
@@ -5283,6 +5420,39 @@ mod tests {
             .any(|l| l == "-6 route replace fe80::/64 dev wlan0 proto kernel metric 256 table 208"));
         assert!(v6_joined.iter().any(|l| l == "-6 route replace ff00::/8 dev wlan0 metric 256 table 208"));
         assert!(v6_joined.iter().any(|l| l == "-6 rule add from all lookup 208 pref 16015"));
+        assert!(!v6_joined.iter().any(|l| l.contains("default")));
+
+        // Dual-stack Wi-Fi: parsed RA routes are installed into table 208 alongside link-local and multicast,
+        // while table 208 / local / unreachable / foreign-interface entries are ignored.
+        let ra_dump = "\
+local 2401:4900:1c20:3a00::1234 dev wlan0 table local proto kernel metric 0\n\
+2401:4900:1c20:3a00::/64 dev wlan0 proto ra metric 256 expires 86398sec pref medium\n\
+2401:4900:1c20:3a00::/64 dev wlan0 table 208 proto kernel metric 256\n\
+fe80::/64 dev wlan0 proto kernel metric 256 pref medium\n\
+ff00::/8 dev wlan0 table 208 metric 256\n\
+default via fe80::3e6a:d2ff:feeb:9e53 dev wlan0 proto ra metric 1024 expires 1798sec\n\
+default via fe80::9999 dev rmnet_data0 proto ra metric 1024\n\
+unreachable default dev lo table 254 metric 4278198272\n";
+        let v6_parsed = parse_ip6_routes(ra_dump, "wlan0");
+        assert_eq!(
+            v6_parsed,
+            WifiIpv6Route {
+                prefixes: vec![("2401:4900:1c20:3a00::".parse().unwrap(), 64)],
+                gateway: Some("fe80::3e6a:d2ff:feeb:9e53".parse().unwrap()),
+                has_default: true,
+            }
+        );
+        let v6_dual: Vec<String> =
+            plan_ip6_commands_with_routes(&plan, Some(&v6_parsed)).iter().map(|c| c.join(" ")).collect();
+        assert!(v6_dual
+            .iter()
+            .any(|l| l == "-6 route replace 2401:4900:1c20:3a00::/64 dev wlan0 proto kernel metric 256 table 208"));
+        assert!(v6_dual
+            .iter()
+            .any(|l| l == "-6 route replace default via fe80::3e6a:d2ff:feeb:9e53 dev wlan0 metric 100 table 208"));
+        assert!(v6_dual.iter().any(|l| l == "-6 rule add from all lookup 208 pref 16015"));
+        // IPv4-only Wi-Fi: empty WifiIpv6Route produces the exact same 5 commands as None.
+        assert_eq!(plan_ip6_commands_with_routes(&plan, Some(&WifiIpv6Route::default())), plan_ip6_commands(&plan));
 
         // network-v4 encodes both records (2 * 16 = 32 bytes).
         let nv4 = encode_network_v4(&plan);

@@ -4556,8 +4556,13 @@ fn socket_option(fd: c_int, a: &[u64], get: bool) -> Sys {
                     }
                     nosigpipe = true;
                 }
-                // Advisory Darwin network-policy options used by Network.framework / CFNetwork / lockdownd.
-                0x1081 | 0x1086 | 0x1102 | 0x1104 | 0x1106 | 0x1108 | 0x1109 | 0x1110 | 0x1115 | 0x1116 => {
+                // Advisory Darwin network-policy options used by Network.framework / CFNetwork / mDNSResponder / configd / lockdownd:
+                // SO_RESTRICTIONS (0x1081), SO_RANDOMPORT (0x1082), SO_TRAFFIC_CLASS (0x1086), SO_DEFUNCTOK (0x1100),
+                // SO_OPPORTUNISTIC (0x1102), SO_RECV_ANYIF (0x1104), 0x1106, SO_DELEGATED_UUID (0x1108),
+                // SO_NECP_ATTRIBUTES (0x1109), SO_CFIL_SOCK_ID (0x1110), SO_MARK_CELLFALLBACK (0x1115),
+                // SO_NET_SERVICE_TYPE (0x1116), SO_NOWAKEFROMSLEEP (0x10000), SO_NOAPNFALLBK (0x20000).
+                0x1081 | 0x1082 | 0x1086 | 0x1100 | 0x1102 | 0x1104 | 0x1106 | 0x1108 | 0x1109 | 0x1110 | 0x1115
+                | 0x1116 | 0x10000 | 0x20000 => {
                     if !get {
                         return Sys::ok(0);
                     }
@@ -4984,6 +4989,9 @@ impl NecpScope {
                 && (old.cell_route_addr != new.cell_route_addr || old.cell_route_device != new.cell_route_device))
             || (index == INTERFACE_INDEX
                 && (old.wifi_ipv6_ll != new.wifi_ipv6_ll
+                    || old.wifi_ipv6_routable != new.wifi_ipv6_routable
+                    || old.wifi_ipv6_count != new.wifi_ipv6_count
+                    || old.wifi_ipv6_addrs != new.wifi_ipv6_addrs
                     || (self != Self::WifiLinkLocal && old.wifi_addr != new.wifi_addr)))
     }
 }
@@ -5035,7 +5043,7 @@ impl NecpFlow {
 }
 
 // The connected tuple comes from Linux, never from an unverified NECP
-// parameter. Fields other than the Darwin interface index are network order.
+// parameter. Fields other than the Darwin interface index and IPv6 scope IDs are network order.
 #[repr(C)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 struct NecpSocketPath {
@@ -5044,57 +5052,100 @@ struct NecpSocketPath {
     remote: u32,
     local_port: u16,
     remote_port: u16,
+    is_ipv6: bool,
+    local6: [u8; 16],
+    remote6: [u8; 16],
+    local_scope6: u32,
+    remote_scope6: u32,
     // Host evidence only; never encoded in the Darwin FLOW TLV.
     cell_device: [u8; IFNAMSIZ],
 }
 
 impl NecpSocketPath {
     fn sample(fd: c_int, routes: NecpRoutes, stream_interface: Option<u32>) -> Option<Self> {
-        // SAFETY: both calls provide full IPv4 buffers and validate the family.
+        // Network.framework can use an IPv6 socket for an IPv4 destination (mapped) or
+        // a native IPv6 destination (global, ULA, link-local, or loopback).
         unsafe {
-            let mut local: sockaddr_in = zeroed();
-            let mut remote: sockaddr_in = zeroed();
-            let size = size_of::<sockaddr_in>() as socklen_t;
-            let mut len = size;
-            if getsockname(fd, ptr::from_mut(&mut local).cast(), &mut len) != 0
-                || len != size
-                || local.sin_family as c_int != AF_INET
-                || local.sin_port == 0
-                || getpeername(fd, ptr::from_mut(&mut remote).cast(), &mut len) != 0
-                || len != size
-                || remote.sin_family as c_int != AF_INET
-                || remote.sin_port == 0
+            let mut local: sockaddr_storage = zeroed();
+            let mut remote: sockaddr_storage = zeroed();
+            let size = size_of::<sockaddr_storage>() as socklen_t;
+            let mut local_len = size;
+            let mut remote_len = size;
+            if getsockname(fd, ptr::from_mut(&mut local).cast(), &mut local_len) != 0
+                || local_len > size
+                || getpeername(fd, ptr::from_mut(&mut remote).cast(), &mut remote_len) != 0
+                || remote_len > size
             {
                 return None;
             }
-            let src = local.sin_addr.s_addr;
-            let dst = remote.sin_addr.s_addr;
-            let interface = if Ipv4Addr::from(dst.to_ne_bytes()).is_loopback()
-                && Ipv4Addr::from(src.to_ne_bytes()).is_loopback()
+            if let (Some((src, local_port)), Some((dst, remote_port))) =
+                (ipv4_socket_tuple(&local), ipv4_socket_tuple(&remote))
             {
+                if local_port == 0 || remote_port == 0 {
+                    return None;
+                }
+                let interface = if Ipv4Addr::from(dst.to_ne_bytes()).is_loopback()
+                    && Ipv4Addr::from(src.to_ne_bytes()).is_loopback()
+                {
+                    bsd_if::IFINDEX_LO
+                } else if let Some(active) = stream_interface {
+                    verified_stream_interface(src, routes, || {
+                        active == CELL_INTERFACE_INDEX
+                            && verified_cell_endpoint(fd, src, dst, &routes.cell_route_device)
+                    })?
+                } else if src != 0 && src == routes.wifi_addr {
+                    INTERFACE_INDEX
+                } else {
+                    return None;
+                };
+                let cell_device =
+                    if interface == CELL_INTERFACE_INDEX { routes.cell_route_device } else { [0; IFNAMSIZ] };
+                return Some(Self {
+                    interface,
+                    local: src,
+                    remote: dst,
+                    local_port,
+                    remote_port,
+                    cell_device,
+                    ..Default::default()
+                });
+            }
+            let (src6, local_port) = ipv6_socket_tuple(&local)?;
+            let (dst6, remote_port) = ipv6_socket_tuple(&remote)?;
+            if local_port == 0 || remote_port == 0 {
+                return None;
+            }
+            let src = Ipv6Addr::from(src6);
+            let dst = Ipv6Addr::from(dst6);
+            let interface = if dst.is_loopback() && src.is_loopback() {
                 bsd_if::IFINDEX_LO
-            } else if let Some(active) = stream_interface {
-                verified_stream_interface(src, routes, || {
-                    active == CELL_INTERFACE_INDEX && verified_cell_endpoint(fd, src, dst, &routes.cell_route_device)
-                })?
-            } else if src != 0 && src == routes.wifi_addr {
+            } else if src.is_unicast_link_local() && routes.wifi_ipv6_ll != [0; 16] && src6 == routes.wifi_ipv6_ll {
+                INTERFACE_INDEX
+            } else if routes.has_wifi_ipv6(src6) {
                 INTERFACE_INDEX
             } else {
                 return None;
             };
-            let cell_device = if interface == CELL_INTERFACE_INDEX { routes.cell_route_device } else { [0; IFNAMSIZ] };
+            let local_scope6 = if src.is_unicast_link_local() { interface } else { 0 };
+            let remote_scope6 = if dst.is_unicast_link_local() { interface } else { 0 };
             Some(Self {
                 interface,
-                local: src,
-                remote: dst,
-                local_port: local.sin_port,
-                remote_port: remote.sin_port,
-                cell_device,
+                local_port,
+                remote_port,
+                is_ipv6: true,
+                local6: src6,
+                remote6: dst6,
+                local_scope6,
+                remote_scope6,
+                ..Default::default()
             })
         }
     }
 
     fn stream_viable(&self, active: u32, routes: NecpRoutes) -> bool {
+        if self.is_ipv6 {
+            return self.viable(active, routes);
+        }
         if self.interface == CELL_INTERFACE_INDEX {
             return active == CELL_INTERFACE_INDEX
                 && self.local != 0
@@ -5107,6 +5158,20 @@ impl NecpSocketPath {
     }
 
     fn viable(&self, active: u32, routes: NecpRoutes) -> bool {
+        if self.is_ipv6 {
+            if self.interface == bsd_if::IFINDEX_LO {
+                return true;
+            }
+            if self.interface == INTERFACE_INDEX && active == INTERFACE_INDEX {
+                let src = Ipv6Addr::from(self.local6);
+                return if src.is_unicast_link_local() {
+                    routes.wifi_ipv6_ll != [0; 16] && self.local6 == routes.wifi_ipv6_ll
+                } else {
+                    routes.wifi_ipv6_routable && routes.has_wifi_ipv6(self.local6)
+                };
+            }
+            return false;
+        }
         self.interface == bsd_if::IFINDEX_LO
             || (self.interface == INTERFACE_INDEX
                 && active == INTERFACE_INDEX
@@ -5115,6 +5180,38 @@ impl NecpSocketPath {
     }
 }
 
+fn ipv4_socket_tuple(addr: &sockaddr_storage) -> Option<(u32, u16)> {
+    // SAFETY: sockaddr_storage has sufficient size and alignment for either family.
+    unsafe {
+        match c_int::from(addr.ss_family) {
+            AF_INET => {
+                let sin = &*ptr::from_ref(addr).cast::<sockaddr_in>();
+                Some((sin.sin_addr.s_addr, sin.sin_port))
+            }
+            AF_INET6 => {
+                let sin = &*ptr::from_ref(addr).cast::<sockaddr_in6>();
+                let ip = Ipv6Addr::from(sin.sin6_addr.s6_addr).to_ipv4_mapped()?;
+                Some((u32::from_ne_bytes(ip.octets()), sin.sin6_port))
+            }
+            _ => None,
+        }
+    }
+}
+
+fn ipv6_socket_tuple(addr: &sockaddr_storage) -> Option<([u8; 16], u16)> {
+    // SAFETY: sockaddr_storage has sufficient size and alignment for AF_INET6.
+    unsafe {
+        if c_int::from(addr.ss_family) != AF_INET6 {
+            return None;
+        }
+        let sin = &*ptr::from_ref(addr).cast::<sockaddr_in6>();
+        let ip = Ipv6Addr::from(sin.sin6_addr.s6_addr);
+        if ip.is_unspecified() || ip.to_ipv4_mapped().is_some() {
+            return None;
+        }
+        Some((sin.sin6_addr.s6_addr, sin.sin6_port))
+    }
+}
 // Called only on real connected IPv4 stream tuples, never on DNS, the packet path, or
 // QUIC admission. An ambiguous source cannot identify which link accepted a socket.
 fn verified_stream_interface(src: u32, routes: NecpRoutes, cell_evidence: impl FnOnce() -> bool) -> Option<u32> {
@@ -5735,7 +5832,7 @@ fn necp_socket_path(fd: c_int, check: SocketCheck) -> bool {
             let routes = state.routes;
             let active = client.socket_interface(routes);
             if matches!(check, SocketCheck::Candidate) {
-                return active == INTERFACE_INDEX && routes.wifi_addr != 0;
+                return active == INTERFACE_INDEX && (routes.wifi_addr != 0 || routes.wifi_ipv6_routable);
             }
             let mut path = NecpSocketPath::sample(fd, routes, None).unwrap_or_default();
             let verified = path.interface == INTERFACE_INDEX && path.viable(active, routes);
@@ -6004,7 +6101,14 @@ fn necp_policy(mut parameters: &[u8]) -> (NecpScope, bool, bool) {
     (scope, socket_wifi && valid, allow_cell && valid_cell && valid)
 }
 
-fn necp_result(id: &[u8; 16], active_if: u32, scope: NecpScope, mtu: u32, out: &mut [u8; NECP_RESULT_MAX]) -> usize {
+fn necp_result(
+    id: &[u8; 16],
+    active_if: u32,
+    scope: NecpScope,
+    mtu: u32,
+    has_ipv6: bool,
+    out: &mut [u8; NECP_RESULT_MAX],
+) -> usize {
     let up = active_if != 0;
     let mut n = 0usize;
     let mut put = |ty: u8, value: &[u8]| {
@@ -6016,6 +6120,7 @@ fn necp_result(id: &[u8; 16], active_if: u32, scope: NecpScope, mtu: u32, out: &
     let flags = match (active_if, scope) {
         (0, _) => 0u32,
         (_, NecpScope::Awdl | NecpScope::WifiLinkLocal) => 0x2a, // IS_DIRECT | HAS_IPV6 | SATISFIED
+        _ if has_ipv6 => 0x2c,                                   // HAS_IPV4 | HAS_IPV6 | SATISFIED
         _ => 0x24,                                               // HAS_IPV4 | SATISFIED
     };
     put(7, &flags.to_ne_bytes());
@@ -6056,12 +6161,26 @@ fn necp_socket_result(flow: NecpFlow, active: u32, routes: NecpRoutes) -> [u8; N
     let mut interface = [0u8; 8];
     interface[4..].copy_from_slice(&path.interface.to_ne_bytes());
     put(8, &interface);
-    for (ty, ip, port) in [(200, path.local, path.local_port), (201, path.remote, path.remote_port)] {
-        let mut address = [0u8; 28];
-        address[..2].copy_from_slice(&[16, 2]);
-        address[2..4].copy_from_slice(&port.to_ne_bytes());
-        address[4..8].copy_from_slice(&ip.to_ne_bytes());
-        put(ty, &address);
+    if path.is_ipv6 {
+        for (ty, ip6, port, scope) in [
+            (200, path.local6, path.local_port, path.local_scope6),
+            (201, path.remote6, path.remote_port, path.remote_scope6),
+        ] {
+            let mut address = [0u8; 28];
+            address[..2].copy_from_slice(&[28, 30]); // Darwin sizeof(sockaddr_in6), AF_INET6
+            address[2..4].copy_from_slice(&port.to_ne_bytes());
+            address[8..24].copy_from_slice(&ip6);
+            address[24..28].copy_from_slice(&scope.to_ne_bytes());
+            put(ty, &address);
+        }
+    } else {
+        for (ty, ip, port) in [(200, path.local, path.local_port), (201, path.remote, path.remote_port)] {
+            let mut address = [0u8; 28];
+            address[..2].copy_from_slice(&[16, 2]);
+            address[2..4].copy_from_slice(&port.to_ne_bytes());
+            address[4..8].copy_from_slice(&ip.to_ne_bytes());
+            put(ty, &address);
+        }
     }
     out
 }
@@ -6116,7 +6235,14 @@ fn necp_copy_result(
     let active = c.scope.interface(routes);
     let mtu = if active != 0 { bsd_if::net_if_mtu(active) } else { 1500 };
     let mut base = [0u8; NECP_RESULT_MAX];
-    let n = necp_result(&c.id, active, c.scope, mtu, &mut base);
+    let n = necp_result(
+        &c.id,
+        active,
+        c.scope,
+        mtu,
+        active == INTERFACE_INDEX && routes.wifi_ipv6_routable,
+        &mut base,
+    );
     let assigned = |f: &NecpFlow| selected(f) && f.cookie != 0 && f.path.interface != 0;
     let needed = n + flows.iter().filter(|f| assigned(f)).count() * NECP_SOCKET_FLOW_LEN;
     if buf.len() >= needed {
@@ -7094,9 +7220,9 @@ mod tests {
         assert!(!NecpScope::Primary.changed(joined, ready));
 
         let mut result = [0; NECP_RESULT_MAX];
-        necp_result(&[0; 16], wifi.interface(ready), wifi, 1500, &mut result);
+        necp_result(&[0; 16], wifi.interface(ready), wifi, 1500, false, &mut result);
         assert_eq!(u32::from_ne_bytes(result[5..9].try_into().unwrap()), 0x2a);
-        necp_result(&[0; 16], bsd_if::IFINDEX_AWDL, NecpScope::Awdl, 1420, &mut result);
+        necp_result(&[0; 16], bsd_if::IFINDEX_AWDL, NecpScope::Awdl, 1420, false, &mut result);
         assert_eq!(u32::from_ne_bytes(result[5..9].try_into().unwrap()), 0x2a);
         assert_eq!(&darwin_sockaddr_dl(bsd_if::IFINDEX_AWDL)[8..13], b"awdl0");
     }
@@ -8711,7 +8837,7 @@ mod tests {
         let client_id = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16];
         let mut out = [0u8; NECP_RESULT_MAX];
 
-        let n_down = necp_result(&client_id, 0, NecpScope::Primary, 1500, &mut out);
+        let n_down = necp_result(&client_id, 0, NecpScope::Primary, 1500, false, &mut out);
         assert_eq!(n_down, 3 * 5 + 16 + 4 + 4);
         assert_eq!(out[0], 7); // FLAGS first
         assert_eq!(u32::from_ne_bytes(out[1..5].try_into().unwrap()), 4);
@@ -8721,7 +8847,7 @@ mod tests {
         assert_eq!(out[30], 2); // POLICY_RESULT
         assert_eq!(u32::from_ne_bytes(out[35..39].try_into().unwrap()), 1);
 
-        let n_up = necp_result(&client_id, INTERFACE_INDEX, NecpScope::Wifi, 1500, &mut out);
+        let n_up = necp_result(&client_id, INTERFACE_INDEX, NecpScope::Wifi, 1500, false, &mut out);
         assert_eq!(n_up, NECP_RESULT_MAX);
         assert_eq!(u32::from_ne_bytes(out[5..9].try_into().unwrap()), 0x24);
         assert_eq!(out[39], 5); // INTERFACE_INDEX
@@ -8732,7 +8858,7 @@ mod tests {
         assert_eq!(u32::from_ne_bytes(out[62..66].try_into().unwrap()), 1);
         assert_eq!(u32::from_ne_bytes(out[66..70].try_into().unwrap()), INTERFACE_INDEX);
 
-        let n_cell = necp_result(&client_id, CELL_INTERFACE_INDEX, NecpScope::Primary, 1420, &mut out);
+        let n_cell = necp_result(&client_id, CELL_INTERFACE_INDEX, NecpScope::Primary, 1420, false, &mut out);
         assert_eq!(n_cell, NECP_RESULT_MAX);
         assert_eq!(u32::from_ne_bytes(out[44..48].try_into().unwrap()), CELL_INTERFACE_INDEX);
         assert_eq!(u32::from_ne_bytes(out[53..57].try_into().unwrap()), 1420);
@@ -10009,6 +10135,111 @@ mod tests {
                 assert!(saw_ts6);
                 net_fd_closed(rx6_fd);
                 net_fd_closed(tx6_fd);
+            }
+        });
+    }
+
+    #[test]
+    fn necp_ipv6_flags_flow_sampling_and_advisory_sol_socket_options() {
+        use std::os::fd::AsRawFd;
+
+        let client_id = [0x22; 16];
+        let mut dual = [0u8; NECP_RESULT_MAX];
+        // Dual-stack Wi-Fi NECP result advertises HAS_IPV4 | HAS_IPV6 | SATISFIED (0x2c).
+        let n_dual = necp_result(&client_id, INTERFACE_INDEX, NecpScope::Wifi, 1500, true, &mut dual);
+        assert_eq!(n_dual, NECP_RESULT_MAX);
+        assert_eq!(u32::from_ne_bytes(dual[5..9].try_into().unwrap()), 0x2c);
+        // IPv4-only Wi-Fi stays 0x24.
+        let mut v4_only = [0u8; NECP_RESULT_MAX];
+        let n_v4 = necp_result(&client_id, INTERFACE_INDEX, NecpScope::Wifi, 1500, false, &mut v4_only);
+        assert_eq!(n_v4, NECP_RESULT_MAX);
+        assert_eq!(u32::from_ne_bytes(v4_only[5..9].try_into().unwrap()), 0x24);
+
+        let local6 = "2401:4900:1c20:3a00::42".parse::<Ipv6Addr>().unwrap().octets();
+        let remote6 = "2404:6800:4009:82d::200e".parse::<Ipv6Addr>().unwrap().octets();
+        let base_routes = NecpRoutes {
+            primary: INTERFACE_INDEX,
+            wifi_addr: u32::from_ne_bytes([192, 168, 1, 39]),
+            ..Default::default()
+        };
+        let dual_routes = NecpRoutes {
+            wifi_ipv6_addrs: [local6, [0; 16], [0; 16], [0; 16]],
+            wifi_ipv6_count: 1,
+            wifi_ipv6_routable: true,
+            ..base_routes
+        };
+        assert!(NecpScope::Primary.changed(base_routes, dual_routes));
+        assert!(NecpScope::Wifi.changed(base_routes, dual_routes));
+        assert!(!NecpScope::Wifi.changed(dual_routes, dual_routes));
+
+        // Native IPv6 Wi-Fi flow: viable on dual-stack routes, non-viable when IPv6 route disappears,
+        // and serialized as Darwin sockaddr_in6 (len=28, AF_INET6=30) in FLOW TLVs 200/201.
+        let mut flow = NecpFlow::new([0x33; 16], client_id, false);
+        flow.stream_scope = NecpScope::Wifi;
+        flow.path = NecpSocketPath {
+            interface: INTERFACE_INDEX,
+            local_port: 54321u16.to_be(),
+            remote_port: 443u16.to_be(),
+            is_ipv6: true,
+            local6,
+            remote6,
+            ..Default::default()
+        };
+        assert!(flow.path.viable(INTERFACE_INDEX, dual_routes));
+        assert!(!flow.path.viable(INTERFACE_INDEX, base_routes));
+        assert!(!flow.path.viable(CELL_INTERFACE_INDEX, dual_routes));
+
+        let record = necp_socket_result(flow, INTERFACE_INDEX, dual_routes);
+        assert_eq!(record[0], 11); // FLOW TLV
+        assert_eq!(u32::from_ne_bytes(record[31..35].try_into().unwrap()), 0xc0); // ASSIGNED | VIABLE
+                                                                                  // Local endpoint TLV (type 200) starts at offset 5 + 21 + 9 + 13 = 48.
+        assert_eq!(record[48], 200);
+        assert_eq!(&record[53..55], &[28, 30]);
+        assert_eq!(&record[55..57], &54321u16.to_be_bytes());
+        assert_eq!(&record[61..77], &local6);
+        // Remote endpoint TLV (type 201) starts at offset 48 + 33 = 81.
+        assert_eq!(record[81], 201);
+        assert_eq!(&record[86..88], &[28, 30]);
+        assert_eq!(&record[88..90], &443u16.to_be_bytes());
+        assert_eq!(&record[94..110], &remote6);
+
+        // Live AF_INET6 loopback UDP socket samples natively as IPv6 with both ports populated.
+        if let (Ok(rx), Ok(tx)) = (UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)), UdpSocket::bind((Ipv6Addr::LOCALHOST, 0)))
+        {
+            tx.connect(rx.local_addr().unwrap()).unwrap();
+            let sampled = NecpSocketPath::sample(tx.as_raw_fd(), dual_routes, None)
+                .expect("connected native AF_INET6 socket should sample");
+            assert!(sampled.is_ipv6);
+            assert_eq!(sampled.interface, bsd_if::IFINDEX_LO);
+            assert_eq!(sampled.local6, Ipv6Addr::LOCALHOST.octets());
+            assert_eq!(sampled.remote6, Ipv6Addr::LOCALHOST.octets());
+            assert_eq!(sampled.remote_port, rx.local_addr().unwrap().port().to_be());
+            assert!(sampled.viable(INTERFACE_INDEX, dual_routes));
+        }
+
+        // Advisory Darwin SOL_SOCKET options (SO_RANDOMPORT, SO_DEFUNCTOK, SO_NOWAKEFROMSLEEP, SO_NOAPNFALLBK)
+        // succeed on inet and inet6 sockets instead of returning ENOPROTOOPT.
+        with_guest_page(|buf| unsafe {
+            let val = buf.cast::<c_int>();
+            let len = buf.add(16).cast::<u32>();
+            for domain in [AF_INET, AF_INET6] {
+                let fd = socket(domain, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+                if fd < 0 {
+                    continue;
+                }
+                clear_fd_type_cache(fd);
+                for opt in [0x1082u64, 0x1100, 0x10000, 0x20000] {
+                    val.write(1);
+                    let set = socket_option(fd, &[fd as u64, 0xffff, opt, val as u64, 4], false);
+                    assert_eq!(set, Sys::ok(0), "setsockopt opt=0x{opt:x} domain={domain}");
+                    val.write(99);
+                    len.write(4);
+                    let get = socket_option(fd, &[fd as u64, 0xffff, opt, val as u64, len as u64], true);
+                    assert_eq!(get, Sys::ok(0), "getsockopt opt=0x{opt:x} domain={domain}");
+                    assert_eq!(val.read(), 0);
+                }
+                net_fd_closed(fd);
+                close(fd);
             }
         });
     }

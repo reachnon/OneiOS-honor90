@@ -2905,6 +2905,39 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   The [native resolver](port-handoff/native-dns.md) uses an explicit `IDROID_RESOLV_CONF` or
   the atomically published takeover file. The file contains up to four distinct resolvers from
   the primary network. Offline it contains only a comment.
+- Dual-stack Wi-Fi IPv6 and DHCP stability (host-tested and phone-booted on Galaxy S24 Ultra,
+  SM-S928B, iOS 27.3 `24C69`, 2026-12-30: `mDNSResponder` reports `interface properties: {ipv4, ipv6}`,
+  `attributes: {a-ok, aaaa-ok}`, and zero `SO_NOAPNFALLBK`/`SO_RANDOMPORT` errors):
+  `net_uplink.rs` (`parse_ip6_routes`, `plan_ip6_commands_with_routes`) mirrors learned
+  global/ULA IPv6 on-link prefixes and default routes on `wlan0` into table 208 alongside
+  `fe80::/64` and `ff00::/8` (refreshed non-disruptively as SLAAC Router Advertisements
+  arrive, and torn down cleanly on leave/return; IPv4-only links are unchanged).
+  `bsd_if.rs` (`NecpRoutes`, `net_necp_interfaces`, `netsrc_source`) and `bsd_net.rs`
+  (`necp_result`, `NecpSocketPath::sample`, `necp_socket_result`) align `HAS_IPV6` (`0x2c`),
+  `netsrc_source`, and native `AF_INET6` NECP flow assignment (`sockaddr_in6` TLVs 200/201
+  and viability), eliminating `Connection has no local endpoint` and multi-endpoint QUIC
+  races on dual-stack networks; `socket_option` also accepts Darwin advisory `SOL_SOCKET`
+  options `SO_RANDOMPORT` (`0x1082`), `SO_DEFUNCTOK` (`0x1100`), `SO_NOWAKEFROMSLEEP`
+  (`0x10000`), and `SO_NOAPNFALLBK` (`0x20000`).
+  In `userland/ikernel-dns/lease.inc`, when `idroid-dns` mirrors the routed Wi-Fi lease
+  onto `State:/Network/Service/dev.idroid.en0/IPv4`, it marks the configured DHCP UUID
+  service with `PrimaryRank=Never` while keeping its full address/router/DNS keys for
+  `wifid` and Settings (and dropping `PrimaryRank` whenever user custom DNS or foreign
+  services take over), preventing `configd`'s 127 s DHCP `'no server'` timeout from
+  flipping `IPMonitor`'s `PrimaryService` and broadcasting global Network Configuration
+  Changes.
+- `AppleCredentialManager` OOL and host MIG buffer handling (host-tested and phone-booted on
+  Galaxy S24 Ultra, SM-S928B, iOS 27.3 `24C69`, 2026-12-30: zero `acm: reject` lines in
+  `xnuhost.log` and zero `ACMContextCreate failed: -536870206` errors in `ioslog.txt`):
+  `runtime/ikernel/src/iokit/acm.rs` (`acm::call`, `acm::respond`) reads host MIG request
+  buffers directly (only calling `copy_in` for guest-range pointers) and supports out-of-line
+  input and output buffers (`ool_in`/`ool_out`, up to 64 KiB via `copy_in`/`copy_out`) for
+  `io_connect_method` (MIG 2865) instead of rejecting real `mig::dispatch` requests and
+  `> 4096`-byte `IOConnectCallStructMethod` replies with `kIOReturnBadArgument`
+  (`-536870206`), unblocking `coreauthd` (`ACMContextCreateWithFlags`, `SEPControl`,
+  `GetEnvironmentVariable`), `ctkd`, `akd`, and `devicecheckd`, with a bounded (first 8)
+  diagnostic line on remaining rejected ACM wire shapes (headers/sizes only, never
+  credential payloads).
   On a legal 5 GHz AWDL home channel the [native idle scheduler](port-handoff/boot39-awdl.md)
   splits duplicate wildcard visits across passes. On the S24 Ultra,
   [passive surveys](port-handoff/boot43-awdl.md) release the shared radio

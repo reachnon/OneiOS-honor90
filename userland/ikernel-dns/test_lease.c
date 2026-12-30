@@ -92,27 +92,37 @@ int main(void) {
   assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("Router")), CFSTR("192.0.2.1")));
   assert(CFEqual(CFArrayGetValueAtIndex(property(VALUE(WIFI_IP), CFSTR("Addresses")), 0), CFSTR("192.0.2.5")));
   assert(CFEqual(CFArrayGetValueAtIndex(property(VALUE(WIFI_DNS), CFSTR("ServerAddresses")), 0), CFSTR("127.0.0.1")));
-  // Boot 47: configd's own DHCP timeout clears the configured service.
-  // Check the gap *before* our next callback, not just eventual recovery.
+  // Boot 47 / 127 s DHCP flap: configd's own DHCP timeout clears the configured
+  // service. The configured UUID carries PrimaryRank=Never while our private
+  // service carries the primary rank so IPMonitor keeps PrimaryService pinned to
+  // dev.idroid.en0 without broadcasting global Network Configuration Changes.
+  assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("PrimaryRank")), CFSTR("Never")));
+  assert(!property(VALUE(PRIVATE_IP), CFSTR("PrimaryRank")));
   CFDictionaryRemoveValue(snapshot, WIFI_IP);
   CFDictionaryRemoveValue(snapshot, WIFI_DNS);
   assert(VALUE(PRIVATE_IP) && VALUE(PRIVATE_DNS));
+  assert(!property(VALUE(PRIVATE_IP), CFSTR("PrimaryRank")));
   assert(CFEqual(property(VALUE(PRIVATE_IP), CFSTR("Router")), CFSTR("192.0.2.1")));
   assert(CFEqual(property(VALUE(PRIVATE_IP), CFSTR("InterfaceName")), CFSTR("en0")));
   run(snapshot, &lease, 2, 0);
-  assert(CFEqual(VALUE(WIFI_IP), VALUE(PRIVATE_IP)) && CFEqual(VALUE(WIFI_DNS), VALUE(PRIVATE_DNS)));
+  assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("PrimaryRank")), CFSTR("Never")));
+  assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("Router")), property(VALUE(PRIVATE_IP), CFSTR("Router"))));
+  assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("Addresses")), property(VALUE(PRIVATE_IP), CFSTR("Addresses"))));
+  assert(CFEqual(VALUE(WIFI_DNS), VALUE(PRIVATE_DNS)));
   run(snapshot, &lease, 0, 0);
   lease.addr.s_addr = htonl(0xc0000207);
   run(snapshot, &lease, 2, 0); // roam with a different address
-  assert(CFEqual(VALUE(WIFI_IP), VALUE(PRIVATE_IP)));
+  assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("Addresses")), property(VALUE(PRIVATE_IP), CFSTR("Addresses"))));
   lease.router.s_addr = 0;
   run(snapshot, &lease, 2, 2);
   assert(!VALUE(PRIVATE_IP) && !VALUE(PRIVATE_DNS));
   assert(!property(VALUE(WIFI_IP), CFSTR("Router")));
+  assert(!property(VALUE(WIFI_IP), CFSTR("PrimaryRank")));
   assert(property(VALUE(WIFI_DNS), CFSTR("SupplementalMatchDomains")));
   lease.router.s_addr = htonl(0xc0000202);
   run(snapshot, &lease, 4, 0);
   assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("Router")), CFSTR("192.0.2.2")));
+  assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("PrimaryRank")), CFSTR("Never")));
 
   CFDictionaryRemoveValue(snapshot, WIFI_IP);
   assert(CFEqual(property(VALUE(PRIVATE_IP), CFSTR("Router")), CFSTR("192.0.2.2")));
@@ -122,21 +132,26 @@ int main(void) {
   lease.cellular = 1;
   run(snapshot, &lease, 1, 2);
   assert(CFEqual(property(VALUE(PRIVATE_IP), CFSTR("InterfaceName")), CFSTR("pdp_ip0")));
+  assert(!property(VALUE(PRIVATE_IP), CFSTR("PrimaryRank")));
   lease.cellular = 0;
   run(snapshot, &lease, 3, 0);
 
   CFArrayRef custom = one_address((struct in_addr){htonl(0xc0000235)});
   put(snapshot, DNS_SETUP, CFSTR("ServerAddresses"), custom);
-  run(snapshot, &lease, 0, 3); // user supplied servers
+  run(snapshot, &lease, 1, 3); // user supplied servers: drop PrimaryRank=Never on WIFI_IP
   assert(!VALUE(WIFI_DNS) && !VALUE(PRIVATE_IP) && !VALUE(PRIVATE_DNS));
+  assert(!property(VALUE(WIFI_IP), CFSTR("PrimaryRank")));
   CFDictionaryRemoveValue(snapshot, DNS_SETUP);
-  run(snapshot, &lease, 3, 0);
+  run(snapshot, &lease, 4, 0);
+  assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("PrimaryRank")), CFSTR("Never")));
   put(snapshot, WIFI_DNS, CFSTR("ServerAddresses"), custom);
-  run(snapshot, &lease, 0, 2); // foreign DNS replaces ours
+  run(snapshot, &lease, 1, 2); // foreign DNS replaces ours: drop PrimaryRank=Never on WIFI_IP
   assert(!VALUE(PRIVATE_IP) && !VALUE(PRIVATE_DNS));
+  assert(!property(VALUE(WIFI_IP), CFSTR("PrimaryRank")));
   assert(CFEqual(property(VALUE(WIFI_DNS), CFSTR("ServerAddresses")), custom));
   CFDictionaryRemoveValue(snapshot, WIFI_DNS);
-  run(snapshot, &lease, 3, 0);
+  run(snapshot, &lease, 4, 0);
+  assert(CFEqual(property(VALUE(WIFI_IP), CFSTR("PrimaryRank")), CFSTR("Never")));
   put(snapshot, WIFI_IP, CFSTR("InterfaceName"), CFSTR("en0"));
   run(snapshot, &lease, 0, 3); // foreign IPv4 replaces ours
   put(snapshot, WIFI_DNS, CFSTR("ServerAddresses"), custom);

@@ -106,7 +106,27 @@ static void plan_lease(CFDictionaryRef snapshot, const struct Lease* lease, stru
       const void* ip_values[] = {kCFBooleanTrue, addresses, masks,
           lease->cellular ? CFSTR("pdp_ip0") : CFSTR("en0"), CFArrayGetValueAtIndex(router, 0)};
       CFDictionaryRef ipv4 = dictionary(ip_keys, ip_values, lease->router.s_addr ? 5 : 4);
-      CFDictionarySetValue(changes->set, ip_key, ipv4);
+      // configd's separate DHCP client clears the configured service on
+      // 'no server' every ~127 s even while the host lease is valid. Pin
+      // IPMonitor's PrimaryService stably to our private service while keeping
+      // the full lease on the configured UUID for wifid/Settings with
+      // PrimaryRank=Never so DHCP timeouts do not flip PrimaryService back and
+      // forth and broadcast global Network Configuration Changes.
+      // Never offer an alternate path around a user/foreign DNS publisher.
+      CFTypeRef existing = dns ? CFDictionaryGetValue(snapshot, dns_key) : NULL;
+      int mirror_private = dns && lease->router.s_addr && !CFEqual(id, CFSTR(FALLBACK_ID)) &&
+                           (!existing || bridge_value(dns_key, existing));
+      if (mirror_private) {
+        const void* scoped_keys[] = {OWNER, CFSTR("Addresses"), CFSTR("SubnetMasks"), CFSTR("InterfaceName"),
+            CFSTR("Router"), CFSTR("PrimaryRank")};
+        const void* scoped_values[] = {kCFBooleanTrue, addresses, masks,
+            lease->cellular ? CFSTR("pdp_ip0") : CFSTR("en0"), CFArrayGetValueAtIndex(router, 0), CFSTR("Never")};
+        CFDictionaryRef scoped_ipv4 = dictionary(scoped_keys, scoped_values, 6);
+        CFDictionarySetValue(changes->set, ip_key, scoped_ipv4);
+        CFRelease(scoped_ipv4);
+      } else {
+        CFDictionarySetValue(changes->set, ip_key, ipv4);
+      }
       CFRelease(router);
       CFRelease(masks);
       CFRelease(addresses);
@@ -118,14 +138,7 @@ static void plan_lease(CFDictionaryRef snapshot, const struct Lease* lease, stru
         const void* values[] = {kCFBooleanTrue, servers, domains};
         CFDictionaryRef resolver = dictionary(keys, values, lease->router.s_addr ? 2 : 3);
         CFDictionarySetValue(changes->set, dns_key, resolver);
-        // configd's separate DHCP client clears the configured service on
-        // 'no server' even while the host lease is valid. wifid needs that
-        // UUID, but IPMonitor can still use our private service during the
-        // gap before refresh. Share the exact same routed lease and resolver.
-        // Never offer an alternate path around a foreign DNS publisher.
-        CFTypeRef existing = CFDictionaryGetValue(snapshot, dns_key);
-        if (lease->router.s_addr && !CFEqual(id, CFSTR(FALLBACK_ID)) &&
-            (!existing || bridge_value(dns_key, existing))) {
+        if (mirror_private) {
           CFDictionarySetValue(changes->set, CFSTR(SERVICE_KEY "IPv4"), ipv4);
           CFDictionarySetValue(changes->set, CFSTR(SERVICE_KEY "DNS"), resolver);
         }
