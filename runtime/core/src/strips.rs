@@ -4,6 +4,7 @@
 //! and the caller runs the first strip itself, so a frame costs one wake per worker and no thread creation.
 
 use std::ops::Range;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
@@ -15,6 +16,7 @@ struct State {
     /// The job of the current generation, its lifetime erased: valid until `remaining` is 0 (run() blocks until then).
     job: Option<(*const Job<'static>, usize, usize)>,
     remaining: usize,
+    failure: Option<Box<dyn std::any::Any + Send>>,
     stop: bool,
 }
 
@@ -36,20 +38,11 @@ pub struct Strips {
     call: Mutex<()>,
 }
 
-/// Row ranges: `rows` split into `parts` near-equal strips (the first ones one row longer), empty strips left out.
-pub fn split(rows: usize, parts: usize) -> Vec<Range<usize>> {
-    let parts = parts.max(1).min(rows.max(1));
+/// Compute just this worker's rows. No per-worker allocation on a frame.
+fn strip(rows: usize, parts: usize, index: usize) -> Range<usize> {
     let (base, extra) = (rows / parts, rows % parts);
-    let mut out = Vec::with_capacity(parts);
-    let mut y = 0;
-    for i in 0..parts {
-        let n = base + usize::from(i < extra);
-        if n > 0 {
-            out.push(y..y + n);
-        }
-        y += n;
-    }
-    out
+    let first = index * base + index.min(extra);
+    first..first + base + usize::from(index < extra)
 }
 
 fn worker(shared: Arc<Shared>, idx: usize) {
@@ -70,12 +63,18 @@ fn worker(shared: Arc<Shared>, idx: usize) {
             }
         };
         // Strip idx + 1: the caller runs strip 0.
-        if let Some(r) = split(rows, parts).get(idx + 1).cloned() {
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            if idx + 1 >= parts {
+                return;
+            }
             // SAFETY: run() keeps the job alive until `remaining` is 0, which this worker's decrement below precedes.
             let f = unsafe { &*job };
-            f(r);
-        }
+            f(strip(rows, parts, idx + 1));
+        }));
         let mut st = shared.mu.lock().unwrap_or_else(|e| e.into_inner());
+        if let Err(error) = result {
+            st.failure.get_or_insert(error);
+        }
         st.remaining -= 1;
         if st.remaining == 0 {
             shared.done.notify_all();
@@ -88,7 +87,7 @@ impl Strips {
     /// (0: the caller does every row alone).
     pub fn new(name: &str, workers: usize) -> Strips {
         let shared = Arc::new(Shared {
-            mu: Mutex::new(State { gen: 0, job: None, remaining: 0, stop: false }),
+            mu: Mutex::new(State { gen: 0, job: None, remaining: 0, failure: None, stop: false }),
             start: Condvar::new(),
             done: Condvar::new(),
         });
@@ -144,14 +143,19 @@ impl Strips {
             st.remaining = workers;
             self.shared.start.notify_all();
         }
-        if let Some(r) = split(rows, parts).first().cloned() {
-            job(r);
-        }
+        // The borrowed job must remain alive even if the caller's strip panics.
+        let result = catch_unwind(AssertUnwindSafe(|| job(strip(rows, parts, 0))));
         let mut st = self.shared.mu.lock().unwrap_or_else(|e| e.into_inner());
         while st.remaining > 0 {
             st = self.shared.done.wait(st).unwrap_or_else(|e| e.into_inner());
         }
         st.job = None;
+        let failure = st.failure.take();
+        drop(st);
+        drop(_one);
+        if let Some(error) = result.err().or(failure) {
+            resume_unwind(error);
+        }
     }
 }
 
@@ -178,10 +182,29 @@ mod tests {
 
     #[test]
     fn strips_cover_every_row_once() {
+        let split = |rows: usize, parts: usize| {
+            (0..parts.min(rows)).map(|i| strip(rows, parts.min(rows), i)).collect::<Vec<_>>()
+        };
         assert_eq!(split(10, 4), [0..3, 3..6, 6..8, 8..10]);
         assert_eq!(split(2, 4), [0..1, 1..2]);
         assert_eq!(split(0, 4), Vec::<Range<usize>>::new());
         assert_eq!(split(5, 1), vec![0..5]);
+    }
+
+    #[test]
+    fn a_panicking_strip_still_joins_the_frame_and_leaves_the_pool_usable() {
+        let pool = Strips::new("t-unwind", 1);
+        for failing in [0, 1] {
+            let done = AtomicUsize::new(0);
+            let result = catch_unwind(AssertUnwindSafe(|| {
+                pool.run(2, &|r| {
+                    assert_ne!(r.start, failing);
+                    done.fetch_add(1, Ordering::Relaxed);
+                })
+            }));
+            assert!(result.is_err());
+            assert_eq!(done.load(Ordering::Relaxed), 1);
+        }
     }
 
     #[test]

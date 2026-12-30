@@ -30,6 +30,7 @@ pub mod mmio;
 pub mod parse;
 pub mod pixels;
 pub mod regs;
+pub mod strips;
 pub mod sys;
 pub mod text;
 pub mod thread;

@@ -2871,7 +2871,9 @@ The adapters (`ikernel_host/bridge.rs`; started once the panel is up, stopped fi
   `display::scanout_write` so software `IDFB` frames never contend for KMS planes. Otherwise each `IDFB` frame's RGBA is
   read into one buffer kept for the session and written into the panel's next DRM buffer by `display::scanout_write`,
   converted to B,G,R,X on a persistent strip pool
-  (`strips.rs`: one worker per CPU less the caller, at most 3, plus the caller; never one thread per frame). A frame of
+  in `runtime/core/src/strips.rs`. The panel uses up to three workers plus the caller.
+  Each worker computes its own row range without allocating a list of strips.
+  A failed strip still joins the frame before the caller can release its buffers. A frame of
   another size is drawn at the top left, cut to the panel. Every 10 s: `ikernel: panel frames N in 10 s (seq S, D not
   shown), convert avg/max A/M ms on T threads`. `IDPW`: `ikernel: panel power on|aod|off, refresh N Hz`, forwarded to
   `onebridges::brightness` (backlight + touch IC power, restored on exit; a power-key press wakes the touch IC). Writes
