@@ -1856,6 +1856,9 @@ pub fn on_display_power_mode(mode: u8) {
         (eff, hold_started.then(|| ((*sh).aod_entry_level, (*sh).aod_entry_linear)))
     };
     send_power_wire(effective_mode);
+    if req_mode == DISPLAY_POWER_OFF {
+        crate::passcode::on_display_off();
+    }
     if let Some((level, linear)) = restore {
         send_level_wire(level, 0, linear);
         logf!(

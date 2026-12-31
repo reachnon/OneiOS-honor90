@@ -195,6 +195,7 @@ fn fork_guest() -> libc::pid_t {
     let pipes = crate::bsd::exec_pipes::lock();
     let grants = crate::bsd::sandbox::lock();
     battery::before_fork();
+    crate::passcode::before_fork();
     crate::baseband::before_fork();
     crate::brightness::before_fork();
     hostlink::battery_before_fork();
@@ -225,6 +226,7 @@ fn fork_guest() -> libc::pid_t {
     hostlink::battery_after_fork(child == 0);
     crate::brightness::after_fork(child == 0);
     crate::baseband::after_fork(child == 0);
+    crate::passcode::after_fork(child == 0);
     battery::after_fork(child == 0);
     crate::bsd::exec_pipes::after_fork(pipes, child == 0);
     set_errno(saved_errno);

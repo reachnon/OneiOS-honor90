@@ -505,6 +505,7 @@ const kIOReturnNoResources: i32 = 0xe00002be_u32 as i32;
 const kIOReturnIPCError: i32 = 0xe00002bf_u32 as i32;
 const kIOReturnNoDevice: i32 = 0xe00002c0_u32 as i32;
 const kIOReturnNotPrivileged: i32 = 0xe00002c1_u32 as i32;
+const kIOReturnNotPermitted: i32 = 0xe00002e2_u32 as i32;
 const kIOReturnNoMemory: i32 = 0xe00002bd_u32 as i32;
 const kIOReturnNoSpace: i32 = 0xe00002db_u32 as i32;
 const kWrappedKeyMagic: u32 = 0x574b4449; // 'IDKW': AppleKeyStore wrapped keys
@@ -546,6 +547,41 @@ fn guest_device_state(lock_state: u64) -> Result<Vec<u8>, i32> {
     }
     der[1] = (der.len() - 2) as u8;
     Ok(der)
+}
+
+pub(crate) fn acm_init() {
+    acm::init();
+}
+
+pub(crate) fn acm_resolve_secret(buf: &mut [u8], len: &mut usize) -> Result<bool, ()> {
+    acm::resolve_secret(buf, len)
+}
+
+fn aks_write_struct_out(
+    bytes: &[u8],
+    ool_addr: u64,
+    ool_out: u64,
+    ool_written: &mut u64,
+    inband_out: &mut u32,
+    obytes: &mut Vec<u8>,
+) -> Result<(), i32> {
+    if ool_out != 0 {
+        if ool_out < bytes.len() as u64 {
+            return Err(kIOReturnNoSpace);
+        }
+        if !crate::trap::copy_out(ool_addr, bytes.as_ptr().cast(), bytes.len()) {
+            return Err(kIOReturnBadArgument);
+        }
+        *ool_written = bytes.len() as u64;
+        *inband_out = 0;
+        Ok(())
+    } else if bytes.len() > *inband_out as usize {
+        Err(kIOReturnNoSpace)
+    } else {
+        *inband_out = bytes.len() as u32;
+        *obytes = bytes.to_vec();
+        Ok(())
+    }
 }
 
 // The built-in panel the framebuffer service reports: CLI --panel override or the root's device (identity.h).
@@ -3434,6 +3470,14 @@ impl<T> ObjectList<T> {
         }
     }
 
+    fn entries(&self) -> impl Iterator<Item = &T> {
+        self.blocks
+            .iter()
+            .filter_map(OnceLock::get)
+            .flat_map(|block| block.iter())
+            .filter_map(OnceLock::get)
+    }
+
     fn entries_mut(&mut self) -> impl Iterator<Item = &mut T> {
         self.blocks
             .iter_mut()
@@ -3472,6 +3516,7 @@ struct Connection {
     type_: u32,
     baseband_handle: AtomicU64, // AppleBaseband* user-client handle (0 for non-baseband)
     codec_handle: AtomicU64,    // AppleVideoToolboxParavirtualizationUserClient handle
+    aks_asserts: AtomicU32,     // AppleKeyStore lock assertions held on this connection
     state: Mutex<ConnectionState>,
 }
 
@@ -3494,6 +3539,7 @@ impl Connection {
             type_,
             baseband_handle: AtomicU64::new(0),
             codec_handle: AtomicU64::new(0),
+            aks_asserts: AtomicU32::new(0),
             state: Mutex::default(),
         }
     }
@@ -3507,6 +3553,7 @@ impl Connection {
     }
 
     fn reset_after_fork(&mut self) {
+        self.aks_asserts.store(0, Ordering::Relaxed);
         // A parent worker may have held this private mutex and the client's
         // Arc at fork. Detach the child descriptors and forget that copy.
         let mut state = std::mem::take(self.state.get_mut().unwrap_or_else(|e| e.into_inner()));
@@ -5163,6 +5210,13 @@ fn iomfb_vsync_port(notify: &[u32; kIOMFBNotifyTypes]) -> u32 {
 /// In a fork's child: the display's swaps are shown by a thread of the parent's.
 pub fn on_process_exit() {
     car_touch::on_exit();
+    let mut held = 0u32;
+    for c in conns().entries() {
+        held = held.saturating_add(c.aks_asserts.swap(0, Ordering::AcqRel));
+    }
+    if held != 0 {
+        crate::passcode::assert_drop_global(held);
+    }
 }
 
 pub fn reset_after_fork() {
@@ -7433,6 +7487,16 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     out.reply_notifier = notifier;
                     return true;
                 }
+                if conforms(&g_nodes()[node as usize], b"AppleKeyStore") && crate::passcode::is_enabled() {
+                    let notifier = crate::passcode::add_interest(rq.ports[0], &refs, node as u64);
+                    if notifier == 0 {
+                        out.ret = kIOReturnBadArgument;
+                        return true;
+                    }
+                    out.ports.push(0);
+                    out.reply_notifier = notifier;
+                    return true;
+                }
             }
             if node >= 0 && node == reg().g_battery && type_ == b"IOGeneralInterest" {
                 let mut rep = battery::Report::default();
@@ -8012,6 +8076,10 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 let handle = c.codec_handle.swap(0, Ordering::AcqRel);
                 if handle != 0 {
                     let _ = crate::codec::close_user_client(handle);
+                }
+                let aks_held = c.aks_asserts.swap(0, Ordering::AcqRel);
+                if aks_held != 0 {
+                    crate::passcode::assert_drop_global(aks_held);
                 }
                 if let Some(client) = awdl {
                     client.close();
@@ -8763,47 +8831,6 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                     let command = inband[kCommand];
                     obytes[kResult] = if command == kGetKeyFromIndex { kKeyIndexRangeError } else { kKeyNotFound };
                 }
-            } else if cls == b"AppleKeyStore" && selector == 7 && scalar_out >= 1 {
-                // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
-                // has been unlocked since boot 4. A phone without a passcode: its keybag is open
-                // from boot on (what waits for "first unlock" goes ahead).
-                oscal[0] = GUEST_LOCK_STATE;
-            } else if cls == b"AppleKeyStore" && matches!(selector, 17 | 35) && identity::phone() {
-                // Device state and extended device state, read-only. The
-                // native phone models just the system bag (handle zero).
-                if scalars.len() > 1 || scalar_out != 0 || !inband.is_empty() {
-                    out.ret = kIOReturnBadArgument;
-                    return true;
-                }
-                if scalars.first().is_some_and(|&handle| handle != 0) {
-                    out.ret = kIOReturnNotFound;
-                    return true;
-                }
-                let state = match guest_device_state(GUEST_LOCK_STATE) {
-                    Ok(state) => state,
-                    Err(err) => {
-                        out.ret = err;
-                        return true;
-                    }
-                };
-                if ool_out != 0 {
-                    if ool_out < state.len() as u64 {
-                        out.ret = kIOReturnNoSpace;
-                        return true;
-                    }
-                    if !crate::trap::copy_out(ool_addr, state.as_ptr().cast(), state.len()) {
-                        out.ret = kIOReturnBadArgument;
-                        return true;
-                    }
-                    ool_written = state.len() as u64;
-                    inband_out = 0;
-                } else if state.len() > inband_out as usize {
-                    out.ret = kIOReturnNoSpace;
-                    return true;
-                } else {
-                    inband_out = state.len() as u32;
-                    obytes = state;
-                }
             } else if cls == b"AppleKeyStore" && selector == 10 && !inband.is_empty() && inband.len() <= 64 {
                 // aks_wrap_key(key, class, handle) -> wrapped key, class. On the phone the keybag's
                 // class keys live in the SEP and wrap with AES; there is no SEP here, and nothing
@@ -8841,6 +8868,309 @@ pub fn serve(kind: Kobj, rq: &Request, out: &mut ReplySpec) -> bool {
                 }
                 inband_out = (inband.len() - 8) as u32;
                 obytes = inband[8..].to_vec();
+            } else if cls == b"AppleKeyStore" && crate::passcode::is_enabled() && identity::phone() {
+                // Native iKernel iOS 27 passcode authentication gate (`ONEIOS_PASSCODE=1..3`).
+                // Selectors 10/11 (keychain wrap/unwrap) are handled above and stay permanently
+                // unlocked so Apple ID, iCloud, Wi-Fi, and files are never disrupted.
+                match selector {
+                    7 => {
+                        if scalar_out < 1 {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        oscal[0] = crate::passcode::aks_state().ss;
+                        scalar_out = 1;
+                    }
+                    17 | 35 | 142 => {
+                        if matches!(selector, 17 | 35)
+                            && (scalars.len() > 1 || scalar_out != 0 || !inband.is_empty())
+                        {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        if matches!(selector, 17 | 35)
+                            && scalars.first().is_some_and(|&h| h != 0 && (h as i32) >= 0)
+                        {
+                            out.ret = kIOReturnNotFound;
+                            return true;
+                        }
+                        let st = crate::passcode::aks_state();
+                        let der = crate::passcode::der_set(&[
+                            ("bh", 0),
+                            ("sb", st.sb),
+                            ("ss", st.ss as u32),
+                            ("sas", st.sas),
+                            ("sfa", st.sfa),
+                            ("sgs", 0),
+                            ("sls", st.sls),
+                            ("sms", 0),
+                            ("sgpe", 0),
+                            ("srcd", 0),
+                        ]);
+                        if let Err(err) = aks_write_struct_out(
+                            &der,
+                            ool_addr,
+                            ool_out,
+                            &mut ool_written,
+                            &mut inband_out,
+                            &mut obytes,
+                        ) {
+                            out.ret = err;
+                            return true;
+                        }
+                        scalar_out = 0;
+                    }
+                    31 => {
+                        // aks_get_configuration: handle 0 or negative sentinel (-3 session bag)
+                        if scalars.is_empty() || (scalars[0] != 0 && (scalars[0] as i32) >= 0) {
+                            out.ret = kIOReturnUnsupported;
+                            return true;
+                        }
+                        let der = crate::passcode::der_set(&[
+                            ("cf", 0),
+                            ("cpg", crate::passcode::generation()),
+                        ]);
+                        if let Err(err) = aks_write_struct_out(
+                            &der,
+                            ool_addr,
+                            ool_out,
+                            &mut ool_written,
+                            &mut inband_out,
+                            &mut obytes,
+                        ) {
+                            out.ret = err;
+                            return true;
+                        }
+                        scalar_out = 0;
+                    }
+                    8 | 32 => {
+                        // aks_lock_device / aks_lock_device_now
+                        crate::passcode::lock_device();
+                        scalar_out = 0;
+                    }
+                    9 => {
+                        // aks_unlock_device(handle, ptr, len)
+                        if scalars.len() < 3 || scalars[2] > crate::passcode::PC_MAXLEN as u64 {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        let len = scalars[2] as usize;
+                        let mut buf = [0u8; crate::passcode::PC_MAXLEN];
+                        if len > 0
+                            && (scalars[1] == 0
+                                || !crate::bsd_sysctl::copy_in(buf.as_mut_ptr().cast(), scalars[1], len))
+                        {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        let res = crate::passcode::check_bytes(&buf[..len], true);
+                        crate::passcode::zeroize(&mut buf);
+                        if let Err(err) = res {
+                            out.ret = crate::passcode::check_error_to_ioreturn(err);
+                            return true;
+                        }
+                        scalar_out = 0;
+                    }
+                    12 => {
+                        // aks_unlock_bag(handle, ptr, len)
+                        if scalars.len() >= 3 && scalars[0] == 0 {
+                            if scalars[2] > crate::passcode::PC_MAXLEN as u64 {
+                                out.ret = kIOReturnBadArgument;
+                                return true;
+                            }
+                            let len = scalars[2] as usize;
+                            let mut buf = [0u8; crate::passcode::PC_MAXLEN];
+                            if len > 0
+                                && (scalars[1] == 0
+                                    || !crate::bsd_sysctl::copy_in(buf.as_mut_ptr().cast(), scalars[1], len))
+                            {
+                                out.ret = kIOReturnBadArgument;
+                                return true;
+                            }
+                            let res = crate::passcode::check_bytes(&buf[..len], false);
+                            crate::passcode::zeroize(&mut buf);
+                            if let Err(err) = res {
+                                out.ret = crate::passcode::check_error_to_ioreturn(err);
+                                return true;
+                            }
+                        }
+                        scalar_out = 0;
+                    }
+                    15 => {
+                        // aks_change_secret(_se): old = (scalars[3], scalars[4]), new = (scalars[5], scalars[6])
+                        if scalars.len() < 7
+                            || scalars[4] > crate::passcode::PC_MAXLEN as u64
+                            || scalars[6] > crate::passcode::PC_MAXLEN as u64
+                        {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        let old_len = scalars[4] as usize;
+                        let new_len = scalars[6] as usize;
+                        let mut old_buf = [0u8; crate::passcode::PC_MAXLEN];
+                        let mut new_buf = [0u8; crate::passcode::PC_MAXLEN];
+                        if old_len > 0
+                            && (scalars[3] == 0
+                                || !crate::bsd_sysctl::copy_in(old_buf.as_mut_ptr().cast(), scalars[3], old_len))
+                        {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        if new_len > 0
+                            && (scalars[5] == 0
+                                || !crate::bsd_sysctl::copy_in(new_buf.as_mut_ptr().cast(), scalars[5], new_len))
+                        {
+                            crate::passcode::zeroize(&mut old_buf);
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        }
+                        let res = crate::passcode::change_secret(&old_buf[..old_len], &new_buf[..new_len]);
+                        crate::passcode::zeroize(&mut old_buf);
+                        crate::passcode::zeroize(&mut new_buf);
+                        if let Err(err) = res {
+                            out.ret = crate::passcode::check_error_to_ioreturn(err);
+                            return true;
+                        }
+                        if scalar_out >= 1 {
+                            // iOS 27 keybagd requires a non-zero temporary bag handle for two-phase change.
+                            oscal[0] = 0x51;
+                            scalar_out = 1;
+                        }
+                    }
+                    26 => {
+                        // aks_assert_hold: refused with kIOReturnNotPermitted while device is locked.
+                        if !crate::passcode::assert_hold_global() {
+                            out.ret = kIOReturnNotPermitted;
+                            return true;
+                        }
+                        cn.aks_asserts.fetch_add(1, Ordering::Relaxed);
+                        scalar_out = 0;
+                    }
+                    27 => {
+                        // aks_assert_drop: drop at most what this connection holds.
+                        let mut dropped = false;
+                        let mut cur = cn.aks_asserts.load(Ordering::Acquire);
+                        while let Some(next) = cur.checked_sub(1) {
+                            match cn.aks_asserts.compare_exchange_weak(
+                                cur,
+                                next,
+                                Ordering::AcqRel,
+                                Ordering::Acquire,
+                            ) {
+                                Ok(_) => {
+                                    dropped = true;
+                                    break;
+                                }
+                                Err(v) => cur = v,
+                            }
+                        }
+                        if dropped {
+                            crate::passcode::assert_drop_global(1);
+                        }
+                        scalar_out = 0;
+                    }
+                    42 => {
+                        // aks_verify_password: inline/OOL struct or iOS 27 scalar pointer (scalars[2], scalars[3]).
+                        let res = if !inband.is_empty() {
+                            let r = crate::passcode::verify_packed(&inband);
+                            crate::passcode::zeroize(&mut inband);
+                            r
+                        } else if scalars.len() >= 4 {
+                            let len = scalars[3] as usize;
+                            if scalars[3] > 512 || len == 0 || scalars[2] == 0 {
+                                out.ret = kIOReturnBadArgument;
+                                return true;
+                            }
+                            let mut buf = [0u8; 512];
+                            if !crate::bsd_sysctl::copy_in(buf.as_mut_ptr().cast(), scalars[2], len) {
+                                out.ret = kIOReturnBadArgument;
+                                return true;
+                            }
+                            let r = crate::passcode::verify_packed(&buf[..len]);
+                            crate::passcode::zeroize(&mut buf);
+                            r
+                        } else {
+                            out.ret = kIOReturnBadArgument;
+                            return true;
+                        };
+                        if let Err(err) = res {
+                            out.ret = crate::passcode::check_error_to_ioreturn(err);
+                            return true;
+                        }
+                        scalar_out = 0;
+                    }
+                    3 => {
+                        // aks_save_bag
+                        if let Err(err) = aks_write_struct_out(
+                            b"H9KB0001",
+                            ool_addr,
+                            ool_out,
+                            &mut ool_written,
+                            &mut inband_out,
+                            &mut obytes,
+                        ) {
+                            out.ret = err;
+                            return true;
+                        }
+                        scalar_out = 0;
+                    }
+                    14 | 103 | 107 => {
+                        if scalar_out >= 1 {
+                            oscal[0] = 0;
+                            scalar_out = 1;
+                        }
+                    }
+                    0 | 4 | 5 | 6 | 13 | 40 | 55 | 101 | 102 | 105 => {
+                        for v in oscal.iter_mut() {
+                            *v = 0;
+                        }
+                    }
+                    43 => {
+                        // _aks_operation (SIK): never fabricate SEP-backed key material.
+                        out.ret = kIOReturnUnsupported;
+                        return true;
+                    }
+                    _ => {
+                        if crate::proc::self_comm().starts_with(b"ctkd\0") {
+                            out.ret = kIOReturnUnsupported;
+                            return true;
+                        }
+                    }
+                }
+            } else if cls == b"AppleKeyStore" && selector == 7 && scalar_out >= 1 {
+                // aks_get_lock_state(handle) -> keybag state bits: locked 1, no passcode set 2,
+                // has been unlocked since boot 4. A phone without a passcode: its keybag is open
+                // from boot on (what waits for "first unlock" goes ahead).
+                oscal[0] = GUEST_LOCK_STATE;
+            } else if cls == b"AppleKeyStore" && matches!(selector, 17 | 35) && identity::phone() {
+                // Device state and extended device state, read-only. The
+                // native phone models just the system bag (handle zero).
+                if scalars.len() > 1 || scalar_out != 0 || !inband.is_empty() {
+                    out.ret = kIOReturnBadArgument;
+                    return true;
+                }
+                if scalars.first().is_some_and(|&handle| handle != 0) {
+                    out.ret = kIOReturnNotFound;
+                    return true;
+                }
+                let state = match guest_device_state(GUEST_LOCK_STATE) {
+                    Ok(state) => state,
+                    Err(err) => {
+                        out.ret = err;
+                        return true;
+                    }
+                };
+                if let Err(err) = aks_write_struct_out(
+                    &state,
+                    ool_addr,
+                    ool_out,
+                    &mut ool_written,
+                    &mut inband_out,
+                    &mut obytes,
+                ) {
+                    out.ret = err;
+                    return true;
+                }
             } else if cls == b"AppleKeyStore" && crate::proc::self_comm().starts_with(b"ctkd\0") {
                 // ctkd invokes SEP ref-key selectors (aks_ref_key_create / get_type) on
                 // AppleKeyStore. Returning fake success with zeroed output yields
@@ -10120,6 +10450,146 @@ mod tests {
         assert!(serve(Kobj::kIoConnect, &rq4, &mut out4));
         assert_eq!(out4.ret, 0);
         assert_eq!(out4.payload[4 + 0x28], 0xb8);
+    }
+
+    #[test]
+    fn apple_keystore_passcode_mode_selectors_and_keychain_invariance() {
+        if !crate::proc::tests::isolated_guest_root(
+            "iokit::tests::apple_keystore_passcode_mode_selectors_and_keychain_invariance",
+        ) {
+            return;
+        }
+        let _fixture = REGISTRY_TEST_LOCK.lock().unwrap();
+        let _ipc = shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        shm::init();
+        ipc::init(1);
+        let dir = std::env::temp_dir().join(format!("ikernel-aks-pc-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("private/var/keybags")).unwrap();
+        let dir_c = std::ffi::CString::new(dir.to_string_lossy().as_bytes()).unwrap();
+        let saved_root = path::root().to_owned();
+        path::set_root(dir_c.as_c_str());
+
+        let saved_loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
+        let saved_reg = std::mem::replace(building_registry(), Registry::empty());
+        // SAFETY: serialized under REGISTRY_TEST_LOCK and shm::TEST_LOCK.
+        let saved_conns = unsafe { g_conns.get().replace(ObjectList::new()) };
+
+        let mut aks = Node::default();
+        aks.name = b"AppleKeyStore".to_vec();
+        aks.cls = b"AppleKeyStore".to_vec();
+        aks.chain = chain(&[b"AppleKeyStore", b"IOService"]);
+        building_nodes().push(aks);
+        let aks_conn = conns().add(Connection::new(0, 0)) as u64;
+
+        let build_req = |selector: u32, scalars: &[u64], inband: &[u8], inband_out: u32, scalar_out: u32| {
+            let mut b = Vec::new();
+            b.extend_from_slice(&selector.to_le_bytes());
+            b.extend_from_slice(&(scalars.len() as u32).to_le_bytes());
+            for &s in scalars {
+                b.extend_from_slice(&s.to_le_bytes());
+            }
+            b.extend_from_slice(&(inband.len() as u32).to_le_bytes());
+            b.extend_from_slice(inband);
+            while b.len() & 3 != 0 {
+                b.push(0);
+            }
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(&inband_out.to_le_bytes());
+            b.extend_from_slice(&scalar_out.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b.extend_from_slice(&0u64.to_le_bytes());
+            b
+        };
+        let call = |body: &[u8]| {
+            let rq = Request {
+                id: 2865,
+                kobj_data: aks_conn,
+                data: body.as_ptr(),
+                data_size: body.len() as u32,
+                ..Default::default()
+            };
+            let mut out = ReplySpec::default();
+            assert!(serve(Kobj::kIoConnect, &rq, &mut out));
+            out
+        };
+
+        crate::passcode::set_mode_for_test(3);
+        let page = vm::test_guest_page();
+        let pw_good = b"123456";
+        let pw_bad = b"000000";
+        assert!(crate::bsd_sysctl::copy_out(page, pw_good.as_ptr().cast(), pw_good.len()));
+        assert!(crate::bsd_sysctl::copy_out(page + 64, pw_bad.as_ptr().cast(), pw_bad.len()));
+
+        // Initially no passcode: ss=6, cpg=0.
+        let r7 = call(&build_req(7, &[0], &[], 0, 1));
+        assert_eq!(r7.ret, 0);
+        assert_eq!(u64::from_ne_bytes(r7.payload[8..16].try_into().unwrap()), 6);
+
+        // Set passcode via selector 15 -> returns temp handle 0x51; cpg becomes 1.
+        let r15 = call(&build_req(15, &[0, 0, 0, 0, 0, page, pw_good.len() as u64], &[], 0, 1));
+        assert_eq!(r15.ret, 0);
+        assert_eq!(u64::from_ne_bytes(r15.payload[8..16].try_into().unwrap()), 0x51);
+
+        let r31 = call(&build_req(31, &[0], &[], 256, 0));
+        assert_eq!(r31.ret, 0);
+        let r31_len = u32::from_ne_bytes(r31.payload[..4].try_into().unwrap()) as usize;
+        assert!(r31.payload[4..4 + r31_len].windows(10).any(|w| w == b"\x30\x08\x0c\x03cpg\x02\x01\x01"));
+
+        // Lock device (sel 8) -> ss=5, sls=1, assert_hold (sel 26) refused, wrap/unwrap (10/11) STILL work!
+        assert_eq!(call(&build_req(8, &[0], &[], 0, 0)).ret, 0);
+        let r7_locked = call(&build_req(7, &[0], &[], 0, 1));
+        assert_eq!(u64::from_ne_bytes(r7_locked.payload[8..16].try_into().unwrap()), 5);
+        assert_eq!(call(&build_req(26, &[2, 30, 0], &[], 0, 0)).ret, kIOReturnNotPermitted);
+
+        let wrap = call(&build_req(10, &[0, 4], b"secretkeymaterial", 64, 1));
+        assert_eq!(wrap.ret, 0);
+        let wlen = u32::from_ne_bytes(wrap.payload[..4].try_into().unwrap()) as usize;
+        let unwrap = call(&build_req(11, &[0, 4], &wrap.payload[4..4 + wlen], 64, 0));
+        assert_eq!(unwrap.ret, 0);
+        let ulen = u32::from_ne_bytes(unwrap.payload[..4].try_into().unwrap()) as usize;
+        assert_eq!(&unwrap.payload[4..4 + ulen], b"secretkeymaterial");
+
+        // Wrong unlock (sel 9) -> AKS_BAD_PASSCODE; right unlock -> 0, ss=4, assert_hold works & drops on sel 27.
+        assert_eq!(
+            call(&build_req(9, &[0, page + 64, pw_bad.len() as u64], &[], 0, 0)).ret,
+            crate::passcode::AKS_BAD_PASSCODE
+        );
+        assert_eq!(call(&build_req(9, &[0, page, pw_good.len() as u64], &[], 0, 0)).ret, 0);
+        let r7_open = call(&build_req(7, &[0], &[], 0, 1));
+        assert_eq!(u64::from_ne_bytes(r7_open.payload[8..16].try_into().unwrap()), 4);
+        assert_eq!(call(&build_req(26, &[2, 30, 0], &[], 0, 0)).ret, 0);
+        assert_eq!(crate::passcode::aks_state().sas, 1);
+        assert_eq!(call(&build_req(27, &[2, 0], &[], 0, 0)).ret, 0);
+        assert_eq!(crate::passcode::aks_state().sas, 0);
+
+        // Verify packed password via iOS 27 scalar pointer (sel 42) and internal state (sel 142) + SIK refusal (sel 43).
+        let mut packed = Vec::new();
+        packed.extend_from_slice(&1u32.to_le_bytes());
+        packed.extend_from_slice(&(pw_good.len() as u32).to_le_bytes());
+        packed.extend_from_slice(pw_good);
+        assert!(crate::bsd_sysctl::copy_out(page + 128, packed.as_ptr().cast(), packed.len()));
+        assert_eq!(call(&build_req(42, &[0, 0, page + 128, packed.len() as u64], &[], 0, 0)).ret, 0);
+        assert_eq!(call(&build_req(142, &[0], &[], 256, 0)).ret, 0);
+        assert_eq!(call(&build_req(43, &[0], &[], 0, 0)).ret, kIOReturnUnsupported);
+
+        // Remove passcode (sel 15 with empty new secret) -> ss=6, cpg=0.
+        assert_eq!(call(&build_req(15, &[0, 0, 0, page, pw_good.len() as u64, 0, 0], &[], 0, 1)).ret, 0);
+        assert_eq!(crate::passcode::aks_state().ss, 6);
+        assert_eq!(crate::passcode::generation(), 0);
+
+        crate::passcode::set_mode_for_test(0);
+        unsafe {
+            assert_eq!(libc::munmap(page as *mut _, vm::kPage as usize), 0);
+            *g_conns.get() = saved_conns;
+        }
+        *building_registry() = saved_reg;
+        REGISTRY_READY.store(saved_loaded, Ordering::Release);
+        if !saved_root.as_bytes().is_empty() {
+            path::set_root(&saved_root);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

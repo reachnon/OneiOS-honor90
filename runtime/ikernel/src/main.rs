@@ -59,6 +59,7 @@ mod macho;
 mod memobj;
 mod mig;
 mod pacga;
+mod passcode;
 mod path;
 mod proc;
 mod qos;
@@ -695,6 +696,7 @@ mod main_cpp {
             }
             crate::home_cores::init(core_programs);
             battery::init(); // before the first fork: every guest process reads the same report
+            crate::passcode::init(); // before the first fork: shared passcode + ACM context store
             crate::baseband::init();
             crate::brightness::init();
             iokit::init();

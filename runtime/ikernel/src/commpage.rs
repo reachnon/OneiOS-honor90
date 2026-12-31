@@ -331,6 +331,11 @@ pub fn install() {
             put::<u64>(page, 0x038, mem);
             put::<u32>(page, 0x080, 0xda33d83d); // CPUFAMILY_ARM_BLIZZARD_AVALANCHE (A15)
             put::<u32>(page, 0x084, 0); // dev firmware
+            if crate::identity::phone() && crate::passcode::is_enabled() {
+                // _COMM_PAGE_MULTIUSER_CONFIG (osfmk/arm/cpu_capabilities.h +0x108): foreground mobile UID 501
+                // so UserManagement/profiled can store and retrieve the 6-digit numeric keypad type on iOS 27.
+                put::<u32>(page, 0x108, 501);
+            }
         }
 
         // The guest can read the hardware counter directly when its frequency matches the A15 timebase.

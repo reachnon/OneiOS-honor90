@@ -851,6 +851,8 @@ do_start() {
             export ONEIOS_MODE=ikernel
             export ONEIOS_NATIVE_SAPD_LOCAL=1
             export ONEIOS_NO_ALS="${HONOR90_NO_ALS:-0}"
+            export ONEIOS_PASSCODE="${HONOR90_PASSCODE:-3}"
+            export ONEIOS_PASSCODE_RESET="${HONOR90_PASSCODE_RESET:-0}"
             export ONEIOS_BRIGHT_MAX=4095
             export ONEIOS_DISPLAY_SCALE="$DISPLAY_SCALE_ENV"
             export ONEIOS_AUDIO_MMAP="${HONOR90_AUDIO_MMAP:-off}"
