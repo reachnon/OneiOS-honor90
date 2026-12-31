@@ -570,7 +570,6 @@ pub const TABLE: &[HostDevice] = &[
             "ONEIOS_THERMAL_SOC_TRIPS=1",
             "ONEIOS_THERMAL_SOC_SAMPLES=3",
             "ONEIOS_THERMAL_SKIN=38,40,42,44,46",
-            "ONEIOS_NO_ALS=1",
             "ONEIOS_BRIGHT_MAX=4095",
         ],
         takeover: true,

@@ -422,25 +422,58 @@ impl Bridge {
             }
         }
         let mut bo = bright::Options::from_env();
-        if self.paths.honor_90 && std::env::var_os("ONEIOS_NO_ALS").is_none() {
-            bo.no_als = true;
-        }
+        // Honor 90's under-OLED tsl2510/tsl2522 requires status==3 (ACCURACY_HIGH) + >=2 channels + 3-sample median
+        // filtering (matching MagicOS sensors.ssc.so ambient_light::handle_sns_std_sensor_event). Only send
+        // msg_id=2000 (sns_get_ap_value_event) when the vendor DT node als_dark_cali exists (matching sensors.ssc.so
+        // ambient_light::activate), since non-als_dark_cali sensors reject msg_id=2000 with NOT_SUPPORTED and cancel
+        // the active on-change stream on the same QRTR client.
+        let honor90_als_filter = self.paths.honor_90
+            && std::env::var("ONEIOS_ALS_HIGH_ACCURACY").map_or(true, |v| v != "0");
+        let honor90_als_ap_bl = self.paths.honor_90
+            && std::path::Path::new("/proc/device-tree/honor_sensor_info/als_dark_cali").exists()
+            && std::env::var("ONEIOS_ALS_AP_BRIGHTNESS").map_or(true, |v| v != "0");
         bo.aot_enable &= self.paths.touch_wake != WakePolicy::Disabled;
         if self.paths.pen_enabled && PenReader::probe_present() {
             bo.pen_ic = true;
         }
         let hub = self.paths.sensor_hub.clone().and_then(|mut options| {
             options.light &= !bo.no_als;
+            if honor90_als_filter && options.light {
+                options.light_require_high_accuracy = true;
+            }
+            if honor90_als_ap_bl && options.light {
+                options.light_ap_brightness = true;
+            }
             Sensors::open(&options)
         });
         let mask = environmental_sensor_mask(|kind| hub.as_ref().is_some_and(|hub| hub.has(kind)));
         let front_light = mask & 1 != 0;
         if front_light {
-            bo.als_external = Some("the sensor hub's front ambient_light (SSC, on change)".into());
+            bo.als_external = Some(
+                if honor90_als_ap_bl {
+                    "the sensor hub's front ambient_light (SSC, on change, Honor AP lcd_brightness msg 2000 + status==3)".into()
+                } else if honor90_als_filter {
+                    "the sensor hub's front ambient_light (SSC, on change, Honor 90 status==3 + median-3)".into()
+                } else {
+                    "the sensor hub's front ambient_light (SSC, on change)".into()
+                },
+            );
         } else if self.paths.require_ssc_light {
             bo.no_als = true;
         }
         let bright_arc = Bright::open(&bo).map(Arc::new);
+        if honor90_als_ap_bl {
+            if let (Some(bright), Some(hub_arc)) = (&bright_arc, &hub) {
+                if hub_arc.has(onebridges::sensors::Kind::Light) {
+                    let hub_weak = Arc::downgrade(hub_arc);
+                    bright.on_panel_write(Some(Arc::new(move |raw| {
+                        if let Some(h) = hub_weak.upgrade() {
+                            h.set_panel_brightness(raw);
+                        }
+                    })));
+                }
+            }
+        }
         *self.bright.lock().unwrap_or_else(|e| e.into_inner()) = bright_arc.clone();
         let bright_srv = if !self.paths.brightness_socket.is_empty() {
             bright_arc

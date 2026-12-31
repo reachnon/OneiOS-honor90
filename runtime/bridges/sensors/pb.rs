@@ -46,9 +46,13 @@ impl Writer {
     pub fn boolean(&mut self, field: u32, v: bool) -> &mut Self {
         self.varint(field, u64::from(v))
     }
-    /// zigzag
+    /// zigzag (64-bit)
     pub fn sint64(&mut self, field: u32, v: i64) -> &mut Self {
         self.varint(field, ((v as u64) << 1) ^ ((v >> 63) as u64))
+    }
+    /// zigzag (32-bit, matching protobuf `sint32` / `WireFormatLite::WriteSInt32`)
+    pub fn sint32(&mut self, field: u32, v: i32) -> &mut Self {
+        self.varint(field, u64::from(((v as u32) << 1) ^ ((v >> 31) as u32)))
     }
     pub fn fixed32(&mut self, field: u32, v: u32) -> &mut Self {
         self.key(field, FIXED32);

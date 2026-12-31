@@ -50,6 +50,13 @@ pub const MSG_PHYS_CONFIG_EVENT: u32 = 768;
 /// SNS_PROXIMITY_MSGID_SNS_PROXIMITY_EVENT (sns_proximity.proto): { 1 enum type (0 FAR, 1 NEAR); 2 uint32 raw_adc; 3 status }.
 pub const MSG_PROXIMITY_EVENT: u32 = 769;
 pub const MSG_SENSOR_EVENT: u32 = 1025;
+/// Honor/Qualcomm under-OLED ALS AP-value notification (`sns_get_ap_value_event` in Honor 90 `libsnsapi.so` /
+/// `sensors.ssc.so` `ssc_sensor::send_ap_value_to_cp`): `msg_id = 2000 (0x7d0)` on the `ambient_light` SUID.
+pub const MSG_AP_VALUE_EVENT: u32 = 2000;
+/// `sns_get_ap_value_event.type = 1` (LCD/OLED panel backlight raw brightness from `/sys/class/backlight/panel0-backlight/brightness`).
+pub const AP_VALUE_LCD_BRIGHTNESS: u32 = 1;
+/// `sns_std_sensor_sample_status`: `3 = SNS_STD_SENSOR_SAMPLE_STATUS_ACCURACY_HIGH`.
+pub const SAMPLE_STATUS_ACCURACY_HIGH: u32 = 3;
 
 /// sns_proximity_event_type (sns_proximity.proto).
 pub const PROX_FAR: u32 = 0;
@@ -170,6 +177,12 @@ pub fn sensor_config(hz: f32) -> Vec<u8> {
 /// 1: the attributes, once.
 pub fn attr_req(register_updates: bool) -> Vec<u8> {
     Writer::new().boolean(1, register_updates).done()
+}
+
+/// 2000: `sns_get_ap_value_event { 1 uint32 type; 2 sint32 value }` sent to the `ambient_light` SUID so under-OLED
+/// ADSP drivers (such as Honor 90's `tsl2510` / `sns_tsl2522`) subtract display backlight bleed.
+pub fn ap_value_event(kind: u32, value: i32) -> Vec<u8> {
+    Writer::new().varint(1, u64::from(kind)).sint32(2, value).done()
 }
 
 /// sns_client_request_msg around `payload` (may be empty: the request field is sent even then).

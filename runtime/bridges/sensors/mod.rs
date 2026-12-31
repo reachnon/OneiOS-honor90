@@ -133,6 +133,13 @@ pub struct Options {
     /// in one report per period, capped at 1000 ms.
     pub batch_ms: u32,
     pub light: bool,
+    /// Require `SNS_STD_SENSOR_SAMPLE_STATUS_ACCURACY_HIGH` (`status == 3`) and `>= 2` data channels on
+    /// `ambient_light` samples plus 3-sample median spike rejection (matching Honor 90 `sensors.ssc.so`
+    /// `ambient_light::handle_sns_std_sensor_event`).
+    pub light_require_high_accuracy: bool,
+    /// Send Honor/Qualcomm `sns_get_ap_value_event` (`msg_id = 2000`, `type = 1`, `value = raw_backlight`) to the
+    /// `ambient_light` SUID at start and on panel backlight updates so under-OLED `tsl2510` compensates screen bleed.
+    pub light_ap_brightness: bool,
     pub pressure: bool,
     pub proximity: bool,
     /// Each request's answer is waited for at most this long
@@ -149,10 +156,44 @@ impl Default for Options {
             coalesce_motion: false,
             batch_ms: 0,
             light: true,
+            light_require_high_accuracy: false,
+            light_ap_brightness: false,
             pressure: true,
             proximity: true,
             timeout: Duration::from_millis(1500),
         }
+    }
+}
+
+/// 3-sample sliding median for under-OLED ambient light readings (suppresses 1-sample exposure glitches with 0 lag).
+#[derive(Default)]
+struct AlsMedian3 {
+    ring: [u32; 3],
+    len: usize,
+    pos: usize,
+}
+
+impl AlsMedian3 {
+    fn push(&mut self, sample: u32) -> u32 {
+        self.ring[self.pos] = sample;
+        self.pos = (self.pos + 1) % 3;
+        if self.len < 3 {
+            self.len += 1;
+        }
+        match self.len {
+            1 => self.ring[0],
+            2 => u32::midpoint(self.ring[0], self.ring[1]),
+            _ => {
+                let mut s = self.ring;
+                s.sort_unstable();
+                s[1]
+            }
+        }
+    }
+
+    fn reset(&mut self) {
+        self.len = 0;
+        self.pos = 0;
     }
 }
 
@@ -547,6 +588,8 @@ struct Counts {
     last_prox_raw: AtomicU64,
     refused: AtomicU64,
     coalesced: AtomicU64,
+    light_filtered: AtomicU64,
+    ap_brightness_sent: AtomicU64,
     requested_rate: [AtomicU64; KINDS.len()],
     physical_rate: [AtomicU64; KINDS.len()],
 }
@@ -568,6 +611,10 @@ pub struct Hub {
     hz: u32,
     /// Dynamic guest-requested motion rate in Hz (`0` = use `self.hz`).
     target_hz: AtomicU32,
+    /// Latest raw panel backlight value (`u32::MAX` = unknown) forwarded to under-OLED ALS via `MSG_AP_VALUE_EVENT`.
+    panel_brightness: AtomicU32,
+    light_require_high_accuracy: bool,
+    light_ap_brightness: bool,
     coalesce_motion: bool,
     batch_us: Option<u32>,
     timeout: Duration,
@@ -801,6 +848,9 @@ impl Hub {
             sensors: Mutex::new(sensors),
             hz: o.hz.clamp(5, 200),
             target_hz: AtomicU32::new(0),
+            panel_brightness: AtomicU32::new(u32::MAX),
+            light_require_high_accuracy: o.light_require_high_accuracy,
+            light_ap_brightness: o.light_ap_brightness,
             coalesce_motion: o.coalesce_motion,
             batch_us: (o.batch_ms != 0).then(|| o.batch_ms.min(1000) * 1000),
             timeout: o.timeout,
@@ -889,6 +939,16 @@ impl Hub {
     pub fn set_motion_hz(&self, hz: u32) {
         let clamped = if hz == 0 { 0 } else { hz.clamp(5, 200) };
         if self.target_hz.swap(clamped, Relaxed) != clamped {
+            self.poke();
+        }
+    }
+
+    /// Notify the under-OLED `ambient_light` SSC driver of the current raw panel backlight brightness (`0..=max`).
+    pub fn set_panel_brightness(&self, raw: u32) {
+        if !self.light_ap_brightness {
+            return;
+        }
+        if self.panel_brightness.swap(raw, Relaxed) != raw {
             self.poke();
         }
     }
@@ -1004,6 +1064,55 @@ impl Hub {
         }
     }
 
+    fn sync_ap_brightness(
+        &self,
+        sensors: &mut [Sensor],
+        sent: &mut u32,
+        last_at: &mut Option<Instant>,
+        force: bool,
+    ) -> Option<Instant> {
+        const COALESCE: Duration = Duration::from_millis(80);
+        if !self.light_ap_brightness {
+            return None;
+        }
+        let want = self.panel_brightness.load(Relaxed);
+        if want == u32::MAX || want == *sent {
+            return None;
+        }
+        let now = Instant::now();
+        if !force {
+            if let Some(prev) = *last_at {
+                let next_allowed = prev + COALESCE;
+                if now < next_allowed {
+                    return Some(next_allowed);
+                }
+            }
+        }
+        let service = self.found.service;
+        let Some(s) = sensors.iter_mut().find(|s| s.kind == Kind::Light && s.active && !s.dead) else {
+            return None;
+        };
+        let suid = s.suid;
+        let payload = sns::ap_value_event(sns::AP_VALUE_LCD_BRIGHTNESS, want.min(i32::MAX as u32) as i32);
+        match s.request(&service, &suid, sns::MSG_AP_VALUE_EVENT, &payload) {
+            Ok(_) => {
+                *sent = want;
+                *last_at = Some(now);
+                let n = self.counts.ap_brightness_sent.fetch_add(1, Relaxed) + 1;
+                if n <= 5 {
+                    br_info!("sensors: light: sent AP lcd_brightness={want} to SSC (msg 2000, #{n})");
+                }
+            }
+            Err(e) => {
+                br_error!(
+                    "sensors: light: AP lcd_brightness={want} send failed: {}",
+                    xh_core::sys::error_text(&e)
+                );
+            }
+        }
+        None
+    }
+
     fn worker(&self, listeners: Listeners, raw_motion: Option<RawMotionFn>) {
         let mut sensors = std::mem::take(&mut *lock(&self.sensors));
         sensors.retain(|sensor| match sensor.kind {
@@ -1014,7 +1123,11 @@ impl Hub {
         });
         let mut streams = *lock(&self.streams);
         let mut cur_hz = self.effective_hz();
+        let mut sent_ap_brightness = u32::MAX;
+        let mut last_ap_send: Option<Instant> = None;
+        let mut als_median = AlsMedian3::default();
         self.set_streams(&mut sensors, streams, Socket::open);
+        self.sync_ap_brightness(&mut sensors, &mut sent_ap_brightness, &mut last_ap_send, true);
         let mut m = Motion::default();
         let mut cadence = (self.coalesce_motion && listeners.motion.is_some()).then(|| MotionCadence::new(cur_hz));
         let mut buf = vec![0u8; qrtr::MAX_PACKET];
@@ -1025,6 +1138,7 @@ impl Hub {
         let mut live = Vec::with_capacity(sensors.len());
         let mut fds = Vec::with_capacity(sensors.len() + 1);
         while !self.stop.load(Relaxed) {
+            let ap_deadline = self.sync_ap_brightness(&mut sensors, &mut sent_ap_brightness, &mut last_ap_send, false);
             // Reuse the poll arrays: a fast SSC stream can wake this loop hundreds of times per second.
             live.clear();
             live.extend((0..sensors.len()).filter(|&i| sensors[i].active && !sensors[i].dead));
@@ -1036,7 +1150,10 @@ impl Hub {
                 revents: 0,
             }));
             let now = Instant::now();
-            let until = cadence.as_ref().and_then(|c| c.deadline(now)).map_or(next_stats, |at| at.min(next_stats));
+            let mut until = cadence.as_ref().and_then(|c| c.deadline(now)).map_or(next_stats, |at| at.min(next_stats));
+            if let Some(at) = ap_deadline {
+                until = until.min(at);
+            }
             let left = until.saturating_duration_since(now).as_nanos().div_ceil(1_000_000).min(60_000) as i32;
             // SAFETY: fds is ours for the call.
             let n = unsafe { libc::poll(fds.as_mut_ptr(), fds.len() as libc::nfds_t, left) };
@@ -1073,6 +1190,9 @@ impl Hub {
                     m.retain_streams(streams, &mut cadence);
                     if was_off {
                         paused_ms += paused_since.take().map_or(0, |t| t.elapsed().as_millis());
+                        sent_ap_brightness = u32::MAX;
+                        als_median.reset();
+                        self.sync_ap_brightness(&mut sensors, &mut sent_ap_brightness, &mut last_ap_send, true);
                         br_info!("sensors: resumed: iOS's display is on, requested streams resumed");
                         // the last reading at once: auto-brightness's, barometer's and proximity's first sample after a wake
                         if let (Some(f), last) = (&listeners.light, self.counts.last_millilux.load(Relaxed)) {
@@ -1137,6 +1257,7 @@ impl Hub {
                         range,
                         &buf[..p.len],
                         &mut m,
+                        &mut als_median,
                         &listeners,
                         &mut cadence,
                         s.active,
@@ -1190,6 +1311,7 @@ impl Hub {
         range: Option<(f32, f32)>,
         d: &[u8],
         m: &mut Motion,
+        als_median: &mut AlsMedian3,
         listeners: &Listeners,
         cadence: &mut Option<MotionCadence>,
         active: bool,
@@ -1276,11 +1398,32 @@ impl Hub {
                     if e.msg_id < 1024 {
                         continue;
                     }
-                    let Some((v, _status)) = sns::sensor_event(e.payload) else { continue };
+                    let Some((v, status)) = sns::sensor_event(e.payload) else { continue };
                     if v.is_empty() {
                         continue;
                     }
-                    self.counts.samples[kind.index()].fetch_add(1, Relaxed);
+                    if kind == Kind::Light
+                        && self.light_require_high_accuracy
+                        && (status != sns::SAMPLE_STATUS_ACCURACY_HIGH || v.len() < 2)
+                    {
+                        let n = self.counts.light_filtered.fetch_add(1, Relaxed) + 1;
+                        if n <= 5 {
+                            br_info!(
+                                "sensors: light: filtered sample #{n} (status={status}, ch={}, lux={:.1})",
+                                v.len(),
+                                v[0]
+                            );
+                        }
+                        continue;
+                    }
+                    let sample_n = self.counts.samples[kind.index()].fetch_add(1, Relaxed) + 1;
+                    if kind == Kind::Light && self.light_require_high_accuracy && sample_n <= 5 {
+                        br_info!(
+                            "sensors: light: accepted sample #{sample_n} (status={status}, ch={}, lux={:.1})",
+                            v.len(),
+                            v[0]
+                        );
+                    }
                     if let Some(raw) = raw_motion {
                         if e.msg_id == sns::MSG_SENSOR_EVENT {
                             if let Some(sample) = RawMotionSample::from_ssc(kind, &v, e.timestamp) {
@@ -1313,7 +1456,8 @@ impl Hub {
                             m.have_mag = true;
                         }
                         Kind::Light => {
-                            let mlx = millilux(v[0]);
+                            let raw_mlx = millilux(v[0]);
+                            let mlx = if self.light_require_high_accuracy { als_median.push(raw_mlx) } else { raw_mlx };
                             self.counts.last_millilux.store(u64::from(mlx), Relaxed);
                             if let Some(f) = &listeners.light {
                                 f(mlx);
@@ -1375,6 +1519,11 @@ impl Hub {
         }
         if self.coalesce_motion || d[9] != 0 {
             extra.push_str(&format!("; {} coalesced motion frames", d[9]));
+        }
+        let filtered = c.light_filtered.load(Relaxed);
+        let ap_sent = c.ap_brightness_sent.load(Relaxed);
+        if filtered != 0 || ap_sent != 0 {
+            extra.push_str(&format!("; als filtered {filtered}, ap_bl sent {ap_sent}"));
         }
         // Distinguish configured request, hub's advertised physical sampling, and observed events.
         for kind in [Kind::Accel, Kind::Gyro, Kind::Mag] {

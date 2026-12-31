@@ -890,10 +890,11 @@ static TABLE: [HostDevice; 22] = [
             "ONEIOS_THERMAL_SOC_TRIPS=1",
             "ONEIOS_THERMAL_SOC_SAMPLES=3",
             "ONEIOS_THERMAL_SKIN=38,40,42,44,46",
-            // Honor 90's under-display tsl2510 ALS lacks MagicOS display-luminance compensation during takeover,
-            // causing an Auto-Brightness oscillation loop; manual brightness still works cleanly. Cap 13-bit
+            // Honor 90's under-OLED tsl2510/tsl2522 emits paired (status=0, ch=7, ~1e30) internal telemetry and
+            // (status=3, ch=16, true lux) events on SSC. Matching MagicOS sensors.ssc.so, onebridges::sensors filters
+            // status==3 && ch>=2 + 3-sample median (and gates msg_id=2000 on als_dark_cali DT presence), eliminating
+            // brightness flicker cleanly (`ONEIOS_NO_ALS=1` or `ONEIOS_ALS_HIGH_ACCURACY=0` to revert). Cap 13-bit
             // panel0-backlight (0..8191) at standard SDR 500-nit ceiling (4095) instead of 1600-nit HBM (8191).
-            "ONEIOS_NO_ALS=1",
             "ONEIOS_BRIGHT_MAX=4095",
         ],
         takeover: true,

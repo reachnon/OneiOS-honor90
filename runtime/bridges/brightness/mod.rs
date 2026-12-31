@@ -16,7 +16,7 @@ mod session;
 pub(crate) mod tests;
 
 pub use session::{
-    display_on, display_power, is_aod, AlsFn, AlsSample, Bright, DisplayPower, Info, Options, TraceFn,
+    display_on, display_power, is_aod, AlsFn, AlsSample, Bright, DisplayPower, Info, Options, PanelWriteFn, TraceFn,
     AOD_DIM_LEVEL_DEFAULT,
 };
 

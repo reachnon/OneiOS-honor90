@@ -82,6 +82,8 @@ const ALS_STALE_MS: u64 = 3000;
 pub type TraceFn = Arc<dyn Fn(&str, &str) + Send + Sync>;
 /// The light sensor's listener; runs on the sensor's thread.
 pub type AlsFn = Arc<dyn Fn(&AlsSample) + Send + Sync>;
+/// Called after a raw backlight level (`0..=max_brightness`) is written to the panel node.
+pub type PanelWriteFn = Arc<dyn Fn(u32) + Send + Sync>;
 
 /// How the bridge opens. `Options::default()` is the phone's paths and no environment; [`Options::from_env`] is what
 /// xnuhost opens with (C: `br_bright_open(NULL)`).
@@ -288,6 +290,7 @@ struct Panel {
     /// iOS's display off puts the IC to sleep.
     touch_sleep: bool,
     trace: Option<TraceFn>,
+    on_write: Mutex<Option<PanelWriteFn>>,
 }
 
 impl Panel {
@@ -308,6 +311,10 @@ impl Panel {
                 Ok(n) if n == text.len() => {
                     self.written.store(value, Ordering::Relaxed);
                     self.failures.store(0, Ordering::Relaxed);
+                    let cb = lock(&self.on_write).clone();
+                    if let Some(f) = cb {
+                        f(value);
+                    }
                 }
                 // Always on, and cheap: the first failure and every 64th after it (a fade writes every 16 ms). A
                 // failed panel write was silent, so a dark or stuck panel had no line saying why (the S25+ fork,
@@ -577,6 +584,7 @@ impl Bright {
             touch: Mutex::default(),
             touch_sleep: !o.no_touch_off,
             trace: o.trace.clone(),
+            on_write: Mutex::new(None),
         });
         DISPLAY_ON.store(true, Ordering::Relaxed);
         DISPLAY_POWER.store(DisplayPower::On as u8, Ordering::Relaxed);
@@ -1044,6 +1052,17 @@ impl Bright {
         }
     }
 
+    /// Registers a callback fired whenever the raw backlight level changes (and once immediately with the current
+    /// level if the panel node is open). Used by under-OLED SSC ALS compensation (Honor 90 `tsl2510` `msg_id=2000`).
+    pub fn on_panel_write(&self, cb: Option<PanelWriteFn>) {
+        *lock(&self.panel.on_write) = cb.clone();
+        if self.info.panel {
+            if let Some(f) = cb {
+                f(self.current());
+            }
+        }
+    }
+
     /// A reading of the external light source (Options::als_external), on the caller's thread: to the listener when it
     /// is the first, changed by a tenth (or 1 lux), or 2 s after the last one sent. No time gate as the evdev sensor's:
     /// the hub reports on change, and a reading held back would stay the guest's last one.
@@ -1431,6 +1450,7 @@ mod panel_write_tests {
             touch: Mutex::default(),
             touch_sleep: true,
             trace: None,
+            on_write: Mutex::new(None),
         }
     }
 

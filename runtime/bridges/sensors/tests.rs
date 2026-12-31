@@ -209,6 +209,9 @@ fn hub() -> Hub {
         sensors: Mutex::new(Vec::new()),
         hz: 50,
         target_hz: AtomicU32::new(0),
+        panel_brightness: AtomicU32::new(u32::MAX),
+        light_require_high_accuracy: false,
+        light_ap_brightness: false,
         coalesce_motion: false,
         batch_us: None,
         timeout: Options::default().timeout,
@@ -268,8 +271,9 @@ fn stopped_channels_clear_old_axes_calibration_and_pending_frames() {
     assert_eq!(motion, Motion { accel: [1.0; 3], ..Motion::default() });
     // A late packet must not repopulate a stopped sensor, including the direct listener path.
     let listeners = Listeners { motion: Some(Arc::new(|_| panic!("stale frame"))), ..Listeners::default() };
+    let mut als_median = AlsMedian3::default();
     for kind in [Kind::Gyro, Kind::Mag, Kind::Accel] {
-        h.take(kind, ACC, None, &hx(DATA_ACCEL), &mut motion, &listeners, &mut None, false, None);
+        h.take(kind, ACC, None, &hx(DATA_ACCEL), &mut motion, &mut als_median, &listeners, &mut None, false, None);
         assert_eq!(h.counts.samples[kind.index()].load(Relaxed), 0);
     }
     motion.retain_streams(None, &mut cadence);
@@ -413,17 +417,18 @@ fn samples_reach_the_listeners_and_are_counted() {
     let l2 = Arc::clone(&lux);
     let light: LightFn = Arc::new(move |v| l2.lock().unwrap().push(v));
     let mut m = Motion::default();
+    let mut als_median = AlsMedian3::default();
     let listeners = Listeners { motion: Some(motion), light: Some(light), ..Listeners::default() };
     // a gyro sample first (kept, no frame), then two accel samples (two frames)
     let gyro =
         sns_report(&ACC, &[(1025, Writer::new().float(1, 0.5).float(1, 0.0).float(1, -0.5).varint(2, 3).done())]);
-    h.take(Kind::Gyro, ACC, None, &gyro, &mut m, &listeners, &mut None, true, None);
-    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut None, true, None);
+    h.take(Kind::Gyro, ACC, None, &gyro, &mut m, &mut als_median, &listeners, &mut None, true, None);
+    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &mut als_median, &listeners, &mut None, true, None);
     let got = frames.lock().unwrap().clone();
     assert_eq!(got.len(), 2);
     assert!(got[0].have_gyro && got[0].gyro == [0.5, 0.0, -0.5] && (got[0].accel[1] - 9.80665).abs() < 1e-4);
     let light_msg = sns_report(&ACC, &[(1025, Writer::new().float(1, 312.5).done())]);
-    h.take(Kind::Light, ACC, None, &light_msg, &mut m, &listeners, &mut None, true, None);
+    h.take(Kind::Light, ACC, None, &light_msg, &mut m, &mut als_median, &listeners, &mut None, true, None);
     assert_eq!(*lux.lock().unwrap(), [312_500]);
     let c = &h.counts;
     assert_eq!((c.samples[0].load(Relaxed), c.samples[1].load(Relaxed), c.samples[3].load(Relaxed)), (2, 1, 1));
@@ -436,6 +441,7 @@ fn samples_reach_the_listeners_and_are_counted() {
         None,
         &sns_report(&ACC, &[(128, vec![]), (1025, vec![])]),
         &mut m,
+        &mut als_median,
         &empty,
         &mut None,
         true,
@@ -513,14 +519,16 @@ fn barometer_and_proximity_decode_units_and_rates() {
         ..Listeners::default()
     };
     let mut m = Motion::default();
+    let mut als_median = AlsMedian3::default();
     let p_msg = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, Writer::new().float(1, 1013.25).varint(2, 3).done())]);
-    h.take(Kind::Pressure, ACC, None, &p_msg, &mut m, &listeners, &mut None, true, None);
+    h.take(Kind::Pressure, ACC, None, &p_msg, &mut m, &mut als_median, &listeners, &mut None, true, None);
     h.take(
         Kind::Proximity,
         ACC,
         None,
         &sns_report(&ACC, &[(sns::MSG_PROXIMITY_EVENT, near_pb)]),
         &mut m,
+        &mut als_median,
         &listeners,
         &mut None,
         true,
@@ -532,6 +540,7 @@ fn barometer_and_proximity_decode_units_and_rates() {
         Some((0.0, 5.0)),
         &sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, Writer::new().float(1, 5.0).float(1, 18.0).done())]),
         &mut m,
+        &mut als_median,
         &listeners,
         &mut None,
         true,
@@ -598,10 +607,11 @@ fn only_the_configured_suid_can_supply_sensor_events() {
     let own = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, sample)]);
 
     let log = crate::log::Capture::start();
-    h.take(Kind::Accel, ACC, None, &foreign, &mut m, &listeners, &mut None, true, None);
+    let mut als_median = AlsMedian3::default();
+    h.take(Kind::Accel, ACC, None, &foreign, &mut m, &mut als_median, &listeners, &mut None, true, None);
     assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 0);
     assert!(log.texts().iter().any(|line| line.contains("SSC error event 6 (NOT_AVAILABLE) from SUID abababab")));
-    h.take(Kind::Accel, ACC, None, &own, &mut m, &listeners, &mut None, true, None);
+    h.take(Kind::Accel, ACC, None, &own, &mut m, &mut als_median, &listeners, &mut None, true, None);
     assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 1);
     assert_eq!(m.accel, [1.0, 0.0, 0.0]);
 }
@@ -614,8 +624,20 @@ fn physical_sensor_config_is_not_a_sample() {
     assert_eq!(sns::physical_sample_rate(&Writer::new().float(1, f32::NAN).done()), None);
     assert_eq!(sns::physical_sample_rate(&Writer::new().varint(1, 20).done()), None);
     let h = hub();
+    let mut als_median = AlsMedian3::default();
     let packet = sns_report(&ACC, &[(sns::MSG_PHYS_CONFIG_EVENT, payload)]);
-    h.take(Kind::Accel, ACC, None, &packet, &mut Motion::default(), &Listeners::default(), &mut None, true, None);
+    h.take(
+        Kind::Accel,
+        ACC,
+        None,
+        &packet,
+        &mut Motion::default(),
+        &mut als_median,
+        &Listeners::default(),
+        &mut None,
+        true,
+        None,
+    );
     assert_eq!(h.counts.samples[0].load(Relaxed), 0);
     assert_eq!(f32::from_bits(h.counts.physical_rate[0].load(Relaxed) as u32), 225.0);
 
@@ -631,9 +653,9 @@ fn physical_sensor_config_is_not_a_sample() {
     };
     let mut cadence = None;
     let mut m = Motion::default();
-    h.take(Kind::Accel, ACC, None, &packet, &mut m, &listeners, &mut cadence, true, None);
+    h.take(Kind::Accel, ACC, None, &packet, &mut m, &mut als_median, &listeners, &mut cadence, true, None);
     assert!(cadence.is_some(), "oversampled physical ODR must activate cadence coalescing");
-    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut cadence, true, None);
+    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &mut als_median, &listeners, &mut cadence, true, None);
     assert!(delivered.lock().unwrap().is_empty(), "samples are coalesced until cadence attempt");
     assert_eq!(h.counts.coalesced.load(Relaxed), 1);
 
@@ -683,12 +705,13 @@ fn motion_cadence_is_immediate_then_bounded_and_keeps_only_the_newest() {
 fn encoded_motion_burst_does_not_reach_a_full_guest_on_each_sample() {
     let h = hub();
     let mut m = Motion::default();
+    let mut als_median = AlsMedian3::default();
     let mut cadence = Some(MotionCadence::new(20));
     let listeners = Listeners {
         motion: Some(Arc::new(|_| panic!("direct callback bypassed the cadence"))),
         ..Listeners::default()
     };
-    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &listeners, &mut cadence, true, None);
+    h.take(Kind::Accel, ACC, None, &hx(DATA_ACCEL), &mut m, &mut als_median, &listeners, &mut cadence, true, None);
     assert_eq!(h.counts.samples[Kind::Accel.index()].load(Relaxed), 2);
     assert_eq!(h.counts.coalesced.load(Relaxed), 1);
     let cadence = cadence.as_mut().unwrap();
@@ -715,11 +738,12 @@ fn physical_motion_delivers_independent_channels_and_ssc_timestamps() {
     let gyro = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, payload([0.25, -0.5, 1.0]))]);
     let mag = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, payload([35.5, 42.0, -12.0]))]);
     let mut state = Motion::default();
+    let mut als_median = AlsMedian3::default();
     let listeners = Listeners::default();
     for (kind, packet, on) in
         [(Kind::Gyro, &gyro, false), (Kind::Gyro, &gyro, true), (Kind::Accel, &accel, true), (Kind::Mag, &mag, true)]
     {
-        h.take(kind, ACC, None, packet, &mut state, &listeners, &mut None, on, Some(&raw));
+        h.take(kind, ACC, None, packet, &mut state, &mut als_median, &listeners, &mut None, on, Some(&raw));
     }
     let raw = pending.lock().unwrap();
     assert_eq!(raw.len(), 4);
@@ -768,4 +792,80 @@ fn a_batched_stream_request_carries_its_period_before_the_config() {
     let spec = pb::fields(inner[0].data).unwrap();
     assert_eq!((spec.len(), spec[0].num, spec[0].wire, spec[0].v), (1, 1, pb::VARINT, 50_000));
     assert_eq!(inner[1].data, &cfg[..]);
+}
+
+#[test]
+fn honor90_under_oled_als_ap_brightness_and_accuracy_filtering() {
+    // Wire format of sns_get_ap_value_event (msg_id = 2000): field 1 = uint32(kind), field 2 = sint32_zigzag(value).
+    let ev = sns::ap_value_event(sns::AP_VALUE_LCD_BRIGHTNESS, 1500);
+    let f = pb::fields(&ev).unwrap();
+    assert_eq!(f.len(), 2);
+    assert_eq!((f[0].num, f[0].wire, f[0].v), (1, pb::VARINT, 1));
+    assert_eq!((f[1].num, f[1].wire, pb::zigzag(f[1].v)), (2, pb::VARINT, 1500));
+    let neg = sns::ap_value_event(sns::AP_VALUE_LCD_BRIGHTNESS, -1);
+    let fn_ = pb::fields(&neg).unwrap();
+    assert_eq!((fn_[1].v, pb::zigzag(fn_[1].v)), (1, -1));
+
+    // Accuracy == 3 & data.len() >= 2 gate + 3-sample median spike rejection.
+    let mut h = hub();
+    h.light_require_high_accuracy = true;
+    let lux = Arc::new(Mutex::new(Vec::new()));
+    let l2 = Arc::clone(&lux);
+    let listeners = Listeners { light: Some(Arc::new(move |v| l2.lock().unwrap().push(v))), ..Listeners::default() };
+    let mut m = Motion::default();
+    let mut als_median = AlsMedian3::default();
+    let send_als = |data: &[f32], status: u64, h: &Hub, m: &mut Motion, med: &mut AlsMedian3| {
+        let mut w = Writer::new();
+        for &x in data {
+            w.float(1, x);
+        }
+        w.varint(2, status);
+        let pkt = sns_report(&ACC, &[(sns::MSG_SENSOR_EVENT, w.done())]);
+        h.take(Kind::Light, ACC, None, &pkt, m, med, &listeners, &mut None, true, None);
+    };
+
+    // Unreliable (status 0, 1, 2) and single-channel packets are dropped and counted in light_filtered.
+    send_als(&[8000.0, 123.0], 0, &h, &mut m, &mut als_median);
+    send_als(&[8000.0, 123.0], 2, &h, &mut m, &mut als_median);
+    send_als(&[100.0], 3, &h, &mut m, &mut als_median);
+    assert!(lux.lock().unwrap().is_empty());
+    assert_eq!(h.counts.light_filtered.load(Relaxed), 3);
+
+    // Steady-state high-accuracy samples with a single OLED bleed spike (9000 lux) are median-rejected.
+    send_als(&[100.0, 50.0, 4200.0], 3, &h, &mut m, &mut als_median); // [100] -> 100
+    send_als(&[102.0, 51.0, 4200.0], 3, &h, &mut m, &mut als_median); // [100, 102] -> 101
+    send_als(&[9000.0, 999.0, 4200.0], 3, &h, &mut m, &mut als_median); // [100, 102, 9000] -> 102
+    send_als(&[101.0, 50.0, 4200.0], 3, &h, &mut m, &mut als_median); // [101, 102, 9000] -> 102
+    send_als(&[100.0, 50.0, 4200.0], 3, &h, &mut m, &mut als_median); // [101, 100, 9000] -> 101
+    assert_eq!(*lux.lock().unwrap(), [100_000, 101_000, 102_000, 102_000, 101_000]);
+    assert_eq!(h.counts.samples[Kind::Light.index()].load(Relaxed), 5);
+
+    // Worker sends MSG_AP_VALUE_EVENT (2000) with raw backlight on start and when brightness changes.
+    let wait = Duration::from_secs(3);
+    let mut h_raw = hub();
+    h_raw.light_ap_brightness = true;
+    let h_ap = Arc::new(h_raw);
+    let (socket, peer) = Socket::test_pair().unwrap();
+    peer.set_read_timeout(Some(wait)).unwrap();
+    lock(&h_ap.sensors).push(stream_sensor(Kind::Light, socket));
+    h_ap.set_panel_brightness(1234);
+    h_ap.set_display(true, MotionDemand::default());
+    let worker = h_ap.clone();
+    *lock(&h_ap.thread) = Some(std::thread::spawn(move || worker.worker(Listeners::default(), None)));
+
+    let expect_req = |txn, id, payload: &[u8]| {
+        let req = sns::client_request(&ACC, id, payload, sns::DELIVERY_WAKEUP);
+        let expected = sns::qmi_request(txn, &req, true).unwrap();
+        let mut packet = [0; 256];
+        let n = peer.recv(&mut packet).unwrap();
+        assert_eq!(&packet[..n], expected);
+    };
+    expect_req(1, sns::MSG_ONCHANGE_CONFIG, &[]);
+    expect_req(2, sns::MSG_AP_VALUE_EVENT, &sns::ap_value_event(sns::AP_VALUE_LCD_BRIGHTNESS, 1234));
+    assert_eq!(h_ap.counts.ap_brightness_sent.load(Relaxed), 1);
+
+    h_ap.set_panel_brightness(2048);
+    expect_req(3, sns::MSG_AP_VALUE_EVENT, &sns::ap_value_event(sns::AP_VALUE_LCD_BRIGHTNESS, 2048));
+    assert_eq!(h_ap.counts.ap_brightness_sent.load(Relaxed), 2);
+    h_ap.close();
 }
