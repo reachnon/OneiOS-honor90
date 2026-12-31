@@ -1826,6 +1826,7 @@ int main() {}
             ),
             ("0010-honor90-cold-action-responsiveness.patch", "wait_pipeline_cache_seeded"),
             ("0011-honor90-plain-textures-and-fetch-once.patch", "METAL2VULKAN_PLAIN_TEXTURES"),
+            ("0012-honor90-discard-private-resolve-and-ds.patch", "M2V_DISCARD_PRIVATE_TRANSIENT"),
         ];
         assert_eq!(m2v.len(), expected.len());
         for (patch, (name, marker)) in m2v.iter().zip(expected) {

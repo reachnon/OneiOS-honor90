@@ -569,10 +569,16 @@ static void clampBackdropScaleForCurrentBounds(CALayer *bd, BackdropKind kind, C
             setBackdropScaleDirect(bd, cap);
             gInGlassOpt = prev;
             gStatGlassScaleClamps++;
-            if (gLogEnabled && gIsSpringBoard && gStatGlassScaleClamps <= 40) {
+            if (gLogEnabled && gStatGlassScaleClamps <= 60) {
                 glassLog("glassScale %dx%d %.2f->%.2f br=%.2f sdf=%d",
                          (int)b.size.width, (int)b.size.height, curScale, cap, br, allowSdf);
             }
+        } else if (gLogEnabled && gStatLayerDumps < 120) {
+            gStatLayerDumps++;
+            char ownerStr[256];
+            describeLayerOwner(bd, ownerStr, sizeof(ownerStr));
+            glassLog("glassSkip %dx%d sc=%.2f br=%.2f sdf=%d %s",
+                     (int)b.size.width, (int)b.size.height, curScale, br, allowSdf, ownerStr);
         }
     } else if (kind == BackdropKindPureBlur && gPureBlurOpt) {
         cap = glass_opt_pure_blur_scale_cap(b.size.width, b.size.height, curScale);
@@ -582,10 +588,16 @@ static void clampBackdropScaleForCurrentBounds(CALayer *bd, BackdropKind kind, C
             setBackdropScaleDirect(bd, cap);
             gInGlassOpt = prev;
             gStatPureBlurClamps++;
-            if (gLogEnabled && gIsSpringBoard && gStatPureBlurClamps <= 40) {
+            if (gLogEnabled && gStatPureBlurClamps <= 60) {
                 glassLog("pureBlurScale %dx%d %.2f->%.2f",
                          (int)b.size.width, (int)b.size.height, curScale, cap);
             }
+        } else if (gLogEnabled && gStatLayerDumps < 120) {
+            gStatLayerDumps++;
+            char ownerStr[256];
+            describeLayerOwner(bd, ownerStr, sizeof(ownerStr));
+            glassLog("pureBlurSkip %dx%d sc=%.2f %s",
+                     (int)b.size.width, (int)b.size.height, curScale, ownerStr);
         }
     }
 }
@@ -623,7 +635,7 @@ static BOOL trimGlassBackgroundFilter(id filter, LayerOwnerInfo owner)
     @try {
         double brVal = filterBlurRadius(filter);
         int doMipCut = glass_opt_should_collapse_glass_mips(brVal, isSdf);
-        if (gLogEnabled && gIsSpringBoard && gStatGlassFilters <= 40) {
+        if (gLogEnabled && gStatGlassFilters <= 60) {
             id op0 = [filter valueForKey:@"inputBlurOpacity0"];
             id op1 = [filter valueForKey:@"inputBlurOpacity1"];
             id op2 = [filter valueForKey:@"inputBlurOpacity2"];
@@ -726,7 +738,7 @@ static void inspectAndOptimizeFilters(CALayer *layer, NSArray *filters, BOOL rec
     if (kind == BackdropKindGlassBg) {
         LayerOwnerInfo owner = inspectLayerOwner(layer);
         CGRect b = layer.bounds;
-        if (gLogEnabled && gIsSpringBoard && gStatLayerDumps < 80) {
+        if (gLogEnabled && gStatLayerDumps < 120) {
             gStatLayerDumps++;
             char ownerStr[256];
             describeLayerOwner(layer, ownerStr, sizeof(ownerStr));
@@ -761,8 +773,8 @@ static void inspectAndOptimizeFilters(CALayer *layer, NSArray *filters, BOOL rec
         }
     } else if (kind == BackdropKindPureBlur && gPureBlurOpt && origFilterSetVal &&
                gBackdropClass && [layer isKindOfClass:gBackdropClass] && !isBackdropCaptureOnly(layer)) {
-        if (gLogEnabled && gIsSpringBoard && gStatLayerDumps < 80 &&
-            layer.bounds.size.width >= 60.0 && layer.bounds.size.height >= 60.0) {
+        if (gLogEnabled && gStatLayerDumps < 120 &&
+            layer.bounds.size.width >= 32.0 && layer.bounds.size.height >= 32.0) {
             gStatLayerDumps++;
             char ownerStr[256];
             describeLayerOwner(layer, ownerStr, sizeof(ownerStr));
@@ -1204,7 +1216,7 @@ static void initializeGlassOpt(void)
                                         (IMP)hookBackdropSetBounds, (IMP *)&origBackdropSetBounds);
         }
 
-        glassLog("glass-opt v11 init proc=%s sb=%d hooks(fval=%d lkp=%d lfilt=%d lanim=%d op=%d scale=%d bounds=%d sdf=%d/%d) "
+        glassLog("glass-opt v12 init proc=%s sb=%d hooks(fval=%d lkp=%d lfilt=%d lanim=%d op=%d scale=%d bounds=%d sdf=%d/%d) "
                  "cfg(gScale=%d sdfScale=%d(%.2f) sdfCull=%d sbAnim=%d mipCut=%d maxBlur=%.1f grpOp=%d blur=%d)",
                  prog ? prog : "?", (int)gIsSpringBoard,
                  gotFilterVal, gotLayerKP, gotLayerFilters, gotLayerAnim, gotOpacity, gotScale, gotBounds,

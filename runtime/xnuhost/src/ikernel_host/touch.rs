@@ -270,6 +270,7 @@ impl Touch {
                         for s in &mut self.slots {
                             s.id = -1;
                         }
+                        self.pa_btn_touch = None;
                     } else if self.pa_had_mt_report || self.pa_any_mt {
                         self.commit_proto_a_contact();
                         for (i, s) in self.slots.iter_mut().enumerate() {
@@ -1676,13 +1677,25 @@ mod tests {
         t.event(&ev(EV_ABS, 0x00, 600), &mut none);
         assert!(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none).is_empty(), "non-MT sync must not lift finger");
 
-        // BTN_TOUCH=0 cleanly lifts the finger.
+        // BTN_TOUCH=0 cleanly lifts the finger and clears the latch so a subsequent
+        // contact without BTN_TOUCH=1 still registers cleanly.
         t.event(&ev(EV_KEY, BTN_TOUCH, 0), &mut none);
         let up = decode_panel_input_stream(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none)).unwrap();
         assert_eq!(up.len(), 2);
         assert_eq!(
             up[1],
             PanelInputRecord::Client(wire::ClientMsg::Touch { finger: 0, phase: Phase::Up as u32, x: 0.5, y: 0.5 })
+        );
+
+        t.event(&ev(EV_ABS, ABS_MT_TRACKING_ID, 4), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_X, 300), &mut none);
+        t.event(&ev(EV_ABS, ABS_MT_POSITION_Y, 666), &mut none);
+        t.event(&ev(EV_SYN, SYN_MT_REPORT, 0), &mut none);
+        let again = decode_panel_input_stream(t.event(&ev(EV_SYN, SYN_REPORT, 0), &mut none)).unwrap();
+        assert_eq!(again.len(), 2);
+        assert_eq!(
+            again[1],
+            PanelInputRecord::Client(wire::ClientMsg::Touch { finger: 0, phase: Phase::Down as u32, x: 0.25, y: 0.25 })
         );
     }
 }

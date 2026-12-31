@@ -1,0 +1,44 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Honor90 Port <honor90@localhost>
+Date: Thu, 31 Dec 2026 01:00:00 +0100
+Subject: [PATCH] reims-vgpu: raise foreground app queue nice to -4 and shorten Phase 2 warmup breather to 2 ms
+
+Raises untagged foreground app queue/lane threads (rgfx-q-app, rgfx-lane-app)
+from nice 0 to -4 (below compositor -8 and ring0 -6, above background +2/+4)
+so heavy Metal apps (Maps, Photos, Safari WebKit) do not contend with nice-0
+background work on P-cores, and trims the Phase 2 background warmup breather
+from 8 ms to 2 ms (still yielding via pool.wait_idle_for(50ms) to live guest
+compiles) so 1536-key hot.list warmup finishes within ~49 s.
+---
+ crates/reims-vgpu-graphics/src/threads.rs | 4 ++--
+ crates/reims-vgpu/src/graphics.rs         | 2 +-
+ 2 files changed, 3 insertions(+), 3 deletions(-)
+
+diff --git a/crates/reims-vgpu-graphics/src/threads.rs b/crates/reims-vgpu-graphics/src/threads.rs
+index f311190..c439b88 100644
+--- a/crates/reims-vgpu-graphics/src/threads.rs
++++ b/crates/reims-vgpu-graphics/src/threads.rs
+@@ -37,8 +37,8 @@ pub fn android_queue_thread(priority: u32, lane: bool) {
+         (0x4f49_0002, true) => (c"rgfx-lane-bg", 4),
+         (0x4f49_0003, false) => (c"rgfx-q-bg", 2),
+         (0x4f49_0003, true) => (c"rgfx-lane-bg", 2),
+-        (_, false) => (c"rgfx-q-app", 0),
+-        (_, true) => (c"rgfx-lane-app", 0),
++        (_, false) => (c"rgfx-q-app", -4),
++        (_, true) => (c"rgfx-lane-app", -4),
+     };
+     // A decoder's walk hint requests -8 first. Restore even normal priority
+     // for app lanes. Queue services with tag zero still inherit their nice.
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index fad09ca..3eb0200 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -6148,7 +6148,7 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+                     libraries.clear();
+                 }
+                 // Brief breather so background precompile never steals a frame from backboardd.
+-                std::thread::sleep(std::time::Duration::from_millis(8));
++                std::thread::sleep(std::time::Duration::from_millis(2));
+             }
+             if let Some(me) = weak.upgrade() {
+                 me.precompile_let_go();

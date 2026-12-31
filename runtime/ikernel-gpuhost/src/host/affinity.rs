@@ -213,11 +213,30 @@ fn efficiency(allowed: Option<&Cpus>, policies: impl Iterator<Item = (u64, Cpus)
     }
 }
 
+/// Builds a `cpu_set_t` covering all allowed online CPUs so threads previously pinned to the
+/// efficiency cluster (such as `rvg-compile-*` during the cold-boot warmup window) can be widened
+/// back to all cores once steady state begins while keeping `nice +4`.
+fn all_allowed(allowed: Option<&Cpus>) -> Option<libc::cpu_set_t> {
+    let cpus = allowed?;
+    if cpus.len() < 2 {
+        return None;
+    }
+    // SAFETY: all members came from the bounded cpu_list parser (< CPU_SETSIZE).
+    unsafe {
+        let mut out = std::mem::zeroed();
+        for &cpu in cpus {
+            libc::CPU_SET(cpu, &mut out);
+        }
+        Some(out)
+    }
+}
+
 pub(super) struct Plan {
     allowed: Option<Cpus>,
     observed_policies: Vec<(u64, Cpus)>,
     pub(super) mask: Option<libc::cpu_set_t>,
     pub(super) e_mask: Option<libc::cpu_set_t>,
+    pub(super) all_mask: Option<libc::cpu_set_t>,
 }
 
 impl Plan {
@@ -227,7 +246,8 @@ impl Plan {
         merge_policies(&mut observed_policies, policies());
         let mask = performance(allowed.as_ref(), observed_policies.iter().cloned());
         let e_mask = efficiency(allowed.as_ref(), observed_policies.iter().cloned());
-        Self { mask, e_mask, allowed, observed_policies }
+        let all_mask = all_allowed(allowed.as_ref());
+        Self { mask, e_mask, all_mask, allowed, observed_policies }
     }
 
     /// Called on the existing throttled discovery path. No reads on present.
@@ -239,6 +259,7 @@ impl Plan {
         merge_policies(&mut self.observed_policies, policies());
         self.mask = performance(allowed.as_ref(), self.observed_policies.iter().cloned());
         self.e_mask = efficiency(allowed.as_ref(), self.observed_policies.iter().cloned());
+        self.all_mask = all_allowed(allowed.as_ref());
         self.allowed = allowed;
         true
     }

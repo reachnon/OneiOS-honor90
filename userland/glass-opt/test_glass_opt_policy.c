@@ -12,13 +12,22 @@ static int approx(double a, double b)
 
 int main(void)
 {
-    /* Pure-blur scale caps: full-screen -> 0.25, medium pods -> 0.50, small untouched. */
+    /* Pure-blur scale caps: full-screen & wide scroll-edge/feather/keyboard strips -> 0.25,
+     * medium square pods -> 0.50, small untouched. */
     assert(approx(glass_opt_pure_blur_scale_cap(400.0, 888.0, 1.0), 0.25));
     assert(approx(glass_opt_pure_blur_scale_cap(888.0, 400.0, 1.0), 0.25));
     assert(approx(glass_opt_pure_blur_scale_cap(324.0, 577.0, 1.0), 0.25));
     assert(approx(glass_opt_pure_blur_scale_cap(400.0, 888.0, 0.15), 0.15));
+    assert(approx(glass_opt_pure_blur_scale_cap(400.0, 59.0, 1.0), 0.25));
+    assert(approx(glass_opt_pure_blur_scale_cap(400.0, 54.0, 1.0), 0.25));
+    assert(approx(glass_opt_pure_blur_scale_cap(400.0, 113.0, 0.50), 0.25));
+    assert(approx(glass_opt_pure_blur_scale_cap(400.0, 162.0, 0.50), 0.25));
+    assert(approx(glass_opt_pure_blur_scale_cap(560.0, 104.0, 0.40), 0.25));
+    assert(approx(glass_opt_pure_blur_scale_cap(400.0, 59.0, 0.10), 0.10));
     assert(approx(glass_opt_pure_blur_scale_cap(160.0, 160.0, 1.0), 0.50));
+    assert(approx(glass_opt_pure_blur_scale_cap(154.0, 154.0, 1.0), 0.50));
     assert(approx(glass_opt_pure_blur_scale_cap(160.0, 160.0, 0.35), 0.35));
+    assert(approx(glass_opt_pure_blur_scale_cap(200.0, 40.0, 1.0), 1.0));
     assert(approx(glass_opt_pure_blur_scale_cap(44.0, 44.0, 1.0), 1.0));
     assert(approx(glass_opt_pure_blur_scale_cap(0.0, 0.0, 1.0), 1.0));
 

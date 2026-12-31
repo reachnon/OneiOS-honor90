@@ -1621,9 +1621,10 @@ const APP_NICE: i32 = -4;
 const UI_UCLAMP: u32 = 768;
 const APP_UCLAMP: u32 = 512;
 /// How long the list of xnuhost's descendant processes is trusted before /proc is read again.
-/// Longer than `DEFAULT_HOLD_MS` (2.5 s) so cold swipes after an idle pause do not stall 50 ms
-/// walking all Android + iOS `/proc` entries (display PIDs are still verified on every burst).
-const PROC_CACHE_NS: u64 = 15_000_000_000;
+/// Longer than `DEFAULT_HOLD_MS` (2.5 s) so cold swipes after an idle pause do not stall walking
+/// all Android + iOS `/proc` entries, while short enough (5 s) that newly launched apps get
+/// `APP_UCLAMP` quickly (display PIDs are still verified on every burst).
+const PROC_CACHE_NS: u64 = 5_000_000_000;
 /// The summary line: at most this often (on a burst's start).
 const UI_LOG_NS: u64 = 60_000_000_000;
 
@@ -1769,7 +1770,7 @@ fn ui_uclamp_for_thread(policy: u32, nice: i32, proc_comm: &str, thread_comm: &s
         return Some(UI_UCLAMP);
     }
     if proc_comm == "ikernel-gpuhost" {
-        if is_background_gpuhost_thread(thread_comm) {
+        if nice > 0 || is_background_gpuhost_thread(thread_comm) {
             return None;
         }
         return (nice <= APP_NICE || is_active_gpuhost_thread(thread_comm)).then_some(APP_UCLAMP);
@@ -3241,6 +3242,8 @@ mod tests {
                 tn(232, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "rvg-into-pages-0"),
                 tn(233, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "reims-vgpu.page"),
                 tn(234, SCHED_OTHER, 0, 0, "ikernel-gpuhost", "rvg-views-12"),
+                tn(235, SCHED_OTHER, 4, 0, "ikernel-gpuhost", "ikernel-gpuhost"),
+                tn(236, SCHED_OTHER, 2, 0, "ikernel-gpuhost", "ikernel-gpuhost"),
             ],
             None,
         );
@@ -3267,9 +3270,9 @@ mod tests {
                 (234, APP_UCLAMP),
             ]
         );
-        // Compiler/housekeeping/unknown gpuhost threads, launchd, and SCHED_FIFO stay untouched.
+        // Compiler/housekeeping/unknown/niced-bg gpuhost threads, launchd, and SCHED_FIFO stay untouched.
         let u = |tid: i32| threads.lock().unwrap().iter().find(|t| t.tid == tid).unwrap().util_min;
-        for untouched in [206, 209, 210, 215, 216, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230] {
+        for untouched in [206, 209, 210, 215, 216, 218, 219, 220, 221, 222, 223, 224, 225, 226, 227, 228, 229, 230, 235, 236] {
             assert_eq!(u(untouched), 0, "tid {untouched} must stay unboosted");
         }
         // Release restores all boosted threads cleanly to 0.

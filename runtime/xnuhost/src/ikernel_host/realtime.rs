@@ -104,7 +104,7 @@ pub fn boot_init_uclamp_max() -> Option<u32> {
 /// Process `comm` names (15-byte Linux task names) that always remain uncapped under background thermal backoff
 /// (foreground UI, compositor, GPU, audio, media, and core system daemons; non-foreground `PosterBoard` /
 /// `*PosterEx*` / `WidgetRenderer_` background threads at `nice >= 0 && util_min == 0` are eligible for backoff).
-pub const THERMAL_BG_PROTECTED_COMMS: [&str; 22] = [
+pub const THERMAL_BG_PROTECTED_COMMS: [&str; 26] = [
     "backboardd",
     "SpringBoard",
     "WindowServer",
@@ -117,6 +117,10 @@ pub const THERMAL_BG_PROTECTED_COMMS: [&str; 22] = [
     "chronod",
     "MobileSafari",
     "com.apple.WebKi",
+    "Maps",
+    "Photos",
+    "Preferences",
+    "AppStore",
     "cameracaptured",
     "Camera",
     "coreaudiod",

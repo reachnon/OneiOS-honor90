@@ -1,0 +1,146 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Honor90 Port <honor90@localhost>
+Date: Thu, 31 Dec 2026 01:00:00 +0100
+Subject: [PATCH] metal2vulkan: opt-in discard of full-extent Private MSAA resolve and DontCare depth/stencil
+
+Opt-in via M2V_DISCARD_PRIVATE_TRANSIENT=1 (default off, preserving all
+upstream behavior and memoryless tests): allows uninterrupted full-extent
+StorageMode::Private MultisampleResolve source attachments and
+StorageMode::Private DontCare depth/stencil attachments to emit
+VK_ATTACHMENT_STORE_OP_DONT_CARE instead of storing discarded GMEM tiles
+back to LPDDR5 on Adreno 644 (e.g. Apple Maps 4x MSAA 800x1776 passes).
+Also keeps the scratch-load discard shortcut scoped to Memoryless.
+---
+ crates/metal2vulkan-runtime/src/pass.rs | 59 +++++++++++++++++++++++++--------
+ 1 file changed, 45 insertions(+), 14 deletions(-)
+
+diff --git a/crates/metal2vulkan-runtime/src/pass.rs b/crates/metal2vulkan-runtime/src/pass.rs
+index a0a9b24..c251713 100644
+--- a/crates/metal2vulkan-runtime/src/pass.rs
++++ b/crates/metal2vulkan-runtime/src/pass.rs
+@@ -1041,26 +1041,47 @@ impl DiscardMask {
+     }
+ }
+ 
++/// Opt-in via `M2V_DISCARD_PRIVATE_TRANSIENT=1` (e.g. Honor 90 Adreno 644): also allow
++/// uninterrupted passes to discard `StorageMode::Private` multisample source attachments on
++/// `StoreAction::MultisampleResolve` (resolving into the 1x target without storing back the
++/// discarded MSAA samples) and full-extent `StorageMode::Private` depth/stencil attachments
++/// whose store action is `StoreAction::DontCare`.
++fn discard_private_transient_enabled() -> bool {
++    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *ENABLED.get_or_init(|| {
++        std::env::var_os("M2V_DISCARD_PRIVATE_TRANSIENT")
++            .is_some_and(|v| v != "0" && !v.is_empty())
++    })
++}
++
+ /// Passes with persistent output (stored directly or resolved) and discardable `Memoryless`
+ /// colour, depth, or stencil attachments (`DontCare`, or `MultisampleResolve` whose resolve target
+-/// is stored directly or copied out from the resolved image at encoder end). Excludes visibility
+-/// queries, late stores, source stand-ins/YCbCr, layered rendering, and extra planes. An
+-/// interrupted encoder must retain every attachment in memory until resumed draws finish.
++/// is stored directly or copied out from the resolved image at encoder end). When
++/// `M2V_DISCARD_PRIVATE_TRANSIENT=1` is set, uninterrupted full-extent `Private`
++/// `MultisampleResolve` sources and `Private` `DontCare` depth/stencil attachments are also
++/// discardable. Excludes visibility queries, late stores, source stand-ins/YCbCr, layered
++/// rendering, and extra planes. An interrupted encoder must retain every attachment in memory
++/// until resumed draws finish.
+ pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMask {
+     if pass.layers != 1 || !pass.planes.is_empty() || desc.visibility_result_buffer.is_some() {
+         return DiscardMask::EMPTY;
+     }
++    let discard_private = discard_private_transient_enabled();
++    let reach = pass.reach;
+     let mut stored = false;
+     let mut mask = DiscardMask::EMPTY;
+     let check_attachment = |t: &Target,
+                             load_action: LoadAction,
+                             store_action: StoreAction,
+                             resolve_texture: Option<&Texture>,
++                            is_depth_or_stencil: bool,
+                             stored: &mut bool|
+      -> Option<bool> {
+         if t.stand_in.is_some() || t.ycbcr.is_some() {
+             return None;
+         }
++        let storage = t.texture.descriptor().storage_mode;
++        let full_extent = reach == t.attachment.extent;
+         match store_action {
+             StoreAction::Store => {
+                 if t.resolve.is_some() || resolve_texture.is_some() {
+@@ -1073,24 +1094,28 @@ pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMa
+                 if t.resolve.is_some() || resolve_texture.is_some() {
+                     return None;
+                 }
+-                Some(
+-                    matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
+-                        && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless,
+-                )
++                let memoryless = matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
++                    && storage == crate::StorageMode::Memoryless;
++                let private_ds = discard_private
++                    && is_depth_or_stencil
++                    && full_extent
++                    && storage == crate::StorageMode::Private;
++                Some(memoryless || private_ds)
+             }
+             StoreAction::MultisampleResolve => {
+                 // `resolve.copy` and `resolve.stand_in` copy out the 1x resolved image (whose
+                 // storeOp remains STORE) after the render pass ends and never read the multisample
+-                // source attachment, so an uninterrupted pass may still discard a Memoryless
+-                // multisample source attachment.
++                // source attachment, so an uninterrupted pass may still discard the multisample
++                // source attachment (Memoryless, or full-extent Private when opted in).
+                 let (Some(_resolve), Some(_)) = (t.resolve.as_deref(), resolve_texture) else {
+                     return None;
+                 };
+                 *stored = true;
+-                Some(
+-                    matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
+-                        && t.texture.descriptor().storage_mode == crate::StorageMode::Memoryless,
+-                )
++                let memoryless = matches!(load_action, LoadAction::Clear | LoadAction::DontCare)
++                    && storage == crate::StorageMode::Memoryless;
++                let private_msaa =
++                    discard_private && full_extent && storage == crate::StorageMode::Private;
++                Some(memoryless || private_msaa)
+             }
+             _ => None,
+         }
+@@ -1103,6 +1128,7 @@ pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMa
+             a.load_action,
+             a.store_action,
+             a.resolve_texture.as_ref(),
++            false,
+             &mut stored,
+         ) else {
+             return DiscardMask::EMPTY;
+@@ -1118,6 +1144,7 @@ pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMa
+             a.load_action,
+             a.store_action,
+             a.resolve_texture.as_ref(),
++            true,
+             &mut stored,
+         ) else {
+             return DiscardMask::EMPTY;
+@@ -1131,6 +1158,7 @@ pub(crate) fn discardable(pass: &Pass, desc: &RenderPassDescriptor) -> DiscardMa
+             a.load_action,
+             a.store_action,
+             a.resolve_texture.as_ref(),
++            true,
+             &mut stored,
+         ) else {
+             return DiscardMask::EMPTY;
+@@ -2091,7 +2119,10 @@ impl Pass {
+                     if t.ycbcr.is_some()
+                         || t.stand_in.is_some()
+                         || (t.load != vk::AttachmentLoadOp::LOAD
+-                            && !(scratch && pass.discard.color(i)))
++                            && !(scratch
++                                && pass.discard.color(i)
++                                && t.texture.descriptor().storage_mode
++                                    == crate::StorageMode::Memoryless))
+                     {
+                         safe = false;
+                         break;

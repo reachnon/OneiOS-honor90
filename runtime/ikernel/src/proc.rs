@@ -1835,7 +1835,9 @@ fn classify_ui_sched_tier(path: &[u8]) -> UiSchedTier {
     let is_app_bundle = path.starts_with(b"/Applications/")
         || path.starts_with(b"/var/containers/Bundle/Application/")
         || path.starts_with(b"/private/var/containers/Bundle/Application/");
-    let is_webkit_fg = base.starts_with(b"com.apple.WebKit.GPU") || base.starts_with(b"com.apple.WebKit.WebContent");
+    let is_webkit_fg = base.starts_with(b"com.apple.WebKit.GPU")
+        || base.starts_with(b"com.apple.WebKit.WebContent")
+        || base.starts_with(b"com.apple.WebKit.Networking");
     if (is_app_bundle && find(path, b".appex/").is_none()) || is_webkit_fg {
         return UiSchedTier::ForegroundApp;
     }

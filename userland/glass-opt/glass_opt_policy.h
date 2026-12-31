@@ -13,9 +13,12 @@
 #include <string.h>
 
 /*
- * Computes the safe maximum CABackdropLayer capture scale for a PURE frosted-blu
+ * Computes the safe maximum CABackdropLayer capture scale for a PURE frosted-blur
  * (non-Liquid-Glass, non-captureOnly) backdrop of size (width x height) in points:
- *   - Full-screen sheets/overlays (>= 350x600 or >= 600x350): <= 0.25 (16x fewer pixels)
+ *   - Full-screen sheets/overlays (>= 300x500 or >= 500x300): <= 0.25 (16x fewer pixels)
+ *   - Wide scroll-edge / header / footer / keyboard blur strips (>= 240x44 or >= 44x240,
+ *     e.g. iOS 27 UIKit.ScrollEdgeEffectView variableBlur 400x54..400x162, SBFFeatherBlurView
+ *     400x59..400x152, Spotlight keyboard bar 560x104): <= 0.25 (4x-16x fewer pixels)
  *   - Medium pods/cards/popovers (>= 120x120): <= 0.50 (4x fewer pixels)
  * Never scales UP, and leaves unlaid-out (< 1pt) or small layers untouched.
  */
@@ -27,7 +30,8 @@ static inline double glass_opt_pure_blur_scale_cap(double width, double height, 
         return current_scale;
 
     double cap = current_scale;
-    if ((width >= 300.0 && height >= 500.0) || (width >= 500.0 && height >= 300.0)) {
+    if ((width >= 300.0 && height >= 500.0) || (width >= 500.0 && height >= 300.0) ||
+        (width >= 240.0 && height >= 44.0) || (width >= 44.0 && height >= 240.0)) {
         cap = 0.25;
     } else if (width >= 120.0 && height >= 120.0) {
         cap = 0.50;

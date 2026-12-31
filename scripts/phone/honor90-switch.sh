@@ -286,13 +286,13 @@ do_stop() {
     fi
 
     # Harvest any newly seen pipeline-trace keys into hot.list (prioritizing backboardd context=1
-    # and highest first_use_wait_ns, capped at HONOR90_HOT_LIST_MAX=768, max 4096) and backfill
-    # remaining slots with newest recorded gpu-warmup/entries so Safari/Photos/Settings/CC/LS
+    # and highest first_use_wait_ns, capped at HONOR90_HOT_LIST_MAX=1536, max 4096) and backfill
+    # remaining slots with newest recorded gpu-warmup/entries so Maps/Safari/Photos/Settings/CC/LS
     # shaders warm automatically in Phase 2 without FIFO eviction.
     if [ -d "$STAGE/data/.cache/gpu-warmup" ]; then
-        HOT_MAX="${HONOR90_HOT_LIST_MAX:-768}"
+        HOT_MAX="${HONOR90_HOT_LIST_MAX:-1536}"
         case "$HOT_MAX" in
-            ''|*[!0-9]*) HOT_MAX=768 ;;
+            ''|*[!0-9]*) HOT_MAX=1536 ;;
         esac
         [ "$HOT_MAX" -gt 4096 ] && HOT_MAX=4096
         [ "$HOT_MAX" -lt 64 ] && HOT_MAX=64
@@ -907,6 +907,9 @@ do_start() {
             fi
             if [ "${HONOR90_FETCH_ONCE:-1}" != "0" ]; then
                 export METAL2VULKAN_FETCH_ONCE=1
+            fi
+            if [ "${HONOR90_DISCARD_PRIVATE_TRANSIENT:-1}" != "0" ]; then
+                export M2V_DISCARD_PRIVATE_TRANSIENT=1
             fi
             if [ -n "${HONOR90_TRACE_PASSES:-}" ] && [ "${HONOR90_TRACE_PASSES:-0}" != "0" ]; then
                 export M2V_TRACE_PASSES="$HONOR90_TRACE_PASSES"

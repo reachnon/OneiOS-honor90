@@ -474,11 +474,23 @@ pub(crate) fn is_hot_gpu_thread_comm(comm: &[u8]) -> bool {
 }
 
 /// Whether a `/proc/self/task/<tid>/comm` name belongs to a background shader compile worker (`rvg-compile-*`),
-/// deprioritized to `nice +4` without P-core affinity pinning so shader compiles never steal Prime/Big cores from
-/// UI frames (iDroid #3226). Leaves ambiguous `reims-vgpu.grap` untouched before its `rvg-*` rename.
+/// deprioritized to `nice +4` so shader compiles never steal Prime/Big cores from UI frames (iDroid #3226).
+/// Leaves ambiguous `reims-vgpu.grap` untouched before its `rvg-*` rename.
 pub(crate) fn is_compile_thread_comm(comm: &[u8]) -> bool {
     comm.starts_with(b"rvg-compile-")
 }
+
+/// Whether a `/proc/self/task/<tid>/comm` name belongs to a poster or background GPU queue/lane worker
+/// (`rgfx-q-bg`, `rgfx-lane-bg`) spawned from `rgfx-ctrl`; explicitly quarantined onto efficiency cores so
+/// it does not inherit `rgfx-ctrl`'s P-core affinity mask.
+pub(crate) fn is_bg_queue_thread_comm(comm: &[u8]) -> bool {
+    comm.starts_with(b"rgfx-q-bg") || comm.starts_with(b"rgfx-lane-bg")
+}
+
+/// Duration after `ikernel-gpuhost` startup during which `rvg-compile-*` stays pinned to efficiency cores
+/// (covering cold boot + Phase 2 background warmup); afterwards it widens back to all cores at `nice +4`
+/// so on-demand foreground app shader compiles can use idle big cores while always yielding to UI (`-8/-6/-4`).
+const K_COMPILE_ECORE_WINDOW: Duration = Duration::from_secs(60);
 
 /// Normal-CFS `(nice, uclamp_min, pin_p_cores)` profile for a `gpulink` connection thread based on the guest client.
 fn client_thread_profile(compositor: bool, draws_poster: bool, name: &str) -> (i32, u32, bool) {
@@ -492,7 +504,7 @@ fn client_thread_profile(compositor: bool, draws_poster: bool, name: &str) -> (i
     } else if is_background_gpu_comm(comm) {
         (2, 0, false)
     } else {
-        (0, 0, false)
+        (-4, 512, false)
     }
 }
 
@@ -503,10 +515,13 @@ struct PlacementScan {
     last: Option<Instant>,
     placed: HashMap<i32, Vec<u8>>,
     background: HashMap<i32, Vec<u8>>,
+    bg_queues: HashMap<i32, Vec<u8>>,
     bg_refused: HashMap<i32, Vec<u8>>,
+    compile_widened: bool,
 }
 
 impl PlacementScan {
+    #[allow(clippy::too_many_arguments)]
     fn refresh<I: Iterator<Item = (i32, Vec<u8>)>>(
         &mut self,
         now: Instant,
@@ -514,6 +529,7 @@ impl PlacementScan {
         discover: impl FnOnce() -> std::io::Result<I>,
         mut place: impl FnMut(i32) -> bool,
         mut deprioritize_compile: impl FnMut(i32) -> Result<(), i32>,
+        mut pin_bg_queue: impl FnMut(i32) -> bool,
         mut on_bg_refused: impl FnMut(i32, &[u8], i32),
     ) {
         if self.last.is_some_and(|last| now.duration_since(last) < Duration::from_millis(500)) {
@@ -523,10 +539,12 @@ impl PlacementScan {
         if refresh_plan() {
             self.placed.clear();
             self.background.clear();
+            self.bg_queues.clear();
         }
         let Ok(threads) = discover() else { return };
         let mut next_placed = HashMap::new();
         let mut next_background = HashMap::new();
+        let mut next_bg_queues = HashMap::new();
         let mut next_bg_refused = HashMap::new();
         for (tid, comm) in threads {
             if is_hot_gpu_thread_comm(&comm) {
@@ -549,26 +567,34 @@ impl PlacementScan {
                         }
                     }
                 }
+            } else if is_bg_queue_thread_comm(&comm) {
+                if self.bg_queues.get(&tid) == Some(&comm) || pin_bg_queue(tid) {
+                    next_bg_queues.insert(tid, comm);
+                }
             }
         }
         self.placed = next_placed;
         self.background = next_background;
+        self.bg_queues = next_bg_queues;
         self.bg_refused = next_bg_refused;
     }
 }
 
 /// The big.LITTLE placement of this process's render/display threads: a thread that wakes per frame gets the render
 /// priority (`SCHED_OTHER` nice + `uclamp.min`, never realtime), and on a heterogeneous CPU the performance cores.
-/// Background shader compile workers (`rvg-compile-*`) are lowered to `nice +4` without P-core affinity pinning.
+/// Background shader compile workers (`rvg-compile-*`) are lowered to `nice +4` (pinned to efficiency cores during
+/// the initial boot/warmup window, then widened to all cores so on-demand app shader compiles use idle big cores
+/// while always yielding to UI). Poster/background queue workers (`rgfx-q-bg` / `rgfx-lane-bg`) are pinned to E-cores.
 struct GpuPerf {
     say: fn(&str),
+    started_at: Instant,
     plan: Mutex<Option<affinity::Plan>>,
     scan_lock: Mutex<PlacementScan>,
 }
 
 impl GpuPerf {
     fn new(say: fn(&str)) -> Self {
-        Self { say, plan: Mutex::default(), scan_lock: Mutex::default() }
+        Self { say, started_at: Instant::now(), plan: Mutex::default(), scan_lock: Mutex::default() }
     }
 
     fn init(&self) {
@@ -583,17 +609,36 @@ impl GpuPerf {
                 if let Some(mask) = self.plan.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.mask) {
                     placed &= libc::sched_setaffinity(tid, std::mem::size_of_val(&mask), &mask) == 0;
                 }
+            } else if nice_val > 0 {
+                if let Some(mask) = self.plan.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.e_mask)
+                {
+                    let _ = libc::sched_setaffinity(tid, std::mem::size_of_val(&mask), &mask);
+                }
             }
             placed
         }
     }
 
-    fn deprioritize_compile_tid(&self, tid: i32) -> Result<(), i32> {
+    fn pin_bg_queue_tid(&self, tid: i32) -> bool {
+        let Some(mask) = self.plan.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.e_mask) else {
+            return true;
+        };
+        // SAFETY: valid cpu_set_t on a live thread id.
+        unsafe { libc::sched_setaffinity(tid, std::mem::size_of_val(&mask), &mask) == 0 }
+    }
+
+    fn deprioritize_compile_tid(&self, tid: i32, pin_e: bool) -> Result<(), i32> {
         // SAFETY: setpriority and sched_setaffinity on a live thread id have no memory safety preconditions.
         if unsafe { libc::setpriority(libc::PRIO_PROCESS, tid as libc::id_t, K_COMPILE_NICE) } != 0 {
             return Err(crate::scanout::errno());
         }
-        if let Some(mask) = self.plan.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|p| p.e_mask) {
+        let guard = self.plan.lock().unwrap_or_else(|e| e.into_inner());
+        let mask = if pin_e {
+            guard.as_ref().and_then(|p| p.e_mask)
+        } else {
+            guard.as_ref().and_then(|p| p.all_mask)
+        };
+        if let Some(mask) = mask {
             unsafe {
                 let _ = libc::sched_setaffinity(tid, std::mem::size_of_val(&mask), &mask);
             }
@@ -602,12 +647,19 @@ impl GpuPerf {
     }
 
     /// Each thread of this process whose work is a frame's: its window draw, its submissions and their completions.
-    /// Background shader compile workers (`rvg-compile-*`) receive `nice +4` and E-core affinity pinning so shader
-    /// compiles never steal Prime/Big cores from UI frames; `"reims-vgpu.grap"` is left untouched before rename.
+    /// Background shader compile workers (`rvg-compile-*`) receive `nice +4` (E-core pinned during initial boot/warmup,
+    /// widened to all cores post-warmup so on-demand app shader compiles finish ~3x faster while yielding to UI);
+    /// poster/background queues (`rgfx-q-bg` / `rgfx-lane-bg`) are pinned to E-cores; `"reims-vgpu.grap"` stays untouched.
     fn apply_placement(&self) {
         let mut scan = self.scan_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let now = Instant::now();
+        let pin_compile_e = now.duration_since(self.started_at) < K_COMPILE_ECORE_WINDOW;
+        if !pin_compile_e && !scan.compile_widened {
+            scan.compile_widened = true;
+            scan.background.clear();
+        }
         scan.refresh(
-            Instant::now(),
+            now,
             || self.plan.lock().unwrap_or_else(|e| e.into_inner()).as_mut().is_some_and(affinity::Plan::refresh),
             || {
                 Ok(std::fs::read_dir("/proc/self/task")?.filter_map(|entry| {
@@ -618,7 +670,8 @@ impl GpuPerf {
                 }))
             },
             |tid| self.boost_tid(tid, -8, 768, true),
-            |tid| self.deprioritize_compile_tid(tid),
+            |tid| self.deprioritize_compile_tid(tid, pin_compile_e),
+            |tid| self.pin_bg_queue_tid(tid),
             |tid, comm, err| {
                 let name = String::from_utf8_lossy(strip_comm_newline(comm));
                 (self.say)(&format!(
@@ -7436,6 +7489,7 @@ mod tests {
                     true
                 },
                 |_| Ok(()),
+                |_| true,
                 |_, _, _| {},
             );
         }
@@ -7464,6 +7518,7 @@ mod tests {
                     tid != 2 || ms != 0
                 },
                 |_| Ok(()),
+                |_| true,
                 |_, _, _| {},
             );
         };
@@ -7528,6 +7583,7 @@ mod tests {
                         Ok(())
                     }
                 },
+                |_| true,
                 |tid, comm, err| refusals.push((ms, tid, comm.to_vec(), err)),
             );
             if ms == 0 {
@@ -7579,12 +7635,18 @@ mod tests {
         assert!(!is_hot_gpu_thread_comm(b"rgfx-q-app\n"));
         assert!(!is_hot_gpu_thread_comm(b"worker-0\n"));
 
+        assert!(is_bg_queue_thread_comm(b"rgfx-q-bg\n"));
+        assert!(is_bg_queue_thread_comm(b"rgfx-lane-bg\n"));
+        assert!(!is_bg_queue_thread_comm(b"rgfx-q-app\n"));
+        assert!(!is_bg_queue_thread_comm(b"rgfx-q-ui\n"));
+
         assert_eq!(client_thread_profile(true, false, "9825 backboardd"), (-8, 768, true));
         assert_eq!(client_thread_profile(false, false, "9802 SpringBoard"), (-6, 640, true));
         assert_eq!(client_thread_profile(false, true, "19093 MercuryPosterEx"), (4, 0, false));
         assert_eq!(client_thread_profile(false, false, "15231 iconservicesage"), (2, 0, false));
         assert_eq!(client_thread_profile(false, false, "16913 WidgetRenderer_"), (2, 0, false));
-        assert_eq!(client_thread_profile(false, false, "25821 Preferences"), (0, 0, false));
+        assert_eq!(client_thread_profile(false, false, "25821 Preferences"), (-4, 512, false));
+        assert_eq!(client_thread_profile(false, false, "4141 Maps"), (-4, 512, false));
     }
 
     #[test]
