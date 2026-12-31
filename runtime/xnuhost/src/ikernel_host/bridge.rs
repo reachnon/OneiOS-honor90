@@ -422,6 +422,13 @@ impl Bridge {
             }
         }
         let mut bo = bright::Options::from_env();
+        // On Honor 90's Qualcomm SM7450 `ae00000.qcom,mdss_mdp` panel0-backlight, unthrottled 90 Hz CoreBrightness
+        // auto-brightness ramps flood MIPI DCS 0x51 transfers concurrently with 90 Hz DRM atomic commits, causing
+        // 1000 ms SDE kickoff stalls / AP_S_PANIC. Pace active sysfs writes to <= 12.5 Hz (80 ms, coalescing to the
+        // latest target while Off/On power edges stay instant; override via ONEIOS_BRIGHT_MIN_INTERVAL_MS=0).
+        if self.paths.honor_90 && std::env::var_os("ONEIOS_BRIGHT_MIN_INTERVAL_MS").is_none() {
+            bo.min_write_interval_ms = 80;
+        }
         // Honor 90's under-OLED tsl2510/tsl2522 requires status==3 (ACCURACY_HIGH) + >=2 channels + 3-sample median
         // filtering (matching MagicOS sensors.ssc.so ambient_light::handle_sns_std_sensor_event). Only send
         // msg_id=2000 (sns_get_ap_value_event) when the vendor DT node als_dark_cali exists (matching sensors.ssc.so
@@ -429,6 +436,8 @@ impl Bridge {
         // the active on-change stream on the same QRTR client.
         let honor90_als_filter = self.paths.honor_90
             && std::env::var("ONEIOS_ALS_HIGH_ACCURACY").map_or(true, |v| v != "0");
+        let honor90_als_ud_reply = honor90_als_filter
+            && std::env::var("ONEIOS_ALS_HONOR_UD_REPLY").map_or(true, |v| v != "0");
         let honor90_als_ap_bl = self.paths.honor_90
             && std::path::Path::new("/proc/device-tree/honor_sensor_info/als_dark_cali").exists()
             && std::env::var("ONEIOS_ALS_AP_BRIGHTNESS").map_or(true, |v| v != "0");
@@ -441,6 +450,9 @@ impl Bridge {
             if honor90_als_filter && options.light {
                 options.light_require_high_accuracy = true;
             }
+            if honor90_als_ud_reply && options.light {
+                options.light_honor_ud_als = true;
+            }
             if honor90_als_ap_bl && options.light {
                 options.light_ap_brightness = true;
             }
@@ -452,6 +464,8 @@ impl Bridge {
             bo.als_external = Some(
                 if honor90_als_ap_bl {
                     "the sensor hub's front ambient_light (SSC, on change, Honor AP lcd_brightness msg 2000 + status==3)".into()
+                } else if honor90_als_ud_reply {
+                    "the sensor hub's front ambient_light (SSC, on change, Honor 90 UD-ALS 1035->1036 bleed-comp + status==3 + median-3)".into()
                 } else if honor90_als_filter {
                     "the sensor hub's front ambient_light (SSC, on change, Honor 90 status==3 + median-3)".into()
                 } else {
@@ -462,9 +476,14 @@ impl Bridge {
             bo.no_als = true;
         }
         let bright_arc = Bright::open(&bo).map(Arc::new);
-        if honor90_als_ap_bl {
+        if honor90_als_ap_bl || honor90_als_ud_reply {
             if let (Some(bright), Some(hub_arc)) = (&bright_arc, &hub) {
                 if hub_arc.has(onebridges::sensors::Kind::Light) {
+                    if let Ok(raw) = std::fs::read_to_string("/sys/class/backlight/panel0-backlight/brightness")
+                        .and_then(|s| s.trim().parse::<u32>().map_err(std::io::Error::other))
+                    {
+                        hub_arc.set_panel_brightness(raw);
+                    }
                     let hub_weak = Arc::downgrade(hub_arc);
                     bright.on_panel_write(Some(Arc::new(move |raw| {
                         if let Some(h) = hub_weak.upgrade() {

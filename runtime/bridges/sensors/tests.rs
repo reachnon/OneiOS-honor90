@@ -212,6 +212,7 @@ fn hub() -> Hub {
         panel_brightness: AtomicU32::new(u32::MAX),
         light_require_high_accuracy: false,
         light_ap_brightness: false,
+        light_honor_ud_als: false,
         coalesce_motion: false,
         batch_us: None,
         timeout: Options::default().timeout,
@@ -868,4 +869,72 @@ fn honor90_under_oled_als_ap_brightness_and_accuracy_filtering() {
     expect_req(3, sns::MSG_AP_VALUE_EVENT, &sns::ap_value_event(sns::AP_VALUE_LCD_BRIGHTNESS, 2048));
     assert_eq!(h_ap.counts.ap_brightness_sent.load(Relaxed), 2);
     h_ap.close();
+}
+
+#[test]
+fn honor_ud_als_run_stop_reply_and_bleed_compensation() {
+    // Build a realistic Honor 90 msg_id=1035 (sns_sensor_tp_noise_algo_run_stop) packet.
+    let als_data = Writer::new().float(1, 10606.5).float(2, 8581.0).float(3, 0.0).float(4, 0.0).done();
+    let run_stop_pl = Writer::new()
+        .bytes(1, &als_data)
+        .float(2, 228.5)
+        .float(3, 243.9)
+        .float(8, 512.0)
+        .float(9, 50004.0)
+        .done();
+    let run = sns::honor_ud_als_run_stop(&run_stop_pl).unwrap();
+    assert_eq!(run.ch, [10606.5, 8581.0, 0.0, 0.0]);
+    assert!((run.raw_lux - 243.9).abs() < 0.01);
+    assert_eq!((run.atime, run.again), (512.0, 50004.0));
+
+    // At max backlight (4095), measured OLED bleed (737, 546) is subtracted cleanly.
+    let comp_max = sns::honor_ud_als_compensate(&run, 4095);
+    assert!((comp_max[0] - (10606.5 - 737.0)).abs() < 0.5, "got {:?}", comp_max);
+    assert!((comp_max[1] - (8581.0 - 546.0)).abs() < 0.5, "got {:?}", comp_max);
+    // At backlight 0 / unknown, raw channels pass through untouched.
+    assert_eq!(sns::honor_ud_als_compensate(&run, 0), [10606.5, 8581.0, 0.0, 0.0]);
+    assert_eq!(sns::honor_ud_als_compensate(&run, u32::MAX), [10606.5, 8581.0, 0.0, 0.0]);
+    // Dark-room clamping never goes negative.
+    let dark = sns::HonorUdAlsRunStop { ch: [100.0, 80.0, 0.0, 0.0], cur_lux: 0.0, raw_lux: 2.0, atime: 512.0, again: 50004.0 };
+    assert_eq!(sns::honor_ud_als_compensate(&dark, 4095), [0.0, 0.0, 0.0, 0.0]);
+    // Reduced gain in bright light scales bleed down proportionally.
+    let bright_gain = sns::HonorUdAlsRunStop { again: 5000.4, ..run };
+    let comp_bright = sns::honor_ud_als_compensate(&bright_gain, 4095);
+    assert!((comp_bright[0] - (10606.5 - 73.7)).abs() < 0.5, "got {:?}", comp_bright);
+
+    // End-to-end Hub worker test: receiving 1035 sends 1036 reply with compensated channels and flag=0x0e,
+    // without incrementing light_filtered.
+    let wait = Duration::from_secs(3);
+    let mut h_raw = hub();
+    h_raw.light_require_high_accuracy = true;
+    h_raw.light_honor_ud_als = true;
+    let h = Arc::new(h_raw);
+    let (socket, peer) = Socket::test_pair().unwrap();
+    peer.set_read_timeout(Some(wait)).unwrap();
+    lock(&h.sensors).push(stream_sensor(Kind::Light, socket));
+    h.set_panel_brightness(4095);
+    h.set_display(true, MotionDemand::default());
+    let worker = h.clone();
+    *lock(&h.thread) = Some(std::thread::spawn(move || worker.worker(Listeners::default(), None)));
+
+    let mut packet = [0u8; 512];
+    let n = peer.recv(&mut packet).unwrap();
+    let req_514 = sns::qmi_request(1, &sns::client_request(&ACC, sns::MSG_ONCHANGE_CONFIG, &[], sns::DELIVERY_WAKEUP), true).unwrap();
+    assert_eq!(&packet[..n], req_514);
+
+    // Inject 1035 from simulated ADSP peer -> worker must reply with 1036 (DELIVERY_NO_WAKEUP, flag=0x0e).
+    let report = sns_report(&ACC, &[(sns::MSG_HONOR_UD_ALS_RUN_STOP, run_stop_pl)]);
+    peer.send(&report).unwrap();
+    let n2 = peer.recv(&mut packet).unwrap();
+    let expected_pl = sns::honor_ud_als_data_send(comp_max, sns::HONOR_UD_ALS_FLAG_REPLY);
+    let expected_1036 = sns::qmi_request(
+        2,
+        &sns::client_request(&ACC, sns::MSG_HONOR_UD_ALS_DATA_SEND, &expected_pl, sns::DELIVERY_NO_WAKEUP),
+        true,
+    )
+    .unwrap();
+    assert_eq!(&packet[..n2], expected_1036);
+    assert_eq!(h.counts.ud_als_replies.load(Relaxed), 1);
+    assert_eq!(h.counts.light_filtered.load(Relaxed), 0);
+    h.close();
 }

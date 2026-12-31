@@ -140,6 +140,10 @@ pub struct Options {
     /// Send Honor/Qualcomm `sns_get_ap_value_event` (`msg_id = 2000`, `type = 1`, `value = raw_backlight`) to the
     /// `ambient_light` SUID at start and on panel backlight updates so under-OLED `tsl2510` compensates screen bleed.
     pub light_ap_brightness: bool,
+    /// Reply to Honor 90 under-OLED `SNS_SENSOR_TP_NOISE_ALGO_MSGID_RUN_STOP` (`msg_id = 1035`) events with
+    /// OLED-bleed-compensated channels (`msg_id = 1036`, `flag = 0x0e`) so the ADSP computes live `lux` in `1025`
+    /// while Android's `composer-service` (`HonorCWBImpl`) is stopped during iOS takeover.
+    pub light_honor_ud_als: bool,
     pub pressure: bool,
     pub proximity: bool,
     /// Each request's answer is waited for at most this long
@@ -158,6 +162,7 @@ impl Default for Options {
             light: true,
             light_require_high_accuracy: false,
             light_ap_brightness: false,
+            light_honor_ud_als: false,
             pressure: true,
             proximity: true,
             timeout: Duration::from_millis(1500),
@@ -459,7 +464,11 @@ impl Sensor {
     }
 
     fn request(&mut self, service: &Server, suid: &Suid, msg_id: u32, payload: &[u8]) -> io::Result<u16> {
-        self.request_batched(service, suid, msg_id, payload, None)
+        self.request_batched_delivery(service, suid, msg_id, payload, sns::DELIVERY_WAKEUP, None)
+    }
+
+    fn request_no_wakeup(&mut self, service: &Server, suid: &Suid, msg_id: u32, payload: &[u8]) -> io::Result<u16> {
+        self.request_batched_delivery(service, suid, msg_id, payload, sns::DELIVERY_NO_WAKEUP, None)
     }
 
     fn request_batched(
@@ -470,7 +479,19 @@ impl Sensor {
         payload: &[u8],
         batch_us: Option<u32>,
     ) -> io::Result<u16> {
-        let req = sns::client_request_batched(suid, msg_id, payload, sns::DELIVERY_WAKEUP, batch_us);
+        self.request_batched_delivery(service, suid, msg_id, payload, sns::DELIVERY_WAKEUP, batch_us)
+    }
+
+    fn request_batched_delivery(
+        &mut self,
+        service: &Server,
+        suid: &Suid,
+        msg_id: u32,
+        payload: &[u8],
+        delivery: u64,
+        batch_us: Option<u32>,
+    ) -> io::Result<u16> {
+        let req = sns::client_request_batched(suid, msg_id, payload, delivery, batch_us);
         let txn = self.txn;
         self.txn = self.txn.wrapping_add(1).max(1);
         let q = sns::qmi_request(txn, &req, true)
@@ -590,6 +611,7 @@ struct Counts {
     coalesced: AtomicU64,
     light_filtered: AtomicU64,
     ap_brightness_sent: AtomicU64,
+    ud_als_replies: AtomicU64,
     requested_rate: [AtomicU64; KINDS.len()],
     physical_rate: [AtomicU64; KINDS.len()],
 }
@@ -615,6 +637,7 @@ pub struct Hub {
     panel_brightness: AtomicU32,
     light_require_high_accuracy: bool,
     light_ap_brightness: bool,
+    light_honor_ud_als: bool,
     coalesce_motion: bool,
     batch_us: Option<u32>,
     timeout: Duration,
@@ -851,6 +874,7 @@ impl Hub {
             panel_brightness: AtomicU32::new(u32::MAX),
             light_require_high_accuracy: o.light_require_high_accuracy,
             light_ap_brightness: o.light_ap_brightness,
+            light_honor_ud_als: o.light_honor_ud_als,
             coalesce_motion: o.coalesce_motion,
             batch_us: (o.batch_ms != 0).then(|| o.batch_ms.min(1000) * 1000),
             timeout: o.timeout,
@@ -945,10 +969,10 @@ impl Hub {
 
     /// Notify the under-OLED `ambient_light` SSC driver of the current raw panel backlight brightness (`0..=max`).
     pub fn set_panel_brightness(&self, raw: u32) {
-        if !self.light_ap_brightness {
+        if !self.light_ap_brightness && !self.light_honor_ud_als {
             return;
         }
-        if self.panel_brightness.swap(raw, Relaxed) != raw {
+        if self.panel_brightness.swap(raw, Relaxed) != raw && self.light_ap_brightness {
             self.poke();
         }
     }
@@ -1251,7 +1275,7 @@ impl Hub {
                     }
                     let kind = s.kind;
                     let range = s.attrs.as_ref().and_then(|a| a.range);
-                    self.take(
+                    let ud_reply = self.take(
                         kind,
                         s.suid,
                         range,
@@ -1263,6 +1287,32 @@ impl Hub {
                         s.active,
                         raw_motion.as_ref(),
                     );
+                    if let Some(clean_ch) = ud_reply {
+                        let service = self.found.service;
+                        let suid = s.suid;
+                        let payload = sns::honor_ud_als_data_send(clean_ch, sns::HONOR_UD_ALS_FLAG_REPLY);
+                        match s.request_no_wakeup(&service, &suid, sns::MSG_HONOR_UD_ALS_DATA_SEND, &payload) {
+                            Ok(_) => {
+                                let n = self.counts.ud_als_replies.fetch_add(1, Relaxed) + 1;
+                                if n <= 5 {
+                                    br_info!(
+                                        "sensors: light: Honor UD-ALS 1036 reply #{n} ch=[{:.1}, {:.1}] bl={}",
+                                        clean_ch[0],
+                                        clean_ch[1],
+                                        self.panel_brightness.load(Relaxed)
+                                    );
+                                }
+                            }
+                            Err(e) => {
+                                if self.counts.refused.fetch_add(1, Relaxed) < 8 {
+                                    br_error!(
+                                        "sensors: light: Honor UD-ALS 1036 reply failed: {}",
+                                        xh_core::sys::error_text(&e)
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
             }
             // Shutdown can race a ready socket or a one-shot delivery deadline.
@@ -1302,7 +1352,7 @@ impl Hub {
         }
     }
 
-    /// One datagram of a sensor's socket.
+    /// One datagram of a sensor's socket. Returns an optional Honor under-OLED ALS `1036` compensated channel reply.
     #[allow(clippy::too_many_arguments)]
     fn take(
         &self,
@@ -1316,7 +1366,8 @@ impl Hub {
         cadence: &mut Option<MotionCadence>,
         active: bool,
         raw_motion: Option<&RawMotionFn>,
-    ) {
+    ) -> Option<[f32; 4]> {
+        let mut ud_reply = None;
         match sns::parse(d) {
             Some(Sns::Response { result, error, .. }) if result != 0 => {
                 if self.counts.refused.fetch_add(1, Relaxed) < 8 {
@@ -1324,7 +1375,7 @@ impl Hub {
                 }
             }
             Some(Sns::Report { payload, .. }) if active => {
-                let Some((from, events)) = sns::events(payload) else { return };
+                let Some((from, events)) = sns::events(payload) else { return None };
                 if from != suid {
                     for e in events.iter().filter(|e| e.msg_id == sns::MSG_ERROR_EVENT) {
                         if let Some(code) = sns::error_event(e.payload) {
@@ -1335,7 +1386,7 @@ impl Hub {
                             );
                         }
                     }
-                    return;
+                    return None;
                 }
                 for e in events {
                     if e.msg_id == sns::MSG_ERROR_EVENT {
@@ -1346,6 +1397,15 @@ impl Hub {
                                 sns::error_name(code)
                             ),
                             None => br_info!("sensors: {}: the hub's error event None", kind.name()),
+                        }
+                        continue;
+                    }
+                    if kind == Kind::Light && e.msg_id == sns::MSG_HONOR_UD_ALS_RUN_STOP {
+                        if self.light_honor_ud_als {
+                            if let Some(run) = sns::honor_ud_als_run_stop(e.payload) {
+                                ud_reply =
+                                    Some(sns::honor_ud_als_compensate(&run, self.panel_brightness.load(Relaxed)));
+                            }
                         }
                         continue;
                     }
@@ -1396,6 +1456,9 @@ impl Hub {
                         continue;
                     }
                     if e.msg_id < 1024 {
+                        continue;
+                    }
+                    if kind == Kind::Light && e.msg_id != sns::MSG_SENSOR_EVENT {
                         continue;
                     }
                     let Some((v, status)) = sns::sensor_event(e.payload) else { continue };
@@ -1485,6 +1548,7 @@ impl Hub {
             }
             _ => {}
         }
+        ud_reply
     }
 
     /// The 60 s line: what came in the last minute (nothing when nothing came and nothing changed).
@@ -1522,8 +1586,11 @@ impl Hub {
         }
         let filtered = c.light_filtered.load(Relaxed);
         let ap_sent = c.ap_brightness_sent.load(Relaxed);
-        if filtered != 0 || ap_sent != 0 {
-            extra.push_str(&format!("; als filtered {filtered}, ap_bl sent {ap_sent}"));
+        let ud_replies = c.ud_als_replies.load(Relaxed);
+        if filtered != 0 || ap_sent != 0 || ud_replies != 0 {
+            extra.push_str(&format!(
+                "; als filtered {filtered}, ap_bl sent {ap_sent}, ud_als replies {ud_replies}"
+            ));
         }
         // Distinguish configured request, hub's advertised physical sampling, and observed events.
         for kind in [Kind::Accel, Kind::Gyro, Kind::Mag] {

@@ -929,6 +929,33 @@ static void hookLayerSetValueForKeyPath(CALayer *self, SEL _cmd, id value, NSStr
     origLayerSetValKeyPath(self, _cmd, value, keyPath);
 }
 
+static CAAnimation *glassOptZeroedAnimation(CAAnimation *anim)
+{
+    if ([anim isKindOfClass:CABasicAnimation.class]) {
+        CABasicAnimation *zeroed = (CABasicAnimation *)[anim copy];
+        zeroed.fromValue = @0;
+        zeroed.toValue = @0;
+        zeroed.byValue = nil;
+        if ([zeroed isKindOfClass:CASpringAnimation.class]) {
+            ((CASpringAnimation *)zeroed).initialVelocity = 0.0;
+        }
+        return zeroed;
+    }
+    if ([anim isKindOfClass:CAKeyframeAnimation.class]) {
+        CAKeyframeAnimation *zeroed = (CAKeyframeAnimation *)[anim copy];
+        NSArray *vals = zeroed.values;
+        if (vals && vals.count > 0) {
+            NSMutableArray *zvals = [NSMutableArray arrayWithCapacity:vals.count];
+            for (id v in vals) {
+                [zvals addObject:[v isKindOfClass:NSNumber.class] ? @0 : v];
+            }
+            zeroed.values = zvals;
+            return zeroed;
+        }
+    }
+    return nil;
+}
+
 static void hookLayerAddAnimation(CALayer *self, SEL _cmd, CAAnimation *anim, NSString *key)
 {
     if (!gInGlassOpt && anim) {
@@ -961,7 +988,22 @@ static void hookLayerAddAnimation(CALayer *self, SEL _cmd, CAAnimation *anim, NS
                                          glass_opt_should_zero_blur_mip(lastDot + 1, gMipCutLevel) &&
                                          glass_opt_should_collapse_glass_mips(glassBackgroundBlurRadius(self.filters), isSdf)) ||
                                         glass_opt_is_layer_filter_trim_keypath(kpc, gNoAberr ? 1 : 0, gNoBleed ? 1 : 0))) {
-                            return;
+                            /* Never drop a CAAnimation whose delegate tracks UIKit transition
+                             * completion (e.g. UIViewAnimationState / UIViewPropertyAnimator /
+                             * CCUIContentModuleContainerPresentationController): swallowing
+                             * addAnimation:forKey: prevents animationDidStop:finished: from
+                             * firing and leaves expanded Control Centre modules (such as the
+                             * Brightness slider) stuck rejecting all touches. Submit a 0->0
+                             * copy instead so the trimmed filter key stays pinned at 0 while
+                             * Core Animation still delivers completion callbacks on schedule. */
+                            CAAnimation *zeroed = glassOptZeroedAnimation(anim);
+                            if (zeroed) {
+                                origLayerAddAnim(self, _cmd, zeroed, key);
+                                return;
+                            }
+                            if (anim.delegate == nil) {
+                                return;
+                            }
                         }
                     }
                 }

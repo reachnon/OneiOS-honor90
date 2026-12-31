@@ -137,6 +137,10 @@ pub struct Options {
     pub lcd_dir: Option<PathBuf>,
     /// Optional model/codename override for OLED detection in host tests (None reads host properties on Android).
     pub device_model: Option<String>,
+    /// Minimum spacing (ms) between consecutive active-display sysfs backlight writes (`ONEIOS_BRIGHT_MIN_INTERVAL_MS`,
+    /// 0 = unthrottled). Prevents 90 Hz CoreBrightness auto-brightness ramps from flooding Qualcomm `msm_drm` SDE's
+    /// DSI command engine (`panel0-backlight`) concurrently with atomic KMS commits; Off/On/AOD power edges bypass it.
+    pub min_write_interval_ms: u32,
     /// Samsung, Treble; Unset: the process's hw-backend
     pub backend: Backend,
     pub trace: Option<TraceFn>,
@@ -181,6 +185,7 @@ impl Options {
             hold_off: env_u32("ONEIOS_BRIGHTNESS_HOLD_OFF", 0) == 1,
             oled_aod: env_opt_bool("ONEIOS_AOD"),
             aod_dim_level: env_u32("ONEIOS_AOD_DIM_LEVEL", 0),
+            min_write_interval_ms: env_u32("ONEIOS_BRIGHT_MIN_INTERVAL_MS", 0),
             ..Options::default()
         }
     }
@@ -284,6 +289,8 @@ struct Panel {
     hold_off: bool,
     /// Slider-scale dim ceiling used during OLED Always-On Display (`DisplayPower::Aod`).
     aod_dim_level: u32,
+    /// Minimum interval between consecutive active-display sysfs backlight writes (Duration::ZERO = unthrottled).
+    min_write_interval: Duration,
     state: Mutex<State>,
     wake: Condvar,
     touch: Mutex<Touch>,
@@ -300,9 +307,9 @@ impl Panel {
         }
     }
 
-    fn write(&self, value: u32) {
+    fn write(&self, value: u32) -> bool {
         if value == self.written.load(Ordering::Relaxed) {
-            return;
+            return false;
         }
         self.trace("panel", &value.to_string());
         let text = format!("{value}\n");
@@ -315,6 +322,7 @@ impl Panel {
                     if let Some(f) = cb {
                         f(value);
                     }
+                    return true;
                 }
                 // Always on, and cheap: the first failure and every 64th after it (a fade writes every 16 ms). A
                 // failed panel write was silent, so a dark or stuck panel had no line saying why (the S25+ fork,
@@ -330,6 +338,7 @@ impl Panel {
                 }
             }
         }
+        false
     }
 
     /// What One UI's input HAL writes at a panel power change: "<display state>,<event>", state 2 on / 1 off, event 0
@@ -357,11 +366,23 @@ impl Panel {
     }
 
     fn worker(&self) {
+        let mut last_write: Option<Instant> = None;
         let mut s = lock(&self.state);
         while !s.stop {
             if !s.pending && s.touch_request == TouchRequest::None {
                 s = self.wake.wait(s).unwrap_or_else(PoisonError::into_inner);
                 continue;
+            }
+            if !self.min_write_interval.is_zero()
+                && s.touch_request == TouchRequest::None
+                && s.power == DisplayPower::On
+            {
+                if let Some(prev) = last_write {
+                    if let Some(left) = (prev + self.min_write_interval).checked_duration_since(Instant::now()) {
+                        s = self.wake.wait_timeout(s, left).unwrap_or_else(PoisonError::into_inner).0;
+                        continue;
+                    }
+                }
             }
             if let Some(deadline) = s.batch_until {
                 if let Some(left) = deadline.checked_duration_since(Instant::now()) {
@@ -399,8 +420,8 @@ impl Panel {
             if touch == TouchRequest::Sleep && self.touch_sleep && lock(&self.touch).on {
                 self.touch_power(false);
             }
-            if step {
-                self.write(value); // outside the lock: set() never waits for the panel
+            if step && self.write(value) {
+                last_write = Some(Instant::now()); // outside the lock: set() never waits for the panel
             }
             if touch == TouchRequest::Wake {
                 self.touch_power(true);
@@ -562,6 +583,7 @@ impl Bright {
             failures: AtomicU32::new(0),
             hold_off: o.hold_off,
             aod_dim_level,
+            min_write_interval: Duration::from_millis(u64::from(o.min_write_interval_ms.min(1000))),
             state: Mutex::new(State {
                 stop: false,
                 pending: false,
@@ -725,8 +747,13 @@ impl Bright {
             );
         }
         if b.info.panel {
+            let pace_note = if o.min_write_interval_ms != 0 {
+                format!(", write-pace {} ms", o.min_write_interval_ms.min(1000))
+            } else {
+                String::new()
+            };
             br_info!(
-                "brightness: panel on: {}, {}..{} of {} (One UI left {}{}), the slider squared{}; AOD {} ({aod_why}, dim cap {aod_dim_level})",
+                "brightness: panel on: {}, {}..{} of {} (One UI left {}{}), the slider squared{}{}; AOD {} ({aod_why}, dim cap {aod_dim_level})",
                 b.info.node,
                 b.info.floor,
                 b.info.ceiling,
@@ -734,6 +761,7 @@ impl Bright {
                 b.info.saved,
                 if b.info.saved != 0 { "" } else { ": iOS starts from the start level" },
                 if bl_reapplied { ", re-applied after modeset" } else { "" },
+                pace_note,
                 if b.info.aod_supported { "enabled" } else { "disabled" }
             );
             if let Some((path, prev, res)) = bl_unblanked {
@@ -1428,6 +1456,7 @@ mod panel_write_tests {
             failures: AtomicU32::new(0),
             hold_off: false,
             aod_dim_level: AOD_DIM_LEVEL_DEFAULT,
+            min_write_interval: Duration::ZERO,
             state: Mutex::new(State {
                 stop: false,
                 pending: false,

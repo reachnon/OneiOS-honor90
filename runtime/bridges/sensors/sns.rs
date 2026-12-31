@@ -53,6 +53,14 @@ pub const MSG_SENSOR_EVENT: u32 = 1025;
 /// Honor/Qualcomm under-OLED ALS AP-value notification (`sns_get_ap_value_event` in Honor 90 `libsnsapi.so` /
 /// `sensors.ssc.so` `ssc_sensor::send_ap_value_to_cp`): `msg_id = 2000 (0x7d0)` on the `ambient_light` SUID.
 pub const MSG_AP_VALUE_EVENT: u32 = 2000;
+/// Honor under-OLED ALS `SNS_SENSOR_TP_NOISE_ALGO_MSGID_RUN_STOP` (`0x40b`, ADSP -> AP on `ambient_light` SUID):
+/// carries raw photodiode channels `[ch1..ch4]`, last compensated lux, raw uncompensated lux, `atime`, and `again`.
+pub const MSG_HONOR_UD_ALS_RUN_STOP: u32 = 1035;
+/// Honor under-OLED ALS `SNS_SENSOR_TP_NOISE_ALGO_MSGID_ALS_DATA_SEND` (`0x40c`, AP -> ADSP on `ambient_light` SUID):
+/// returns OLED-bleed-subtracted channels `[ch1..ch4]` and capability/mode `flag` so the ADSP computes live `lux` in `1025`.
+pub const MSG_HONOR_UD_ALS_DATA_SEND: u32 = 1036;
+/// Capability flag (`scp_cap | unify | config_inited`, matching Honor 90 `libudalsalgo.so::SetApCapacity`) for live `1036` replies.
+pub const HONOR_UD_ALS_FLAG_REPLY: u32 = 0x0e;
 /// `sns_get_ap_value_event.type = 1` (LCD/OLED panel backlight raw brightness from `/sys/class/backlight/panel0-backlight/brightness`).
 pub const AP_VALUE_LCD_BRIGHTNESS: u32 = 1;
 /// `sns_std_sensor_sample_status`: `3 = SNS_STD_SENSOR_SAMPLE_STATUS_ACCURACY_HIGH`.
@@ -183,6 +191,79 @@ pub fn attr_req(register_updates: bool) -> Vec<u8> {
 /// ADSP drivers (such as Honor 90's `tsl2510` / `sns_tsl2522`) subtract display backlight bleed.
 pub fn ap_value_event(kind: u32, value: i32) -> Vec<u8> {
     Writer::new().varint(1, u64::from(kind)).sint32(2, value).done()
+}
+
+/// 1036: `sns_sensor_tp_noise_algo_als_data { 1..4 float ch1..ch4; 5 float 0.0; 6 fixed32 flag }` sent to Honor 90's
+/// `ambient_light` SUID in response to `MSG_HONOR_UD_ALS_RUN_STOP` (1035).
+pub fn honor_ud_als_data_send(ch: [f32; 4], flag: u32) -> Vec<u8> {
+    Writer::new()
+        .float(1, ch[0])
+        .float(2, ch[1])
+        .float(3, ch[2])
+        .float(4, ch[3])
+        .float(5, 0.0)
+        .fixed32(6, flag)
+        .done()
+}
+
+/// Decoded Honor under-OLED `sns_sensor_tp_noise_algo_run_stop` (`msg_id = 1035`).
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct HonorUdAlsRunStop {
+    pub ch: [f32; 4],
+    pub cur_lux: f32,
+    pub raw_lux: f32,
+    pub atime: f32,
+    pub again: f32,
+}
+
+/// 1035: decode `sns_sensor_tp_noise_algo_run_stop`; `None` when malformed or missing channel submessage (field 1).
+pub fn honor_ud_als_run_stop(p: &[u8]) -> Option<HonorUdAlsRunStop> {
+    let mut out = HonorUdAlsRunStop::default();
+    let mut have_ch = false;
+    for field in pb::Reader::new(p) {
+        let f = field.ok()?;
+        match (f.num, f.wire) {
+            (1, pb::LEN) => {
+                for sub in pb::Reader::new(f.data) {
+                    let g = sub.ok()?;
+                    if g.wire == pb::FIXED32 && (1..=4).contains(&g.num) {
+                        out.ch[(g.num - 1) as usize] = f32::from_bits(g.v as u32);
+                        have_ch = true;
+                    }
+                }
+            }
+            (2, pb::FIXED32) => out.cur_lux = f32::from_bits(f.v as u32),
+            (3, pb::FIXED32) => out.raw_lux = f32::from_bits(f.v as u32),
+            (8, pb::FIXED32) => out.atime = f32::from_bits(f.v as u32),
+            (9, pb::FIXED32) => out.again = f32::from_bits(f.v as u32),
+            _ => {}
+        }
+    }
+    if !have_ch || !out.ch.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    Some(out)
+}
+
+/// Subtract Honor 90's measured OLED backlight bleed from raw under-OLED `tsl2510` photodiode counts (`ch[0..4]`).
+/// Measured live on Honor 90 (`REA-NX9`, `panel0-backlight` `1..=4095` of `8191`, `atime=512`, `again=50004`):
+///   `Δch0 = 737.0 * (bl / 4095)^1.45`, `Δch1 = 546.0 * (bl / 4095)^1.45` (< 0.2 lux fit error across 1..4095),
+/// scaled linearly with `(atime / 512) * (again / 50004)` when the ADSP changes exposure/gain in brighter light.
+pub fn honor_ud_als_compensate(run: &HonorUdAlsRunStop, panel_bl: u32) -> [f32; 4] {
+    let mut out = run.ch.map(|v| if v.is_finite() && v > 0.0 { v } else { 0.0 });
+    if panel_bl == 0 || panel_bl == u32::MAX {
+        return out;
+    }
+    let b = (panel_bl.min(4095) as f32) / 4095.0;
+    let gain_scale = if run.atime.is_finite() && run.atime > 0.0 && run.again.is_finite() && run.again > 0.0 {
+        (run.atime / 512.0) * (run.again / 50004.0)
+    } else {
+        1.0
+    };
+    let factor = b.powf(1.45) * gain_scale;
+    out[0] = (out[0] - 737.0 * factor).max(0.0);
+    out[1] = (out[1] - 546.0 * factor).max(0.0);
+    out
 }
 
 /// sns_client_request_msg around `payload` (may be empty: the request field is sent even then).

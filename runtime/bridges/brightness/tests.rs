@@ -993,3 +993,51 @@ fn oled_aod_gating_and_three_state_power_transitions() {
     assert_eq!(Options::from_env().oled_aod, Some(true));
     std::env::remove_var("ONEIOS_AOD");
 }
+
+#[test]
+fn min_write_interval_coalesces_rapid_backlight_bursts() {
+    let _hw = crate::hw::settings_lock();
+    let tmp = Tmp::new("min-write-interval");
+    let panel = tmp.path("panel0-backlight");
+    mkdir(&panel);
+    put(&panel, "max_brightness", "4095\n");
+    put(&panel, "brightness", "400\n");
+    let trace = Trace::default();
+
+    let b = Bright::open(&Options {
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(tmp.path("no-touch")),
+        no_als: true,
+        min_write_interval_ms: 80,
+        trace: Some(trace.hook()),
+        ..Options::default()
+    })
+    .unwrap();
+    trace.clear();
+
+    // First write executes immediately; 10 rapid 90 Hz CoreBrightness updates inside the 80 ms window coalesce
+    // into a single final write rather than hammering the DSI command engine every 2-11 ms.
+    b.set_native(10_000, true, 0);
+    ms(15);
+    let first_val = get(&panel, "brightness");
+    assert!(first_val > 400);
+    for i in 1..=10u32 {
+        b.set_native(10_000 + i * 1_000, true, 0);
+        ms(3);
+    }
+    ms(120);
+    let write_count = {
+        let log = trace.0.lock().unwrap();
+        log.split_whitespace().filter(|s| s.starts_with("p:")).count()
+    };
+    assert!(write_count <= 3, "expected coalesced writes (<=3), got {write_count}");
+    assert_eq!(get(&panel, "brightness"), super::map(20_000, true, 1, 4095));
+
+    // Display-off power transition bypasses min_write_interval immediately.
+    b.set_native(30_000, true, 0);
+    ms(15);
+    b.display_power(DisplayPower::Off, Some("lock"));
+    ms(25);
+    assert_eq!(get(&panel, "brightness"), 1);
+    b.close();
+}

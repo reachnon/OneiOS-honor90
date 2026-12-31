@@ -71,6 +71,7 @@ mod tests {
             panel_brightness: std::sync::atomic::AtomicU32::new(u32::MAX),
             light_require_high_accuracy: false,
             light_ap_brightness: false,
+            light_honor_ud_als: false,
             coalesce_motion: false,
             batch_us: None,
             timeout: crate::sensors::Options::default().timeout,
