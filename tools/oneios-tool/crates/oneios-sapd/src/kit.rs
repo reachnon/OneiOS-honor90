@@ -39,7 +39,8 @@ use std::path::{Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 
 use crate::{
-    ACTIVATION_DYLIB, APPLEID_DYLIB, ASSET_NAMES, FAIRPLAY_DYLIB, LOCATION_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR,
+    fairplay_fetch, nac_fetch, ACTIVATION_DYLIB, AOSKIT_REL, AOSKIT_SHA256, APPLEID_DYLIB, APPLE_ACCOUNT_REL,
+    ASSET_NAMES, FAIRPLAYD_REL, FAIRPLAY_DYLIB, FAIRPLAY_KEXT_REL, LOCATION_DYLIB, MESCAL_DYLIB, SAPD_ASSETS_DIR,
     SAPD_DAEMON, STORE_DYLIB,
 };
 
@@ -51,6 +52,10 @@ pub const KIT_TAG_PREFIX: &str = "sapd-kit-";
 pub const SERVICE_MANAGER: &str = "oneios-init";
 /// The live os_log helper beside it; the kit carries it when the build made one.
 pub const SERVICE_OSLOG: &str = "oneios-oslog";
+/// The on-device Anisette/ADI provider (Stream A), carried when the build made one; consumed by `native.rs`.
+pub const ANISETTE_DAEMON: &str = "oneios-anisetted";
+/// The on-device offline FairPlay IPA decryption daemon (`127.0.0.1:6968`), carried in every kit; consumed by `native.rs`.
+pub const FAIRPLAYD_DAEMON: &str = "oneios-fairplayd";
 /// The licence notice every kit carries.
 pub const KIT_NOTICE: &str = "NOTICE";
 /// Apple's update package the four pinned files are taken from (the reference's `updateURL`).
@@ -59,6 +64,12 @@ pub const UPDATE_URL: &str = "https://swcdn.apple.com/content/downloads/27/34/04
 const PAYLOAD_NAME: &str = "Payload";
 /// Byte offset of the bzip2 filesystem stream inside the Payload file (the reference's `payloadBZOffset`).
 const PAYLOAD_BZ_OFFSET: u64 = 0x352F40D5;
+/// Byte offset of the byte-aligned bzip2 block inside Payload preceding the AOSKit cpio entry (mirrors `tools/sapd/src/engines.rs`).
+const AOSKIT_BZ_OFFSET: u64 = 0x32D8587A;
+/// Range size around `AOSKIT_BZ_OFFSET` covering the AOSKit cpio entry (12 MiB).
+const AOSKIT_RANGE_LEN: u64 = 12 << 20;
+const AOSKIT_CPIO_TARGET: &[u8] = b"./System/Library/PrivateFrameworks/AOSKit.framework/Versions/A/AOSKit";
+const AOSKIT_MAX_DECOMP: usize = 128 << 20;
 /// Decompressed bytes to skip before the cpio archive (the reference's `payloadCPIO`).
 const PAYLOAD_CPIO: u64 = 0x3A4;
 /// How many bytes of a ranged file one request asks for (the stream is read once, front to back).
@@ -127,6 +138,9 @@ pub fn kit_members() -> Vec<Member> {
     }
     members.push(Member { path: SERVICE_MANAGER, required: true, executable: true });
     members.push(Member { path: SERVICE_OSLOG, required: false, executable: true });
+    // The on-device Anisette/ADI + fpdec provider and the offline FairPlay daemon are mandatory in every new kit.
+    members.push(Member { path: ANISETTE_DAEMON, required: true, executable: true });
+    members.push(Member { path: FAIRPLAYD_DAEMON, required: true, executable: true });
     members.push(Member { path: KIT_NOTICE, required: true, executable: false });
     members
 }
@@ -281,9 +295,44 @@ impl Placed {
 
 // ------------------------------------------------------------------------------------------------- the run
 
-/// The whole command: the kit into `opts.out`, Apple's four files beside it. `DIR` is left empty when this fails.
+/// The whole command: the kit into `opts.out`, Apple's files beside it. `DIR` is left empty when this fails.
 pub fn run(io: &dyn KitIo, opts: &Opts) -> Result<Outcome> {
-    run_with_apple(io, opts, &ASSETS, &APPLE_SOURCE)
+    let mut outcome = run_with_apple(io, opts, &ASSETS, &APPLE_SOURCE)?;
+    if let Outcome::Placed(placed) = &mut outcome {
+        match fetch_apple_account(&opts.out) {
+            Ok(file) => placed.push(file),
+            // sapd falls back to AOSKit, so the rest of the kit is still worth installing.
+            Err(e) => eprintln!("sapd kit-fetch: no arm64 AppleAccount, iCloud sign-in will be refused: {e:#}"),
+        }
+        match fetch_fairplay_pair(&opts.out) {
+            Ok(files) => placed.extend(files),
+            Err(e) => eprintln!("sapd kit-fetch: no arm64 FairPlay pair, continuing without it: {e:#}"),
+        }
+    }
+    Ok(outcome)
+}
+
+fn fetch_fairplay_pair(dir: &Path) -> Result<Vec<Placed>> {
+    let dest = dir.join(FAIRPLAYD_REL);
+    let out = dest.parent().ok_or_else(|| anyhow!("{} has no parent", dest.display()))?.to_path_buf();
+    let fetched = fairplay_fetch::fetch(&fairplay_fetch::Opts { out, ipsw: None, key_cache: None })?;
+    Ok(vec![
+        Placed { path: FAIRPLAYD_REL.to_owned(), sha256: fetched.fairplayd_sha256, bytes: fetched.fairplayd_size },
+        Placed { path: FAIRPLAY_KEXT_REL.to_owned(), sha256: fetched.kext_sha256, bytes: fetched.kext_size },
+    ])
+}
+
+/// The arm64 `AppleAccount` NAC engine beside AOSKit. sapd prefers it: iCloud's sign-in answers AOSKit's
+/// signature with `ICLOUD_UNSUPPORTED_DEVICE`.
+fn fetch_apple_account(dir: &Path) -> Result<Placed> {
+    let dest = dir.join(APPLE_ACCOUNT_REL);
+    let out = dest.parent().ok_or_else(|| anyhow!("{} has no parent", dest.display()))?.to_path_buf();
+    nac_fetch::fetch(&nac_fetch::Opts { out, ipsw: None, key_cache: None })?;
+    Ok(Placed {
+        path: APPLE_ACCOUNT_REL.to_owned(),
+        sha256: nac_fetch::APPLE_ACCOUNT_SHA256.to_owned(),
+        bytes: nac_fetch::APPLE_ACCOUNT_SIZE,
+    })
 }
 
 /// [`run`] with the assets and the package they are taken from given (the tests' own pins).
@@ -567,18 +616,27 @@ fn check_relative(path: &str) -> Result<()> {
 
 // ---------------------------------------------------------------------------------------- Apple's four files
 
-/// Where Apple's four files are in the update package: the package, the byte offset of the bzip2 filesystem
-/// stream inside its `Payload`, and the decompressed bytes before the cpio archive.
+/// Where Apple's four files (and optional AOSKit NAC slice) are in the update package: the package, the byte
+/// offset of the bzip2 filesystem stream inside its `Payload`, and the decompressed bytes before the cpio archive.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct AppleSource {
     pub url: &'static str,
     pub bz_offset: u64,
     pub cpio_skip: u64,
+    /// Optional byte offset inside `Payload` of the bzip2 block containing AOSKit (Absinthe/NAC for iCloud).
+    pub aoskit_bz_offset: Option<u64>,
+    /// Expected SHA-256 of the extracted x86-64 AOSKit Mach-O slice.
+    pub aoskit_sha256: Option<&'static str>,
 }
 
-/// The pinned package and offsets (`tools/sapd/src/assets.rs`).
-pub const APPLE_SOURCE: AppleSource =
-    AppleSource { url: UPDATE_URL, bz_offset: PAYLOAD_BZ_OFFSET, cpio_skip: PAYLOAD_CPIO };
+/// The pinned package and offsets (`tools/sapd/src/assets.rs` and `tools/sapd/src/engines.rs`).
+pub const APPLE_SOURCE: AppleSource = AppleSource {
+    url: UPDATE_URL,
+    bz_offset: PAYLOAD_BZ_OFFSET,
+    cpio_skip: PAYLOAD_CPIO,
+    aoskit_bz_offset: Some(AOSKIT_BZ_OFFSET),
+    aoskit_sha256: Some(AOSKIT_SHA256),
+};
 
 /// Apple's four pinned files into `dir/sapd-home/Library/Caches/ipatool/sap/apple-assets-v2`, each checked
 /// against its size and SHA-256 before it gets its name. Nothing of Apple's is written anywhere else.
@@ -654,7 +712,151 @@ pub fn fetch_assets(io: &dyn KitIo, dir: &Path, assets: &[Asset], source: &Apple
         fs::rename(&temp, &file).with_context(|| format!("install {}", file.display()))?;
         placed.push(Placed { path: format!("{SAPD_ASSETS_DIR}/{}", asset.name), sha256: digest, bytes });
     }
+    if let (Some(aos_off), Some(aos_sha)) = (source.aoskit_bz_offset, source.aoskit_sha256) {
+        let aos =
+            fetch_aoskit_from_payload(io, dir, source.url, heap + payload.offset, payload.length, aos_off, aos_sha)
+                .context("fetch Apple's AOSKit NAC slice for iCloud sign-in")?;
+        placed.push(aos);
+    }
     Ok(placed)
+}
+
+/// Extract, SHA-256 verify, and install the x86-64 AOSKit NAC slice (`sapd-home/fp-engines/AOSKit_x86_64`) from
+/// the same `OSXUpd10.9.pkg` `Payload` stream (`tools/sapd/src/engines.rs`).
+fn fetch_aoskit_from_payload(
+    io: &dyn KitIo,
+    dir: &Path,
+    url: &str,
+    payload_start: u64,
+    payload_len: u64,
+    bz_offset: u64,
+    expected_sha256: &str,
+) -> Result<Placed> {
+    if payload_len <= bz_offset {
+        bail!("Apple's {PAYLOAD_NAME} is {payload_len} bytes, shorter than AOSKit's bzip2 offset");
+    }
+    let start = payload_start + bz_offset;
+    let end = (start + AOSKIT_RANGE_LEN).min(payload_start + payload_len);
+    let ranged = RangedReader::new(io, url, start, end);
+    let magic = io::Cursor::new(b"BZh9".to_vec()).chain(ranged);
+    let mut decoder = BzDecoder::new(magic).context("read Apple's AOSKit bzip2 stream")?;
+    let mut decomp = Vec::new();
+    let mut buf = vec![0u8; 1 << 16];
+    let mut found_range: Option<(usize, usize)> = None;
+    let mut scan_from = 0usize;
+    loop {
+        let got = match decoder.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) => {
+                // Mid-stream ranged reads end at AOSKIT_RANGE_LEN before bzip2's end-of-stream marker; if the
+                // complete AOSKit cpio entry has already been decompressed, stop cleanly instead of failing (#583).
+                if found_range.is_some_and(|(_, end)| decomp.len() >= end) {
+                    break;
+                }
+                return Err(e).context("decompress Apple's AOSKit payload");
+            }
+        };
+        decomp.extend_from_slice(&buf[..got]);
+        if decomp.len() > AOSKIT_MAX_DECOMP {
+            bail!("AOSKit payload decompressed past {AOSKIT_MAX_DECOMP} bytes");
+        }
+        if found_range.is_none() {
+            let start_at = scan_from.saturating_sub(AOSKIT_CPIO_TARGET.len());
+            if let Some(rel) =
+                decomp[start_at..].windows(AOSKIT_CPIO_TARGET.len()).position(|w| w == AOSKIT_CPIO_TARGET)
+            {
+                let marker = start_at + rel;
+                let (data_off, end) = parse_aoskit_cpio_bounds(&decomp, marker)?;
+                found_range = Some((data_off, end));
+            }
+            scan_from = decomp.len();
+        }
+        if found_range.is_some_and(|(_, end)| decomp.len() >= end) {
+            break;
+        }
+    }
+    let fat = match found_range {
+        Some((data_off, end)) if end <= decomp.len() => decomp[data_off..end].to_vec(),
+        _ => extract_aoskit_cpio(&decomp)?,
+    };
+    let slice = extract_x86_64_slice(&fat)?;
+    let digest = oneios_common::sha256_hex(&slice);
+    if digest != expected_sha256 {
+        bail!("Apple's AOSKit failed integrity verification (SHA-256 {digest})");
+    }
+    let dest = dir.join(AOSKIT_REL);
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
+    }
+    let temp = dest.with_file_name(".download-AOSKit_x86_64");
+    fs::write(&temp, &slice).with_context(|| format!("write {}", temp.display()))?;
+    fs::set_permissions(&temp, fs::Permissions::from_mode(0o644))
+        .with_context(|| format!("mode {}", temp.display()))?;
+    fs::rename(&temp, &dest).with_context(|| format!("install {}", dest.display()))?;
+    Ok(Placed { path: AOSKIT_REL.to_owned(), sha256: digest, bytes: slice.len() as u64 })
+}
+
+fn parse_aoskit_cpio_bounds(stream: &[u8], marker: usize) -> Result<(usize, usize)> {
+    if marker < 76 {
+        bail!("AOSKit cpio header underflow");
+    }
+    let hdr = marker - 76;
+    if &stream[hdr..hdr + 6] != b"070707" {
+        bail!("unexpected cpio header at {hdr}");
+    }
+    let namesize = u64::from_str_radix(std::str::from_utf8(&stream[hdr + 59..hdr + 65])?, 8)? as usize;
+    let filesize = u64::from_str_radix(std::str::from_utf8(&stream[hdr + 65..hdr + 76])?, 8)? as usize;
+    let data_off = hdr + 76 + namesize;
+    let end = data_off.checked_add(filesize).ok_or_else(|| anyhow!("AOSKit cpio size overflow"))?;
+    Ok((data_off, end))
+}
+
+fn extract_aoskit_cpio(stream: &[u8]) -> Result<Vec<u8>> {
+    let marker = stream
+        .windows(AOSKIT_CPIO_TARGET.len())
+        .position(|w| w == AOSKIT_CPIO_TARGET)
+        .ok_or_else(|| anyhow!("AOSKit cpio entry not found in decompressed payload"))?;
+    let (data_off, end) = parse_aoskit_cpio_bounds(stream, marker)?;
+    if end > stream.len() {
+        bail!("truncated AOSKit cpio entry: need {end}, have {}", stream.len());
+    }
+    Ok(stream[data_off..end].to_vec())
+}
+
+fn extract_x86_64_slice(macho: &[u8]) -> Result<Vec<u8>> {
+    if macho.len() < 8 {
+        bail!("truncated AOSKit Mach-O");
+    }
+    let magic_be = u32::from_be_bytes(macho[0..4].try_into().expect("4 bytes"));
+    if magic_be == 0xCAFEBABE {
+        let nfat = u32::from_be_bytes(macho[4..8].try_into().expect("4 bytes")) as usize;
+        for i in 0..nfat {
+            let off = 8 + i * 20;
+            if off + 20 > macho.len() {
+                break;
+            }
+            let cputype = u32::from_be_bytes(macho[off..off + 4].try_into().expect("4 bytes"));
+            let foff = u32::from_be_bytes(macho[off + 8..off + 12].try_into().expect("4 bytes")) as usize;
+            let fsize = u32::from_be_bytes(macho[off + 12..off + 16].try_into().expect("4 bytes")) as usize;
+            if cputype == 0x01000007 {
+                if foff + fsize > macho.len() {
+                    bail!("truncated x86-64 slice in fat AOSKit");
+                }
+                return Ok(macho[foff..foff + fsize].to_vec());
+            }
+        }
+        bail!("x86-64 slice not found in fat AOSKit");
+    }
+    if u32::from_le_bytes(macho[0..4].try_into().expect("4 bytes")) == 0xFEEDFACF {
+        return Ok(macho.to_vec());
+    }
+    bail!("AOSKit is neither a FAT archive nor a 64-bit Mach-O");
+}
+
+/// Inflate a zlib-wrapped blob (such as `AOSKit_x86_64.zlib`) using the crate's built-in inflater.
+pub(crate) fn inflate_zlib_bytes(raw: &[u8]) -> Result<Vec<u8>> {
+    inflate_zlib(raw, 16 << 20)
 }
 
 /// Skip `bytes` of a stream.

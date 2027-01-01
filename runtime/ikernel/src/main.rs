@@ -14,6 +14,7 @@
 
 #[macro_use]
 mod log;
+mod aks_soft;
 mod appleid;
 mod baseband;
 mod battery;
@@ -37,6 +38,8 @@ mod darwin;
 mod device_id;
 mod diskimage;
 mod exec_target;
+mod fairplay_keys;
+mod fairplay_relay;
 mod features;
 mod fsevents;
 mod gen;
@@ -58,6 +61,7 @@ mod mach;
 mod macho;
 mod memobj;
 mod mig;
+mod mlkem;
 mod pacga;
 mod passcode;
 mod path;

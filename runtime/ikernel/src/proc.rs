@@ -1216,10 +1216,15 @@ fn classify_service_dylibs(
                     | b"calaccessd"
                     | b"com.apple.sbd"
                     | b"ProtectedCloudKeySyncing"
+                    | b"TrustedPeersHelper"
                     | b"ckdiscretionaryd"
                     | b"fileproviderd"
                     | b"apsd"
                     | b"identityservicesd"
+                    // Find My / AirPods MagicPairing keychain sync
+                    | b"searchpartyd"
+                    | b"audioaccessoryd"
+                    | b"cloudpaird"
                     // App Store / StoreKit / AMS / FairPlay installd / Passwords (hosted 0124 + 0136 parity)
                     | b"appstored"
                     | b"itunesstored"
@@ -1228,6 +1233,7 @@ fn classify_service_dylibs(
                     | b"amsengagementd"
                     | b"storekitd"
                     | b"AppStore"
+                    | b"Music"
                     | b"Stocks"
                     | b"StocksWidget"
                     | b"installd"
@@ -1296,6 +1302,207 @@ fn classify_service_dylibs(
     n
 }
 
+/// Core system infrastructure daemons that never participate in Apple Account / Store / Media
+/// framework flows and must stay untouched by on-demand Mach-O compat scanning.
+fn is_core_compat_excluded(leaf: &[u8]) -> bool {
+    matches!(
+        leaf,
+        b"launchd"
+            | b"xpcproxy"
+            | b"SpringBoard"
+            | b"backboardd"
+            | b"runningboardd"
+            | b"logd"
+            | b"syslogd"
+            | b"securityd"
+            | b"tccd"
+            | b"audiomxd"
+            | b"mediaplaybackd"
+            | b"mediaparserd"
+            | b"videocodecd"
+            | b"cameracaptured"
+            | b"bluetoothd"
+            | b"wifid"
+            | b"configd"
+            | b"mDNSResponder"
+            | b"CommCenter"
+            | b"powerd"
+            | b"timed"
+            | b"distnoted"
+            | b"UserEventAgent"
+            | b"containermanagerd"
+            | b"lsd"
+            | b"pkd"
+            | b"locationd"
+            | b"fairplayd.H2"
+            | b"sapd-ios"
+            | b"oneios-anisetted"
+            | b"oneios-fairplayd"
+    )
+}
+
+/// Classifies a Mach-O `LC_LOAD_*DYLIB` path into `(needs_mescal, needs_appleid)` for on-demand
+/// injection of `libhakios-mescal.dylib` and `liboneios-appleid.dylib` into any Apple system app
+/// or daemon that links Store / Media / Account / iCloud / Find My / AirPods frameworks.
+fn classify_framework_dep(dep: &[u8]) -> (bool, bool) {
+    // Store / Media / Commerce frameworks (direct or umbrella): need Mescal + AppleID store alignment.
+    const STORE_FRAMEWORKS: &[&[u8]] = &[
+        b"/AppleMediaServices.framework/",
+        b"/AppleMediaServicesUI.framework/",
+        b"/AppleMediaServicesKitInternal.framework/",
+        b"/AppleMediaServicesDynamic.framework/",
+        b"/iTunesCloud.framework/",
+        b"/iTunesStore.framework/",
+        b"/StoreServices.framework/",
+        b"/StoreKit.framework/",
+        b"/AppStoreDaemon.framework/",
+        b"/AppStoreComponents.framework/",
+        b"/AppStoreKit.framework/",
+        b"/MediaPlaybackCore.framework/",
+        b"/MusicLibrary.framework/",
+        b"/MusicCoreUI.framework/",
+        b"/PodcastsFoundation.framework/",
+        b"/VideosUI.framework/",
+        b"/VideosUICore.framework/",
+        b"/BookLibrary.framework/",
+        b"/BookLibraryCore.framework/",
+        b"/NewsCore.framework/",
+        b"/Seymour",
+        b"/WeatherKit.framework/",
+        b"/StocksKit.framework/",
+        b"/JetEngine.framework/",
+    ];
+    for fw in STORE_FRAMEWORKS {
+        if dep.windows(fw.len()).any(|w| w == *fw) {
+            return (true, true);
+        }
+    }
+    // Account / Auth / iCloud / Keychain / Find My / AirPods MagicPairing frameworks: need AppleID compat.
+    const ACCOUNT_FRAMEWORKS: &[&[u8]] = &[
+        b"/AuthKit.framework/",
+        b"/AuthKitUI.framework/",
+        b"/Accounts.framework/",
+        b"/AccountsUI.framework/",
+        b"/AccountsDaemon.framework/",
+        b"/AppleAccount.framework/",
+        b"/AppleAccountUI.framework/",
+        b"/CoreCDP.framework/",
+        b"/CoreCDPUI.framework/",
+        b"/CloudKit.framework/",
+        b"/ProtectedCloudStorage.framework/",
+        b"/CloudDocs.framework/",
+        b"/CloudPhotoLibrary.framework/",
+        b"/ApplePushService.framework/",
+        b"/IDS.framework/",
+        b"/FindMy",
+        b"/SPOwner.framework/",
+        b"/SearchParty",
+        b"/AudioAccessoryServices.framework/",
+        b"/PasswordManagerUI.framework/",
+    ];
+    for fw in ACCOUNT_FRAMEWORKS {
+        if dep.windows(fw.len()).any(|w| w == *fw) {
+            return (false, true);
+        }
+    }
+    (false, false)
+}
+
+/// Inspects a 64-bit ARM64 Mach-O (thin or fat) header's load commands for Store/Media/Account
+/// framework dependencies and returns `(needs_mescal, needs_appleid)`. Pure; reads only `buf`.
+fn detect_macho_compat_needs(buf: &[u8]) -> (bool, bool) {
+    use crate::macho;
+
+    let slice = if buf.len() >= 8 {
+        let magic = u32::from_be_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        if magic == 0xCAFE_BABE {
+            let nfat = u32::from_be_bytes([buf[4], buf[5], buf[6], buf[7]]) as usize;
+            let mut found = None;
+            for i in 0..nfat.min(16) {
+                let off = 8 + i * 20;
+                let Some(ent) = buf.get(off..off + 20) else { break };
+                let cputype = u32::from_be_bytes([ent[0], ent[1], ent[2], ent[3]]);
+                let file_off = u32::from_be_bytes([ent[8], ent[9], ent[10], ent[11]]) as usize;
+                if cputype == macho::kCpuTypeArm64 {
+                    found = buf.get(file_off..);
+                    break;
+                }
+            }
+            match found {
+                Some(s) => s,
+                None => return (false, false),
+            }
+        } else {
+            buf
+        }
+    } else {
+        return (false, false);
+    };
+
+    if slice.len() < macho::kHeaderSize as usize {
+        return (false, false);
+    }
+    let h = macho::parse_header(slice);
+    if h.magic != macho::kMagic64 || h.cputype != macho::kCpuTypeArm64 {
+        return (false, false);
+    }
+    let cmds = &slice[macho::kHeaderSize as usize..];
+    let limit = (h.sizeofcmds as usize).min(cmds.len()) as u32;
+    let mut off = 0u32;
+    let mut needs_mescal = false;
+    let mut needs_appleid = false;
+    for _ in 0..h.ncmds.min(4096) {
+        let mut cmd = 0u32;
+        let sz = macho::command_at(cmds, limit, off, &mut cmd);
+        if sz == 0 {
+            break;
+        }
+        // LC_LOAD_DYLIB, LC_LOAD_WEAK_DYLIB, LC_REEXPORT_DYLIB, LC_LAZY_LOAD_DYLIB, LC_LOAD_UPWARD_DYLIB.
+        if matches!(cmd, 0x0c | 0x20 | 0x8000_0018 | 0x8000_001f | 0x8000_0023) && sz >= 24 {
+            let entry = &cmds[off as usize..(off + sz) as usize];
+            let name_off = u32::from_le_bytes([entry[8], entry[9], entry[10], entry[11]]) as usize;
+            if name_off >= 24 && name_off < entry.len() {
+                let tail = &entry[name_off..];
+                let end = tail.iter().position(|&b| b == 0).unwrap_or(tail.len());
+                let (m, a) = classify_framework_dep(&tail[..end]);
+                needs_mescal |= m;
+                needs_appleid |= a;
+                if needs_mescal && needs_appleid {
+                    break;
+                }
+            }
+        }
+        off += sz;
+    }
+    (needs_mescal, needs_appleid)
+}
+
+/// Reads up to 64 KiB of a system guest binary's Mach-O header/load commands to determine
+/// on-demand Mescal / AppleID shim injection without hardcoding every Apple app.
+fn probe_macho_compat_needs(program: &CStr) -> (bool, bool) {
+    let mut hp = [0u8; path::kMax];
+    if path::resolve(program, true, &mut hp, None, None) != 0 {
+        return (false, false);
+    }
+    // SAFETY: hp is NUL-terminated by path::resolve.
+    let fd = unsafe { libc::open(hp.as_ptr().cast(), libc::O_RDONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return (false, false);
+    }
+    let mut buf = [0u8; 65536];
+    let mut got = 0usize;
+    while got < buf.len() {
+        // SAFETY: fd is open and buf[got..] is valid writable memory.
+        let r = unsafe { libc::read(fd, buf[got..].as_mut_ptr().cast(), buf.len() - got) };
+        if r <= 0 {
+            break;
+        }
+        got += r as usize;
+    }
+    unsafe { libc::close(fd) };
+    detect_macho_compat_needs(&buf[..got])
+}
+
 fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kMaxServiceDylibs]) -> usize {
     let path = program.to_bytes();
     let sapd_on = NATIVE_SAPD.load(Ordering::Relaxed);
@@ -1313,7 +1520,27 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kMaxServiceDylibs]) 
         heic_vt: wants_heic_vt_dylib(path, true).is_some() && heic_vt_enabled() && heic_vt_dylib_exists(),
         glass_opt: wants_glass_opt_dylib(path, true).is_some() && glass_opt_enabled() && glass_opt_dylib_exists(),
     };
-    let n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
+    let mut n = classify_service_dylibs(path, sapd_on, compat_on, avail, out);
+    // On-demand Mach-O dependency scan for any Apple system app/daemon not already fully covered
+    // by the fast path (e.g., Podcasts, AppleTV, Books, News, Fitness, Maps, Freeform, Mail, FindMy,
+    // Notes, Reminders, Home, Health, and Store/Auth view services).
+    if sapd_on && is_system_guest_binary(path) && !is_core_compat_excluded(program_base(path)) {
+        let has_mescal = out[..n].contains(&kMescalDylibPath.to_bytes());
+        let has_appleid = out[..n].contains(&kAppleIdDylibPath.to_bytes());
+        let want_more_mescal = avail.mescal && !has_mescal;
+        let want_more_appleid = avail.appleid && !has_appleid;
+        if (want_more_mescal || want_more_appleid) && n < out.len() {
+            let (needs_mescal, needs_appleid) = probe_macho_compat_needs(program);
+            if needs_mescal && want_more_mescal && n < out.len() {
+                out[n] = kMescalDylibPath.to_bytes();
+                n += 1;
+            }
+            if needs_appleid && want_more_appleid && n < out.len() {
+                out[n] = kAppleIdDylibPath.to_bytes();
+                n += 1;
+            }
+        }
+    }
     if n != 0 {
         if out[..n].contains(&kHomeCacheDylibPath.to_bytes()) && !g_home_cache_logged.swap(true, Ordering::Relaxed) {
             logf!("ikernel: home-cache: injecting /usr/local/lib/liboneios-home-cache.dylib into SpringBoard");
@@ -1327,14 +1554,14 @@ fn service_dylibs(program: &CStr, out: &mut [&'static [u8]; kMaxServiceDylibs]) 
         if out[..n].contains(&kGlassOptDylibPath.to_bytes()) && !g_glass_opt_logged.swap(true, Ordering::Relaxed) {
             logf!("ikernel: glass-opt: injecting /usr/local/lib/liboneios-glass-opt.dylib into UIKit apps (first: %s)", program.as_ptr());
         }
-        if sapd_on
-            && out[0] != kCameraZoomDylibPath.to_bytes()
-            && out[0] != kUltraIslandDylibPath.to_bytes()
-            && out[0] != kHomeCacheDylibPath.to_bytes()
-            && out[0] != kKbCacheDylibPath.to_bytes()
-            && out[0] != kHeicVtDylibPath.to_bytes()
-            && out[0] != kGlassOptDylibPath.to_bytes()
-        {
+        let has_sapd_shim = out[..n].iter().any(|&p| {
+            p == kMescalDylibPath.to_bytes()
+                || p == kAppleIdDylibPath.to_bytes()
+                || p == kActivationDylibPath.to_bytes()
+                || p == kLocationDylibPath.to_bytes()
+                || p == kFairPlayDylibPath.to_bytes()
+        });
+        if sapd_on && has_sapd_shim {
             logf!("ikernel: sapd-compat: injecting %zu shim(s) into %s", n, program.as_ptr());
         }
     }
@@ -6061,10 +6288,17 @@ pub(crate) mod tests {
             b"/usr/libexec/installd",
             b"/System/Library/PrivateFrameworks/CoreCDP.framework/Support/cdpd",
             b"/System/Library/PrivateFrameworks/CloudKitDaemon.framework/Support/cloudd",
+            b"/System/Library/Frameworks/Security.framework/Versions/A/XPCServices/TrustedPeersHelper.xpc/TrustedPeersHelper",
+            b"/usr/libexec/searchpartyd",
+            b"/System/Library/CoreServices/audioaccessoryd",
+            b"/System/Library/PrivateFrameworks/CoreBluetooth.framework/cloudpaird",
         ] {
             assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 1);
             assert_eq!(slots[0], kAppleIdDylibPath.to_bytes());
         }
+        assert_eq!(classify_service_dylibs(b"/Applications/Music.app/Music", true, true, all, &mut slots), 2);
+        assert_eq!(slots[0], kMescalDylibPath.to_bytes());
+        assert_eq!(slots[1], kAppleIdDylibPath.to_bytes());
         assert_eq!(classify_service_dylibs(b"/usr/libexec/mobileactivationd", true, true, all, &mut slots), 2);
         assert_eq!(slots[0], kActivationDylibPath.to_bytes());
         assert_eq!(slots[1], kAppleIdDylibPath.to_bytes());
@@ -6075,6 +6309,58 @@ pub(crate) mod tests {
             1
         );
         assert_eq!(slots[0], kHomeCacheDylibPath.to_bytes());
+    }
+
+    #[test]
+    fn macho_compat_scanner_detects_store_and_account_frameworks_on_demand() {
+        fn build_macho_with_dylibs(dylibs: &[&[u8]]) -> Vec<u8> {
+            let mut cmds = Vec::new();
+            for dep in dylibs {
+                let raw_len = 24 + dep.len() + 1;
+                let cmdsize = (raw_len + 7) & !7;
+                cmds.extend_from_slice(&0x0cu32.to_le_bytes()); // LC_LOAD_DYLIB
+                cmds.extend_from_slice(&(cmdsize as u32).to_le_bytes());
+                cmds.extend_from_slice(&24u32.to_le_bytes()); // name offset
+                cmds.extend_from_slice(&[0u8; 12]);
+                cmds.extend_from_slice(dep);
+                cmds.push(0);
+                cmds.resize(cmds.len() + (cmdsize - raw_len), 0);
+            }
+            let mut out = vec![0u8; 32];
+            out[0..4].copy_from_slice(&crate::macho::kMagic64.to_le_bytes());
+            out[4..8].copy_from_slice(&crate::macho::kCpuTypeArm64.to_le_bytes());
+            out[16..20].copy_from_slice(&(dylibs.len() as u32).to_le_bytes());
+            out[20..24].copy_from_slice(&(cmds.len() as u32).to_le_bytes());
+            out.extend_from_slice(&cmds);
+            out
+        }
+
+        let podcasts = build_macho_with_dylibs(&[
+            b"/System/Library/Frameworks/Foundation.framework/Foundation",
+            b"/System/Library/PrivateFrameworks/AppleMediaServices.framework/AppleMediaServices",
+            b"/System/Library/PrivateFrameworks/iTunesCloud.framework/iTunesCloud",
+        ]);
+        assert_eq!(detect_macho_compat_needs(&podcasts), (true, true));
+
+        let appletv = build_macho_with_dylibs(&[b"/System/Library/PrivateFrameworks/VideosUI.framework/VideosUI"]);
+        assert_eq!(detect_macho_compat_needs(&appletv), (true, true));
+
+        let findmy = build_macho_with_dylibs(&[
+            b"/System/Library/Frameworks/CloudKit.framework/CloudKit",
+            b"/System/Library/PrivateFrameworks/CoreCDP.framework/CoreCDP",
+        ]);
+        assert_eq!(detect_macho_compat_needs(&findmy), (false, true));
+
+        let calculator = build_macho_with_dylibs(&[
+            b"/System/Library/Frameworks/UIKit.framework/UIKit",
+            b"/System/Library/Frameworks/SwiftUI.framework/SwiftUI",
+        ]);
+        assert_eq!(detect_macho_compat_needs(&calculator), (false, false));
+
+        assert!(is_core_compat_excluded(b"SpringBoard"));
+        assert!(is_core_compat_excluded(b"securityd"));
+        assert!(!is_core_compat_excluded(b"Podcasts"));
+        assert!(!is_core_compat_excluded(b"AppleTV"));
     }
 
     // set_root changes process-wide state. Keep each fixture that replaces it

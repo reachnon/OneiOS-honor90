@@ -12,6 +12,8 @@ build = "build.rs"
 
 [dependencies]
 libc = "0.2"
+p256 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "getrandom"] }
+p384 = { version = "0.14", default-features = false, features = ["ecdh", "ecdsa", "getrandom"] }
 sha2 = "0.10"
 xnuhost-abi = { path = "../abi" }
 

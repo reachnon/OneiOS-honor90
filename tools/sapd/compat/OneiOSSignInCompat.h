@@ -40,6 +40,8 @@ NSDictionary *oneios_signin_provider_request(NSString *method, NSString *path, N
 NSDictionary *oneios_signin_anisette_headers(void);
 /* sapd's Absinthe/NAC signature of `body`, or nil. Blocks for a network handshake: never call it on the main thread. */
 NSData *oneios_signin_nac_signature(NSData *body);
+/* sapd's FairPlay SAP signature of `data`, or nil. Waits for sapd on the loopback, as iOS's own signing does. */
+NSData *oneios_signin_sap_signature(NSData *data);
 /* The provisioned machine as sapd's NAC engine signs it (GET /identity): "serial", and "store_guid" when there is
  * one. nil before provisioning or without sapd. Bounded to 250 ms, so it may run on the main thread. */
 NSDictionary<NSString *, NSString *> *oneios_signin_machine(void);

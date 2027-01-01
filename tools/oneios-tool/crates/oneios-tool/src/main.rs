@@ -315,6 +315,16 @@ fn main() {
     if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("kit-fetch") {
         std::process::exit(oneios_sapd::kit_transfer::main(&args[3..]));
     }
+    // `sapd nac-fetch` (oneios-sapd nac_fetch): extract the pinned macOS 27.0.1 arm64e AppleAccount Mach-O
+    // from Apple's official restore IPSW over HTTP Range (AEA -> APFS -> dyld cache) for sapd's ARM64 NAC engine.
+    if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("nac-fetch") {
+        std::process::exit(oneios_sapd::nac_fetch::main(&args[3..]));
+    }
+    // `sapd fairplay-fetch` (oneios-sapd fairplay_fetch): extract the pinned macOS 27.0.1 (26A434) arm64e
+    // fairplayd binary and FairPlayIOKit kext from Apple's official restore IPSW over HTTP Range.
+    if args.get(1).map(String::as_str) == Some("sapd") && args.get(2).map(String::as_str) == Some("fairplay-fetch") {
+        std::process::exit(oneios_sapd::fairplay_fetch::main(&args[3..]));
+    }
     // `image a56-gpu-place` (oneios-imagebuild a56gpu): the Galaxy A56's GPU plug-ins for a staged iOS 16.5 set, for the
     // app's root script at Update the kernel (docs/a56-gpu.md 6)
     if args.get(1).map(String::as_str) == Some("image") && args.get(2).map(String::as_str) == Some("a56-gpu-place") {

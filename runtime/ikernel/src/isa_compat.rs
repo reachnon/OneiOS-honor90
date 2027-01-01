@@ -2,7 +2,7 @@
 // Ported from kernel/isa_compat.cpp and kernel/isa_compat.h in iDroid commit 2340844.
 
 //! ARM64 instructions the guest uses that the host lacks or traps
-//! (FJCVTZS, PACGA, address PAuth, LDAPR, LDAPUR/STLUR, DIT, SB, scalar FRINTTS and timer counters)
+//! (FJCVTZS, PACGA, address PAuth, LDAPR, LDAPUR/STLUR, DIT, SB, scalar FRINTTS, FEAT_CSSC and timer counters)
 //! handled in the SIGILL frame.
 
 use core::ffi::c_void;
@@ -337,6 +337,87 @@ fn ldapr(m: &mut mcontext_t, insn: u32) -> bool {
     true
 }
 
+/// ARMv8.9 `FEAT_CSSC` (Common Short Sequence Compression): register and immediate
+/// `SMAX`/`UMAX`/`SMIN`/`UMIN`, plus unary `ABS`/`CNT`/`CTZ` in 32-bit and 64-bit widths.
+/// These encodings are unallocated on CPUs without `FEAT_CSSC` (e.g. SM8650 / ARMv9.2-A).
+fn emulate_cssc(m: &mut mcontext_t, insn: u32) -> bool {
+    let is_64 = (insn >> 31) != 0;
+    let rd = (insn & 31) as usize;
+    let rn = ((insn >> 5) & 31) as usize;
+    let n = if rn == 31 { 0 } else { m.regs[rn] };
+
+    let result = if (insn & 0x7fe0_f000) == 0x1ac0_6000 {
+        // Register min/max (Data-processing 2 source):
+        //   sf 00 11010110 Rm 0110 op[1:0] Rn Rd
+        //   op: 00=SMAX, 01=UMAX, 10=SMIN, 11=UMIN
+        let rm = ((insn >> 16) & 31) as usize;
+        let b = if rm == 31 { 0 } else { m.regs[rm] };
+        let op = (insn >> 10) & 3;
+        if is_64 {
+            match op {
+                0 => (n as i64).max(b as i64) as u64,
+                1 => n.max(b),
+                2 => (n as i64).min(b as i64) as u64,
+                _ => n.min(b),
+            }
+        } else {
+            let a32 = n as u32;
+            let b32 = b as u32;
+            match op {
+                0 => (a32 as i32).max(b32 as i32) as u32 as u64,
+                1 => u64::from(a32.max(b32)),
+                2 => (a32 as i32).min(b32 as i32) as u32 as u64,
+                _ => u64::from(a32.min(b32)),
+            }
+        }
+    } else if (insn & 0x7ff0_0000) == 0x11c0_0000 {
+        // Immediate min/max (Min/Max immediate):
+        //   sf 00 10001 11 00 op[1:0] imm8 Rn Rd
+        //   op: 00=SMAX (signed imm8), 01=UMAX (unsigned imm8),
+        //       10=SMIN (signed imm8), 11=UMIN (unsigned imm8)
+        let op = (insn >> 18) & 3;
+        let imm8 = ((insn >> 10) & 0xff) as u8;
+        if is_64 {
+            match op {
+                0 => (n as i64).max(i64::from(imm8 as i8)) as u64,
+                1 => n.max(u64::from(imm8)),
+                2 => (n as i64).min(i64::from(imm8 as i8)) as u64,
+                _ => n.min(u64::from(imm8)),
+            }
+        } else {
+            let a32 = n as u32;
+            match op {
+                0 => (a32 as i32).max(i32::from(imm8 as i8)) as u32 as u64,
+                1 => u64::from(a32.max(u32::from(imm8))),
+                2 => (a32 as i32).min(i32::from(imm8 as i8)) as u32 as u64,
+                _ => u64::from(a32.min(u32::from(imm8))),
+            }
+        }
+    } else {
+        // Unary 1-source (Data-processing 1 source):
+        //   sf 10 11010110 00000 opcode[5:0] Rn Rd
+        //   0x1800=CTZ (000110), 0x1c00=CNT (000111), 0x2000=ABS (001000)
+        match insn & 0x7fff_fc00 {
+            0x5ac0_1800 => u64::from(if is_64 { n.trailing_zeros() } else { (n as u32).trailing_zeros() }),
+            0x5ac0_1c00 => u64::from(if is_64 { n.count_ones() } else { (n as u32).count_ones() }),
+            0x5ac0_2000 => {
+                if is_64 {
+                    (n as i64).wrapping_abs() as u64
+                } else {
+                    (n as i32).wrapping_abs() as u32 as u64
+                }
+            }
+            _ => return false,
+        }
+    };
+
+    if rd != 31 {
+        m.regs[rd] = result;
+    }
+    m.pc += 4;
+    true
+}
+
 /// FEAT_SHA3 (EOR3, BCAX, RAX1, XAR): Apple Silicon arm64e binaries (such as macOS
 /// Installer Progress and SecurityAgent) emit these without a runtime capability check.
 fn sha3(m: &mut mcontext_t, insn: u32) -> bool {
@@ -490,6 +571,10 @@ pub unsafe fn emulate(uc: *mut ucontext_t) -> bool {
     }
     // CPUs with the original RCpc instructions can still lack the unscaled forms.
     if rcpc2::emulate(m, insn) {
+        return true;
+    }
+    // ARMv8.9 FEAT_CSSC encodings are unallocated on CPUs without FEAT_CSSC (e.g. SM8650).
+    if emulate_cssc(m, insn) {
         return true;
     }
     if armv8_compat(
@@ -710,5 +795,212 @@ mod tests {
         // Unallocated encoding under 0xce.. is rejected.
         assert!(!sha3(&mut m, 0xce40_0000));
         assert_eq!(m.pc, 16);
+    }
+
+    #[test]
+    fn cssc_emulates_lskdp7d_umin_unconditionally_via_emulate() {
+        let base = vm::test_guest_page();
+        // SAFETY: owned guest page and plain integer signal frame.
+        let mut uc: ucontext_t = unsafe { core::mem::zeroed() };
+        let pc = base + 64;
+        // Exact lskdP7d crash at 0x1007a63d0: `umin x8, x2, x8` = 0x9ac8_6c48.
+        // SAFETY: 4-byte aligned write inside the owned guest page.
+        unsafe { (pc as *mut u32).write(0x9ac8_6c48) };
+        uc.uc_mcontext.pc = pc;
+        uc.uc_mcontext.regs[2] = 17;
+        uc.uc_mcontext.regs[8] = 42;
+        uc.uc_mcontext.pstate = 0xa000_0000;
+        // SAFETY: uc points to a valid ucontext_t with mapped guest instruction at pc.
+        assert!(unsafe { emulate(&mut uc) });
+        assert_eq!(uc.uc_mcontext.regs[8], 17);
+        assert_eq!(uc.uc_mcontext.pc, pc + 4);
+        assert_eq!(uc.uc_mcontext.pstate, 0xa000_0000);
+
+        // Also test when x8 < x2 (with unsigned > i64::MAX).
+        uc.uc_mcontext.pc = pc;
+        uc.uc_mcontext.regs[2] = u64::MAX;
+        uc.uc_mcontext.regs[8] = 0x8000_0000_0000_0000;
+        // SAFETY: same mapped guest instruction.
+        assert!(unsafe { emulate(&mut uc) });
+        assert_eq!(uc.uc_mcontext.regs[8], 0x8000_0000_0000_0000);
+        assert_eq!(uc.uc_mcontext.pc, pc + 4);
+    }
+
+    #[test]
+    fn cssc_emulates_reg_imm_and_unary_32_and_64_bit_forms() {
+        // SAFETY: plain integer register state.
+        let mut m: mcontext_t = unsafe { core::mem::zeroed() };
+        m.pc = 0x1000;
+        m.sp = 0xdead_beef_cafe_babe; // Must never be read or written by FEAT_CSSC (reg 31 is ZR).
+        m.pstate = 0x5000_0000;
+
+        // 1. Register min/max (64-bit): SMAX, UMAX, SMIN, UMIN
+        m.regs[1] = i64::MIN as u64; // 0x8000_0000_0000_0000
+        m.regs[2] = 5;
+        assert!(emulate_cssc(&mut m, 0x9ac2_6023)); // smax x3, x1, x2
+        assert_eq!(m.regs[3], 5);
+        assert!(emulate_cssc(&mut m, 0x9ac2_6423)); // umax x3, x1, x2
+        assert_eq!(m.regs[3], i64::MIN as u64);
+        assert!(emulate_cssc(&mut m, 0x9ac2_6823)); // smin x3, x1, x2
+        assert_eq!(m.regs[3], i64::MIN as u64);
+        assert!(emulate_cssc(&mut m, 0x9ac2_6c23)); // umin x3, x1, x2
+        assert_eq!(m.regs[3], 5);
+
+        m.regs[1] = u64::MAX; // -1 signed
+        m.regs[2] = 0;
+        assert!(emulate_cssc(&mut m, 0x9ac2_6023)); // smax x3, x1, x2
+        assert_eq!(m.regs[3], 0);
+        assert!(emulate_cssc(&mut m, 0x9ac2_6423)); // umax x3, x1, x2
+        assert_eq!(m.regs[3], u64::MAX);
+        assert!(emulate_cssc(&mut m, 0x9ac2_6823)); // smin x3, x1, x2
+        assert_eq!(m.regs[3], u64::MAX);
+        assert!(emulate_cssc(&mut m, 0x9ac2_6c23)); // umin x3, x1, x2
+        assert_eq!(m.regs[3], 0);
+
+        // 2. Register min/max (32-bit): ignore upper 32 bits of inputs, zero-extend output.
+        m.regs[1] = 0xaaaa_aaaa_8000_0000; // i32::MIN in low 32 bits
+        m.regs[2] = 0xbbbb_bbbb_0000_0007;
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x1ac2_6023)); // smax w3, w1, w2
+        assert_eq!(m.regs[3], 7);
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x1ac2_6423)); // umax w3, w1, w2
+        assert_eq!(m.regs[3], 0x8000_0000);
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x1ac2_6823)); // smin w3, w1, w2
+        assert_eq!(m.regs[3], 0x8000_0000);
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x1ac2_6c23)); // umin w3, w1, w2
+        assert_eq!(m.regs[3], 7);
+
+        // 3. Immediate min/max (64-bit & 32-bit): signed imm8 for SMAX/SMIN, unsigned imm8 for UMAX/UMIN.
+        m.regs[1] = (-200i64) as u64;
+        assert!(emulate_cssc(&mut m, 0x91c2_0023)); // smax x3, x1, #-128
+        assert_eq!(m.regs[3], (-128i64) as u64);
+        m.regs[1] = 100;
+        assert!(emulate_cssc(&mut m, 0x91c1_fc23)); // smax x3, x1, #127
+        assert_eq!(m.regs[3], 127);
+        m.regs[1] = 0xdead_beef_ffff_fffe; // -2 in W1
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x11c3_fc23)); // smax w3, w1, #-1
+        assert_eq!(m.regs[3], 0xffff_ffff);
+        m.regs[1] = 100;
+        assert!(emulate_cssc(&mut m, 0x91c7_fc23)); // umax x3, x1, #255
+        assert_eq!(m.regs[3], 255);
+        m.regs[1] = 0xdead_beef_0000_0000;
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x11c4_0423)); // umax w3, w1, #1
+        assert_eq!(m.regs[3], 1);
+        m.regs[1] = 50;
+        assert!(emulate_cssc(&mut m, 0x91ca_0023)); // smin x3, x1, #-128
+        assert_eq!(m.regs[3], (-128i64) as u64);
+        m.regs[1] = 0xdead_beef_0000_0000;
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x11cb_fc23)); // smin w3, w1, #-1
+        assert_eq!(m.regs[3], 0xffff_ffff);
+        m.regs[1] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x91cf_fc23)); // umin x3, x1, #255
+        assert_eq!(m.regs[3], 255);
+        m.regs[1] = 0xdead_beef_0000_0042;
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x11cc_0023)); // umin w3, w1, #0
+        assert_eq!(m.regs[3], 0);
+
+        // 4. Unary 1-source: ABS, CNT, CTZ (64-bit & 32-bit)
+        m.regs[1] = (-42i64) as u64;
+        assert!(emulate_cssc(&mut m, 0xdac0_2023)); // abs x3, x1
+        assert_eq!(m.regs[3], 42);
+        m.regs[1] = i64::MIN as u64;
+        assert!(emulate_cssc(&mut m, 0xdac0_2023)); // abs x3, x1 (i64::MIN wraps to i64::MIN)
+        assert_eq!(m.regs[3], i64::MIN as u64);
+        m.regs[1] = 0;
+        assert!(emulate_cssc(&mut m, 0xdac0_2023)); // abs x3, x1 (0)
+        assert_eq!(m.regs[3], 0);
+        m.regs[1] = 0xdead_beef_8000_0000; // i32::MIN in W1
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x5ac0_2023)); // abs w3, w1
+        assert_eq!(m.regs[3], 0x8000_0000);
+        m.regs[1] = 0xdead_beef_ffff_ff9c; // -100 in W1
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x5ac0_2023)); // abs w3, w1
+        assert_eq!(m.regs[3], 100);
+
+        m.regs[1] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0xdac0_1c23)); // cnt x3, x1
+        assert_eq!(m.regs[3], 64);
+        m.regs[1] = 0;
+        assert!(emulate_cssc(&mut m, 0xdac0_1c23)); // cnt x3, x1
+        assert_eq!(m.regs[3], 0);
+        m.regs[1] = 0xffff_ffff_0000_0055; // 4 ones in low 32 bits
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x5ac0_1c23)); // cnt w3, w1
+        assert_eq!(m.regs[3], 4);
+
+        m.regs[1] = 0;
+        assert!(emulate_cssc(&mut m, 0xdac0_1823)); // ctz x3, x1
+        assert_eq!(m.regs[3], 64);
+        m.regs[1] = 1u64 << 63;
+        assert!(emulate_cssc(&mut m, 0xdac0_1823)); // ctz x3, x1
+        assert_eq!(m.regs[3], 63);
+        m.regs[1] = 0xffff_ffff_0000_0000; // 0 in low 32 bits
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x5ac0_1823)); // ctz w3, w1
+        assert_eq!(m.regs[3], 32);
+        m.regs[1] = 0xdead_beef_0000_0080;
+        m.regs[3] = u64::MAX;
+        assert!(emulate_cssc(&mut m, 0x5ac0_1823)); // ctz w3, w1
+        assert_eq!(m.regs[3], 7);
+
+        // 5. Zero register handling: rd=31 is no-op write (pc += 4), rn=31 / rm=31 read as 0.
+        m.regs[1] = (-10i64) as u64;
+        m.regs[2] = (-20i64) as u64;
+        let regs_before = m.regs;
+        let pc_before = m.pc;
+        assert!(emulate_cssc(&mut m, 0x9ac2_603f)); // smax xzr, x1, x2
+        assert_eq!(m.regs, regs_before);
+        assert_eq!(m.pc, pc_before + 4);
+        assert!(emulate_cssc(&mut m, 0x91c3_ffff)); // smax xzr, xzr, #-1
+        assert_eq!(m.regs, regs_before);
+        assert!(emulate_cssc(&mut m, 0xdac0_203f)); // abs xzr, x1
+        assert_eq!(m.regs, regs_before);
+
+        assert!(emulate_cssc(&mut m, 0x9ac2_63e3)); // smax x3, xzr, x2 -> max(0, -20) = 0
+        assert_eq!(m.regs[3], 0);
+        assert!(emulate_cssc(&mut m, 0x9adf_6023)); // smax x3, x1, xzr -> max(-10, 0) = 0
+        assert_eq!(m.regs[3], 0);
+        assert!(emulate_cssc(&mut m, 0x91c3_ffe3)); // smax x3, xzr, #-1 -> max(0, -1) = 0
+        assert_eq!(m.regs[3], 0);
+        assert!(emulate_cssc(&mut m, 0xdac0_23e3)); // abs x3, xzr -> 0
+        assert_eq!(m.regs[3], 0);
+        assert!(emulate_cssc(&mut m, 0xdac0_1fe3)); // cnt x3, xzr -> 0
+        assert_eq!(m.regs[3], 0);
+        assert!(emulate_cssc(&mut m, 0xdac0_1be3)); // ctz x3, xzr -> 64
+        assert_eq!(m.regs[3], 64);
+        assert!(emulate_cssc(&mut m, 0x5ac0_1be3)); // ctz w3, wzr -> 32
+        assert_eq!(m.regs[3], 32);
+        assert_eq!(m.sp, 0xdead_beef_cafe_babe);
+        assert_eq!(m.pstate, 0x5000_0000);
+
+        // 6. Neighbor / non-CSSC encodings must be rejected without modifying registers or pc.
+        let pc_before = m.pc;
+        let regs_before = m.regs;
+        for non_cssc in [
+            0x9100_0020, // add x0, x1, #0
+            0x9180_0020, // addg
+            0x11d0_0000, // unallocated bits 21:20 != 00 in min/max imm
+            0x9ac2_3023, // pacga x3, x1, x2
+            0x9ac2_0823, // udiv x3, x1, x2
+            0x1ac0_7000, // unallocated 2-src opcode 011100
+            0xdac0_1023, // clz x3, x1
+            0xdac0_1423, // cls x3, x1
+            0xdac0_0023, // rbit x3, x1
+            0x5ac0_2400, // unallocated 1-src opcode 001001
+            0xdac1_0023, // pacia x3, x1 (opcode2 != 0)
+            0xd503_201f, // nop
+        ] {
+            assert!(!emulate_cssc(&mut m, non_cssc), "{non_cssc:#010x}");
+        }
+        assert_eq!(m.pc, pc_before);
+        assert_eq!(m.regs, regs_before);
     }
 }

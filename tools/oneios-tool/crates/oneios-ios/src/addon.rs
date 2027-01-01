@@ -31,6 +31,16 @@ pub const COMPAT_DYLIBS: [&str; 3] =
 /// The in-tree FairPlay daemon companion, not Apple's FairPlay executable.
 pub const FAIRPLAY_COMPAT_DYLIB: &str = "liboneios-fairplay.dylib";
 
+/// The in-tree on-device Anisette/ADI provider (+ fpdec), clean-room C + mbedTLS (no Apple bytes).
+pub const ANISETTE_DAEMON: &str = "oneios-anisetted";
+
+/// The in-tree on-device offline FairPlay IPA decryption daemon (`127.0.0.1:6968`, GPL-3.0-or-later, no Apple bytes).
+pub const FAIRPLAYD_DAEMON: &str = "oneios-fairplayd";
+
+fn is_daemon(name: &str) -> bool {
+    matches!(name, ANISETTE_DAEMON | FAIRPLAYD_DAEMON)
+}
+
 fn service_leaf(name: &str) -> bool {
     !name.is_empty()
         && name.len() < 48
@@ -301,9 +311,9 @@ fn check_patch(ledger: &serde_json::Value, path: &str, digest: &str) -> Result<(
     Ok(())
 }
 
-/// Both required release kernels, allowing either build at `kernel/` and the other at `kernel/<build>/`.
-/// Read the default's provenance, but never infer the required set from the directories that happen to exist:
-/// that would let an incomplete release omit a kernel and its authentication checks altogether.
+/// All required release kernels (`24A446`, `24B156`, and `24C69` when packaged at `kernel/24C69/`), allowing any
+/// supported build at `kernel/` and the others at `kernel/<build>/`. Read the default's provenance, and never infer the
+/// required base set (`24A446`, `24B156`) from directories that happen to exist.
 fn kernel_dirs(stage: &Path) -> Result<Vec<(String, PathBuf)>> {
     use std::fs;
     let kernel = stage.join("kernel");
@@ -317,21 +327,56 @@ fn kernel_dirs(stage: &Path) -> Result<Vec<(String, PathBuf)>> {
             .map(str::to_string)
             .with_context(|| format!("{}: missing kernel profile", path.display()))
     };
-    let profiles = [("24A446", "ios-27.0.1-24A446"), ("24B156", "ios-27.2.1-24B156")];
+    let required = [("24A446", "ios-27.0.1-24A446"), ("24B156", "ios-27.2.1-24B156")];
+    let optional = [("24C69", "ios-27.3-24C69")];
     let default_profile = read_profile(&kernel)?;
-    if !profiles.iter().any(|(_, profile)| *profile == default_profile) {
+    if !required.iter().chain(optional.iter()).any(|(_, profile)| *profile == default_profile) {
         bail!("unsupported default kernel profile {default_profile:?}");
     }
-    profiles
-        .into_iter()
-        .map(|(build, profile)| {
-            let dir = if profile == default_profile { kernel.clone() } else { kernel.join(build) };
+    let mut dirs = Vec::new();
+    for (build, profile) in required {
+        let dir = if profile == default_profile { kernel.clone() } else { kernel.join(build) };
+        if read_profile(&dir)? != profile {
+            bail!("{}: expected kernel profile {profile}", dir.display());
+        }
+        dirs.push((build.to_string(), dir));
+    }
+    for (build, profile) in optional {
+        let dir = if profile == default_profile { kernel.clone() } else { kernel.join(build) };
+        if profile == default_profile || dir.is_dir() {
             if read_profile(&dir)? != profile {
                 bail!("{}: expected kernel profile {profile}", dir.display());
             }
-            Ok((build.to_string(), dir))
-        })
-        .collect()
+            dirs.push((build.to_string(), dir));
+        }
+    }
+    Ok(dirs)
+}
+
+/// The kit build verifies its staged files against its archive. Compare those bytes with
+/// each unpacked runtime add-on too. A stale guest cache can have a perfectly valid CDHash.
+pub fn check_release_kit(stage: &Path, kit: &Path) -> Result<()> {
+    use std::fs;
+    let mut expected = Vec::new();
+    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
+        let path = if is_daemon(name) { kit.join(name) } else { kit.join("lib").join(name) };
+        let data = fs::read(&path).with_context(|| path.display().to_string())?;
+        if data.is_empty() {
+            bail!("{}: empty SAPD kit member", path.display());
+        }
+        expected.push((format!("addons/{name}"), data));
+    }
+    for (build, dir) in kernel_dirs(stage)? {
+        let path = dir.join("gpuaddon");
+        let blob = fs::read(&path).with_context(|| path.display().to_string())?;
+        let files = read_selected(&blob, |name, _| Ok(expected.iter().any(|(path, _)| path == name)))?;
+        for (name, data) in &expected {
+            if !files.iter().any(|(path, _, bytes)| path == name && bytes == data) {
+                bail!("{build}: {name} missing or differs from the verified SAPD kit");
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Read-only release validation; this neither installs add-ons nor changes guest policy.
@@ -350,7 +395,14 @@ pub fn check_release(stage: &Path, source: &Path) -> Result<()> {
         let record = (|| -> Result<serde_json::Value> {
             Ok(serde_json::from_slice(&fs::read(dir.join("xnu.macho.build.json"))?)?)
         })();
-        for patch in ["0118-fairplayiokit.patch", "0124-sapd-dyld-inject.patch"] {
+        for patch in [
+            "0118-fairplayiokit.patch",
+            "0124-sapd-dyld-inject.patch",
+            "0136-auth-store-amfi-inject.patch",
+            "0137-csops-entitlements-teamid.patch",
+            "0138-fairplay-pager.patch",
+            "0139-vm-apple-protect-decrypt-err.patch",
+        ] {
             let path = format!("kernel/patches/oneios-hosted/{patch}");
             let result = (|| -> Result<()> {
                 let ledger = record.as_ref().map_err(|e| anyhow!("invalid kernel record: {e:#}"))?;
@@ -368,7 +420,7 @@ pub fn check_release(stage: &Path, source: &Path) -> Result<()> {
             }
             Ok((read(&bytes)?, fs::read_to_string(dir.join("gpuaddon.cdhashes"))?))
         })();
-        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB]) {
+        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
             let result = bundle
                 .as_ref()
                 .map_err(|e| anyhow!("invalid add-on pair: {e:#}"))
@@ -409,15 +461,28 @@ pub fn merge(existing: &[AddonFile], added: &[AddonFile]) -> Result<Vec<AddonFil
     Ok(files)
 }
 
-/// `ios addon --merge ADDON --replace`: drop from `existing` every file whose path one of `added` brings, and with
-/// `whole_camera` every `camera/` file (hosted 0090's folder holds only the capture plug-in, so a rebuilt plug-in
-/// replaces all of it, stale names included). The names dropped, in order. Used to rebuild one component of a staged
-/// addon (Boot 15, 2026-12-06: a camera fix over the Metal + camera + sapd sidecar) without assembling it again.
+/// Extract the `addons/<Name>.bundle/` prefix if `path` is inside a guest plug-in bundle.
+fn addon_bundle_prefix(path: &str) -> Option<&str> {
+    let rest = path.strip_prefix("addons/")?;
+    let (dir, _) = rest.split_once('/')?;
+    if dir.ends_with(".bundle") && dir.len() > ".bundle".len() {
+        Some(&path[.."addons/".len() + dir.len() + 1])
+    } else {
+        None
+    }
+}
+
+/// `ios addon --merge ADDON --replace`: drop from `existing` every file whose path one of `added` brings, every stale
+/// member of any `addons/<Name>.bundle/` that `added` replaces (e.g. removing `libvulkan_freedreno.dylib` when
+/// switching from `metal2vulkan-rt` to `UniXNU/NativeMetal`), and with `whole_camera` every `camera/` file (hosted
+/// 0090's folder holds only the capture plug-in, so a rebuilt plug-in replaces all of it, stale names included).
 pub fn replace(existing: &mut Vec<AddonFile>, added: &[AddonFile], whole_camera: bool) -> Vec<String> {
     let new: BTreeSet<&str> = added.iter().map(|(name, _, _)| name.as_str()).collect();
+    let replaced_bundles: BTreeSet<&str> = added.iter().filter_map(|(name, _, _)| addon_bundle_prefix(name)).collect();
     let mut dropped = Vec::new();
     existing.retain(|(name, _, _)| {
-        let out = new.contains(name.as_str()) || (whole_camera && name.starts_with("camera/"));
+        let in_replaced_bundle = addon_bundle_prefix(name).is_some_and(|prefix| replaced_bundles.contains(prefix));
+        let out = new.contains(name.as_str()) || in_replaced_bundle || (whole_camera && name.starts_with("camera/"));
         if out {
             dropped.push(name.clone());
         }
@@ -471,17 +536,15 @@ pub fn service_tree_files(tree: &Path) -> Result<Vec<AddonFile>> {
 /// Read the 3 OneiOS compatibility shim dylibs (`liboneios-{appleid,activation,location}.dylib`) from `dir`
 /// for packing under `addons/` (hosted 0031). Every expected dylib must be present and carry a valid Mach-O
 /// code signature (verified via `oneios_tweaks::macho::describe`) so a partial or unsigned build fails loudly.
-/// The FairPlay companion is optional for older manual add-ons, but required for a normal release.
+/// The FairPlay companion, Anisette provider and offline FairPlay daemon are required in every add-on
+/// built from a normal compat directory (they are built by `build guest all` / `build guest compat`).
 pub fn compat_files(dir: &Path) -> Result<Vec<AddonFile>> {
-    let mut files = Vec::with_capacity(COMPAT_DYLIBS.len() + 1);
-    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB]) {
+    let mut files = Vec::with_capacity(COMPAT_DYLIBS.len() + 3);
+    for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
         let path = dir.join(name);
-        let data = match std::fs::read(&path) {
-            Err(e) if name == FAIRPLAY_COMPAT_DYLIB && e.kind() == std::io::ErrorKind::NotFound => continue,
-            result => result.with_context(|| {
-                format!("{}: cannot read compat dylib (run `oneios-tool build guest compat` first)", path.display())
-            })?,
-        };
+        let data = std::fs::read(&path).with_context(|| {
+            format!("{}: cannot read compat dylib (run `oneios-tool build guest compat` first)", path.display())
+        })?;
         let slices = oneios_tweaks::macho::describe(&data)
             .map_err(|e| anyhow!("{}: not a signed Mach-O: {e}", path.display()))?;
         if slices.is_empty() || slices.iter().any(|slice| slice.cdhash.is_empty()) {
@@ -566,19 +629,26 @@ mod tests {
         let patches = source.join("kernel/patches/oneios-hosted");
         fs::create_dir_all(&patches).unwrap();
         fs::create_dir_all(&secondary).unwrap();
-        let records: Vec<_> = ["0118-fairplayiokit.patch", "0124-sapd-dyld-inject.patch"]
-            .into_iter()
-            .map(|name| {
-                fs::write(patches.join(name), name).unwrap();
-                serde_json::json!({
-                    "path": format!("kernel/patches/oneios-hosted/{name}"),
-                    "sha256": format!("{:x}", sha2::Sha256::digest(name.as_bytes())),
-                })
+        let records: Vec<_> = [
+            "0118-fairplayiokit.patch",
+            "0124-sapd-dyld-inject.patch",
+            "0136-auth-store-amfi-inject.patch",
+            "0137-csops-entitlements-teamid.patch",
+            "0138-fairplay-pager.patch",
+            "0139-vm-apple-protect-decrypt-err.patch",
+        ]
+        .into_iter()
+        .map(|name| {
+            fs::write(patches.join(name), name).unwrap();
+            serde_json::json!({
+                "path": format!("kernel/patches/oneios-hosted/{name}"),
+                "sha256": format!("{:x}", sha2::Sha256::digest(name.as_bytes())),
             })
-            .collect();
+        })
+        .collect();
         let files: Vec<_> = COMPAT_DYLIBS
             .into_iter()
-            .chain([FAIRPLAY_COMPAT_DYLIB])
+            .chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON])
             .map(|name| file(&format!("addons/{name}"), &signed_macho(true)))
             .collect();
         let bytes = pack(&files).unwrap();
@@ -593,6 +663,14 @@ mod tests {
             fs::write(dir.join("gpuaddon.cdhashes"), &ledger).unwrap();
         }
         assert!(check_release(&stage, &source).is_ok());
+        let kit = root.join("kit");
+        fs::create_dir_all(kit.join("lib")).unwrap();
+        for (path, _, data) in &files {
+            let name = path.strip_prefix("addons/").unwrap();
+            let dir = if is_daemon(name) { kit.clone() } else { kit.join("lib") };
+            fs::write(dir.join(name), data).unwrap();
+        }
+        assert!(check_release_kit(&stage, &kit).is_ok());
         // A genuine archive and an intact list from another build are not interchangeable.
         let mut other = files.clone();
         let signature_id = b"org.oneios.test.oneios-init";
@@ -601,7 +679,14 @@ mod tests {
         assert_ne!(cdhashes(&other), ledger);
         fs::write(secondary.join("gpuaddon"), pack(&other).unwrap()).unwrap();
         assert!(check_release(&stage, &source).is_err());
+        // Its own matching ledger passes the standalone check, but the new kit still disagrees.
+        fs::write(secondary.join("gpuaddon.cdhashes"), cdhashes(&other)).unwrap();
+        assert!(check_release(&stage, &source).is_ok());
+        let mismatch = check_release_kit(&stage, &kit).unwrap_err().to_string();
+        assert!(mismatch.contains("24B156: addons/liboneios-appleid.dylib"), "{mismatch}");
+        fs::write(secondary.join("gpuaddon.cdhashes"), &ledger).unwrap();
         fs::write(secondary.join("gpuaddon"), pack(&files[..files.len() - 1]).unwrap()).unwrap();
+        assert!(check_release_kit(&stage, &kit).is_err());
         assert!(check_release(&stage, &source).is_err());
         fs::write(secondary.join("gpuaddon"), b"mock").unwrap();
         assert!(check_release(&stage, &source).is_err());
@@ -726,6 +811,27 @@ mod tests {
         let new_gpu = file("addons/NativeAdrenoMetal.publish", b"2\n");
         assert_eq!(replace(&mut files, &[new_gpu], false), ["addons/NativeAdrenoMetal.publish"]);
         assert!(files.contains(&inject) && files.len() == 2);
+        // replacing a Metal bundle drops stale bundle members (e.g. libvulkan_freedreno.dylib when upgrading to UniXNU/NativeMetal)
+        let mut files = vec![
+            file("addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"old-m2v"),
+            file("addons/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib", b"stale-turnip"),
+            file("addons/NativeAdrenoMetal.bundle/Info.plist", b"old-plist"),
+            inject.clone(),
+        ];
+        let replacement = vec![
+            file("addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal", b"new-nativemetal"),
+            file("addons/NativeAdrenoMetal.bundle/Info.plist", b"new-plist"),
+        ];
+        let dropped = replace(&mut files, &replacement, false);
+        assert_eq!(
+            dropped,
+            [
+                "addons/NativeAdrenoMetal.bundle/NativeAdrenoMetal",
+                "addons/NativeAdrenoMetal.bundle/libvulkan_freedreno.dylib",
+                "addons/NativeAdrenoMetal.bundle/Info.plist",
+            ]
+        );
+        assert_eq!(files, [inject]);
     }
 
     #[test]
@@ -797,7 +903,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let dylib = signed_macho(true);
         let expected_cdhash = oneios_tweaks::macho::describe(&dylib).unwrap()[0].cdhash.clone();
-        for name in COMPAT_DYLIBS {
+        for name in COMPAT_DYLIBS.into_iter().chain([FAIRPLAY_COMPAT_DYLIB, ANISETTE_DAEMON, FAIRPLAYD_DAEMON]) {
             std::fs::write(dir.join(name), &dylib).unwrap();
         }
         let files = compat_files(&dir).unwrap();
@@ -807,6 +913,9 @@ mod tests {
                 ("addons/liboneios-appleid.dylib", 0o755),
                 ("addons/liboneios-activation.dylib", 0o755),
                 ("addons/liboneios-location.dylib", 0o755),
+                ("addons/liboneios-fairplay.dylib", 0o755),
+                ("addons/oneios-anisetted", 0o755),
+                ("addons/oneios-fairplayd", 0o755),
             ]
         );
         let hashes = cdhashes(&files);
@@ -815,15 +924,13 @@ mod tests {
             format!(
                 "{expected_cdhash} addons/liboneios-appleid.dylib\n\
                  {expected_cdhash} addons/liboneios-activation.dylib\n\
-                 {expected_cdhash} addons/liboneios-location.dylib\n"
+                 {expected_cdhash} addons/liboneios-location.dylib\n\
+                 {expected_cdhash} addons/liboneios-fairplay.dylib\n\
+                 {expected_cdhash} addons/oneios-anisetted\n\
+                 {expected_cdhash} addons/oneios-fairplayd\n"
             )
         );
         let fairplay = dir.join(FAIRPLAY_COMPAT_DYLIB);
-        std::fs::write(&fairplay, &dylib).unwrap();
-        let files = compat_files(&dir).unwrap();
-        let companion = format!("addons/{FAIRPLAY_COMPAT_DYLIB}");
-        assert!(files.iter().any(|(name, mode, _)| name == &companion && *mode == 0o755));
-        assert!(cdhashes(&files).contains(&format!("{expected_cdhash} {companion}\n")));
         std::fs::write(&fairplay, b"not a signed Mach-O").unwrap();
         assert!(compat_files(&dir).is_err());
         std::fs::remove_file(&fairplay).unwrap();

@@ -19,6 +19,9 @@ use anyhow::{anyhow, Context, Result};
 
 use crate::kit::{main_with, KitIo, KitSource};
 
+/// The most a small text (a checksum line, the release list) may be: 100 releases of JSON stay well below it.
+const GET_LIMIT: u64 = 8 << 20;
+
 /// The phone's [`KitIo`].
 pub struct TransferIo;
 
@@ -77,6 +80,12 @@ impl KitIo for TransferIo {
         }
     }
 
+    // The release list is the GitHub API's generated JSON: its HEAD can come without a Content-Length, which the
+    // default `get` (a sized, ranged `Source`) refuses ("no Content-Length", issue #375). One plain GET needs none.
+    fn get(&self, url: &str) -> Result<Vec<u8>> {
+        oneios_image::transfer::Source::get_whole(url, GET_LIMIT).map_err(|e| anyhow!("{e}"))
+    }
+
     fn zstd(&self, path: &Path) -> Result<Box<dyn Read>> {
         let file = std::fs::File::open(path).with_context(|| format!("open {}", path.display()))?;
         let decoder = ruzstd::decoding::StreamingDecoder::new(std::io::BufReader::new(file))
@@ -131,6 +140,19 @@ mod tests {
         std::fs::write(&path, b"this is not a zstd frame").unwrap();
         let err = TransferIo.zstd(&path).err().expect("a plain file is not a zstd stream");
         assert!(err.to_string().contains("kit.tar.zst"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A small text is read whole without a size up front (the release list's HEAD may carry none, #375).
+    #[test]
+    fn a_small_text_is_read_whole_and_a_larger_one_is_refused() {
+        let dir = temp("get");
+        let path = dir.join("releases.json");
+        std::fs::write(&path, b"[{\"tag_name\":\"sapd-kit-0.1.93\"}]").unwrap();
+        let got = TransferIo.get(&path.to_string_lossy()).unwrap();
+        assert_eq!(got, b"[{\"tag_name\":\"sapd-kit-0.1.93\"}]");
+        let err = oneios_image::transfer::Source::get_whole(&path.to_string_lossy(), 4).err().expect("over the limit");
+        assert!(err.contains("more than 4 bytes"), "{err}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

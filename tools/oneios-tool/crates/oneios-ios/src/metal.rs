@@ -3292,6 +3292,9 @@ mod tests {
             ("liboneios-appleid.dylib", "org.oneios.compat.appleid"),
             ("liboneios-activation.dylib", "org.oneios.compat.activation"),
             ("liboneios-location.dylib", "org.oneios.compat.location"),
+            ("liboneios-fairplay.dylib", "org.oneios.compat.fairplay"),
+            ("oneios-anisetted", "org.oneios.anisetted"),
+            ("oneios-fairplayd", "org.oneios.fairplayd"),
         ] {
             let bytes = make_signed(id);
             let cd = oneios_tweaks::macho::describe(&bytes).unwrap()[0].cdhash.clone();
@@ -3308,6 +3311,9 @@ mod tests {
                 ("addons/liboneios-appleid.dylib", 0o755),
                 ("addons/liboneios-activation.dylib", 0o755),
                 ("addons/liboneios-location.dylib", 0o755),
+                ("addons/liboneios-fairplay.dylib", 0o755),
+                ("addons/oneios-anisetted", 0o755),
+                ("addons/oneios-fairplayd", 0o755),
             ]
         );
         assert_eq!(std::fs::read_to_string(dir.join("compat.gpuaddon.cdhashes")).unwrap(), expected_hashes);

@@ -27,6 +27,10 @@ bool is_setup_url(NSURL *url) {
   return [url.scheme.lowercaseString isEqualToString:@"https"] && oneios_is_icloud_setup_host_c(url.host.UTF8String);
 }
 
+bool is_gsa_url(NSURL *url) {
+  return [url.scheme.lowercaseString isEqualToString:@"https"] && oneios_is_gsa_host_c(url.host.UTF8String);
+}
+
 // The requests that trade the sign-in token for an iCloud one.
 BOOL is_token_exchange(NSURL *url) {
   NSArray *names = @[ @"login", @"loginDelegates", @"login_or_create_account" ];
@@ -38,6 +42,8 @@ NSDictionary<NSString *, NSString *> *icloud_identity() {
   NSDictionary<NSString *, NSString *> *gsa = oneios_gsa_identity_headers();
   if (!gsa) return nil;
   NSMutableDictionary *identity = [gsa mutableCopy];
+  // iCloud token exchange carries a NAC signature from sapd, so keep sapd's serial when available.
+  if (NSString *nacSerial = oneios_signin_machine()[@"serial"]) identity[@"X-Apple-I-SRL-NO"] = nacSerial;
   NSString *device = gsa[@"X-Mme-Device-Id"];
   for (NSString *key in @[ @"Device-UDID", @"X-Client-UDID", @"X-Apple-Device-Id" ]) identity[key] = device;
   NSString *password = gsa[@"X-Apple-I-MD"], *machine = gsa[@"X-Apple-I-MD-M"];
@@ -124,19 +130,27 @@ void hook_page_headers(id self, SEL _cmd, id session, NSURLSessionTask *task, id
                        headers_or_request_block done) {
   auto orig = reinterpret_cast<void (*)(id, SEL, id, id, id, headers_or_request_block)>(g_orig_page_headers);
   NSURL *url = task.currentRequest.URL ?: task.originalRequest.URL;
-  if (!done || !is_setup_url(url)) {
+  BOOL setup = is_setup_url(url);
+  BOOL gsa = !setup && is_gsa_url(url);
+  if (!done || (!setup && !gsa)) {
     orig(self, _cmd, session, task, response, done);
     return;
   }
   const long status = [response isKindOfClass:[NSHTTPURLResponse class]] ? static_cast<long>([response statusCode]) : 0;
   orig(self, _cmd, session, task, response, ^(BOOL proceed, NSDictionary *headers, NSURLRequest *other) {
     // With another request in its place (a changed host) the headers come in a later call.
-    NSDictionary *identity = proceed && !other ? icloud_identity() : nil;
-    oneios_signin_note([NSString stringWithFormat:@"iCloud page: %@ %ld, headers %d, provider's machine %d",
-                                                  status ? @"answered" : @"first request", status, proceed,
-                                                  identity != nil]);
-    NSArray *required = [required_keys(NO)
-        arrayByAddingObjectsFromArray:@[ @"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO" ]];
+    NSDictionary *identity = proceed && !other ? (setup ? icloud_identity() : oneios_gsa_identity_headers()) : nil;
+    if (setup) {
+      oneios_signin_note([NSString stringWithFormat:@"iCloud page: %@ %ld, headers %d, provider's machine %d",
+                                                    status ? @"answered" : @"first request", status, proceed,
+                                                    identity != nil]);
+    }
+    NSArray *base = setup ? required_keys(NO)
+                          : @[
+                              @"X-MMe-Client-Info", @"X-Mme-Device-Id", @"X-Apple-I-Provisioning-Device-Id",
+                              @"X-Apple-I-MD-LU"
+                            ];
+    NSArray *required = [base arrayByAddingObjectsFromArray:@[ @"X-Apple-I-MD", @"X-Apple-I-MD-M", @"X-Apple-I-MD-RINFO" ]];
     done(proceed, identity ? oneios_identity_aligned_fields(headers, identity, required) : headers, other);
   });
 }

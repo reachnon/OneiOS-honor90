@@ -109,9 +109,10 @@ fn prepare(config: &Config, local_ns: bool) -> io::Result<Option<Session>> {
         .arg("--root")
         .arg(&root)
         .arg("--out")
-        .arg(&out)
-        .arg("--runtime")
-        .arg(&config.runtime);
+        .arg(&out);
+    if !local_ns || kit.is_none() {
+        cmd.arg("--runtime").arg(&config.runtime);
+    }
     if let Some(kit) = &kit {
         cmd.arg("--kit").arg(kit);
     }
@@ -137,19 +138,20 @@ fn prepare(config: &Config, local_ns: bool) -> io::Result<Option<Session>> {
     session.bind(&out.join("launchd.plist"), &cache)?;
     let has_sapd = out.join("payload/sapd-ios").is_file();
     let has_anisette = out.join("payload/oneios-anisetted").is_file();
-    let has_nac = out.join("payload/sapd-home/fp-engines/AOSKit_x86_64").is_file()
-        || out.join("payload/sapd-home/fp-engines/AOSKit_x86_64.zlib").is_file()
-        || out.join("payload/sapd-home/fp-engines/AppleAccount_26A434").is_file();
+    let has_fairplayd = out.join("payload/oneios-fairplayd").is_file();
+    let nac_state = nac_engines_state(&out.join("payload/sapd-home/fp-engines"));
     if has_sapd && has_anisette {
         logi!(
-            "ikernel: sapd: {}: org.oneios.sapd ({}), com.oneios.anisetted (127.0.0.1:6969) and compat shims mounted read-only",
+            "ikernel: sapd: {}: org.oneios.sapd ({}), com.oneios.anisetted (127.0.0.1:6969), {}and compat shims mounted read-only",
             reply.trim(),
-            if has_nac { "SAP + NAC ready" } else { "SAP only, no NAC slice" }
+            nac_state,
+            if has_fairplayd { "com.oneios.fairplayd (127.0.0.1:6968), " } else { "" },
         );
     } else if has_anisette {
         logi!(
-            "ikernel: sapd: {}: com.oneios.anisetted (127.0.0.1:6969) and compat shims mounted read-only (no sapd-ios)",
-            reply.trim()
+            "ikernel: sapd: {}: com.oneios.anisetted (127.0.0.1:6969), {}and compat shims mounted read-only (no sapd-ios)",
+            reply.trim(),
+            if has_fairplayd { "com.oneios.fairplayd (127.0.0.1:6968), " } else { "" },
         );
     } else {
         logi!(
@@ -158,6 +160,19 @@ fn prepare(config: &Config, local_ns: bool) -> io::Result<Option<Session>> {
         );
     }
     Ok(Some(session))
+}
+
+/// The NAC engine readiness line: the kit fetch stages both the x86-64 AOSKit slice and the
+/// arm64 AppleAccount engine, so a staged kit should report `SAP + NAC ready`.
+fn nac_engines_state(engines: &Path) -> &'static str {
+    let aoskit = engines.join("AOSKit_x86_64").is_file() || engines.join("AOSKit_x86_64.zlib").is_file();
+    let apple_account = engines.join("AppleAccount_26A434").is_file();
+    match (aoskit, apple_account) {
+        (true, true) => "SAP + NAC ready (AOSKit + AppleAccount)",
+        (true, false) => "SAP + NAC ready (AOSKit only)",
+        (false, true) => "SAP + NAC ready (AppleAccount only)",
+        (false, false) => "SAP only, no NAC slice",
+    }
 }
 
 fn ensure_guest_state_dir(oneios_dir: &Path, name: &str) -> io::Result<()> {
@@ -330,6 +345,21 @@ mod tests {
         fs::write(image.join("overlay/userland/sapd/oneios/enabled/sapd"), b"").unwrap();
         assert!(has_any_source(&image, None, &runtime));
         fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn nac_engines_state_reports_both_slices_when_present() {
+        let dir = std::env::temp_dir().join(format!("xh-sapd-nac-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert_eq!(nac_engines_state(&dir), "SAP only, no NAC slice");
+        fs::write(dir.join("AOSKit_x86_64.zlib"), b"aos").unwrap();
+        assert_eq!(nac_engines_state(&dir), "SAP + NAC ready (AOSKit only)");
+        fs::write(dir.join("AppleAccount_26A434"), b"aa").unwrap();
+        assert_eq!(nac_engines_state(&dir), "SAP + NAC ready (AOSKit + AppleAccount)");
+        fs::remove_file(dir.join("AOSKit_x86_64.zlib")).unwrap();
+        assert_eq!(nac_engines_state(&dir), "SAP + NAC ready (AppleAccount only)");
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

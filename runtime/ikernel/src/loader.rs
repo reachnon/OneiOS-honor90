@@ -1540,6 +1540,103 @@ fn macho_header(fd: c_int, guest_path: &CStr, filetype: u32, file_size: u64) -> 
     macho::commands_in_file(header.sizeofcmds, limit).then_some((base, limit, header))
 }
 
+/// The FairPlay encryption range of a Mach-O slice (`LC_ENCRYPTION_INFO` / `LC_ENCRYPTION_INFO_64`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FairPlayEncryption {
+    cryptoff: u32,
+    cryptsize: u32,
+    cryptid: u32,
+    /// Offset of the `cryptid` u32 field inside the command table (command table starts after the 32-byte header).
+    cryptid_field_off: u32,
+}
+
+/// Returns the FairPlay-encrypted range if the Mach-O command table contains
+/// `LC_ENCRYPTION_INFO` (`0x21`) or `LC_ENCRYPTION_INFO_64` (`0x2c`) with `cryptid != 0` and
+/// `cryptsize != 0`. Native `iKernel` decrypts the range from per-page keys registered through
+/// `/dev/oneios_fp` (`fairplay_keys`); without keys, callers fail cleanly (`ENOEXEC`) rather than
+/// mapping ciphertext into executable guest memory.
+fn find_fairplay_encryption(cmds: &[u8], ncmds: u32, sizeofcmds: u32) -> Option<FairPlayEncryption> {
+    let mut off: u32 = 0;
+    for _ in 0..ncmds {
+        let mut cmd = 0u32;
+        let size = macho::command_at(cmds, sizeofcmds, off, &mut cmd);
+        if size == 0 {
+            break;
+        }
+        let min_sz = match cmd {
+            0x21 => 20, // LC_ENCRYPTION_INFO
+            0x2c => 24, // LC_ENCRYPTION_INFO_64
+            _ => 0,
+        };
+        if min_sz != 0 && size >= min_sz {
+            let c = &cmds[off as usize..(off + size) as usize];
+            let cryptoff = rd_u32(&c[8..]);
+            let cryptsize = rd_u32(&c[12..]);
+            let cryptid = rd_u32(&c[16..]);
+            if cryptid != 0 && cryptsize != 0 {
+                return Some(FairPlayEncryption {
+                    cryptoff,
+                    cryptsize,
+                    cryptid,
+                    cryptid_field_off: macho::kHeaderSize + off + 16,
+                });
+            }
+        }
+        off += size;
+    }
+    None
+}
+
+/// Cryptid (non-zero) of the FairPlay-encrypted range, if any.
+fn find_fairplay_cryptid(cmds: &[u8], ncmds: u32, sizeofcmds: u32) -> Option<u32> {
+    find_fairplay_encryption(cmds, ncmds, sizeofcmds).map(|e| e.cryptid)
+}
+
+/// Decrypts the FairPlay-encrypted pages of one mapped slice segment.
+///
+/// `vmaddr` is the writable guest mapping of the slice segment whose file range is
+/// `[fileoff, fileoff + filesize)` relative to the slice start (`cryptoff` is relative to the slice
+/// too). Returns the number of pages decrypted, or an error when a page cannot be decrypted.
+///
+/// SAFETY: `vmaddr` must be a writable mapping of `filesize` bytes of the slice at `vmaddr`.
+unsafe fn decrypt_fairplay_segment(
+    keys: &crate::fairplay_keys::KeySet,
+    vmaddr: u64,
+    fileoff: u64,
+    filesize: u64,
+) -> Result<u64, c_int> {
+    let crypt_start = u64::from(keys.cryptoff);
+    let crypt_end = crypt_start + u64::from(keys.cryptsize);
+    let seg_start = fileoff;
+    let seg_end = fileoff + filesize;
+    let lo = crypt_start.max(seg_start);
+    let hi = crypt_end.min(seg_end);
+    if hi <= lo {
+        return Ok(0);
+    }
+    let first = ((lo - crypt_start) >> 12) as u32;
+    let last = ((hi - crypt_start - 1) >> 12) as u32;
+    let mut decrypted = 0u64;
+    for page in first..=last {
+        let page_slice_off = crypt_start + u64::from(page) * u64::from(crate::fairplay_keys::PAGE_SIZE);
+        if page_slice_off < seg_start || page_slice_off + u64::from(crate::fairplay_keys::PAGE_SIZE) > seg_end {
+            return Err(8); // ENOEXEC: encrypted page not wholly mapped by a segment
+        }
+        let rel = (page_slice_off - seg_start) as usize;
+        let ptr = (vmaddr as *mut u8).add(rel);
+        let mut ct = [0u8; crate::fairplay_keys::PAGE_SIZE as usize];
+        // SAFETY: rel..rel+4096 lies inside the writable mapping of filesize bytes.
+        unsafe { ptr::copy_nonoverlapping(ptr, ct.as_mut_ptr(), ct.len()) };
+        let Some(plain) = keys.decrypt_page(page, &ct) else {
+            return Err(8);
+        };
+        // SAFETY: as above; writes decrypted plaintext into the private mapping.
+        unsafe { ptr::copy_nonoverlapping(plain.as_ptr(), ptr, plain.len()) };
+        decrypted += 1;
+    }
+    Ok(decrypted)
+}
+
 // 24C69's bluetoothd platform feature check for Spatial Audio (feature 1)
 // verifies isPhone() and then rejects ControllerChipset outside [12, 2000),
 // [3000, 4000), and [5000, 6000). Virtual HCI mode (vsc_empty) selects
@@ -1602,6 +1699,43 @@ fn guard_smart_routing_support(text: &mut [u32]) -> bool {
     true
 }
 
+// Voice Memos still selects its spatial recorder after the device-tree fix on
+// V54/24C69. Its four-mic mode fails with CaptureSessionRecorderError Code=5
+// on the duplicated mono DigitalMic input. Keep the fallback local to this app.
+fn voice_memos_capture_target(path: &CStr, id: &identity::Identity) -> bool {
+    path == c"/Applications/VoiceMemos.app/VoiceMemos" && id.machine() == c"iPhone18,2" && id.os_build() == c"24C69"
+}
+
+const VOICE_MEMOS_CAPTURE_24C69: [u8; 32] = [
+    0x13, 0x57, 0xa6, 0xbc, 0x8c, 0xc7, 0xfe, 0xec, 0x07, 0xe4, 0xc0, 0x42, 0xbe, 0x47, 0x0d, 0x2b, 0x0c, 0x26, 0x4b,
+    0x5f, 0x97, 0xb4, 0x3e, 0x3d, 0x13, 0x43, 0x62, 0x50, 0x7f, 0xc1, 0xb4, 0x5e,
+];
+
+fn guard_voice_memos_spatial_capture(text: &mut [u32], expected: &[u8; 32]) -> bool {
+    use sha2::{Digest, Sha256};
+    // _RCSpatialAudioCaptureIsAvailable in VMAudioService's preference and
+    // session setup methods. Each pair gives the call and preceding word count.
+    const SITES: [(usize, usize); 2] = [(0x8918c / 4, 3), (0x89b58 / 4, 2)];
+    let mut hash = Sha256::new();
+    for (call, preceding) in SITES {
+        let start = call - preceding;
+        let Some(window) = text.get(start..start + 5) else { return false };
+        for word in window {
+            hash.update(word.to_le_bytes());
+        }
+    }
+    // Validate both windows before changing either decision in the private mapping.
+    if &hash.finalize()[..] != expected {
+        return false;
+    }
+    for (call, _) in SITES {
+        text[call] = 0x52800000; // mov w0, #0
+        let site = text.as_ptr() as u64 + (call * 4) as u64;
+        clear_cache(site, site + 4);
+    }
+    true
+}
+
 fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     let mut host = [0u8; path::kMax];
     let mut canonical = [0u8; path::kMax];
@@ -1646,6 +1780,55 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
         unsafe { libc::close(fd) };
         return 8;
     }
+    let fairplay_enc = find_fairplay_encryption(&cmds, ncmds, sizeofcmds);
+    let mut fairplay_keys: Option<crate::fairplay_keys::KeySet> = None;
+    if let Some(enc) = fairplay_enc {
+        let file_size = st.st_size.max(0) as u64;
+        let slice_ok = enc.cryptid == 1
+            && enc.cryptoff & 4095 == 0
+            && enc.cryptsize & 4095 == 0
+            && enc.cryptsize != 0
+            && u64::from(enc.cryptoff) <= limit
+            && u64::from(enc.cryptsize) <= limit - u64::from(enc.cryptoff);
+        let dev = trap::volume_dev(cbuf(&host)) as u32;
+        let keys = if slice_ok {
+            crate::fairplay_keys::lookup_slice(
+                dev,
+                st.st_ino as u64,
+                file_size,
+                base,
+                header.cputype,
+                header.cpusubtype,
+            )
+            .filter(|k| {
+                k.cryptoff == enc.cryptoff && k.cryptsize == enc.cryptsize && k.page_count == enc.cryptsize / 4096
+            })
+        } else {
+            None
+        };
+        match keys {
+            Some(k) => {
+                ilog!(
+                    kLoad,
+                    "fairplay: %s decrypting %u pages (cryptoff=%u slice=%#llx)",
+                    guest_path.as_ptr(),
+                    k.page_count,
+                    enc.cryptoff,
+                    base as c_ulonglong
+                );
+                fairplay_keys = Some(k);
+            }
+            None => {
+                logf!(
+                    "ikernel: loader: %s is FairPlay-encrypted (cryptid=%u); cannot execute without decryption (no registered /dev/oneios_fp keys or slice mismatch)",
+                    guest_path.as_ptr(),
+                    enc.cryptid as libc::c_uint
+                );
+                unsafe { libc::close(fd) };
+                return 8; // ENOEXEC
+            }
+        }
+    }
     let mut mh: u64 = 0;
     let mut entry: u64 = 0;
     let mut image = Image::default();
@@ -1689,6 +1872,7 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     }
     let mut off: u32 = 0;
     let mut prefetch_left = readahead::EXE_BUDGET;
+    let mut fairplay_decrypted: u64 = 0;
     for _ in 0..ncmds {
         let mut cmd = 0u32;
         let size = macho::command_at(&cmds, sizeofcmds, off, &mut cmd);
@@ -1765,6 +1949,16 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                             ptr::write_bytes((vmaddr + filesize) as *mut u8, 0, (mapped - filesize) as usize);
                         }
                     }
+                    if let Some(keys) = fairplay_keys.as_ref() {
+                        // SAFETY: r is the writable private mapping of this segment (filesize bytes of the slice).
+                        match unsafe { decrypt_fairplay_segment(keys, r as u64, fileoff, filesize) } {
+                            Ok(pages) => fairplay_decrypted += pages,
+                            Err(e) => {
+                                unsafe { libc::close(fd) };
+                                return e;
+                            }
+                        }
+                    }
                     if (initprot & 4) != 0 {
                         static DYLD: std::sync::OnceLock<LinkerIndex> = std::sync::OnceLock::new();
                         let fast = filetype == 7 && dyld_tramp != 0;
@@ -1797,6 +1991,14 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                                     "ikernel: bt: enabled AirPods Smart Routing Phase 3 for single-IDS HSA2 session (24C69)"
                                 );
                             }
+                        }
+                        if filetype == 2
+                            && fileoff == 0
+                            && vmaddr == 0x100000000
+                            && voice_memos_capture_target(guest_path, identity::get())
+                            && guard_voice_memos_spatial_capture(text, &VOICE_MEMOS_CAPTURE_24C69)
+                        {
+                            logf!("ikernel: audio: VoiceMemos spatial capture unavailable (24C69)");
                         }
                         let candidates = if LinkerIndex::eligible(filetype, cbuf(&host)) {
                             LinkerIndex::candidates(&DYLD, LinkerSegment::new(&st, base + fileoff, filesize), text)
@@ -1893,6 +2095,17 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     }
     // SAFETY: closes fd owned by this function.
     unsafe { libc::close(fd) };
+    if let Some(keys) = fairplay_keys.as_ref() {
+        if fairplay_decrypted != u64::from(keys.page_count) {
+            logf!(
+                "ikernel: loader: %s FairPlay decrypted %llu of %u registered pages; refusing image",
+                guest_path.as_ptr(),
+                fairplay_decrypted as c_ulonglong,
+                keys.page_count
+            );
+            return 8; // ENOEXEC
+        }
+    }
     if mh == 0 {
         return 8;
     }
@@ -2403,5 +2616,131 @@ mod tests {
         register_file(0x1_0000_0001, 42, c"/usr/lib/dyld");
         assert_eq!(known_path(0x0000_0001, 42), Some(c"/usr/lib/dyld"));
         assert_eq!(known_path(0x0000_0001, 43), None);
+    }
+
+    #[test]
+    fn fairplay_encryption_command_and_registered_pages_decrypt() {
+        // LC_ENCRYPTION_INFO_64 with cryptoff=0x1000, cryptsize=0x2000 (2 pages), cryptid=1.
+        let mut cmds = Vec::new();
+        cmds.extend_from_slice(&0x2cu32.to_le_bytes());
+        cmds.extend_from_slice(&24u32.to_le_bytes());
+        cmds.extend_from_slice(&0x1000u32.to_le_bytes());
+        cmds.extend_from_slice(&0x2000u32.to_le_bytes());
+        cmds.extend_from_slice(&1u32.to_le_bytes());
+        cmds.extend_from_slice(&0u32.to_le_bytes());
+        let enc = find_fairplay_encryption(&cmds, 1, cmds.len() as u32).unwrap();
+        assert_eq!((enc.cryptoff, enc.cryptsize, enc.cryptid), (0x1000, 0x2000, 1));
+        assert_eq!(enc.cryptid_field_off, macho::kHeaderSize + 16);
+        assert_eq!(find_fairplay_cryptid(&cmds, 1, cmds.len() as u32), Some(1));
+
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        crate::fairplay_keys::init_shm();
+        crate::fairplay_keys::flush_all();
+
+        let work16: [u8; 16] = [0x5a; 16];
+        let mut records = Vec::new();
+        let mut ciphertext = Vec::new();
+        let mut plaintext = Vec::new();
+        for page in 0..2u64 {
+            let page_off = 0x1000 + page * 0x1000;
+            let wrapped: [u8; 16] = core::array::from_fn(|i| (page as u8) * 0x10 + i as u8 + 1);
+            let iv: [u8; 16] = core::array::from_fn(|i| (page as u8) * 0x20 + i as u8 + 3);
+            let mut pt = [0u8; 0x1000];
+            for (i, b) in pt.iter_mut().enumerate() {
+                *b = (i as u8).wrapping_mul(13).wrapping_add(page as u8 * 7 + 1);
+            }
+            let key = crate::fairplay_keys::derive_page_key(&wrapped, page_off, &work16);
+            let ct = crate::fairplay_keys::aes128_cbc_encrypt_page_for_test(&key, &iv, &pt);
+            records.extend_from_slice(&wrapped);
+            records.extend_from_slice(&iv);
+            ciphertext.extend_from_slice(&ct);
+            plaintext.extend_from_slice(&pt);
+        }
+        let req = crate::fairplay_keys::RegReq {
+            magic: crate::fairplay_keys::ABI_MAGIC,
+            version: crate::fairplay_keys::ABI_VERSION,
+            flags: crate::fairplay_keys::FLAG_REPLACE,
+            dev: 0x77,
+            ino: 1234,
+            file_size: 0x3000,
+            slice_offset: 0,
+            cpu_type: macho::kCpuTypeArm64,
+            cpu_subtype: 2,
+            cryptoff: 0x1000,
+            cryptsize: 0x2000,
+            page_count: 2,
+            reserved0: 0,
+            work16,
+            records_user_addr: 1,
+            records_bytes: records.len() as u64,
+        };
+        crate::fairplay_keys::register_req_for_test(&req, &records).unwrap();
+        let keys = crate::fairplay_keys::lookup_slice(0x77, 1234, 0x3000, 0, macho::kCpuTypeArm64, 2)
+            .expect("registered keyset");
+        let mut image = vec![0u8; 0x3000];
+        image[0x1000..0x3000].copy_from_slice(&ciphertext);
+        let pages =
+            unsafe { decrypt_fairplay_segment(&keys, image.as_mut_ptr() as u64, 0, image.len() as u64) }.unwrap();
+        assert_eq!(pages, 2);
+        assert_eq!(&image[0x1000..0x3000], &plaintext[..]);
+        assert!(crate::fairplay_keys::lookup_slice(0x77, 1234, 0x3000, 0x4000, macho::kCpuTypeArm64, 2).is_none());
+        assert!(crate::fairplay_keys::lookup_slice(0x77, 1234, 0x3001, 0, macho::kCpuTypeArm64, 2).is_none());
+        crate::fairplay_keys::flush_all();
+    }
+
+    #[test]
+    fn voice_memos_spatial_capture_only_targets_the_v54_system_app() {
+        let app = c"/Applications/VoiceMemos.app/VoiceMemos";
+        let mut id = identity::Identity::new();
+        copy_cstr(&mut id.machine, b"iPhone18,2");
+        assert!(!voice_memos_capture_target(app, &id));
+        copy_cstr(&mut id.os_build, b"24C69");
+        assert!(voice_memos_capture_target(app, &id));
+        assert!(!voice_memos_capture_target(c"/tmp/VoiceMemos.app/VoiceMemos", &id));
+        assert!(!voice_memos_capture_target(c"/Applications/VoiceMemos.app/VoiceMemosHelper", &id));
+        copy_cstr(&mut id.machine, b"iPhone14,7");
+        assert!(!voice_memos_capture_target(app, &id));
+    }
+
+    #[test]
+    fn voice_memos_spatial_capture_requires_exact_sites() {
+        use sha2::{Digest, Sha256};
+        fn check(mut text: Vec<u32>, digest: &[u8; 32]) {
+            let mut expected = text.clone();
+            assert!(!guard_voice_memos_spatial_capture(&mut text[..0x89b60 / 4], digest));
+            assert_eq!(text, expected);
+            for start in [0x89180 / 4, 0x89b50 / 4] {
+                for i in start..start + 5 {
+                    text[i] ^= 1;
+                    assert!(!guard_voice_memos_spatial_capture(&mut text, digest));
+                    text[i] ^= 1;
+                    assert_eq!(text, expected);
+                }
+            }
+            expected[0x8918c / 4] = 0x52800000;
+            expected[0x89b58 / 4] = 0x52800000;
+            assert!(guard_voice_memos_spatial_capture(&mut text, digest));
+            assert_eq!(text, expected);
+            assert!(!guard_voice_memos_spatial_capture(&mut text, digest));
+            assert_eq!(text, expected);
+        }
+
+        assert!(!guard_voice_memos_spatial_capture(&mut [], &VOICE_MEMOS_CAPTURE_24C69));
+        let mut words = vec![0; 0x89b70 / 4];
+        assert!(!guard_voice_memos_spatial_capture(&mut words, &VOICE_MEMOS_CAPTURE_24C69));
+        assert!(words.iter().all(|&w| w == 0));
+        let bytes: [u8; 40] = std::array::from_fn(|i| i as u8);
+        let windows = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect::<Vec<_>>();
+        words[0x89180 / 4..0x89194 / 4].copy_from_slice(&windows[..5]);
+        words[0x89b50 / 4..0x89b64 / 4].copy_from_slice(&windows[5..]);
+        check(words, &Sha256::digest(bytes).into());
+        if let Some(path) = std::env::var_os("ONEIOS_TEST_VOICEMEMOS_24C69") {
+            let file = File::open(path).unwrap();
+            let mut bytes = vec![0u8; 0x89b70];
+            file.read_exact_at(&mut bytes, 0).unwrap();
+            let text = bytes.as_chunks::<4>().0.iter().map(|word| u32::from_le_bytes(*word)).collect();
+            check(text, &VOICE_MEMOS_CAPTURE_24C69);
+        }
     }
 }

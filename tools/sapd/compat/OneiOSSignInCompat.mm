@@ -762,31 +762,36 @@ BOOL oneios_appleid_activate_signin_compat(NSError **error) {
         reinterpret_cast<IMP>(hook_apc_refresh_baa), &g_orig_apc_refresh_baa, &g_h_apc_refresh_baa,
         @"-[AKAnisetteProvisioningController refreshBAADeviceTokenWithCompletion:]", &firstError);
 
-    // cdpd repair-loop prevention.
-    Class cdpd = objc_getClass("CDPDClientHandler");
-    reg(cdpd, "handleCloudDataProtectionStateWithContext:uiProvider:completion:", "v", kArgs3Obj, 5,
-        reinterpret_cast<IMP>(hook_cdpd_handle_state), &g_orig_cdpd_handle_state, &g_h_cdpd_handle_state,
-        @"-[CDPDClientHandler handleCloudDataProtectionStateWithContext:uiProvider:completion:]", &firstError);
-    reg(cdpd, "repairCloudDataProtectionStateWithContext:uiProvider:completion:", "v", kArgs3Obj, 5,
-        reinterpret_cast<IMP>(hook_cdpd_repair_cdp), &g_orig_cdpd_repair_cdp, &g_h_cdpd_repair_cdp,
-        @"-[CDPDClientHandler repairCloudDataProtectionStateWithContext:uiProvider:completion:]", &firstError);
-    reg(cdpd, "repairPDPStateWithContext:uiProvider:completion:", "v", kArgs3Obj, 5,
-        reinterpret_cast<IMP>(hook_cdpd_repair_pdp), &g_orig_cdpd_repair_pdp, &g_h_cdpd_repair_pdp,
-        @"-[CDPDClientHandler repairPDPStateWithContext:uiProvider:completion:]", &firstError);
-    reg(cdpd, "shouldPerformRepairForContext:forceFetch:completion:", "v", kArgsCtxForceComp, 5,
-        reinterpret_cast<IMP>(hook_cdpd_should_repair), &g_orig_cdpd_should_repair, &g_h_cdpd_should_repair,
-        @"-[CDPDClientHandler shouldPerformRepairForContext:forceFetch:completion:]", &firstError);
-    reg(cdpd, "shouldPerformAuthenticatedRepairForContext:forceFetch:completion:", "v", kArgsCtxForceComp, 5,
-        reinterpret_cast<IMP>(hook_cdpd_should_auth_repair), &g_orig_cdpd_should_auth_repair,
-        &g_h_cdpd_should_auth_repair,
-        @"-[CDPDClientHandler shouldPerformAuthenticatedRepairForContext:forceFetch:completion:]", &firstError);
-    reg(cdpd, "shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:", "v", kArgsCtxForceComp,
-        5, reinterpret_cast<IMP>(hook_cdpd_should_silent), &g_orig_cdpd_should_silent, &g_h_cdpd_should_silent,
-        @"-[CDPDClientHandler shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:]", &firstError);
-    Class cdpsm = objc_getClass("CDPDStateMachine");
-    reg(cdpsm, "shouldAllowCDPEnrollment", "BOOL", kArgs0, 2, reinterpret_cast<IMP>(hook_cdpd_allow_enroll),
-        &g_orig_cdpd_allow_enroll, &g_h_cdpd_allow_enroll, @"-[CDPDStateMachine shouldAllowCDPEnrollment]",
-        &firstError);
+    // cdpd repair-loop prevention (opt-in rollback only: ONEIOS_APPLEID_SKIP_CDP=1).
+    // Leaving CoreCDP unhooked by default allows real Octagon / iCloud E2EE enrollment
+    // (Settings -> "Resume Data Sync" / trusted-device passcode / recovery key).
+    const char *skipCdpEnv = getenv("ONEIOS_APPLEID_SKIP_CDP");
+    if (skipCdpEnv && !strcmp(skipCdpEnv, "1")) {
+      Class cdpd = objc_getClass("CDPDClientHandler");
+      reg(cdpd, "handleCloudDataProtectionStateWithContext:uiProvider:completion:", "v", kArgs3Obj, 5,
+          reinterpret_cast<IMP>(hook_cdpd_handle_state), &g_orig_cdpd_handle_state, &g_h_cdpd_handle_state,
+          @"-[CDPDClientHandler handleCloudDataProtectionStateWithContext:uiProvider:completion:]", &firstError);
+      reg(cdpd, "repairCloudDataProtectionStateWithContext:uiProvider:completion:", "v", kArgs3Obj, 5,
+          reinterpret_cast<IMP>(hook_cdpd_repair_cdp), &g_orig_cdpd_repair_cdp, &g_h_cdpd_repair_cdp,
+          @"-[CDPDClientHandler repairCloudDataProtectionStateWithContext:uiProvider:completion:]", &firstError);
+      reg(cdpd, "repairPDPStateWithContext:uiProvider:completion:", "v", kArgs3Obj, 5,
+          reinterpret_cast<IMP>(hook_cdpd_repair_pdp), &g_orig_cdpd_repair_pdp, &g_h_cdpd_repair_pdp,
+          @"-[CDPDClientHandler repairPDPStateWithContext:uiProvider:completion:]", &firstError);
+      reg(cdpd, "shouldPerformRepairForContext:forceFetch:completion:", "v", kArgsCtxForceComp, 5,
+          reinterpret_cast<IMP>(hook_cdpd_should_repair), &g_orig_cdpd_should_repair, &g_h_cdpd_should_repair,
+          @"-[CDPDClientHandler shouldPerformRepairForContext:forceFetch:completion:]", &firstError);
+      reg(cdpd, "shouldPerformAuthenticatedRepairForContext:forceFetch:completion:", "v", kArgsCtxForceComp, 5,
+          reinterpret_cast<IMP>(hook_cdpd_should_auth_repair), &g_orig_cdpd_should_auth_repair,
+          &g_h_cdpd_should_auth_repair,
+          @"-[CDPDClientHandler shouldPerformAuthenticatedRepairForContext:forceFetch:completion:]", &firstError);
+      reg(cdpd, "shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:", "v", kArgsCtxForceComp,
+          5, reinterpret_cast<IMP>(hook_cdpd_should_silent), &g_orig_cdpd_should_silent, &g_h_cdpd_should_silent,
+          @"-[CDPDClientHandler shouldPerformSilentEscrowRecordRepairWithContext:usingCache:completion:]", &firstError);
+      Class cdpsm = objc_getClass("CDPDStateMachine");
+      reg(cdpsm, "shouldAllowCDPEnrollment", "BOOL", kArgs0, 2, reinterpret_cast<IMP>(hook_cdpd_allow_enroll),
+          &g_orig_cdpd_allow_enroll, &g_h_cdpd_allow_enroll, @"-[CDPDStateMachine shouldAllowCDPEnrollment]",
+          &firstError);
+    }
 
     // IDSSignInController APNs stall kill.
     Class ids = objc_getClass("IDSSignInController");

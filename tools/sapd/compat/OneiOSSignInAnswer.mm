@@ -66,6 +66,19 @@ NSString *header(NSHTTPURLResponse *http, NSString *name) {
   return oneios_answer_code_is_loggable_c(value.UTF8String) ? value : @"?";
 }
 
+oneios_signin_cookie_summary_t cookie_summary(NSHTTPURLResponse *http) {
+  oneios_signin_cookie_summary_t summary = {0u, 0u, 0, 0};
+  if (!http || !http.URL || http.allHeaderFields.count == 0) return summary;
+  NSArray<NSHTTPCookie *> *cookies = [NSHTTPCookie cookiesWithResponseHeaderFields:http.allHeaderFields
+                                                                            forURL:http.URL];
+  for (NSHTTPCookie *cookie in cookies) {
+    NSDate *expires = cookie.expiresDate;
+    const BOOL expired = (expires != nil && [expires timeIntervalSinceNow] <= 0.0);
+    oneios_signin_cookie_summary_add_c(&summary, cookie.name.UTF8String, expired ? 1 : 0);
+  }
+  return summary;
+}
+
 }  // namespace
 
 long oneios_answer_status(id response, NSError *error) {
@@ -82,12 +95,15 @@ void oneios_signin_note_answer(NSString *what, id response, id data, NSError *er
   id body = decoded_body(data);
   NSMutableArray *codes = [NSMutableArray array];
   collect_codes(body, 2, codes);
+  const oneios_signin_cookie_summary_t ck = cookie_summary(http);
   oneios_signin_note([NSString
-      stringWithFormat:@"%@: HTTP %ld bytes=%lu reason=%@ nac=%@ keys=[%@] codes=[%@] error=%@", what,
-                       oneios_answer_status(response, error),
+      stringWithFormat:@"%@: HTTP %ld bytes=%lu reason=%@ nac=%@ ck=%u exp=%u mz_at0=%d mz_at_ssl=%d keys=[%@] "
+                       @"codes=[%@] error=%@",
+                       what, oneios_answer_status(response, error),
                        (unsigned long)([data isKindOfClass:[NSData class]] ? [data length] : 0),
-                       header(http, @"x-apple-reason-code"), header(http, @"X-MMe-Nas-Error"), key_names(body),
-                       [codes componentsJoinedByString:@" "], error_chain(error)]);
+                       header(http, @"x-apple-reason-code"), header(http, @"X-MMe-Nas-Error"), ck.total, ck.expired,
+                       ck.has_mz_at0, ck.has_mz_at_ssl, key_names(body), [codes componentsJoinedByString:@" "],
+                       error_chain(error)]);
 }
 
 #endif /* __APPLE__ && __OBJC__ */

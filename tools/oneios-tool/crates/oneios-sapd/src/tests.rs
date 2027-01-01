@@ -53,6 +53,9 @@ fn materials(name: &str) -> PathBuf {
     for dylib in [MESCAL_DYLIB, STORE_DYLIB, FAIRPLAY_DYLIB, APPLEID_DYLIB, ACTIVATION_DYLIB, LOCATION_DYLIB] {
         std::fs::write(dir.join(dylib), signed_manager()).unwrap();
     }
+    for daemon in [ANISETTE_DAEMON, FAIRPLAYD_DAEMON] {
+        std::fs::write(dir.join(daemon), signed_manager()).unwrap();
+    }
     dir
 }
 
@@ -444,4 +447,68 @@ fn compat_sources_and_patch_0124_invariants() {
     {
         assert!(patch.contains(&format!("\"{leaf}\"")), "patch 0124 missing compat target {leaf:?}");
     }
+}
+
+#[test]
+fn anisetted_is_verified_and_staged_when_present_and_cleaned_on_merge_when_absent() {
+    let dir = materials("anisetted");
+    let manager = dir.join("oneios-init");
+
+    // Unsigned oneios-anisetted is refused loudly.
+    std::fs::write(dir.join(ANISETTE_DAEMON), b"not a Mach-O").unwrap();
+    assert!(verify_materials(&dir).unwrap_err().to_string().contains(ANISETTE_DAEMON));
+
+    // Signed arm64e iOS Mach-O passes preflight and is staged with its oneios-init service.
+    std::fs::write(dir.join(ANISETTE_DAEMON), signed_manager()).unwrap();
+    verify_materials(&dir).unwrap();
+    let files = service_addon_files(&dir, Some(&manager), None, true, None).unwrap();
+    let blob = boot_addon::pack(&files).unwrap();
+    let read = boot_addon::read(&blob).unwrap();
+    assert!(read.iter().any(|(n, m, _)| n == "oneios/sapd/oneios-anisetted" && *m == 0o755));
+    assert!(read.iter().any(|(n, m, _)| n == "oneios/services.d/anisetted.conf" && *m == 0o644));
+    assert!(read.iter().any(|(n, _, _)| n == "oneios/enabled/anisetted"));
+
+    // Merging a kit that omits oneios-anisetted drops the stale daemon and service files.
+    std::fs::remove_file(dir.join(ANISETTE_DAEMON)).unwrap();
+    let merged = service_addon_files(&dir, Some(&manager), None, true, Some(&blob)).unwrap();
+    assert!(!merged.iter().any(|(n, _, _)| n == "oneios/sapd/oneios-anisetted"));
+    assert!(!merged.iter().any(|(n, _, _)| n == "oneios/services.d/anisetted.conf"));
+    assert!(!merged.iter().any(|(n, _, _)| n == "oneios/enabled/anisetted"));
+    assert!(merged.iter().any(|(n, _, _)| n == "oneios/sapd/sapd-ios"));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fairplayd_is_verified_and_staged_when_present_and_cleaned_on_merge_when_absent() {
+    let dir = materials("fairplayd");
+    let manager = dir.join("oneios-init");
+
+    // Unsigned oneios-fairplayd is refused loudly.
+    std::fs::write(dir.join(FAIRPLAYD_DAEMON), b"not a Mach-O").unwrap();
+    assert!(verify_materials(&dir).unwrap_err().to_string().contains(FAIRPLAYD_DAEMON));
+
+    // Signed arm64e iOS Mach-O passes preflight and is staged with its oneios-init service.
+    std::fs::write(dir.join(FAIRPLAYD_DAEMON), signed_manager()).unwrap();
+    verify_materials(&dir).unwrap();
+    let files = service_addon_files(&dir, Some(&manager), None, true, None).unwrap();
+    let blob = boot_addon::pack(&files).unwrap();
+    let read = boot_addon::read(&blob).unwrap();
+    assert!(read.iter().any(|(n, m, _)| n == "oneios/sapd/oneios-fairplayd" && *m == 0o755));
+    assert!(read.iter().any(|(n, m, d)| {
+        n == "oneios/services.d/fairplayd.conf"
+            && *m == 0o644
+            && d.windows(b"arg=--port\n".len()).any(|w| w == b"arg=--port\n")
+            && d.windows(b"arg=6968\n".len()).any(|w| w == b"arg=6968\n")
+            && d.windows(b"arg=/private/var/oneios\n".len()).any(|w| w == b"arg=/private/var/oneios\n")
+    }));
+    assert!(read.iter().any(|(n, _, _)| n == "oneios/enabled/fairplayd"));
+
+    // Merging a kit that omits oneios-fairplayd drops the stale daemon and service files.
+    std::fs::remove_file(dir.join(FAIRPLAYD_DAEMON)).unwrap();
+    let merged = service_addon_files(&dir, Some(&manager), None, true, Some(&blob)).unwrap();
+    assert!(!merged.iter().any(|(n, _, _)| n == "oneios/sapd/oneios-fairplayd"));
+    assert!(!merged.iter().any(|(n, _, _)| n == "oneios/services.d/fairplayd.conf"));
+    assert!(!merged.iter().any(|(n, _, _)| n == "oneios/enabled/fairplayd"));
+    assert!(merged.iter().any(|(n, _, _)| n == "oneios/sapd/sapd-ios"));
+    std::fs::remove_dir_all(dir).unwrap();
 }

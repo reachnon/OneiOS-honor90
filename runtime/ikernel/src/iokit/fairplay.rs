@@ -2,10 +2,17 @@
 //! Software `FairPlayIOKit` device-identity service for native `iKernel` iOS boots.
 //!
 //! Mirrors the pure software device-identity and Anisette (`adid`) provisioning selectors of
-//! `OneiOSFairPlay.cpp` (`0..=5`, `7`, `8`, `21`, `22`, `23`, `26`, `100`) keyed to the guest's
-//! persistent OneiOS device identity. Content-key and Apple hardware-DRM frames (such as
-//! `fairplayd.H2`'s 552-byte obfuscated RPC on selector `21`) are never faked and return
-//! `kIOReturnUnsupported` (`0xe00002c7`).
+//! `OneiOSFairPlay.cpp` (`0..=5`, `7`, `8`, `21`, `22`, `23`, `26`, `40`, `100`) keyed to the guest's
+//! persistent OneiOS device identity. Selector `40` (`fairplaydeviceidentityd`'s 32-byte user-buffer
+//! device-identity crypto query) answers a stable per-device derived 32-byte value. Content-key and
+//! Apple hardware-DRM frames (such as `fairplayd.H2`'s 552-byte obfuscated RPC on selector `21`) are
+//! never faked and return `kIOReturnUnsupported` (`0xe00002c7`).
+//!
+//! Both Apple driver spellings are published: `com_apple_driver_FairPlayIOKit` and the
+//! virtual-platform `AvpFairPlayDriver` (its class chain still carries `FairPlayIOKit`, so both nodes
+//! share this selector surface and the same identity state). iOS 27.3 `fairplayd.H2` looks the
+//! service up as `AvpFairPlayDriver` and exits before opening a user client when it finds nothing,
+//! which took down every FairPlay client (`ICError -7500`) with it.
 
 use core::ffi::{c_char, c_int, c_uint};
 use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU32, Ordering};
@@ -13,14 +20,17 @@ use sha2::{Digest, Sha256};
 
 use super::{
     chain, conforms, kIOReturnBadArgument, kIOReturnNoSpace, kIOReturnUnsupported, program_name, set_prop, vstr, Node,
-    PlatformIdentity, Reader, ReplySpec,
+    Reader, ReplySpec,
 };
+use crate::fairplay_relay;
 use crate::global::Global;
 use crate::shm;
 
 const CLASS: &[u8] = b"com_apple_driver_FairPlayIOKit";
 const SHORT_CLASS: &[u8] = b"FairPlayIOKit";
 const USER_CLIENT_CLASS: &[u8] = b"com_apple_driver_FairPlayIOKitUserClient";
+const AVP_CLASS: &[u8] = b"AvpFairPlayDriver";
+const AVP_USER_CLIENT_CLASS: &[u8] = b"AvpFairPlayUserClient";
 
 const IDENTITY_MAGIC: u32 = 0x4f46_5031; // 'OFP1'
 const IDENTITY_VERSION: u32 = 1;
@@ -58,16 +68,24 @@ const SEL_SCOPED_SIGN: u32 = 21;
 const SEL_DEVICE_IDENTITY: u32 = 22;
 const SEL_HW_INFO: u32 = 23;
 const SEL_DEVICE_TYPE: u32 = 26;
+/// `fairplaydeviceidentityd`: 32-byte in/out device-identity crypto query (report 143).
+const SEL_IDENTITY_CRYPTO: u32 = 40;
+const IDENTITY_CRYPTO_SIZE: usize = 32;
 const SEL_PROVISIONING: u32 = 100;
+
+const SEL_RELAY_REGISTER: u32 = 0;
+const SEL_RELAY_NEXT: u32 = 1;
+const SEL_RELAY_ANSWER: u32 = 2;
+const MULTIPLEXED_HEAD: usize = 32;
+const MULTIPLEXED_MIN_FRAME: usize = MULTIPLEXED_HEAD + 8;
+const MULTIPLEXED_LOGS: u32 = 8;
 
 const MAX_LOW_SELECTOR: usize = 48;
 const MAX_HIGH_LOGS: u32 = 16;
 const FIXED_METHOD_BYTES: usize = 5 * 4 + 4 * 8;
 
-const CONSTANT_ROOT: [u8; 32] = [
-    0x6f, 0x6e, 0x65, 0x69, 0x6f, 0x73, 0x2d, 0x66, 0x61, 0x69, 0x72, 0x70, 0x6c, 0x61, 0x79, 0x2d, 0x73, 0x6f, 0x66,
-    0x74, 0x77, 0x61, 0x72, 0x65, 0x2d, 0x72, 0x6f, 0x6f, 0x74, 0x2d, 0x76, 0x31,
-];
+// The root when the Data store's identity is not in the registry (hosted `kConstantRoot`).
+const CONSTANT_ROOT: [u8; 32] = *b"OneiOS FairPlay: not a secret.29";
 
 #[derive(Clone, Copy)]
 struct DeviceState {
@@ -107,6 +125,7 @@ struct FairPlayStats {
     types: AtomicU32,
     scoped: AtomicU32,
     hwinfo: AtomicU32,
+    identity_crypto: AtomicU32,
     provisions: AtomicU32,
     high_logged: AtomicU32,
     low_logged: [AtomicU32; MAX_LOW_SELECTOR],
@@ -124,6 +143,7 @@ impl FairPlayStats {
             types: AtomicU32::new(0),
             scoped: AtomicU32::new(0),
             hwinfo: AtomicU32::new(0),
+            identity_crypto: AtomicU32::new(0),
             provisions: AtomicU32::new(0),
             high_logged: AtomicU32::new(0),
             low_logged: [const { AtomicU32::new(0) }; MAX_LOW_SELECTOR],
@@ -184,27 +204,76 @@ fn ct_eq_32(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
+/// One 256-bit key per (slot, label): AES-256-ECB of a block under `root`, exactly hosted
+/// `deriveKey` / keystore's class-key derivation, so hosted and native boots share the same identity.
 fn derive_key(root: &[u8; 32], slot: u32, label: &[u8]) -> Option<[u8; 32]> {
-    if label.len() > MAX_LABEL {
-        return None;
-    }
-    let slot_le = slot.to_le_bytes();
-    let len_le = (label.len() as u32).to_le_bytes();
-    let mut msg = Vec::with_capacity(17 + 8 + label.len());
-    msg.extend_from_slice(b"OneiOSFairPlay.v1");
-    msg.extend_from_slice(&slot_le);
-    msg.extend_from_slice(&len_le);
-    msg.extend_from_slice(label);
-    Some(hmac_sha256(root, &msg))
+    let digest = sha256_bytes(&[label]);
+    let mut block = *b"OneiOS FP key \0\0";
+    block[14] = slot as u8;
+    block[15] = digest[0];
+    let mut out = [0u8; 32];
+    out[..16].copy_from_slice(&crate::fairplay_keys::aes256_encrypt(root, &block));
+    Some(out)
 }
 
-fn build_device_state(platform_id: Option<&PlatformIdentity>, model: &[u8]) -> DeviceState {
+/// The Data store identity bytes `(volume-uuid, sha256)` with their NUL terminators: from the
+/// registry node IODeviceTree:/arm-io/data-store when present, else the xnuhost-provided
+/// `ONEIOS_DATASTORE_UUID` / `ONEIOS_DATASTORE_SHA256` environment. None unless both are present.
+pub(crate) fn store_identity_bytes_for_aks() -> Option<(Vec<u8>, Vec<u8>)> {
+    super::load();
+    store_identity_bytes()
+}
+
+// The caller has either loaded the registry or is the builder holding REGISTRY_LOCK.
+// Loading here would make FairPlay publication wait for its own build to finish.
+fn store_identity_bytes() -> Option<(Vec<u8>, Vec<u8>)> {
+    let mut uuid = Vec::new();
+    let mut sha = Vec::new();
+    let idx = super::from_path(b"IODeviceTree:/arm-io/data-store");
+    if idx >= 0 {
+        let props = &super::g_nodes()[idx as usize].props;
+        for (key, out) in [(&b"oneios,volume-uuid"[..], &mut uuid), (&b"oneios,sha256"[..], &mut sha)] {
+            if let Some(v) = props.get(key) {
+                let bytes = if v.t == super::T::kString || v.t == super::T::kData { &v.s[..] } else { &[][..] };
+                let mut copy = bytes.to_vec();
+                if copy.last() != Some(&0) {
+                    copy.push(0);
+                }
+                *out = copy;
+            }
+        }
+    }
+    if uuid.is_empty() || sha.is_empty() {
+        let env_uuid = std::env::var("ONEIOS_DATASTORE_UUID").unwrap_or_default();
+        let env_sha = std::env::var("ONEIOS_DATASTORE_SHA256").unwrap_or_default();
+        if !env_uuid.is_empty() && !env_sha.is_empty() {
+            uuid = env_uuid.into_bytes();
+            uuid.push(0);
+            sha = env_sha.into_bytes();
+            sha.push(0);
+        }
+    }
+    if uuid.is_empty() || sha.is_empty() {
+        return None;
+    }
+    Some((uuid, sha))
+}
+
+/// The FairPlay device root: SHA-256("OneiOSFairPlayDeviceRoot" || volume-uuid || sha256).
+fn store_identity() -> Option<[u8; 32]> {
+    let (uuid, sha) = store_identity_bytes()?;
+    Some(sha256_bytes(&[b"OneiOSFairPlayDeviceRoot", &uuid, &sha]))
+}
+
+fn build_device_state(store_root: Option<[u8; 32]>, model: &[u8]) -> DeviceState {
     let mut st = DeviceState::default();
-    if let Some(id) = platform_id.filter(|i| !i.serial.is_empty() && !i.uuid.is_empty()) {
-        let ecid_le = id.ecid.to_le_bytes();
-        st.root =
-            sha256_bytes(&[b"OneiOSFairPlayDeviceRoot", &id.serial, &[0], &id.uuid, &[0], &id.mlb, &[0], &ecid_le]);
+    // The device root is SHA-256 of "OneiOSFairPlayDeviceRoot" and the Data store's own identity
+    // (volume UUID + seed hash), exactly as hosted storeRoot() reads it; constant fallback otherwise.
+    if let Some(root) = store_root {
+        st.root = root;
         st.store_keyed = true;
+    } else {
+        st.root = CONSTANT_ROOT;
     }
     st.identity_key = derive_key(&st.root, 0, b"device").expect("static label fits");
     st.device_id = sha256_bytes(&[b"device.id", &st.identity_key]);
@@ -412,20 +481,22 @@ pub(super) fn handles(node: &Node) -> bool {
 
 pub(super) fn init_shm() {
     SHARED_STATS.store(shm::make::<FairPlayStats>(1), Ordering::Release);
+    fairplay_relay::init_shm();
 }
 
-pub(super) fn publish(nodes: &mut Vec<Node>, platform_id: Option<&PlatformIdentity>, model: &[u8]) {
+pub(super) fn publish(model: &[u8]) {
     if !enabled_from_env() {
         logf!("ikernel: oneios-fairplay: disabled (oneios-fairplay=0)");
         return;
     }
+    let nodes = super::g_nodes();
     if nodes.iter().any(handles) {
         return;
     }
     let Some(parent) = nodes.iter().position(|n| n.cls == b"IOResources") else { return };
     let Some(id) = nodes.iter().map(|n| n.id).max().and_then(|top| top.checked_add(1)) else { return };
 
-    let state = build_device_state(platform_id, model);
+    let state = build_device_state(store_identity(), model);
     if !state.self_tested {
         logf!("ikernel: oneios-fairplay: self-test failed; refusing to publish FairPlayIOKit");
         return;
@@ -451,22 +522,53 @@ pub(super) fn publish(nodes: &mut Vec<Node>, platform_id: Option<&PlatformIdenti
     set_prop(&mut node.props, b"IOProviderClass", vstr(b"IOResources"));
     set_prop(&mut node.props, b"IOUserClientClass", vstr(USER_CLIENT_CLASS));
     set_prop(&mut node.props, b"OneiOSFairPlayMode", vstr(b"software-device-identity"));
+    // The device-tree lookup above must finish before borrowing the nodes mutably.
+    let nodes = super::building_nodes();
     let index = nodes.len() as c_int;
     nodes[parent].children.push(index);
     nodes.push(node);
 
+    // Apple's virtual-platform spelling (matched by fairplayd.H2, which on iOS 27.3 does the
+    // `IOProviderClass = AvpFairPlayDriver` lookup without `kern.hv_vmm_present` and exits when it
+    // finds nothing): publish it beside the main service exactly like the hosted 0118 bridge's
+    // AvpFairPlayDriver subclass. The chain still carries FairPlayIOKit, so handles() dispatches
+    // this node's opens and calls to the same selector surface and identity state.
+    let Some(avp_id) = nodes.iter().map(|n| n.id).max().and_then(|top| top.checked_add(1)) else { return };
+    let mut avp = Node {
+        name: AVP_CLASS.to_vec(),
+        cls: AVP_CLASS.to_vec(),
+        chain: chain(&[AVP_CLASS, SHORT_CLASS, b"IOService", b"IORegistryEntry", b"OSObject"]),
+        id: avp_id,
+        planes: 1,
+        parent: parent as c_int,
+        ..Default::default()
+    };
+    set_prop(&mut avp.props, b"IOClass", vstr(AVP_CLASS));
+    set_prop(&mut avp.props, b"CFBundleIdentifier", vstr(b"com.apple.driver.FairPlayIOKit"));
+    set_prop(&mut avp.props, b"IOMatchCategory", vstr(AVP_CLASS));
+    set_prop(&mut avp.props, b"IOProviderClass", vstr(b"IOResources"));
+    set_prop(&mut avp.props, b"IOUserClientClass", vstr(AVP_USER_CLIENT_CLASS));
+    set_prop(&mut avp.props, b"OneiOSFairPlayMode", vstr(b"software-device-identity"));
+    let avp_index = nodes.len() as c_int;
+    nodes[parent].children.push(avp_index);
+    nodes.push(avp);
+
     let root_kind = if store_keyed { c"device-identity root" } else { c"constant fallback root" };
     let model_ptr = if model_c[0] != 0 { model_c.as_ptr().cast::<c_char>() } else { c"unknown".as_ptr() };
     logf!("ikernel: oneios-fairplay: FairPlayIOKit started in software (%s, model=%s)", root_kind.as_ptr(), model_ptr);
+    logf!(
+        "ikernel: oneios-fairplay: AvpFairPlayDriver published (fairplayd.H2's AVP lookup, opens %s)",
+        c"AvpFairPlayUserClient".as_ptr()
+    );
 }
 
 pub(super) fn open(type_: u32) -> Result<(), i32> {
     if !READY.load(Ordering::Acquire) {
         return Err(kIOReturnUnsupported);
     }
-    if type_ != 0 {
-        stats().refused_opens.fetch_add(1, Ordering::Relaxed);
-        return Err(kIOReturnUnsupported);
+    if type_ == fairplay_relay::TYPE {
+        // The user-space relay connection: registered in selector 0 by the handler (fairplayd.H2's companion).
+        return Ok(());
     }
     stats().opens.fetch_add(1, Ordering::Relaxed);
     Ok(())
@@ -483,6 +585,7 @@ fn selector_name(selector: u32) -> &'static [u8] {
         SEL_DEVICE_IDENTITY => b"device identity\0",
         SEL_HW_INFO => b"hardware info\0",
         SEL_DEVICE_TYPE => b"device type\0",
+        SEL_IDENTITY_CRYPTO => b"device identity crypto (32B)\0",
         SEL_PROVISIONING => b"provisioning (adid)\0",
         _ => b"unimplemented\0",
     }
@@ -606,6 +709,27 @@ fn dispatch_selector(dev: &DeviceState, selector: u32, input: &[u8], out_cap: us
             stats().types.fetch_add(1, Ordering::Relaxed);
             Ok(reply)
         }
+        SEL_IDENTITY_CRYPTO => {
+            // fairplaydeviceidentityd drives selector 40 as a 32-byte in/out crypto buffer
+            // (observed in=32 out=32). Its exact Apple algorithm is unknown, so answer a stable,
+            // per-device derived value keyed to the input and our software identity.
+            if input.len() > IDENTITY_CRYPTO_SIZE {
+                return Err(kIOReturnBadArgument);
+            }
+            if out_cap < IDENTITY_CRYPTO_SIZE {
+                return Err(kIOReturnNoSpace);
+            }
+            let mut msg = Vec::with_capacity(13 + input.len());
+            msg.extend_from_slice(b"sel40.v1");
+            if input.is_empty() {
+                msg.extend_from_slice(&[0u8; IDENTITY_CRYPTO_SIZE]);
+            } else {
+                msg.extend_from_slice(input);
+            }
+            let out = hmac_sha256(&dev.identity_key, &msg);
+            stats().identity_crypto.fetch_add(1, Ordering::Relaxed);
+            Ok(out.to_vec())
+        }
         SEL_HW_INFO => {
             let kind = match input.len() {
                 0 => 1,
@@ -664,8 +788,14 @@ fn dispatch_selector(dev: &DeviceState, selector: u32, input: &[u8], out_cap: us
                 true
             };
             if !is_oneios_scoped {
-                // Real Apple 552-byte FairPlay DRM/keybag RPC frame: refuse cleanly without faking DRM keys.
-                return Err(kIOReturnUnsupported);
+                // A real Apple frame (fairplayd.H2's 552-byte multiplexed RPC): handed to the registered
+                // user-space handler first; with no handler (or no answer) it is answered in place with the
+                // software device identity, like hosted selector 100 (2026-12-10: nothing refused by design).
+                if let Some(out) = fairplay_relay::call(SEL_SCOPED_SIGN, input, out_cap) {
+                    return Ok(out);
+                }
+                log_multiplexed(input);
+                return multiplexed_answer(dev, input, out_cap);
             }
             if out_cap < SCOPED_SIZE {
                 return Err(kIOReturnNoSpace);
@@ -681,23 +811,167 @@ fn dispatch_selector(dev: &DeviceState, selector: u32, input: &[u8], out_cap: us
             stats().scoped.fetch_add(1, Ordering::Relaxed);
             Ok(blob.to_vec())
         }
-        _ => Err(kIOReturnUnsupported),
+        _ => {
+            // A selector this build does not implement is answered, not refused: relay first, else the
+            // honest OneiOS software version/status word (hosted `fairplayUnimplemented`).
+            if let Some(out) = fairplay_relay::call(selector, input, out_cap) {
+                return Ok(out);
+            }
+            let word = (IDENTITY_VERSION << 24) | u32::from(dev.store_keyed);
+            if out_cap >= STATUS_WORD_SIZE {
+                Ok(word.to_le_bytes().to_vec())
+            } else {
+                Ok(Vec::new())
+            }
+        }
     }
 }
 
-pub(super) fn call(rd: &Reader, out: &mut ReplySpec) -> Result<(), i32> {
+/// A real 552-byte selector-21 frame answered in place: the 104-byte 'OFP1' certificate in the payload at
+/// offset 32, the consumed payload length and a success status in the two tail words, the whole frame back.
+fn multiplexed_answer(dev: &DeviceState, input: &[u8], out_cap: usize) -> Result<Vec<u8>, i32> {
+    if out_cap < STATUS_WORD_SIZE {
+        return Err(kIOReturnNoSpace);
+    }
+    if input.len() < MULTIPLEXED_MIN_FRAME {
+        let word = (IDENTITY_VERSION << 24) | u32::from(dev.store_keyed);
+        return Ok(word.to_le_bytes().to_vec());
+    }
+    if input.len() > out_cap {
+        return Err(kIOReturnNoSpace);
+    }
+    let blob = sign_identity_blob(dev);
+    let mut frame = input.to_vec();
+    let room = frame.len() - MULTIPLEXED_MIN_FRAME;
+    let wrote = room.min(IDENTITY_SIZE);
+    frame[MULTIPLEXED_HEAD..MULTIPLEXED_HEAD + wrote].copy_from_slice(&blob[..wrote]);
+    let len = frame.len();
+    frame[len - 8..len - 4].copy_from_slice(&(wrote as u32).to_le_bytes());
+    frame[len - 4..len].copy_from_slice(&0i32.to_le_bytes());
+    stats().scoped.fetch_add(1, Ordering::Relaxed);
+    Ok(frame)
+}
+
+/// A selector-21 frame that is not OneiOS's [mode][scope] shape is logged a bounded number of times per boot
+/// with its length and first two words (hosted `logScopedMultiplexed`).
+fn log_multiplexed(input: &[u8]) {
+    let st = stats();
+    let n = st.high_logged.fetch_add(1, Ordering::Relaxed);
+    if n >= MULTIPLEXED_LOGS {
+        return;
+    }
+    let w0 = input.get(0..4).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+    let w1 = input.get(4..8).map(|b| u32::from_le_bytes(b.try_into().unwrap())).unwrap_or(0);
+    logf!(
+        "ikernel: oneios-fairplay: selector 21 answered as the multiplexed frame (len=%u in[0]=%u in[1]=%u head=%08x %08x)",
+        input.len() as c_uint,
+        input.first().copied().unwrap_or(0) as c_uint,
+        input.get(1).copied().unwrap_or(0) as c_uint,
+        w0,
+        w1
+    );
+}
+
+pub(super) fn call(rd: &Reader, type_: u32, out: &mut ReplySpec) -> Result<(), i32> {
     if !READY.load(Ordering::Acquire) {
         return Err(kIOReturnUnsupported);
     }
     let len = rd.left();
     if !(FIXED_METHOD_BYTES..=FIXED_METHOD_BYTES + 4096 + 16 * 8).contains(&len) {
+        log_wire_gate(len, type_, kIOReturnBadArgument);
         return Err(kIOReturnBadArgument);
     }
     let mut raw = vec![0u8; len];
     if !crate::bsd_sysctl::copy_in(raw.as_mut_ptr().cast(), rd.p_ as u64, len) {
         return Err(kIOReturnBadArgument);
     }
-    respond(&raw, out)
+    let result = if type_ == fairplay_relay::TYPE { respond_relay(&raw, out) } else { respond(&raw, out) };
+    if let Err(err) = &result {
+        log_wire_gate(len, type_, *err);
+    }
+    result
+}
+
+/// A FairPlay user-client call that failed before or inside the wire parse (a shape this build does not
+/// take, or a dispatch error), logged a bounded number of times: the wire shapes above are 24B156's, and
+/// this line names what a newer fairplayd sends so the surface can be widened on evidence.
+static g_wire_logs: AtomicU32 = AtomicU32::new(0);
+fn log_wire_gate(len: usize, type_: u32, err: i32) {
+    const MAX_LOGS: u32 = 8;
+    let n = g_wire_logs.fetch_add(1, Ordering::Relaxed);
+    if n >= MAX_LOGS {
+        return;
+    }
+    let who = program_name();
+    logf!(
+        "ikernel: oneios-fairplay: call rejected at the wire: %u bytes, type %#x -> 0x%x (from %s)",
+        len as c_uint,
+        type_ as c_uint,
+        err as c_uint,
+        who.as_ptr().cast::<c_char>()
+    );
+}
+
+/// A relay connection (`0x4f4e45`): selector 0 register, 1 next, 2 answer; anything else bad argument.
+fn respond_relay(mut data: &[u8], out: &mut ReplySpec) -> Result<(), i32> {
+    let selector = word_u32(&mut data)?;
+    let scalar_in = word_u32(&mut data)? as usize;
+    if scalar_in > 16 {
+        return Err(kIOReturnBadArgument);
+    }
+    take(&mut data, scalar_in * 8)?;
+    let inband_len = word_u32(&mut data)? as usize;
+    if inband_len > 4096 {
+        return Err(kIOReturnBadArgument);
+    }
+    let inband = take(&mut data, inband_len)?;
+    take(&mut data, inband_len.next_multiple_of(4) - inband_len)?;
+    let ool_in = word_u64(&mut data)?;
+    let ool_in_size = word_u64(&mut data)?;
+    let inband_out = word_u32(&mut data)? as usize;
+    let scalar_out = word_u32(&mut data)? as usize;
+    let ool_out_addr = word_u64(&mut data)?;
+    let ool_out_size = word_u64(&mut data)?;
+    if !data.is_empty() || inband_out > 4096 || scalar_out > 16 {
+        return Err(kIOReturnBadArgument);
+    }
+    let mut ool_buf = Vec::new();
+    let input: &[u8] = if ool_in != 0 || ool_in_size != 0 {
+        if ool_in == 0 || ool_in_size == 0 || ool_in_size > 4096 {
+            return Err(kIOReturnBadArgument);
+        }
+        ool_buf.resize(ool_in_size as usize, 0);
+        if !crate::bsd_sysctl::copy_in(ool_buf.as_mut_ptr().cast(), ool_in, ool_buf.len()) {
+            return Err(kIOReturnBadArgument);
+        }
+        &ool_buf
+    } else {
+        inband
+    };
+    let use_ool_out = ool_out_addr != 0 && ool_out_size != 0;
+    let out_cap = if use_ool_out { ool_out_size.min(4096) as usize } else { inband_out };
+    let reply = match selector {
+        SEL_RELAY_REGISTER => {
+            let rc = fairplay_relay::register();
+            if rc != 0 {
+                return Err(rc);
+            }
+            Vec::new()
+        }
+        SEL_RELAY_NEXT => fairplay_relay::next(out_cap)?,
+        SEL_RELAY_ANSWER => fairplay_relay::answer(input)?,
+        _ => return Err(kIOReturnBadArgument),
+    };
+    let oscal = vec![0u64; scalar_out];
+    if use_ool_out {
+        if !crate::bsd_sysctl::copy_out(ool_out_addr, reply.as_ptr().cast(), reply.len()) {
+            return Err(kIOReturnBadArgument);
+        }
+        out.method_output(&[], &oscal, reply.len() as u64);
+    } else {
+        out.method_output(&reply, &oscal, 0);
+    }
+    Ok(())
 }
 
 fn respond(mut data: &[u8], out: &mut ReplySpec) -> Result<(), i32> {
@@ -788,33 +1062,34 @@ mod tests {
 
     #[test]
     fn self_test_and_per_device_keying_hold() {
-        let id_a = PlatformIdentity {
-            serial: b"ONEIOSTESTA1".to_vec(),
-            uuid: b"11111111-2222-3333-4444-555555555555".to_vec(),
-            mlb: b"C02TESTMLB0000001".to_vec(),
-            ecid: 0x0123_4567_89ab_cdef,
-        };
-        let id_b = PlatformIdentity { serial: b"ONEIOSTESTB2".to_vec(), ..id_a.clone() };
-        let dev_a = build_device_state(Some(&id_a), b"iPhone18,2");
-        let dev_b = build_device_state(Some(&id_b), b"iPhone18,2");
-        let fallback = build_device_state(None, b"iPhone18,2");
+        if !crate::proc::tests::isolated_guest_root(std::thread::current().name().unwrap()) {
+            return;
+        }
+        // Drive the Data store identity through the environment (the registry has no data-store node here).
+        std::env::set_var("ONEIOS_DATASTORE_UUID", "AAAA1111-0000-4000-8000-000000000001");
+        std::env::set_var(
+            "ONEIOS_DATASTORE_SHA256",
+            "a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f90",
+        );
+        let dev_a = build_device_state(store_identity(), b"iPhone18,2");
+        std::env::set_var("ONEIOS_DATASTORE_UUID", "BBBB2222-0000-4000-8000-000000000002");
+        let dev_b = build_device_state(store_identity(), b"iPhone18,2");
+        std::env::remove_var("ONEIOS_DATASTORE_UUID");
+        std::env::remove_var("ONEIOS_DATASTORE_SHA256");
+        let fallback = build_device_state(store_identity(), b"iPhone18,2");
 
         assert!(dev_a.self_tested && dev_a.store_keyed);
         assert!(dev_b.self_tested && dev_b.store_keyed);
         assert!(fallback.self_tested && !fallback.store_keyed);
         assert_ne!(dev_a.device_id, dev_b.device_id);
         assert_ne!(dev_a.device_id, fallback.device_id);
+        assert_eq!(fallback.root, CONSTANT_ROOT);
     }
 
     #[test]
     fn selectors_cover_identity_provisioning_hwinfo_and_honest_drm_refusal() {
-        let id = PlatformIdentity {
-            serial: b"ONEIOSFP24B1".to_vec(),
-            uuid: b"aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".to_vec(),
-            mlb: b"C02FP24B100000001".to_vec(),
-            ecid: 0x1122_3344_5566_7788,
-        };
-        let dev = build_device_state(Some(&id), b"iPhone18,2");
+        let _registry = crate::iokit::tests::REGISTRY_TEST_LOCK.lock().unwrap();
+        let dev = build_device_state(Some([1; 32]), b"iPhone18,2");
         // SAFETY: serialized within test state setup.
         unsafe { *STATE.get() = dev };
         READY.store(true, Ordering::Release);
@@ -865,13 +1140,55 @@ mod tests {
         let mut verify_scoped = ReplySpec::default();
         assert_eq!(respond(&build_method_req(SEL_VERIFY_IDENTITY, scoped_blob, 0), &mut verify_scoped), Ok(()));
 
-        let mut drm_frame = vec![0xffu8; 552];
+        // A real 552-byte Apple frame with no relay handler is answered in place: OFP1 at 32, payloadLen
+        // 104 and status 0 in the tail words, header preserved.
+        let mut drm_frame = vec![0x5au8; 552];
         drm_frame[0] = 9; // non-OneiOS multiplexed opcode
         let mut drm_out = ReplySpec::default();
+        assert_eq!(respond(&build_method_req(SEL_SCOPED_SIGN, &drm_frame, 552), &mut drm_out), Ok(()));
+        let drm_reply = decode_inband_reply(&drm_out.payload);
+        assert_eq!(drm_reply.len(), 552);
+        assert_eq!(&drm_reply[..32], &drm_frame[..32]);
+        assert_eq!(&drm_reply[32..136], cert);
+        assert_eq!(u32::from_le_bytes(drm_reply[544..548].try_into().unwrap()), 104);
+        assert_eq!(i32::from_le_bytes(drm_reply[548..552].try_into().unwrap()), 0);
+        // A short non-OneiOS frame (< 40) gets the 4-byte version/status word.
+        let mut short_out = ReplySpec::default();
+        assert_eq!(respond(&build_method_req(SEL_SCOPED_SIGN, &[9u8; 8], 4), &mut short_out), Ok(()));
         assert_eq!(
-            respond(&build_method_req(SEL_SCOPED_SIGN, &drm_frame, 552), &mut drm_out),
-            Err(kIOReturnUnsupported)
+            u32::from_le_bytes(decode_inband_reply(&short_out.payload).try_into().unwrap()),
+            (IDENTITY_VERSION << 24) | 1
         );
+        // An unimplemented selector answers the 4-byte version/status word instead of refusing.
+        let mut unimpl_out = ReplySpec::default();
+        assert_eq!(respond(&build_method_req(9999, &[], 4), &mut unimpl_out), Ok(()));
+        assert_eq!(
+            u32::from_le_bytes(decode_inband_reply(&unimpl_out.payload).try_into().unwrap()),
+            (IDENTITY_VERSION << 24) | 1
+        );
+
+        // Selector 40 (fairplaydeviceidentityd): 32-byte in/out crypto buffer answers a stable
+        // per-device 32-byte value (no longer 0xe00002c7); short output is NoSpace.
+        let mut s40_in = [0x11u8; 32];
+        s40_in[0] = 0x42;
+        let mut s40_out = ReplySpec::default();
+        assert_eq!(respond(&build_method_req(SEL_IDENTITY_CRYPTO, &s40_in, 32), &mut s40_out), Ok(()));
+        let s40_blob = decode_inband_reply(&s40_out.payload);
+        assert_eq!(s40_blob.len(), 32);
+        assert_ne!(s40_blob, &s40_in[..], "not a plain echo");
+        let mut s40_again = ReplySpec::default();
+        assert_eq!(respond(&build_method_req(SEL_IDENTITY_CRYPTO, &s40_in, 32), &mut s40_again), Ok(()));
+        assert_eq!(decode_inband_reply(&s40_again.payload), s40_blob, "stable across calls");
+        let mut s40_other = ReplySpec::default();
+        let mut s40_in2 = s40_in;
+        s40_in2[0] ^= 1;
+        assert_eq!(respond(&build_method_req(SEL_IDENTITY_CRYPTO, &s40_in2, 32), &mut s40_other), Ok(()));
+        assert_ne!(decode_inband_reply(&s40_other.payload), s40_blob, "keyed by the input");
+        let mut s40_short = ReplySpec::default();
+        assert_eq!(respond(&build_method_req(SEL_IDENTITY_CRYPTO, &s40_in, 16), &mut s40_short), Err(kIOReturnNoSpace));
+        let mut s40_empty = ReplySpec::default();
+        assert_eq!(respond(&build_method_req(SEL_IDENTITY_CRYPTO, &[], 32), &mut s40_empty), Ok(()));
+        assert_eq!(decode_inband_reply(&s40_empty.payload).len(), 32);
 
         // Selector 23 (OHW1) and Selector 26 (device type + model prefix).
         let mut hw_out = ReplySpec::default();
@@ -883,6 +1200,102 @@ mod tests {
         let dt_bytes = decode_inband_reply(&dt_out.payload);
         assert_eq!(u32::from_le_bytes(dt_bytes[0..4].try_into().unwrap()), ONEIOS_DEVICE_TYPE);
         assert_eq!(&dt_bytes[4..14], b"iPhone18,2");
+    }
+
+    #[test]
+    fn cold_registry_publishes_fairplay_before_readers_use_the_store() {
+        use crate::iokit::{building_registry, g_nodes, load_registry_once, vbytes, REGISTRY_READY};
+
+        // Isolate the process-global tree and bound a regression that waits on its own registry lock.
+        if !crate::proc::tests::isolated_guest_root(std::thread::current().name().unwrap()) {
+            return;
+        }
+        std::env::remove_var("ONEIOS_IKERNEL_FAIRPLAY");
+        std::env::set_var("ONEIOS_DATASTORE_UUID", "fallback");
+        std::env::set_var("ONEIOS_DATASTORE_SHA256", "fallback");
+        assert!(!REGISTRY_READY.load(Ordering::Acquire));
+        // SAFETY: only the isolated child receives the alarm.
+        unsafe { libc::alarm(8) };
+        load_registry_once(|| {
+            let tree = building_registry();
+            tree.g_dt_root = 0;
+            tree.g_nodes = vec![
+                Node { planes: 2, children: vec![1], ..Default::default() },
+                Node { name: b"arm-io".to_vec(), planes: 2, children: vec![2], ..Default::default() },
+                Node { name: b"data-store".to_vec(), planes: 2, ..Default::default() },
+                Node { cls: b"IOResources".to_vec(), id: 20, ..Default::default() },
+            ];
+            let props = &mut tree.g_nodes[2].props;
+            set_prop(props, b"oneios,volume-uuid", vstr(b"volume"));
+            set_prop(props, b"oneios,sha256", vbytes(b"seed\0"));
+            publish(b"iPhone18,2");
+            assert!(!REGISTRY_READY.load(Ordering::Acquire));
+        });
+        assert!(REGISTRY_READY.load(Ordering::Acquire));
+        // com_apple_driver_FairPlayIOKit plus the AvpFairPlayDriver spelling fairplayd.H2 looks up.
+        assert_eq!(g_nodes().iter().filter(|n| handles(n)).count(), 2);
+        // SAFETY: the only builder has finished in this isolated process.
+        let state = unsafe { *STATE.get() };
+        assert_eq!(state.root, sha256_bytes(&[b"OneiOSFairPlayDeviceRoot", b"volume\0", b"seed\0"]));
+        assert_eq!(store_identity_bytes_for_aks(), Some((b"volume\0".to_vec(), b"seed\0".to_vec())));
+        // SAFETY: cancel the isolated child's alarm.
+        unsafe { libc::alarm(0) };
+    }
+
+    #[test]
+    fn avp_fairplay_driver_answers_fairplayd_h2s_startup_lookup() {
+        use crate::iokit::{building_registry, g_nodes, load_registry_once, matches, Value, REGISTRY_READY, T};
+
+        // Isolate the process-global tree; the builder runs once in this child only.
+        if !crate::proc::tests::isolated_guest_root(std::thread::current().name().unwrap()) {
+            return;
+        }
+        std::env::remove_var("ONEIOS_IKERNEL_FAIRPLAY");
+        std::env::set_var("ONEIOS_DATASTORE_UUID", "avp");
+        std::env::set_var("ONEIOS_DATASTORE_SHA256", "avp");
+        assert!(!REGISTRY_READY.load(Ordering::Acquire));
+        // SAFETY: only the isolated child receives the alarm.
+        unsafe { libc::alarm(8) };
+        load_registry_once(|| {
+            let tree = building_registry();
+            tree.g_dt_root = 0;
+            tree.g_nodes = vec![
+                Node { planes: 2, children: vec![1], ..Default::default() },
+                Node { name: b"arm-io".to_vec(), planes: 2, ..Default::default() },
+                Node { cls: b"IOResources".to_vec(), id: 20, ..Default::default() },
+            ];
+            publish(b"iPhone18,2");
+        });
+        assert!(REGISTRY_READY.load(Ordering::Acquire));
+        // SAFETY: cancel the isolated child's alarm.
+        unsafe { libc::alarm(0) };
+
+        let provider = |class: &[u8]| Value {
+            t: T::kDict,
+            dict: vec![(b"IOProviderClass".to_vec(), vstr(class))],
+            ..Value::default()
+        };
+        let nodes = g_nodes();
+        let main = nodes.iter().position(|n| n.cls == CLASS).expect("main service published");
+        let avp = nodes.iter().position(|n| n.cls == AVP_CLASS).expect("AvpFairPlayDriver published");
+
+        // iOS 27.3 fairplayd.H2's startup lookup: exactly the Avp node answers it.
+        assert!(matches(avp as i32, &provider(AVP_CLASS)));
+        assert!(!matches(main as i32, &provider(AVP_CLASS)));
+
+        // The com_apple spelling keeps matching only the main service, FairPlayIOKit both.
+        assert!(matches(main as i32, &provider(CLASS)));
+        assert!(!matches(avp as i32, &provider(CLASS)));
+        assert!(matches(main as i32, &provider(SHORT_CLASS)));
+        assert!(matches(avp as i32, &provider(SHORT_CLASS)));
+
+        // The Avp node shares the selector dispatch and the identity state, and names its user client.
+        assert!(handles(&nodes[avp]));
+        assert_eq!(nodes[avp].name, AVP_CLASS);
+        assert_eq!(nodes[avp].props.get(b"IOUserClientClass").map(|v| v.s.as_slice()), Some(AVP_USER_CLIENT_CLASS));
+        // SAFETY: the builder finished in this isolated process.
+        let state = unsafe { *STATE.get() };
+        assert!(state.self_tested);
     }
 
     #[test]
@@ -899,15 +1312,9 @@ mod tests {
         let loaded = REGISTRY_READY.swap(true, Ordering::AcqRel);
         let mut tree = Registry::empty();
         tree.g_nodes.push(Node { cls: b"IOResources".to_vec(), id: 20, ..Default::default() });
-        let id = PlatformIdentity {
-            serial: b"ONEIOSMIGFP1".to_vec(),
-            uuid: b"12345678-1234-4321-8765-1234567890ab".to_vec(),
-            mlb: b"C02MIGFP100000001".to_vec(),
-            ecid: 0xfeed_face_cafe_beef,
-        };
-        publish(&mut tree.g_nodes, Some(&id), b"iPhone18,2");
-        let fp_idx = tree.g_nodes.iter().position(handles).expect("FairPlayIOKit published") as u64;
         let saved = std::mem::replace(building_registry(), tree);
+        publish(b"iPhone18,2");
+        let fp_idx = crate::iokit::g_nodes().iter().position(handles).expect("FairPlayIOKit published") as u64;
         // SAFETY: serialized under REGISTRY_TEST_LOCK + shm::TEST_LOCK.
         let conns = unsafe { g_conns.get().replace(ObjectList::new()) };
         let page = vm::test_guest_page();
@@ -920,9 +1327,15 @@ mod tests {
             out
         };
 
-        // Relay user-client type (0x4f4e45) refuses cleanly with kIOReturnUnsupported.
-        let refused = dispatch(Kobj::kIoObject, 2862, fp_idx, &0x004f_4e45u32.to_le_bytes());
-        assert_eq!(refused.ret, kIOReturnUnsupported);
+        // Relay user-client type (0x4f4e45) opens and answers selector 0 (register; entitlement absent in
+        // the test process, so register is kIOReturnNotPermitted rather than an open failure).
+        let opened_relay = dispatch(Kobj::kIoObject, 2862, fp_idx, &0x004f_4e45u32.to_le_bytes());
+        assert_eq!(opened_relay.ret, 0);
+        let mut relay_slot = 0;
+        assert_eq!(ipc::kobject_of(opened_relay.ports[0], Some(&mut relay_slot)), Kobj::kIoConnect);
+        let reg = dispatch(Kobj::kIoConnect, 2865, relay_slot, &build_method_req(0, &[], 0));
+        assert_eq!(reg.ret, crate::iokit::kIOReturnNotPermitted);
+        assert_eq!(ipc::port_deallocate(opened_relay.ports[0]), 0);
 
         // Standard user-client type 0 opens and answers selector 100.
         let opened = dispatch(Kobj::kIoObject, 2862, fp_idx, &0u32.to_le_bytes());

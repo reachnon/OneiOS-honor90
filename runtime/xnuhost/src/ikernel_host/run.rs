@@ -654,6 +654,16 @@ fn run_children(
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_APPLEID_COMPAT", if appleid_compat { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_FAIRPLAY", if fairplay_on { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_IKERNEL_STORE_DOWNLOAD", if store_download { "1" } else { "0" });
+    // The Data store identity hosted board.rs puts on IODeviceTree:/arm-io/data-store (oneios,volume-uuid
+    // and oneios,sha256): native ikernel has no such node in its registry.bin, so pass it by environment for
+    // the native FairPlay identity root and AppleKeyStore deviceKey / bag UUID / ref keys.
+    if let Ok(Some(set)) = crate::imageset::ImageSet::load(&config.image) {
+        let seed = set.role("data-seed").map(|f| crate::imageset::hex(&f.sha256)).unwrap_or_default();
+        if !set.data_uuid.is_empty() && !seed.is_empty() {
+            set_env_var(&mut ik_env, "ONEIOS_DATASTORE_UUID", &set.data_uuid);
+            set_env_var(&mut ik_env, "ONEIOS_DATASTORE_SHA256", &seed);
+        }
+    }
     set_env_var(&mut ik_env, "IDROID_ENVIRONMENT_SENSORS", &bridge.environmental_mask().to_string());
     if bridge.pen_stylus_active() {
         set_env_var(&mut ik_env, "IDROID_PEN", "1");

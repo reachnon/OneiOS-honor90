@@ -28,9 +28,19 @@ use std::path::{Path, PathBuf};
 use anyhow::{bail, Context, Result};
 use oneios_ios::addon as boot_addon;
 
-/// Files shipped under `out/sapd` by scripts/sapd/build.sh.
+/// Files shipped under `out/sapd` by scripts/sapd/build.sh (and `build guest anisette`).
 pub const SAPD_DAEMON: &str = "sapd-ios";
+pub const ANISETTE_DAEMON: &str = "oneios-anisetted";
+pub const FAIRPLAYD_DAEMON: &str = "oneios-fairplayd";
 pub const SAPD_ASSETS_DIR: &str = "sapd-home/Library/Caches/ipatool/sap/apple-assets-v2";
+/// Relative paths under `sapd-kit` / `oneios/sapd` for the Absinthe/NAC iCloud whitebox slices.
+pub const AOSKIT_REL: &str = "sapd-home/fp-engines/AOSKit_x86_64";
+pub const AOSKIT_ZLIB_REL: &str = "sapd-home/fp-engines/AOSKit_x86_64.zlib";
+pub const APPLE_ACCOUNT_REL: &str = "sapd-home/fp-engines/AppleAccount_26A434";
+pub const FAIRPLAYD_REL: &str = "sapd-home/fp-engines/fairplayd_26A434";
+pub const FAIRPLAY_KEXT_REL: &str = "sapd-home/fp-engines/FairPlayIOKit_26A434";
+/// Exact pinned SHA-256 of the OS X 10.9 AOSKit x86-64 Mach-O slice (mirrors `tools/sapd/src/nac.rs`).
+pub const AOSKIT_SHA256: &str = "86c2474b9fedd54e5624afb5907d5cae3b2b51c2cd012eeed1503eac30788a94";
 pub const MESCAL_DYLIB: &str = "lib/libhakios-mescal.dylib";
 pub const STORE_DYLIB: &str = "lib/libhakios-store.dylib";
 pub const FAIRPLAY_DYLIB: &str = "lib/liboneios-fairplay.dylib";
@@ -72,6 +82,26 @@ const DEFAULT_SAPD_DIR: &str = "out/sapd";
 const DEFAULT_SERVICE_MANAGER: &str = "out/userland/helpers/oneios-init";
 const SAPD_SERVICE_CONF: &[u8] = b"# sapd: the App Store / Weather action-signature service (docs/sapd.md)\n\
 arg=/private/var/oneios/sapd/sapd-ios\n\
+keepalive=1\n\
+throttle=5\n\
+bootstrap=1\n";
+const ANISETTE_SERVICE_CONF: &[u8] =
+    b"# anisetted: on-device Anisette / ADI provider (:6969) + fpdec (userland/anisette/README.md)\n\
+arg=/private/var/oneios/sapd/oneios-anisetted\n\
+arg=--port\n\
+arg=6969\n\
+arg=--state-dir\n\
+arg=/private/var/oneios/adi\n\
+keepalive=1\n\
+throttle=5\n\
+bootstrap=1\n";
+const FAIRPLAYD_SERVICE_CONF: &[u8] =
+    b"# fairplayd: on-device offline FairPlay IPA decryption (:6968) (userland/fairplay)\n\
+arg=/private/var/oneios/sapd/oneios-fairplayd\n\
+arg=--port\n\
+arg=6968\n\
+arg=--state-dir\n\
+arg=/private/var/oneios\n\
 keepalive=1\n\
 throttle=5\n\
 bootstrap=1\n";
@@ -225,6 +255,25 @@ pub fn verify_materials(sapd_dir: &Path) -> Result<()> {
         }
     }
 
+    for name in [ANISETTE_DAEMON, FAIRPLAYD_DAEMON] {
+        let daemon = sapd_dir.join(name);
+        if !daemon.is_file() {
+            bail!("SAPD kit is missing {name} (Apple ID / FairPlay daemon); refresh the SAPD kit");
+        }
+        {
+            let bytes = std::fs::read(&daemon).with_context(|| format!("read {}", daemon.display()))?;
+            let slices = oneios_tweaks::macho::describe(&bytes)
+                .map_err(|e| anyhow::anyhow!("SAPD file is not a signed Mach-O: {}: {e}", daemon.display()))?;
+            if slices.is_empty()
+                || slices
+                    .iter()
+                    .any(|s| !matches!(s.arch.as_str(), "arm64" | "arm64e") || s.platform.as_deref() != Some("ios"))
+            {
+                bail!("SAPD file must be signed for arm64 or arm64e iOS: {}", daemon.display());
+            }
+        }
+    }
+
     let assets = sapd_dir.join(SAPD_ASSETS_DIR);
     for name in ASSET_NAMES {
         let f = assets.join(name);
@@ -239,14 +288,31 @@ pub fn verify_materials(sapd_dir: &Path) -> Result<()> {
 
 /// Stage the sapd files into a Data seed tree (the guest's /private/var/oneios).
 fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabled: bool) -> Result<()> {
-    // Phone binary (never the host executable) and cache.
+    // Phone binary (never the host executable), optional on-device Anisette provider, and cache.
     let daemon_src = sapd_dir.join(SAPD_DAEMON);
     copy_file(&daemon_src, &tree.join("oneios/sapd/sapd-ios"))?;
+    let anisette_src = sapd_dir.join(ANISETTE_DAEMON);
+    let has_anisette = anisette_src.is_file();
+    if has_anisette {
+        copy_file(&anisette_src, &tree.join("oneios/sapd/oneios-anisetted"))?;
+    }
+    let fairplayd_src = sapd_dir.join(FAIRPLAYD_DAEMON);
+    let has_fairplayd = fairplayd_src.is_file();
+    if has_fairplayd {
+        copy_file(&fairplayd_src, &tree.join("oneios/sapd/oneios-fairplayd"))?;
+    }
     for name in ASSET_NAMES {
         copy_file(
             &sapd_dir.join(SAPD_ASSETS_DIR).join(name),
             &tree.join("oneios/sapd").join(SAPD_ASSETS_DIR).join(name),
         )?;
+    }
+    // Stage Absinthe/NAC and FairPlay Unicorn engine slices when present in sapd_dir.
+    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL] {
+        let src = sapd_dir.join(rel);
+        if src.is_file() {
+            copy_file(&src, &tree.join("oneios/sapd").join(rel))?;
+        }
     }
     // inject dylibs (optional: the build needs the iOS SDK + ldid)
     for (src, dest) in [
@@ -261,14 +327,28 @@ fn stage_seed_tree(tree: &Path, sapd_dir: &Path, store_conf: Option<&str>, enabl
             copy_file(src, &tree.join(dest))?;
         }
     }
-    // the oneios-init service
+    // the oneios-init service(s)
     write_bytes(&tree.join("oneios/services.d/sapd.conf"), SAPD_SERVICE_CONF)?;
+    if has_anisette {
+        write_bytes(&tree.join("oneios/services.d/anisetted.conf"), ANISETTE_SERVICE_CONF)?;
+    }
+    if has_fairplayd {
+        write_bytes(&tree.join("oneios/services.d/fairplayd.conf"), FAIRPLAYD_SERVICE_CONF)?;
+    }
     if enabled {
         write_bytes(&tree.join("oneios/enabled/sapd"), b"")?;
+        if has_anisette {
+            write_bytes(&tree.join("oneios/enabled/anisetted"), b"")?;
+        }
+        if has_fairplayd {
+            write_bytes(&tree.join("oneios/enabled/fairplayd"), b"")?;
+        }
     } else {
-        let marker = tree.join("oneios/enabled/sapd");
-        if marker.exists() {
-            std::fs::remove_file(&marker).with_context(|| format!("remove {}", marker.display()))?;
+        for name in ["sapd", "anisetted", "fairplayd"] {
+            let marker = tree.join("oneios/enabled").join(name);
+            if marker.exists() {
+                std::fs::remove_file(&marker).with_context(|| format!("remove {}", marker.display()))?;
+            }
         }
     }
     // the store library's switches (hakios STORE_CONF)
@@ -319,6 +399,16 @@ fn service_files(
     }
     let daemon = sapd_dir.join(SAPD_DAEMON);
     push(&mut files, &daemon, "oneios/sapd/sapd-ios".into(), 0o755)?;
+    let anisette = sapd_dir.join(ANISETTE_DAEMON);
+    let has_anisette = anisette.is_file();
+    if has_anisette {
+        push(&mut files, &anisette, "oneios/sapd/oneios-anisetted".into(), 0o755)?;
+    }
+    let fairplayd = sapd_dir.join(FAIRPLAYD_DAEMON);
+    let has_fairplayd = fairplayd.is_file();
+    if has_fairplayd {
+        push(&mut files, &fairplayd, "oneios/sapd/oneios-fairplayd".into(), 0o755)?;
+    }
     for name in ASSET_NAMES {
         push(
             &mut files,
@@ -326,6 +416,12 @@ fn service_files(
             format!("oneios/sapd/{SAPD_ASSETS_DIR}/{name}"),
             0o644,
         )?;
+    }
+    for rel in [AOSKIT_REL, AOSKIT_ZLIB_REL, APPLE_ACCOUNT_REL, FAIRPLAYD_REL, FAIRPLAY_KEXT_REL] {
+        let src = sapd_dir.join(rel);
+        if src.is_file() {
+            push(&mut files, &src, format!("oneios/sapd/{rel}"), 0o644)?;
+        }
     }
     for (source, dest) in [
         (sapd_dir.join(MESCAL_DYLIB), "oneios/sapd/lib/libhakios-mescal.dylib"),
@@ -355,8 +451,20 @@ fn service_files(
         }
     }
     files.push(("oneios/services.d/sapd.conf".into(), 0o644, SAPD_SERVICE_CONF.to_vec()));
+    if has_anisette {
+        files.push(("oneios/services.d/anisetted.conf".into(), 0o644, ANISETTE_SERVICE_CONF.to_vec()));
+    }
+    if has_fairplayd {
+        files.push(("oneios/services.d/fairplayd.conf".into(), 0o644, FAIRPLAYD_SERVICE_CONF.to_vec()));
+    }
     if enabled {
         files.push(("oneios/enabled/sapd".into(), 0o644, Vec::new()));
+        if has_anisette {
+            files.push(("oneios/enabled/anisetted".into(), 0o644, Vec::new()));
+        }
+        if has_fairplayd {
+            files.push(("oneios/enabled/fairplayd".into(), 0o644, Vec::new()));
+        }
     }
     if let Some(conf) = store_conf {
         let mut text = String::new();
@@ -376,6 +484,10 @@ fn is_sapd_entry(name: &str) -> bool {
         name,
         "oneios/services.d/sapd.conf"
             | "oneios/enabled/sapd"
+            | "oneios/services.d/anisetted.conf"
+            | "oneios/enabled/anisetted"
+            | "oneios/services.d/fairplayd.conf"
+            | "oneios/enabled/fairplayd"
             | MESCAL_ADDON_PATH
             | FAIRPLAY_ADDON_PATH
             | APPLEID_ADDON_PATH
@@ -545,6 +657,8 @@ fn run(o: &Opts) -> Result<()> {
 #[cfg(test)]
 mod tests;
 
+/// `oneios-tool sapd fairplay-fetch`: extract the pinned macOS 27.0.1 (`26A434`) arm64e `fairplayd` and `FairPlayIOKit`.
+pub mod fairplay_fetch;
 /// `oneios-tool sapd kit-fetch`: the SAPD kit and Apple's four pinned SAP files into an empty folder on the phone
 /// (docs/releases.md, "The SAPD kit").
 pub mod kit;
@@ -552,4 +666,8 @@ pub mod kit;
 mod kit_tests;
 /// The phone's network and zstd for `kit`: oneios-image's transfer and the `ruzstd` decoder.
 pub mod kit_transfer;
+/// `oneios-tool sapd nac-fetch`: extract the pinned macOS 27.0.1 (`26A434`) arm64e `AppleAccount` Mach-O.
+pub mod nac_fetch;
+#[cfg(test)]
+mod nac_fetch_tests;
 pub mod native;

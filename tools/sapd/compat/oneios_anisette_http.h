@@ -388,6 +388,14 @@ static inline bool oneios_anisette_should_retry_connect(bool main_thread, int co
             connect_error == EINPROGRESS);
 }
 
+/* Rate-limit /reprovision triggers when AuthKit calls erase/reset repeatedly on a single 433. */
+static inline bool oneios_anisette_reprov_cooldown_allow(int64_t now_ms, int64_t last_ms, int64_t cooldown_ms)
+{
+    if (cooldown_ms <= 0LL || last_ms <= 0LL || now_ms < last_ms)
+        return true;
+    return (now_ms - last_ms) >= cooldown_ms;
+}
+
 #ifdef __cplusplus
 }
 #endif

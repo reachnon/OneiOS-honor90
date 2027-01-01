@@ -643,33 +643,7 @@ impl Shared {
 impl Source {
     pub fn open(spec: &str) -> Result<Source> {
         let remote = spec.starts_with("http://") || spec.starts_with("https://");
-        // ureq's connect timeout starts before the resolver's tries and must not end the request while they run:
-        // it is three tries long (an address family that failed is tried last from then on, so the tries before
-        // the good address are few). The resolver hands over an address that has just answered, or one that
-        // answered in the last 30 s: that one may be dead by now (the phone changed its network), and this is how
-        // long its connect may hang.
-        // A connection that gives no byte for the stall time is given up and tried again from the byte it reached.
-        // For a request of `serve` (someone listens) that is 5 s, so that a stop of the request is seen within it.
-        // No connection is kept for a second request: the module comment says why.
-        let stall = if job::listening() { STALL } else { STALL_ALONE };
-        let agent = ureq::AgentBuilder::new()
-            .resolver(Resolver)
-            .user_agent(AGENT)
-            .timeout_connect(3 * CONNECT_TRY)
-            .timeout_read(stall)
-            .timeout_write(stall)
-            .max_idle_connections(0)
-            .build();
-        let mut source = Source {
-            spec: spec.to_string(),
-            size: 0,
-            etag: None,
-            last_modified: None,
-            remote,
-            agent,
-            health: Health::new(),
-            ranges: OnceLock::new(),
-        };
+        let mut source = Source::without_size(spec, remote);
         if remote {
             let answer = source.retried(|| source.call("HEAD", None)).map_err(|e| format!("{spec}: {e}"))?;
             let header = |name: &str| answer.header(name).map(str::to_string);
@@ -687,6 +661,64 @@ impl Source {
                 .map(|t| t.as_nanos().to_string());
         }
         Ok(source)
+    }
+
+    /// The whole answer to one GET of `spec`, at most `limit` bytes, with the same resolver, stall limits and
+    /// retries as every other request. For a small generated answer (an API's JSON list) that has no size up
+    /// front: its HEAD can come without a Content-Length (a chunked or compressed answer), which [`Source::open`]
+    /// needs and refuses. A local path is read as a file.
+    pub fn get_whole(spec: &str, limit: u64) -> Result<Vec<u8>> {
+        let remote = spec.starts_with("http://") || spec.starts_with("https://");
+        if !remote {
+            let data = std::fs::read(spec).map_err(|e| format!("{spec}: {e}"))?;
+            if data.len() as u64 > limit {
+                return Err(format!("{spec}: more than {limit} bytes"));
+            }
+            return Ok(data);
+        }
+        let source = Source::without_size(spec, remote);
+        source
+            .retried(|| {
+                let answer = source.call("GET", None)?;
+                let mut data = Vec::new();
+                answer.into_reader().take(limit + 1).read_to_end(&mut data).map_err(|e| io_trouble(&e))?;
+                if data.len() as u64 > limit {
+                    return Err(Trouble::Final(format!("more than {limit} bytes")));
+                }
+                Ok(data)
+            })
+            .map_err(|e| format!("{spec}: {e}"))
+    }
+
+    /// A source with its agent and no size yet (`open` asks for the size, `get_whole` needs none).
+    fn without_size(spec: &str, remote: bool) -> Source {
+        // ureq's connect timeout starts before the resolver's tries and must not end the request while they run:
+        // it is three tries long (an address family that failed is tried last from then on, so the tries before
+        // the good address are few). The resolver hands over an address that has just answered, or one that
+        // answered in the last 30 s: that one may be dead by now (the phone changed its network), and this is how
+        // long its connect may hang.
+        // A connection that gives no byte for the stall time is given up and tried again from the byte it reached.
+        // For a request of `serve` (someone listens) that is 5 s, so that a stop of the request is seen within it.
+        // No connection is kept for a second request: the module comment says why.
+        let stall = if job::listening() { STALL } else { STALL_ALONE };
+        let agent = ureq::AgentBuilder::new()
+            .resolver(Resolver)
+            .user_agent(AGENT)
+            .timeout_connect(3 * CONNECT_TRY)
+            .timeout_read(stall)
+            .timeout_write(stall)
+            .max_idle_connections(0)
+            .build();
+        Source {
+            spec: spec.to_string(),
+            size: 0,
+            etag: None,
+            last_modified: None,
+            remote,
+            agent,
+            health: Health::new(),
+            ranges: OnceLock::new(),
+        }
     }
 
     /// Tries that failed and were repeated, so far.

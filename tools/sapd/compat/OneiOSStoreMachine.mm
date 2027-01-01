@@ -12,8 +12,11 @@
 
 #import "OneiOSStoreMachine.h"
 
+#import <dispatch/dispatch.h>
+#import <dlfcn.h>
 #import <objc/message.h>
 #import <os/lock.h>
+#import <stdlib.h>
 
 #import "OneiOSSignInCompat.h"
 
@@ -183,6 +186,258 @@ BOOL hook_finish(id self, SEL _cmd, id result, uint32_t session, NSError *__auto
   return ok;
 }
 
+// --- iTunesCloud machine-data actions (SP / SM / RP) -> oneios-anisetted -------------------------------------------
+// iTunesCloud handles X-Apple-Action: SP / SM / RP via ICMachineDataActionHandler and
+// ICMachineData{Provision,Sync,Erase}Operation rather than AMSAnisette, failing with ICFairPlayError -43004
+// when local CoreADI cannot finish provisioning. Route Type-2 store actions to oneios-anisetted's
+// /store?reprovision=1 (rate-limited by may_erase) and Type-1 account actions to /md/erase?dsid=... when
+// the DSID is known. Every selector is guarded by class_getInstanceMethod + ABI + _Block_signature checks.
+
+enum class ICActionBlockKind { kUnsupported, kBoolError, kErrorOnly };
+
+ICActionBlockKind ic_action_block_kind(id block) {
+  if (!block) return ICActionBlockKind::kUnsupported;
+  static const char *(*signature_of)(void *) =
+      reinterpret_cast<const char *(*)(void *)>(dlsym(RTLD_DEFAULT, "_Block_signature"));
+  const char *types = signature_of ? signature_of((__bridge void *)block) : NULL;
+  NSMethodSignature *sig = types ? [NSMethodSignature signatureWithObjCTypes:types] : nil;
+  if (!sig || sig.methodReturnType[0] != 'v') return ICActionBlockKind::kUnsupported;
+  if (sig.numberOfArguments == 3) {
+    const char arg1 = [sig getArgumentTypeAtIndex:1][0];
+    const char arg2 = [sig getArgumentTypeAtIndex:2][0];
+    if ((arg1 == 'B' || arg1 == 'c') && arg2 == '@') return ICActionBlockKind::kBoolError;
+  } else if (sig.numberOfArguments == 2) {
+    if ([sig getArgumentTypeAtIndex:1][0] == '@') return ICActionBlockKind::kErrorOnly;
+  }
+  return ICActionBlockKind::kUnsupported;
+}
+
+NSString *ic_http_header(id response, NSString *name) {
+  if (!response || name.length == 0) return nil;
+  if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+    NSHTTPURLResponse *http = static_cast<NSHTTPURLResponse *>(response);
+    NSString *val = [http valueForHTTPHeaderField:name];
+    if (val.length > 0) return val;
+    NSDictionary *fields = http.allHeaderFields;
+    for (id key in fields) {
+      if ([key isKindOfClass:[NSString class]] &&
+          [static_cast<NSString *>(key) caseInsensitiveCompare:name] == NSOrderedSame) {
+        return [fields[key] description];
+      }
+    }
+  }
+  return nil;
+}
+
+BOOL ic_action_is_machine_data(NSString *action) {
+  if (action.length == 0) return NO;
+  return [action caseInsensitiveCompare:@"SP"] == NSOrderedSame ||
+         [action caseInsensitiveCompare:@"SM"] == NSOrderedSame ||
+         [action caseInsensitiveCompare:@"RP"] == NSOrderedSame;
+}
+
+unsigned long long ic_operation_dsid(id op) {
+  id ctx = get<id>(op, "requestContext");
+  id ident = get<id>(ctx, "identity");
+  id raw = get<id>(ident, "accountDSID") ?: get<id>(ident, "DSID");
+  if ([raw isKindOfClass:[NSNumber class]]) {
+    const long long v = [static_cast<NSNumber *>(raw) longLongValue];
+    return v > 0 ? static_cast<unsigned long long>(v) : 0ULL;
+  }
+  if ([raw isKindOfClass:[NSString class]]) {
+    const char *s = static_cast<NSString *>(raw).UTF8String;
+    return s ? strtoull(s, nullptr, 10) : 0ULL;
+  }
+  return 0ULL;
+}
+
+BOOL ic_provider_handle_store_action(NSString *action, long *statusOut) {
+  long status = 0;
+  BOOL didReprovision = NO;
+  if (may_erase(kDeviceMachine)) {
+    didReprovision = YES;
+    (void)oneios_signin_provider_request(@"GET", @"/store?reprovision=1", nil, &status);
+  } else {
+    (void)oneios_signin_provider_request(@"GET", @"/store", nil, &status);
+  }
+  oneios_signin_note([NSString stringWithFormat:@"store machine (iTunesCloud): action %@ -> provider %ld "
+                                                @"(reprovision=%d)",
+                                                action ?: @"?", status, didReprovision ? 1 : 0]);
+  if (statusOut) *statusOut = status;
+  return status == 200;
+}
+
+BOOL ic_method_is_void_obj(Class cls, const char *selectorName) {
+  Method m = class_getInstanceMethod(cls, sel_registerName(selectorName));
+  if (!m || method_getNumberOfArguments(m) != 3) return NO;
+  char ret[16] = "", arg2[16] = "";
+  method_getReturnType(m, ret, sizeof(ret));
+  method_getArgumentType(m, 2, arg2, sizeof(arg2));
+  return ret[0] == 'v' && arg2[0] == '@';
+}
+
+IMP g_orig_ic_action_handler[2];
+BOOL g_h_ic_action_handler[2];
+
+template <size_t Slot>
+void hook_ic_action_handler(id self, SEL _cmd, id response, id urlRequest, id completionHandler) {
+  auto orig = reinterpret_cast<void (*)(id, SEL, id, id, id)>(g_orig_ic_action_handler[Slot]);
+  NSString *action = ic_http_header(response, @"X-Apple-Action");
+  const ICActionBlockKind kind = ic_action_block_kind(completionHandler);
+  if (!ic_action_is_machine_data(action) || kind == ICActionBlockKind::kUnsupported ||
+      !oneios_signin_anisette_available()) {
+    orig(self, _cmd, response, urlRequest, completionHandler);
+    return;
+  }
+  id cb = [completionHandler copy];
+  NSString *actionCopy = [action copy];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    long status = 0;
+    const BOOL ok = ic_provider_handle_store_action(actionCopy, &status);
+    NSError *err = ok ? nil : provisioning_error(status);
+    if (kind == ICActionBlockKind::kBoolError) {
+      void (^boolCb)(BOOL, NSError *) = cb;
+      boolCb(ok, err);
+    } else {
+      void (^errCb)(NSError *) = cb;
+      errCb(err);
+    }
+  });
+}
+
+IMP g_orig_ic_op_execute[3];
+BOOL g_h_ic_op_execute[3];
+const char *const kICOpClasses[3] = {
+    "ICMachineDataProvisionOperation",
+    "ICMachineDataSyncOperation",
+    "ICMachineDataEraseOperation",
+};
+const char *const kICOpNames[3] = {"SP", "SM", "RP"};
+
+template <size_t Slot>
+void hook_ic_op_execute(id self, SEL _cmd) {
+  auto orig = reinterpret_cast<void (*)(id, SEL)>(g_orig_ic_op_execute[Slot]);
+  if (!oneios_signin_anisette_available()) {
+    orig(self, _cmd);
+    return;
+  }
+  const long proto = get<long>(self, "protocolVersion");
+  if (proto == kAccountMachine) {
+    const unsigned long long dsid = ic_operation_dsid(self);
+    if (dsid == 0ULL || Slot == 0) {
+      orig(self, _cmd);
+      return;
+    }
+    id op = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+      long status = 0;
+      if (may_erase(kAccountMachine)) {
+        NSString *path = [NSString stringWithFormat:@"/md/erase?dsid=%llu", dsid];
+        (void)oneios_signin_provider_request(@"POST", path, nil, &status);
+      } else {
+        status = 200;
+      }
+      oneios_signin_note([NSString stringWithFormat:@"store machine (iTunesCloud): op %s type 1 -> provider %ld",
+                                                    kICOpNames[Slot], status]);
+      NSError *err = status == 200 ? nil : provisioning_error(status);
+      reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(op, sel_registerName("_finishWithError:"), err);
+    });
+    return;
+  }
+  if (proto != 0 && proto != kDeviceMachine) {
+    orig(self, _cmd);
+    return;
+  }
+  id op = self;
+  NSString *actionName = [NSString stringWithUTF8String:kICOpNames[Slot]];
+  dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+    long status = 0;
+    const BOOL ok = ic_provider_handle_store_action(actionName, &status);
+    NSError *err = ok ? nil : provisioning_error(status);
+    reinterpret_cast<void (*)(id, SEL, id)>(objc_msgSend)(op, sel_registerName("_finishWithError:"), err);
+  });
+}
+
+const IMP kICOpHooks[3] = {
+    reinterpret_cast<IMP>(hook_ic_op_execute<0>),
+    reinterpret_cast<IMP>(hook_ic_op_execute<1>),
+    reinterpret_cast<IMP>(hook_ic_op_execute<2>),
+};
+
+// --- iTunesCloud AMD header generation (ICADIUtilities, ICStoreURLRequest, ICMachineDataSession) -------------------
+// iTunesCloud calls CoreADI directly in +[ICADIUtilities generateMachineDataForAccountID:returningMachineIDData:otpData:error:]
+// and/or ICStoreURLRequest _addMachineDataHeadersToRequest:withAccountIdentifier:, failing with ICFairPlayError -45061
+// (fatal ICError -7500 for ICRadioURLRequest getTracks before NSURLSession is reached). Supply Type-2 store machine
+// headers (X-Apple-AMD / X-Apple-AMD-M) from oneios-anisetted.
+
+IMP g_orig_ic_req_add_md = nullptr;
+BOOL g_h_ic_req_add_md = NO;
+
+BOOL ic_apply_store_amd_to_request(id request) {
+  if (![request isKindOfClass:[NSMutableURLRequest class]] || !oneios_signin_anisette_available()) return NO;
+  NSDictionary *amd = oneios_signin_store_amd_headers();
+  if (amd.count == 0) return NO;
+  NSMutableURLRequest *mut = static_cast<NSMutableURLRequest *>(request);
+  for (NSString *key in amd) {
+    NSString *val = text(amd[key]);
+    if (val.length > 0) [mut setValue:val forHTTPHeaderField:key];
+  }
+  return YES;
+}
+
+void hook_ic_req_add_md_void(id self, SEL _cmd, id request, unsigned long long accountId) {
+  if (ic_apply_store_amd_to_request(request)) return;
+  reinterpret_cast<void (*)(id, SEL, id, unsigned long long)>(g_orig_ic_req_add_md)(self, _cmd, request, accountId);
+}
+
+BOOL hook_ic_req_add_md_bool(id self, SEL _cmd, id request, unsigned long long accountId) {
+  if (ic_apply_store_amd_to_request(request)) return YES;
+  return reinterpret_cast<BOOL (*)(id, SEL, id, unsigned long long)>(g_orig_ic_req_add_md)(self, _cmd, request,
+                                                                                           accountId);
+}
+
+id hook_ic_req_add_md_obj(id self, SEL _cmd, id request, unsigned long long accountId) {
+  if (ic_apply_store_amd_to_request(request)) return nil;
+  return reinterpret_cast<id (*)(id, SEL, id, unsigned long long)>(g_orig_ic_req_add_md)(self, _cmd, request,
+                                                                                         accountId);
+}
+
+IMP g_orig_ic_md_gen[2];
+BOOL g_h_ic_md_gen[2];
+
+BOOL ic_fill_store_amd_data(NSData *__autoreleasing *midOut, NSData *__autoreleasing *otpOut,
+                            NSError *__autoreleasing *errOut) {
+  if (!oneios_signin_anisette_available()) return NO;
+  NSDictionary *amd = oneios_signin_store_amd_headers();
+  NSString *otpB64 = text(amd[@"X-Apple-AMD"]);
+  NSString *midB64 = text(amd[@"X-Apple-AMD-M"]);
+  NSData *otpData = otpB64.length ? [[NSData alloc] initWithBase64EncodedString:otpB64 options:0] : nil;
+  NSData *midData = midB64.length ? [[NSData alloc] initWithBase64EncodedString:midB64 options:0] : nil;
+  if (otpData.length == 0 || midData.length == 0) return NO;
+  if (midOut) *midOut = midData;
+  if (otpOut) *otpOut = otpData;
+  if (errOut) *errOut = nil;
+  return YES;
+}
+
+template <size_t Slot>
+BOOL hook_ic_md_gen_bool(id self, SEL _cmd, unsigned long long accountId, NSData *__autoreleasing *midOut,
+                         NSData *__autoreleasing *otpOut, NSError *__autoreleasing *errOut) {
+  if (ic_fill_store_amd_data(midOut, otpOut, errOut)) return YES;
+  return reinterpret_cast<BOOL (*)(id, SEL, unsigned long long, NSData *__autoreleasing *, NSData *__autoreleasing *,
+                                   NSError *__autoreleasing *)>(g_orig_ic_md_gen[Slot])(self, _cmd, accountId, midOut,
+                                                                                        otpOut, errOut);
+}
+
+template <size_t Slot>
+void hook_ic_md_gen_void(id self, SEL _cmd, unsigned long long accountId, NSData *__autoreleasing *midOut,
+                         NSData *__autoreleasing *otpOut, NSError *__autoreleasing *errOut) {
+  if (ic_fill_store_amd_data(midOut, otpOut, errOut)) return;
+  reinterpret_cast<void (*)(id, SEL, unsigned long long, NSData *__autoreleasing *, NSData *__autoreleasing *,
+                            NSError *__autoreleasing *)>(g_orig_ic_md_gen[Slot])(self, _cmd, accountId, midOut, otpOut,
+                                                                                 errOut);
+}
+
 }  // namespace
 
 BOOL oneios_store_machine_activate(NSError **error) {
@@ -191,6 +446,8 @@ BOOL oneios_store_machine_activate(NSError **error) {
   static const char *const kSyncArgs[] = {"@", ":", "@", "INT", "@", "@"};
   static const char *const kStartArgs[] = {"@", ":", "^I", "^@"};
   static const char *const kFinishArgs[] = {"@", ":", "@", "INT", "^@"};
+  static const char *const kICActionArgs[] = {"@", ":", "@", "@", "@"};
+  static const char *const kICExecArgs[] = {"@", ":"};
   if (!oneios_signin_anisette_available()) return YES;
   BOOL ok = YES;
   if (Class anisette = objc_getClass("AMSAnisette")) {
@@ -214,6 +471,118 @@ BOOL oneios_store_machine_activate(NSError **error) {
                                        reinterpret_cast<IMP>(hook_finish), &g_orig_finish, &g_h_finish,
                                        @"-[AMSAnisetteProvisionTask _processFinishProvisioningResult:sessionID:error:]",
                                        error);
+  }
+  if (Class icHandler = objc_getClass("ICMachineDataActionHandler")) {
+    static const char *const kHandlerSels[2] = {
+        "executeActionFromResponse:toURLRequest:withCompletionHandler:",
+        "executeActionFromResponse:toRequest:withCompletionHandler:",
+    };
+    const IMP handlerHooks[2] = {
+        reinterpret_cast<IMP>(hook_ic_action_handler<0>),
+        reinterpret_cast<IMP>(hook_ic_action_handler<1>),
+    };
+    for (size_t i = 0; i < 2; ++i) {
+      if (class_getInstanceMethod(icHandler, sel_registerName(kHandlerSels[i]))) {
+        ok &= oneios_signin_replace_method(icHandler, kHandlerSels[i], "v", kICActionArgs, 5, handlerHooks[i],
+                                           &g_orig_ic_action_handler[i], &g_h_ic_action_handler[i],
+                                           [NSString stringWithFormat:@"-[ICMachineDataActionHandler %s]",
+                                                                      kHandlerSels[i]],
+                                           error);
+      }
+    }
+  }
+  for (size_t i = 0; i < 3; ++i) {
+    Class opCls = objc_getClass(kICOpClasses[i]);
+    if (opCls && class_getInstanceMethod(opCls, sel_registerName("execute")) &&
+        ic_method_is_void_obj(opCls, "_finishWithError:")) {
+      ok &= oneios_signin_replace_method(opCls, "execute", "v", kICExecArgs, 2, kICOpHooks[i], &g_orig_ic_op_execute[i],
+                                         &g_h_ic_op_execute[i],
+                                         [NSString stringWithFormat:@"-[%s execute]", kICOpClasses[i]], error);
+    }
+  }
+  if (Class icReqCls = objc_getClass("ICStoreURLRequest")) {
+    static const char *const kAddMDSel = "_addMachineDataHeadersToRequest:withAccountIdentifier:";
+    Class target = icReqCls;
+    Method m = class_getInstanceMethod(icReqCls, sel_registerName(kAddMDSel));
+    if (!m) {
+      target = object_getClass(icReqCls);
+      m = class_getInstanceMethod(target, sel_registerName(kAddMDSel));
+    }
+    if (m && method_getNumberOfArguments(m) == 4 && !g_h_ic_req_add_md) {
+      char ret[16] = "", arg2[16] = "", arg3[16] = "";
+      method_getReturnType(m, ret, sizeof(ret));
+      method_getArgumentType(m, 2, arg2, sizeof(arg2));
+      method_getArgumentType(m, 3, arg3, sizeof(arg3));
+      const char *arg3Spec = (arg3[0] == '@') ? "@" : "INT";
+      const char *addMDArgs[4] = {"@", ":", "@", arg3Spec};
+      const char *retSpec = nullptr;
+      IMP hookImp = nullptr;
+      if (ret[0] == 'v') {
+        retSpec = "v";
+        hookImp = reinterpret_cast<IMP>(hook_ic_req_add_md_void);
+      } else if (ret[0] == 'B' || ret[0] == 'c') {
+        retSpec = "BOOL";
+        hookImp = reinterpret_cast<IMP>(hook_ic_req_add_md_bool);
+      } else if (ret[0] == '@') {
+        retSpec = "@";
+        hookImp = reinterpret_cast<IMP>(hook_ic_req_add_md_obj);
+      }
+      if (arg2[0] == '@' && retSpec && hookImp) {
+        ok &= oneios_signin_replace_method(
+            target, kAddMDSel, retSpec, addMDArgs, 4, hookImp, &g_orig_ic_req_add_md, &g_h_ic_req_add_md,
+            [NSString stringWithFormat:@"%s[ICStoreURLRequest %s]", target == icReqCls ? "-" : "+", kAddMDSel], error);
+        if (g_h_ic_req_add_md) {
+          oneios_signin_note([NSString stringWithFormat:@"store machine (iTunesCloud): hooked %s[ICStoreURLRequest %s] "
+                                                        @"(ret=%s arg3=%s)",
+                                                        target == icReqCls ? "-" : "+", kAddMDSel, ret, arg3]);
+        }
+      }
+    }
+  }
+  static const char *const kGenClasses[2] = {"ICADIUtilities", "ICMachineDataSession"};
+  const IMP genBoolHooks[2] = {
+      reinterpret_cast<IMP>(hook_ic_md_gen_bool<0>),
+      reinterpret_cast<IMP>(hook_ic_md_gen_bool<1>),
+  };
+  const IMP genVoidHooks[2] = {
+      reinterpret_cast<IMP>(hook_ic_md_gen_void<0>),
+      reinterpret_cast<IMP>(hook_ic_md_gen_void<1>),
+  };
+  static const char *const kGenSel = "generateMachineDataForAccountID:returningMachineIDData:otpData:error:";
+  for (size_t i = 0; i < 2; ++i) {
+    Class cls = objc_getClass(kGenClasses[i]);
+    if (!cls || g_h_ic_md_gen[i]) continue;
+    // Check class method first (+[ICADIUtilities generateMachineDataForAccountID:...]), then instance method.
+    Class target = object_getClass(cls);
+    Method m = class_getInstanceMethod(target, sel_registerName(kGenSel));
+    if (!m) {
+      target = cls;
+      m = class_getInstanceMethod(target, sel_registerName(kGenSel));
+    }
+    if (!m || method_getNumberOfArguments(m) != 6) continue;
+    char ret[16] = "", arg2[16] = "";
+    method_getReturnType(m, ret, sizeof(ret));
+    method_getArgumentType(m, 2, arg2, sizeof(arg2));
+    const char *arg2Spec = (arg2[0] == '@') ? "@" : "INT";
+    const char *genArgs[6] = {"@", ":", arg2Spec, "^@", "^@", "^@"};
+    const char *retSpec = nullptr;
+    IMP hookImp = nullptr;
+    if (ret[0] == 'B' || ret[0] == 'c') {
+      retSpec = "BOOL";
+      hookImp = genBoolHooks[i];
+    } else if (ret[0] == 'v') {
+      retSpec = "v";
+      hookImp = genVoidHooks[i];
+    }
+    if (!retSpec || !hookImp) continue;
+    NSString *label =
+        [NSString stringWithFormat:@"%s[%s %s]", target == cls ? "-" : "+", kGenClasses[i], kGenSel];
+    ok &= oneios_signin_replace_method(target, kGenSel, retSpec, genArgs, 6, hookImp, &g_orig_ic_md_gen[i],
+                                       &g_h_ic_md_gen[i], label, error);
+    if (g_h_ic_md_gen[i]) {
+      oneios_signin_note([NSString stringWithFormat:@"store machine (iTunesCloud): hooked %@ (%s)", label,
+                                                    method_getTypeEncoding(m) ?: "?"]);
+    }
   }
   return ok;
 }

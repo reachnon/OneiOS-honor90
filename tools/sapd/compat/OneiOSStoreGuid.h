@@ -16,6 +16,9 @@ BOOL oneios_store_guid_activate(NSError **error);
 /* Whether this process has that GUID already. */
 BOOL oneios_store_guid_known(void);
 
+/* The provisioned machine's 12-hex store GUID, or nil until provisioned. */
+NSString *oneios_store_guid_value(void);
+
 #ifdef __cplusplus
 }
 #endif

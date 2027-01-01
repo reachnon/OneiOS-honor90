@@ -5,6 +5,7 @@
 
 #import <CoreFoundation/CoreFoundation.h>
 #import <Foundation/Foundation.h>
+#include <stdint.h>
 
 #include "OneiOSCompatLogic.h"
 
@@ -15,8 +16,12 @@ NSArray *oneios_appleid_absinthe_requests(void);
 BOOL oneios_appleid_activate_keychain_classes(Class acdKeychain, Class acdKeychainManager, NSError **error);
 BOOL oneios_appleid_activate_bag_shim(Class bagShim, Class bagValueClass, Class failingBagValueClass, NSError **error);
 BOOL oneios_appleid_activate_fairplay_agent(Class userAgent, NSError **error);
+BOOL oneios_appleid_activate_ss_fairplay_device_type(Class ssDevice, NSError **error);
+BOOL oneios_appleid_activate_media_token_service(Class mediaTokenService, Class mediaTokenStore, NSError **error);
 BOOL oneios_appleid_activate_store_signing(Class ssvFairPlaySAPSession, NSError **error);
+BOOL oneios_appleid_activate_ic_signing(Class icSAPSession, Class icFPSAPContext, NSError **error);
 BOOL oneios_appleid_activate_store_user_agent(Class amsURLSession, NSError **error);
+BOOL oneios_appleid_activate_session_headers(Class urlSession, NSError **error);
 BOOL oneios_appleid_activate_storefront(Class account, Class httpURLResponse, NSError **error);
 BOOL oneios_appleid_activate_reverse_push(Class purchaseProtocolHandler, Class urlRequestProperties, NSError **error);
 BOOL oneios_appleid_activate_pat_bypass(Class mediaTokenService, Class bagProperties, NSError **error);
