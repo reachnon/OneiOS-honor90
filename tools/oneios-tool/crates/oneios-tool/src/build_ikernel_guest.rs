@@ -2245,7 +2245,7 @@ fn patch_dns_bridge(src: &str) -> Result<String> {
         return Err("unexpected iDroid DNS transports".into());
     }
     let (udp, publisher) = udp.split_once("// Sets en0's service (lease)").ok_or("missing DNS service publisher")?;
-    if !publisher.contains("static void publish_service(void) {") || !publisher.contains("still_published(store)") {
+    if !publisher.contains("static void publish_service(void) {") || !publisher.contains("still_published(store") {
         return Err("unexpected iDroid DNS publisher".into());
     }
     // Drop the obsolete two-transport description while retaining the license and includes.
@@ -2256,12 +2256,13 @@ fn patch_dns_bridge(src: &str) -> Result<String> {
         }
         None => headers.to_owned(),
     };
+    let recheck = if udp.contains("enum { kRecheckSeconds") { "" } else { "enum { kRecheckSeconds = 10 };\n" };
     let mut out = format!(
         r#"{headers}#include <strings.h>
 
 static int serve_queries(void);
 static void publish_service(void);
-int main(void) {{
+{recheck}int main(void) {{
   if (!serve_queries()) return 1;
   publish_service();
   dispatch_main();

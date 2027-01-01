@@ -2512,6 +2512,7 @@ pub fn bsd(c: &mut Ctx, num: c_int, a: &[u64]) -> Sys {
                     }
                 }
             }
+            if log_on(Log::kTrap) && (a[0] == 1 || a[0] == 2) {
                 let v = gp::<iovec>(a[1]);
                 let cnt = (a[2] as c_int).min(8);
                 for k in 0..cnt.max(0) as usize {

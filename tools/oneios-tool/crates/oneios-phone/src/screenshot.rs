@@ -310,10 +310,24 @@ fn complete_png(bytes: &[u8]) -> bool {
     false
 }
 
-pub fn run(adb: &Adb, out: &Path) -> Result<()> {
-    if out.extension().and_then(|s| s.to_str()) != Some("png") || std::fs::symlink_metadata(out).is_ok() {
+pub fn validate_out(out: &Path) -> Result<()> {
+    if out.file_name().is_none() || out.extension().and_then(|s| s.to_str()) != Some("png") {
         bail!("Choose a new .png output file.");
     }
+    if let Some(parent) = out.parent().filter(|p| !p.as_os_str().is_empty()) {
+        let meta =
+            std::fs::metadata(parent).with_context(|| format!("checking output directory {}", parent.display()))?;
+        ensure!(meta.is_dir(), "{}: not a directory", parent.display());
+    }
+    match std::fs::symlink_metadata(out) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e).with_context(|| format!("checking {}", out.display())),
+        Ok(_) => bail!("Choose a new .png output file."),
+    }
+}
+
+pub fn run(adb: &Adb, out: &Path) -> Result<()> {
+    validate_out(out)?;
     adb.need_root()?;
     let session = Session::current(adb)?;
     let before = snapshots(adb, session)?;

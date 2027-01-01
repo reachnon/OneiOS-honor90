@@ -3498,24 +3498,17 @@ fn open_socket(domain: c_int, ty: c_int, protocol: c_int) -> Sys {
         return host(fd);
     }
     if domain == 32 && protocol == 2 {
-        // Keep the other end of the inert kernel control socket outside the guest's fd range.
-        let mut pair = [0 as c_int; 2];
-        unsafe {
-            if socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair.as_mut_ptr()) != 0 {
-                return Sys::fail(d::err(errno()));
-            }
-            let keep = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
-            close(pair[1]);
-            if keep < 0 {
-                close(pair[0]);
-                return Sys::fail(d::EMFILE_);
-            }
+        // A control socket has no peer until connect selects a provider.
+        // An unbound datagram descriptor can be bound by that provider (e.g. netsrc).
+        let fd = unsafe { socket(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0) };
+        if fd < 0 {
+            return Sys::fail(d::err(errno()));
         }
-        set_inert_ctl(pair[0], true);
-        kevent::socket_waiting(pair[0]);
-        cache_socket_kind(pair[0], SocketKind::LocalDatagram);
-        clear_fd_net_opts(pair[0]);
-        return Sys::ok(pair[0] as u64);
+        set_inert_ctl(fd, true);
+        kevent::socket_waiting(fd);
+        cache_socket_kind(fd, SocketKind::LocalDatagram);
+        clear_fd_net_opts(fd);
+        return Sys::ok(fd as u64);
     }
     let exe = cbuf(unsafe { &*crate::g_exe_path.get() });
     ilog!(kMissing, "socket domain %d type %d protocol %d (%s)", domain, ty, protocol, exe.as_ptr());
@@ -9900,8 +9893,7 @@ mod tests {
                 assert_eq!(CMSG_DATA(ch).cast::<c_int>().read_unaligned(), expected_tos);
 
                 guest_out.fill(0xaa);
-                let (out_len, _) =
-                    control_to_guest(&msg, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
+                let out_len = control_to_guest(&msg, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
                 assert!(!trunc);
                 assert_eq!(out_len, 16);
                 let hdr = guest_out.as_ptr().cast::<DarwinCmsg>().read_unaligned();
@@ -9966,7 +9958,7 @@ mod tests {
             assert_eq!(CMSG_DATA(c1).cast::<c_int>().read_unaligned(), 1);
 
             guest_out.fill(0);
-            let (out6, _) = control_to_guest(&msg6, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
+            let out6 = control_to_guest(&msg6, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
             assert!(!trunc);
             assert_eq!(out6, 16);
             let h6 = guest_out.as_ptr().cast::<DarwinCmsg>().read_unaligned();
@@ -10015,7 +10007,7 @@ mod tests {
             let ltv = timeval { tv_sec: 1_700_000_123, tv_usec: 456_789 };
             ptr::copy_nonoverlapping(ptr::from_ref(&ltv).cast::<u8>(), CMSG_DATA(tsc), size_of::<timeval>());
             guest_out.fill(0);
-            let (ts_out, _) = control_to_guest(&ts_msg, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
+            let ts_out = control_to_guest(&ts_msg, guest_out.as_mut_ptr(), guest_out.len() as u32, 0, &mut trunc);
             assert!(!trunc);
             assert_eq!(ts_out, 28);
             let h_ts = guest_out.as_ptr().cast::<DarwinCmsg>().read_unaligned();

@@ -149,6 +149,10 @@ impl Default for NetIfInfo {
 }
 
 impl NetIfInfo {
+    fn has_ipv4_default(&self) -> bool {
+        self.addr != 0 && self.has_default
+    }
+
     fn wifi_link_local(&self) -> Option<([u8; 16], [u8; 16])> {
         (self.addr != 0 && self.has_ipv6_ll).then_some((self.ipv6_ll, MASK_IPV6_64))
     }

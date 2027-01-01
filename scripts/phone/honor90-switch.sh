@@ -464,9 +464,18 @@ do_stop() {
         rm -f "$STAGE/session/prev_core_ctl"
     fi
     if [ -f "$STAGE/session/prev_fas_max" ]; then
+        clocks_top="${HONOR90_CLOCKS_TOP:-hardware}"
         while read -r ci pol val; do
-            [ -w "/sys/kernel/fas/boost/cluster$ci/frame_freq_max_cluster" ] && echo "$val" > "/sys/kernel/fas/boost/cluster$ci/frame_freq_max_cluster" 2>/dev/null || true
-            [ -w "/sys/devices/system/cpu/cpufreq/policy$pol/scaling_max_freq" ] && echo "$val" > "/sys/devices/system/cpu/cpufreq/policy$pol/scaling_max_freq" 2>/dev/null || true
+            target="$val"
+            if [ "$clocks_top" = "hardware" ]; then
+                hwmax="/sys/devices/system/cpu/cpufreq/policy$pol/cpuinfo_max_freq"
+                if [ -r "$hwmax" ]; then
+                    hw=$(cat "$hwmax" 2>/dev/null | tr -d '[:space:]')
+                    [ -n "$hw" ] && target="$hw"
+                fi
+            fi
+            [ -w "/sys/kernel/fas/boost/cluster$ci/frame_freq_max_cluster" ] && echo "$target" > "/sys/kernel/fas/boost/cluster$ci/frame_freq_max_cluster" 2>/dev/null || true
+            [ -w "/sys/devices/system/cpu/cpufreq/policy$pol/scaling_max_freq" ] && echo "$target" > "/sys/devices/system/cpu/cpufreq/policy$pol/scaling_max_freq" 2>/dev/null || true
         done < "$STAGE/session/prev_fas_max"
         rm -f "$STAGE/session/prev_fas_max"
     fi

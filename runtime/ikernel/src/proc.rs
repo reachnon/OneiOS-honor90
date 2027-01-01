@@ -2593,7 +2593,7 @@ fn protected_daemon(path: &[u8]) -> bool {
         Some(slash) => &path[slash + 1..],
         None => path,
     };
-    const kCore: [&[u8]; 43] = [
+    const kCore: [&[u8]; 44] = [
         b"launchd",
         b"SpringBoard",
         b"backboardd",
@@ -2637,6 +2637,8 @@ fn protected_daemon(path: &[u8]) -> bool {
         b"idroid-dns",
         b"cameracaptured",
         b"ikernel-gpsd",
+        // Its packet pumps carry the utun sockets it hands to other daemons.
+        b"nehelper",
     ];
     for &k in &kCore {
         if base == k {
@@ -6335,6 +6337,7 @@ pub(crate) mod tests {
         assert!(protected_daemon(b"/usr/libexec/cameracaptured"));
         assert!(protected_daemon(b"/System/Library/CoreServices/SpringBoard.app/SpringBoard"));
         assert!(protected_daemon(b"/usr/libexec/containermanagerd"));
+        assert!(protected_daemon(b"/usr/libexec/nehelper"));
         assert!(!protected_daemon(b"/usr/libexec/some-other-daemon"));
 
         assert_eq!(parse_meminfo_kb(b"MemTotal:       11738624 kB\n", b"MemTotal:"), Some(11738624));
