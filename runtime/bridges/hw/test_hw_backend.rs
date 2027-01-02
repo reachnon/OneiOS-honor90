@@ -107,6 +107,8 @@ fn host_device() {
         for v in e.env {
             assert!(
                 v.starts_with("ONEIOS_BRIGHT_MAX=")
+                    || v.starts_with("ONEIOS_BRIGHT_NITS=")
+                    || v.starts_with("ONEIOS_BRIGHT_PANEL_GAMMA=")
                     || v.starts_with("ONEIOS_THERMAL_SOC_TRIPS=")
                     || v.starts_with("ONEIOS_THERMAL_SOC_SAMPLES=")
                     || v.starts_with("ONEIOS_THERMAL_SKIN=")

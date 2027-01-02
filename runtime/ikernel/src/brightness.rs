@@ -1362,9 +1362,16 @@ pub fn on_set_properties_dict(entries: &[(Vec<u8>, PropVal)]) -> bool {
         let cap16 = (raw as u32) as i32;
         let sh = shared_ptr();
         // SAFETY: sh points to valid Shared; mutated under shm::Lock.
-        unsafe {
+        let prev = unsafe {
             let _hold = shm::Hold::new(&(*sh).lock);
+            let prev = (*sh).cap16;
             (*sh).cap16 = cap16;
+            prev
+        };
+        if cap16 != prev {
+            let whole = cap16 >> 16;
+            let frac = (((cap16 as u32) & 0xffff) * 1000) >> 16;
+            logf!("ikernel: brightness: brightness-nits-cap -> %d.%03u nits (0x%x)", whole, frac as c_uint, cap16 as c_uint);
         }
         handled = true;
     }

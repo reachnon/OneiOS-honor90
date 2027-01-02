@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //! The brightness bridge's session (brightness.c's second half): the panel's worker, the touch IC, the light sensor.
 
-use super::{level_of, map, AlsFrame, FULL, TREBLE_NAMES};
+use super::{level_of_with_gamma, map_with_gamma, AlsFrame, FULL, TREBLE_NAMES};
 use crate::hw::{self, Backend, Bridge};
 use crate::{br_error, br_info};
 use std::fs::{self, File, OpenOptions};
@@ -141,6 +141,10 @@ pub struct Options {
     /// 0 = unthrottled). Prevents 90 Hz CoreBrightness auto-brightness ramps from flooding Qualcomm `msm_drm` SDE's
     /// DSI command engine (`panel0-backlight`) concurrently with atomic KMS commits; Off/On/AOD power edges bypass it.
     pub min_write_interval_ms: u32,
+    /// Panel sysfs node already applies perceptual gamma (~2.0-2.2, `ONEIOS_BRIGHT_PANEL_GAMMA=1`): apply `sqrt()` to
+    /// linear nits requests so the panel does not double-square iOS's luminance curve, and map perceived slider values
+    /// linearly. Default `false` preserves luminance-linear panels (Samsung).
+    pub panel_gamma: bool,
     /// Samsung, Treble; Unset: the process's hw-backend
     pub backend: Backend,
     pub trace: Option<TraceFn>,
@@ -186,6 +190,7 @@ impl Options {
             oled_aod: env_opt_bool("ONEIOS_AOD"),
             aod_dim_level: env_u32("ONEIOS_AOD_DIM_LEVEL", 0),
             min_write_interval_ms: env_u32("ONEIOS_BRIGHT_MIN_INTERVAL_MS", 0),
+            panel_gamma: env_u32("ONEIOS_BRIGHT_PANEL_GAMMA", 0) == 1,
             ..Options::default()
         }
     }
@@ -291,6 +296,8 @@ struct Panel {
     aod_dim_level: u32,
     /// Minimum interval between consecutive active-display sysfs backlight writes (Duration::ZERO = unthrottled).
     min_write_interval: Duration,
+    /// Panel sysfs already applies hardware gamma (~2.0-2.2) instead of linear nits.
+    panel_gamma: bool,
     state: Mutex<State>,
     wake: Condvar,
     touch: Mutex<Touch>,
@@ -402,14 +409,14 @@ impl Panel {
                 if s.level == s.target {
                     s.pending = false;
                 }
-                value = map(s.level, s.linear, self.floor, self.ceiling);
+                value = map_with_gamma(s.level, s.linear, self.panel_gamma, self.floor, self.ceiling);
                 let effective_cap = match (s.output_cap, s.aod_cap) {
                     (Some(a), Some(b)) => Some(a.min(b)),
                     (Some(a), None) | (None, Some(a)) => Some(a),
                     (None, None) => None,
                 };
                 if let Some(cap) = effective_cap {
-                    value = value.min(map(cap, false, self.floor, self.ceiling));
+                    value = value.min(map_with_gamma(cap, false, self.panel_gamma, self.floor, self.ceiling));
                 }
                 more = s.pending;
             }
@@ -584,6 +591,7 @@ impl Bright {
             hold_off: o.hold_off,
             aod_dim_level,
             min_write_interval: Duration::from_millis(u64::from(o.min_write_interval_ms.min(1000))),
+            panel_gamma: o.panel_gamma,
             state: Mutex::new(State {
                 stop: false,
                 pending: false,
@@ -638,7 +646,7 @@ impl Bright {
                 // would be a session at the dimmest setting: start from the middle of the slider, and light the panel
                 // now.
                 let percent = if o.start_percent != 0 && o.start_percent <= 100 { o.start_percent } else { 50 };
-                b.info.start = map(FULL * percent / 100, false, b.info.floor, b.info.ceiling);
+                b.info.start = map_with_gamma(FULL * percent / 100, false, o.panel_gamma, b.info.floor, b.info.ceiling);
                 b.panel.write(b.info.start);
             } else if treble {
                 // On Treble DRM/KMS takeover (e.g. Qualcomm msm-4.14 SDE + DCS OLED panel), stopping HWC and running
@@ -654,7 +662,7 @@ impl Bright {
                 b.panel.write(target);
                 bl_reapplied = true;
             }
-            let level = level_of(b.info.start, b.info.floor, b.info.ceiling);
+            let level = level_of_with_gamma(b.info.start, o.panel_gamma, b.info.floor, b.info.ceiling);
             {
                 let mut s = lock(&b.panel.state);
                 s.level = level;
@@ -753,13 +761,14 @@ impl Bright {
                 String::new()
             };
             br_info!(
-                "brightness: panel on: {}, {}..{} of {} (One UI left {}{}), the slider squared{}{}; AOD {} ({aod_why}, dim cap {aod_dim_level})",
+                "brightness: panel on: {}, {}..{} of {} (One UI left {}{}), {}{}{}; AOD {} ({aod_why}, dim cap {aod_dim_level})",
                 b.info.node,
                 b.info.floor,
                 b.info.ceiling,
                 b.info.max_brightness,
                 b.info.saved,
                 if b.info.saved != 0 { "" } else { ": iOS starts from the start level" },
+                if o.panel_gamma { "panel gamma (sqrt linear)" } else { "the slider squared" },
                 if bl_reapplied { ", re-applied after modeset" } else { "" },
                 pace_note,
                 if b.info.aod_supported { "enabled" } else { "disabled" }
@@ -987,8 +996,20 @@ impl Bright {
                         // fresh active brightness yet; always clear the AOD cap immediately.
                         // The cap uses the squared slider curve. A linear target can be well
                         // above that ceiling even when its raw number is smaller than the cap.
-                        let target = map(s.target, s.linear, self.panel.floor, self.panel.ceiling);
-                        let cap = map(self.panel.aod_dim_level, false, self.panel.floor, self.panel.ceiling);
+                        let target = map_with_gamma(
+                            s.target,
+                            s.linear,
+                            self.panel.panel_gamma,
+                            self.panel.floor,
+                            self.panel.ceiling,
+                        );
+                        let cap = map_with_gamma(
+                            self.panel.aod_dim_level,
+                            false,
+                            self.panel.panel_gamma,
+                            self.panel.floor,
+                            self.panel.ceiling,
+                        );
                         if s.lit_level != 0 && target <= cap {
                             s.target = s.lit_level;
                             s.linear = s.lit_linear;
@@ -1065,9 +1086,9 @@ impl Bright {
         self.panel.written.load(Ordering::Relaxed)
     }
 
-    /// Where the panel is now on the slider's scale (the squared curve undone), 0..FULL.
+    /// Where the panel is now on the slider's scale (the panel curve undone), 0..FULL.
     pub fn level(&self) -> u32 {
-        level_of(self.current(), self.info.floor, self.info.ceiling)
+        level_of_with_gamma(self.current(), self.panel.panel_gamma, self.info.floor, self.info.ceiling)
     }
 
     /// The listener runs on the sensor's thread. One listener; None removes it.
@@ -1457,6 +1478,7 @@ mod panel_write_tests {
             hold_off: false,
             aod_dim_level: AOD_DIM_LEVEL_DEFAULT,
             min_write_interval: Duration::ZERO,
+            panel_gamma: false,
             state: Mutex::new(State {
                 stop: false,
                 pending: false,

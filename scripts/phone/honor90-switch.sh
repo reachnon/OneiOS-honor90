@@ -862,7 +862,9 @@ do_start() {
             export ONEIOS_NO_ALS="${HONOR90_NO_ALS:-0}"
             export ONEIOS_PASSCODE="${HONOR90_PASSCODE:-3}"
             export ONEIOS_PASSCODE_RESET="${HONOR90_PASSCODE_RESET:-0}"
-            export ONEIOS_BRIGHT_MAX=4095
+            export ONEIOS_BRIGHT_MAX="${HONOR90_BRIGHT_MAX:-7227}"
+            export ONEIOS_BRIGHT_NITS="${HONOR90_BRIGHT_NITS:-600}"
+            export ONEIOS_BRIGHT_PANEL_GAMMA="${HONOR90_BRIGHT_PANEL_GAMMA:-1}"
             export ONEIOS_DISPLAY_SCALE="$DISPLAY_SCALE_ENV"
             export ONEIOS_AUDIO_MMAP="${HONOR90_AUDIO_MMAP:-off}"
             export ONEIOS_AUDIO_PERF="${HONOR90_AUDIO_PERF:-none}"

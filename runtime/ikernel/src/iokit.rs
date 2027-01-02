@@ -2219,6 +2219,54 @@ fn sanitize_audio_capture() {
     }
 }
 
+// V54AP (iPhone18,2) DeviceTrees carry a Dynamic Slider Restriction Dictionary on `/arm-io/backlight`
+// (`max-restriction-factors`, `max-restriction-thresholds`, `multi-point-restriction`, etc.) calibrated
+// for Apple's 1060-2000 nit HDR OLED. When ALS is enabled, CoreBrightness's `BacklightNode` loads that
+// dictionary and clamps `DynamicSlider.Cap` / `Nits.Cap` / `Brightness.Limit` to 120 nits at low lux
+// (0..2 lux), capping the manual slider at ~24% of `max_nits`. Strip those V54AP restriction keys at
+// load time (keeping `AABC` auto-brightness curves and `aab-cap-e`/`aab-cap-l` intact) so manual
+// brightness reaches 100% at every lux level; set `ONEIOS_KEEP_DYNAMIC_SLIDER=1` to restore V54AP's cap.
+const DYNAMIC_SLIDER_RESTRICTION_KEYS: &[&[u8]] = &[
+    b"max-restriction-factors",
+    b"max-restriction-thresholds",
+    b"max-restriction-factor-aab-off",
+    b"max-restriction-rise-time",
+    b"max-restriction-fall-time",
+    b"max-restr-rise-time-fast",
+    b"max-restr-rise-time-fast-thr",
+    b"min-restriction-factors",
+    b"min-restriction-thresholds",
+    b"min-restriction-rise-time",
+    b"min-restriction-fall-time",
+    b"multi-point-restriction",
+    b"restriction-pivoting-l",
+    b"restriction-pivoting-l-2",
+];
+
+fn sanitize_backlight_restrictions_on(nodes: &mut [Node]) -> usize {
+    let mut stripped = 0usize;
+    for n in nodes.iter_mut() {
+        if n.name == b"backlight" || conforms(n, b"AppleARMBacklight") {
+            for &key in DYNAMIC_SLIDER_RESTRICTION_KEYS {
+                if del_prop(&mut n.props, key) {
+                    stripped += 1;
+                }
+            }
+        }
+    }
+    stripped
+}
+
+fn sanitize_backlight_restrictions() {
+    if std::env::var("ONEIOS_KEEP_DYNAMIC_SLIDER").as_deref() == Ok("1") {
+        return;
+    }
+    let stripped = sanitize_backlight_restrictions_on(building_nodes());
+    if stripped != 0 {
+        ilog!(kLoad, "brightness: stripped %zu V54AP DynamicSlider restriction prop(s) from backlight node(s)", stripped);
+    }
+}
+
 fn load() {
     load_registry_once(build_registry);
 }
@@ -2294,6 +2342,7 @@ fn build_registry() {
     sanitize_display_services(identity::get().machine().to_bytes());
     sanitize_camera_orientation();
     sanitize_audio_capture();
+    sanitize_backlight_restrictions();
     sync_display_timing();
     prune_unbacked_display_subsystems();
     size_disk();
@@ -12692,4 +12741,33 @@ fn kgsl_samples_round_and_expire_at_idle() {
     assert_eq!(sample_gpu_utilization(&mut st, 2_300_000_000, true, || Some("50 100\n".into())), 50);
     // Valid 0/total drops immediately to 0.
     assert_eq!(sample_gpu_utilization(&mut st, 2_600_000_000, true, || Some("0 100\n".into())), 0);
+}
+
+#[test]
+fn sanitize_backlight_restrictions_strips_dynamic_slider_keeps_aab_curves() {
+    let mut bl = Node::default();
+    bl.name = b"backlight".to_vec();
+    bl.props.t = T::kDict;
+    for &k in DYNAMIC_SLIDER_RESTRICTION_KEYS {
+        set_prop(&mut bl.props, k, vbytes(&1u32.to_le_bytes()));
+    }
+    set_prop(&mut bl.props, b"LmaxProduct", vbytes(&(600u32 << 16).to_le_bytes()));
+    set_prop(&mut bl.props, b"aab-cap-e", vbytes(&30u32.to_le_bytes()));
+    set_prop(&mut bl.props, b"aab-cap-l", vbytes(&300u32.to_le_bytes()));
+
+    let mut unrelated = Node::default();
+    unrelated.name = b"disp0".to_vec();
+    unrelated.props.t = T::kDict;
+    set_prop(&mut unrelated.props, b"max-restriction-factors", vbytes(&1u32.to_le_bytes()));
+
+    let mut nodes = vec![bl, unrelated];
+    let stripped = sanitize_backlight_restrictions_on(&mut nodes);
+    assert_eq!(stripped, DYNAMIC_SLIDER_RESTRICTION_KEYS.len());
+    for &k in DYNAMIC_SLIDER_RESTRICTION_KEYS {
+        assert!(nodes[0].props.get(k).is_none(), "expected {k:?} stripped");
+    }
+    assert!(nodes[0].props.get(b"LmaxProduct").is_some());
+    assert!(nodes[0].props.get(b"aab-cap-e").is_some());
+    assert!(nodes[0].props.get(b"aab-cap-l").is_some());
+    assert!(nodes[1].props.get(b"max-restriction-factors").is_some());
 }

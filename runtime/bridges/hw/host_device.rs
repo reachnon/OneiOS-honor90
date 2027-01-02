@@ -893,9 +893,13 @@ static TABLE: [HostDevice; 22] = [
             // Honor 90's under-OLED tsl2510/tsl2522 emits paired (status=0, ch=7, ~1e30) internal telemetry and
             // (status=3, ch=16, true lux) events on SSC. Matching MagicOS sensors.ssc.so, onebridges::sensors filters
             // status==3 && ch>=2 + 3-sample median (and gates msg_id=2000 on als_dark_cali DT presence), eliminating
-            // brightness flicker cleanly (`ONEIOS_NO_ALS=1` or `ONEIOS_ALS_HIGH_ACCURACY=0` to revert). Cap 13-bit
-            // panel0-backlight (0..8191) at standard SDR 500-nit ceiling (4095) instead of 1600-nit HBM (8191).
-            "ONEIOS_BRIGHT_MAX=4095",
+            // brightness flicker cleanly (`ONEIOS_NO_ALS=1` or `ONEIOS_ALS_HIGH_ACCURACY=0` to revert). Honor 90's
+            // 13-bit panel0-backlight (0..8191, gamma 2.20 per vendor backlight_calib_130_420 & display_id_0.xml) hits
+            // its 600-nit manual SDR top at 7227 (4095 is only ~200 nits; 7227..8191 is 1000-1545 nit HBM), and
+            // `ONEIOS_BRIGHT_PANEL_GAMMA=1` applies sqrt() to linear nits so hardware gamma does not double-square it.
+            "ONEIOS_BRIGHT_MAX=7227",
+            "ONEIOS_BRIGHT_NITS=600",
+            "ONEIOS_BRIGHT_PANEL_GAMMA=1",
         ],
         takeover: true,
     },

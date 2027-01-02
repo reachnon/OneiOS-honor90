@@ -247,20 +247,24 @@ pub fn honor_ud_als_run_stop(p: &[u8]) -> Option<HonorUdAlsRunStop> {
 
 /// Subtract Honor 90's measured OLED backlight bleed from raw under-OLED `tsl2510` photodiode counts (`ch[0..4]`).
 /// Measured live on Honor 90 (`REA-NX9`, `panel0-backlight` `1..=4095` of `8191`, `atime=512`, `again=50004`):
-///   `Δch0 = 737.0 * (bl / 4095)^1.45`, `Δch1 = 546.0 * (bl / 4095)^1.45` (< 0.2 lux fit error across 1..4095),
-/// scaled linearly with `(atime / 512) * (again / 50004)` when the ADSP changes exposure/gain in brighter light.
+///   `Δch0 = 737.0 * (bl / 4095)^1.45`, `Δch1 = 546.0 * (bl / 4095)^1.45` (< 0.2 lux fit error across 1..4095).
+/// Above 4095 (up to 7227 = 600-nit SDR / 8191 = HBM), Honor 90's factory `backlight_calib_130_420` luminance scales
+/// as `(bl / 4095)^1.95` (~2.2x at 6103, ~3.0x at 7227), continuous at `bl = 4095`. Scaled linearly with
+/// `(atime / 512) * (again / 50004)` when the ADSP changes exposure/gain in brighter light.
 pub fn honor_ud_als_compensate(run: &HonorUdAlsRunStop, panel_bl: u32) -> [f32; 4] {
     let mut out = run.ch.map(|v| if v.is_finite() && v > 0.0 { v } else { 0.0 });
     if panel_bl == 0 || panel_bl == u32::MAX {
         return out;
     }
-    let b = (panel_bl.min(4095) as f32) / 4095.0;
+    let bl = panel_bl.min(8191) as f32;
+    let b = bl / 4095.0;
+    let bl_curve = if panel_bl <= 4095 { b.powf(1.45) } else { b.powf(1.95) };
     let gain_scale = if run.atime.is_finite() && run.atime > 0.0 && run.again.is_finite() && run.again > 0.0 {
         (run.atime / 512.0) * (run.again / 50004.0)
     } else {
         1.0
     };
-    let factor = b.powf(1.45) * gain_scale;
+    let factor = bl_curve * gain_scale;
     out[0] = (out[0] - 737.0 * factor).max(0.0);
     out[1] = (out[1] - 546.0 * factor).max(0.0);
     out

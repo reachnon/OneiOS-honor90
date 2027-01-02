@@ -891,6 +891,10 @@ fn honor_ud_als_run_stop_reply_and_bleed_compensation() {
     let comp_max = sns::honor_ud_als_compensate(&run, 4095);
     assert!((comp_max[0] - (10606.5 - 737.0)).abs() < 0.5, "got {:?}", comp_max);
     assert!((comp_max[1] - (8581.0 - 546.0)).abs() < 0.5, "got {:?}", comp_max);
+    // At 600-nit SDR ceiling (7227), bleed scales smoothly (~3.0x of 4095 per factory backlight_calib_130_420).
+    let comp_sdr600 = sns::honor_ud_als_compensate(&run, 7227);
+    let delta600_ch0 = 10606.5 - comp_sdr600[0];
+    assert!((2100.0..=2350.0).contains(&delta600_ch0), "7227 ch0 bleed delta={delta600_ch0}");
     // At backlight 0 / unknown, raw channels pass through untouched.
     assert_eq!(sns::honor_ud_als_compensate(&run, 0), [10606.5, 8581.0, 0.0, 0.0]);
     assert_eq!(sns::honor_ud_als_compensate(&run, u32::MAX), [10606.5, 8581.0, 0.0, 0.0]);

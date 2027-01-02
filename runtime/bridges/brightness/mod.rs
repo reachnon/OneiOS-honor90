@@ -39,16 +39,55 @@ pub fn ceiling(max_brightness: u32) -> u32 {
     }
 }
 
-/// iOS's level (0..[`FULL`]) to the node's value in floor..ceiling. A perceived level (the slider's "brightness") is
-/// squared, as on the Mi A3 port; a linear one (a fraction of the nits) is taken as it is. Level 0 gives the floor,
-/// never 0: the panel is not turned off from here.
-pub fn map(level: u32, linear: bool, floor: u32, ceiling: u32) -> u32 {
+/// Integer square root of a non-negative 64-bit integer (rounded down).
+fn isqrt_u64(n: u64) -> u64 {
+    let mut root = 0u64;
+    let mut bit = 1u64 << 62;
+    while bit > n {
+        bit >>= 2;
+    }
+    let mut rem = n;
+    while bit != 0 {
+        if rem >= root + bit {
+            rem -= root + bit;
+            root = (root >> 1) + bit;
+        } else {
+            root >>= 1;
+        }
+        bit >>= 2;
+    }
+    root
+}
+
+/// iOS's level (0..[`FULL`]) to the node's value in floor..ceiling.
+///
+/// - `panel_gamma == false` (default, luminance-linear panel sysfs such as Samsung): a perceived slider level
+///   (`linear == false`) is squared (`x^2`), while a linear luminance fraction (`linear == true`, `nits / max_nits`)
+///   is mapped directly (`x`).
+/// - `panel_gamma == true` (hardware gamma ~2.0 panel sysfs such as Honor 90's `panel0-backlight`, `<Calib_Data
+///   gamma="2.20">`): a linear luminance fraction (`linear == true`) takes `sqrt(x)` so the panel's hardware gamma
+///   does not double-square it (`s^4`), while a perceived slider level (`linear == false`) maps linearly (`x`).
+///
+/// Level 0 gives the floor, never 0: the panel is not turned off from here.
+pub fn map_with_gamma(level: u32, linear: bool, panel_gamma: bool, floor: u32, ceiling: u32) -> u32 {
     if ceiling <= floor {
         return ceiling;
     }
     let (span, x, full) = (u64::from(ceiling - floor), u64::from(level.min(FULL)), u64::from(FULL));
-    let part = if linear { (span * x + full / 2) / full } else { (span * x * x + full * full / 2) / (full * full) };
+    let part = match (panel_gamma, linear) {
+        (false, true) | (true, false) => (span * x + full / 2) / full,
+        (false, false) => (span * x * x + full * full / 2) / (full * full),
+        (true, true) => {
+            let perp = isqrt_u64(x * full).min(full);
+            (span * perp + full / 2) / full
+        }
+    };
     floor + part as u32
+}
+
+/// iOS's level (0..[`FULL`]) to the node's value in floor..ceiling on a luminance-linear panel (`panel_gamma = false`).
+pub fn map(level: u32, linear: bool, floor: u32, ceiling: u32) -> u32 {
+    map_with_gamma(level, linear, false, floor, ceiling)
 }
 
 /// Where a fade from `from` to `to` is after elapsed_ms of fade_ms (both on the level scale).
@@ -60,8 +99,8 @@ pub fn fade_at(from: u32, to: u32, elapsed_ms: u32, fade_ms: u32) -> u32 {
     (i64::from(from) + delta * i64::from(elapsed_ms) / i64::from(fade_ms)) as u32
 }
 
-/// The level whose squared map is nearest to a node value: where a first fade starts from.
-fn level_of(value: u32, floor: u32, ceiling: u32) -> u32 {
+/// The perceived slider level (`0..=FULL`) nearest to a panel node value: where a first fade starts from.
+pub(crate) fn level_of_with_gamma(value: u32, panel_gamma: bool, floor: u32, ceiling: u32) -> u32 {
     if ceiling <= floor || value <= floor {
         return 0;
     }
@@ -69,16 +108,12 @@ fn level_of(value: u32, floor: u32, ceiling: u32) -> u32 {
         return FULL;
     }
     let full = u64::from(FULL);
-    let square = u64::from(value - floor) * full * full / u64::from(ceiling - floor);
-    let mut root = 0u64;
-    let mut bit = 1u64 << 16;
-    while bit != 0 {
-        if (root + bit) * (root + bit) <= square {
-            root += bit;
-        }
-        bit >>= 1;
+    let span = u64::from(ceiling - floor);
+    if panel_gamma {
+        return ((u64::from(value - floor) * full + span / 2) / span).min(full) as u32;
     }
-    root as u32
+    let square = u64::from(value - floor) * full * full / span;
+    isqrt_u64(square).min(full) as u32
 }
 
 // ---- the light sensor's events (pure) -----------------------------------------------------------

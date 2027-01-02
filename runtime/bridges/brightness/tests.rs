@@ -1041,3 +1041,46 @@ fn min_write_interval_coalesces_rapid_backlight_bursts() {
     assert_eq!(get(&panel, "brightness"), 1);
     b.close();
 }
+
+#[test]
+fn panel_gamma_linearizes_hardware_gamma_backlight_and_roundtrips_level_of() {
+    let _hw = crate::hw::settings_lock();
+    // Pure mapping checks on Honor 90's 1..7227 (600-nit SDR) hardware gamma-2.0 panel:
+    // 25% linear luminance (150 nits = 50% perceptual iOS slider) -> ~50% sysfs (3614), not ~25% (1807).
+    assert_eq!(super::map_with_gamma(0, true, true, 1, 7227), 1);
+    assert_eq!(super::map_with_gamma(FULL, true, true, 1, 7227), 7227);
+    let mid_linear = super::map_with_gamma(FULL / 4, true, true, 1, 7227);
+    assert!((3600..=3630).contains(&mid_linear), "50% perceptual (25% linear) -> {mid_linear}");
+    // Perceived slider (linear=false) maps linearly onto a hardware-gamma panel.
+    let mid_slider = super::map_with_gamma(FULL / 2, false, true, 1, 7227);
+    assert!((3600..=3630).contains(&mid_slider), "50% slider -> {mid_slider}");
+    // Round-trip: MagicOS saved 3882/7227 (~53.7%) initializes iOS at ~53.7% perceptual level.
+    let init_lvl = super::level_of_with_gamma(3882, true, 1, 7227);
+    assert!((35_100..=35_300).contains(&init_lvl), "3882/7227 -> {init_lvl}");
+
+    // End-to-end Bright session with panel_gamma=true.
+    let tmp = Tmp::new("panel-gamma");
+    let panel = tmp.path("panel0-backlight");
+    mkdir(&panel);
+    put(&panel, "max_brightness", "8191\n");
+    put(&panel, "brightness", "3882\n");
+    let b = Bright::open(&Options {
+        backlight_dir: Some(tmp.0.clone()),
+        touch_dir: Some(tmp.path("no-touch")),
+        ceiling: 7227,
+        max_nits: 600,
+        panel_gamma: true,
+        no_als: true,
+        ..Options::default()
+    })
+    .unwrap();
+    assert_eq!(b.info().ceiling, 7227);
+    assert_eq!(b.info().max_nits, 600);
+    b.set_native(FULL / 4, true, 0);
+    ms(60);
+    assert_eq!(get(&panel, "brightness"), mid_linear);
+    b.set_native(FULL, true, 0);
+    ms(60);
+    assert_eq!(get(&panel, "brightness"), 7227);
+    b.close();
+}
