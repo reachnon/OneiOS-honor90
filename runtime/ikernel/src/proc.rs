@@ -209,7 +209,9 @@ fn fork_guest() -> libc::pid_t {
     let gpu_pool = gpu::before_fork();
     let placement = crate::home_cores::before_fork();
     let gnss = crate::gnss::before_fork();
+    let codesign = crate::codesign::before_fork();
     let (child, saved_errno) = aio.fork();
+    drop(codesign);
     gnss.after_fork(child == 0);
     drop(grants);
     drop(placement);

@@ -131,6 +131,14 @@ impl Sig {
 
 const kCache: usize = 512;
 static g_sig_mu: Lock = Lock::new();
+
+/// `g_sig_mu` is process-private. A fork must copy it while the forking thread holds it,
+/// after any in-flight Mach-O signature parse and cache update in a sibling thread has
+/// finished; otherwise the child inherits a locked `g_sig_mu` (and potentially torn
+/// `g_cache`) and deadlocks on its first `sandbox::on_exec` / `csops` lookup.
+pub(crate) fn before_fork() -> Hold<'static> {
+    Hold::new(&g_sig_mu)
+}
 struct Cache {
     sigs: [Sig; kCache],
     next: usize,
@@ -737,5 +745,33 @@ mod tests {
         let good: [i32; 8] = [-1, 0, 0, 0, 0, 42, 100000, 1];
         assert!(crate::trap::copy_out(page + 64, good.as_ptr().cast(), 32));
         assert_eq!(csops(&mut ctx, &[42, 0, page, 4, page + 64], true), Sys::ok(0));
+    }
+
+    #[test]
+    fn fork_guest_waits_for_codesign_lock_and_child_inherits_unlocked() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (tx, rx) = std::sync::mpsc::channel();
+        let holder = std::thread::spawn(move || {
+            let _hold = Hold::new(&g_sig_mu);
+            let _ = tx.send(());
+            std::thread::sleep(std::time::Duration::from_millis(40));
+        });
+        rx.recv().unwrap();
+        let pid = crate::proc::tests::fork_guest_for_test();
+        assert!(pid >= 0);
+        if pid == 0 {
+            let ok = g_sig_mu.try_lock();
+            if ok {
+                g_sig_mu.unlock();
+            }
+            // SAFETY: exit forked test child without running parent destructors.
+            unsafe { libc::_exit(if ok { 0 } else { 1 }) };
+        }
+        let mut status: c_int = 0;
+        // SAFETY: waitpid on our direct test child.
+        let w = unsafe { libc::waitpid(pid, &mut status, 0) };
+        holder.join().unwrap();
+        assert_eq!(w, pid);
+        assert!(libc::WIFEXITED(status) && libc::WEXITSTATUS(status) == 0, "child status={status:#x}");
     }
 }
