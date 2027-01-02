@@ -2253,6 +2253,9 @@ impl Config {
         }
         take!(self, image, "decoder", decoder);
         take!(self, image, "decoder-codecs", decoder_codecs);
+        if !self.given("decoder-codecs") && !image.given("decoder-codecs") && device.given("decoder-codecs") {
+            self.decoder_codecs = device.decoder_codecs;
+        }
         take!(self, image, "astc", astc);
         take!(self, image, "gpu-blob-entries", gpu_blob_entries);
         take!(self, image, "gpu-down", gpu_down);
@@ -3143,6 +3146,7 @@ impl Config {
             | "touch-rim-mm"
             | "pen"
             | "encoder"
+            | "decoder-codecs"
             | "session-mode"
             | "wifi"
             | "gpu-level"
@@ -3303,6 +3307,7 @@ fn device_key(key: &str) -> bool {
             | "ios16-serial"
             | "pen"
             | "encoder"
+            | "decoder-codecs"
             | "session-mode"
             | "wifi"
             | "gpu-level"
@@ -4555,6 +4560,59 @@ mod tests_xiaomi_mi_a3 {
         assert_eq!(classes(&c), 1, "{}", c.boot_args);
         assert!(words(&c.boot_args).any(|w| w == "oneios-cpufreq-classes=0x188"), "{}", c.boot_args);
         assert_eq!(c.sensors_hz, 50);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn honor_90_decoder_codecs_excludes_software_av1_by_default() {
+        let dir = std::env::temp_dir().join(format!("xnuhost-config-{}-honor90-codecs", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let image = dir.join("image");
+        let root = dir.join("root");
+        fs::create_dir_all(&image).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        for f in ["kernel.kc", "os.img", "systemos.img", "data.seed"] {
+            fs::write(image.join(f), "x").unwrap();
+        }
+        let img = image.to_string_lossy().into_owned();
+        let root_arg = format!("host-root={}", root.display());
+        let finish = |extra: &[&str]| -> Config {
+            let mut argv: Vec<String> = vec![
+                "xnuhost".into(),
+                "--image".into(),
+                img.clone(),
+                "--ram".into(),
+                "4G".into(),
+                "--set".into(),
+                root_arg.clone(),
+            ];
+            argv.extend(extra.iter().map(|s| (*s).to_owned()));
+            let mut c = Config::new();
+            c.args_with_env(&argv, |_| None).unwrap();
+            c.finish_with(&|| false).unwrap();
+            c
+        };
+
+        // Honor 90 (SM7450) lacks a hardware AV1 decoder and defaults to H.264/HEVC/VP9 (0x07).
+        let h90 = finish(&["--host-device", "honor-90"]);
+        assert_eq!(h90.decoder_codecs, 0x07);
+        assert!(h90.host_line.contains("decoder-codecs=h264,hevc,vp9"), "{}", h90.host_line);
+
+        // Explicit CLI override wins over the Honor 90 host default.
+        let h90_all = finish(&["--host-device", "honor-90", "--set", "decoder-codecs=h264,hevc,vp9,av1"]);
+        assert_eq!(h90_all.decoder_codecs, 0x0f);
+        assert!(h90_all.host_line.contains("decoder-codecs=h264,hevc,vp9 not taken"), "{}", h90_all.host_line);
+
+        // Image xnuhost.conf override wins over the host default.
+        fs::write(image.join("xnuhost.conf"), "decoder-codecs=h264,hevc\n").unwrap();
+        let h90_img = finish(&["--host-device", "honor-90"]);
+        assert_eq!(h90_img.decoder_codecs, 0x03);
+        fs::remove_file(image.join("xnuhost.conf")).unwrap();
+
+        // Hardware-AV1 hosts (Galaxy S24 Ultra) keep all four codecs (0x0f).
+        let s24 = finish(&["--host-device", "galaxy-s24-ultra"]);
+        assert_eq!(s24.decoder_codecs, 0x0f);
 
         let _ = fs::remove_dir_all(&dir);
     }

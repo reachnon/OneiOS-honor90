@@ -188,8 +188,23 @@ static volatile int oneios_api_token_inflight = 0;
 static unsigned oneios_active_roles;
 static BOOL oneios_active_anisette;
 static BOOL oneios_active_signin_compat;
+static BOOL oneios_active_devicecheck_compat;
 static BOOL oneios_active_on_demand;
 #endif
+
+static IMP oneios_orig_dc_is_supported;
+static IMP oneios_orig_dc_is_supported_priv;
+static IMP oneios_orig_dc_web_is_supported;
+static IMP oneios_orig_dc_device_is_supported;
+static IMP oneios_orig_dc_create_key;
+static IMP oneios_orig_dc_create_key_team;
+static BOOL oneios_dc_is_supported_hooked;
+static BOOL oneios_dc_is_supported_priv_hooked;
+static BOOL oneios_dc_web_is_supported_hooked;
+static BOOL oneios_dc_device_is_supported_hooked;
+static BOOL oneios_dc_create_key_hooked;
+static BOOL oneios_dc_create_key_team_hooked;
+static volatile int oneios_dc_logged;
 
 static constexpr NSUInteger kOneiOSAMSBagValueTypeArray = 0;
 
@@ -1964,9 +1979,31 @@ static void oneios_store_note_sent(NSString *what, NSURLRequest *request, NSStri
 static void oneios_store_prepare_purchase(NSMutableURLRequest *request, NSDictionary *body)
 {
     NSString *address = request.URL.absoluteString;
-    if (body && !body[@"offerName"] && [address containsString:@"/MZBuy.woa/wa/buyProduct"])
+    if (body && !body[@"offerName"] && [address containsString:@"/MZBuy.woa/wa/buyProduct"]) {
         request.URL = [NSURL URLWithString:[address stringByReplacingOccurrencesOfString:@"/MZBuy.woa/"
                                                                               withString:@"/MZFinance.woa/"]];
+    } else if (body) {
+        NSString *adamId = [body[@"salableAdamId"] description];
+        NSString *pricing = [body[@"pricingParameters"] description];
+        const int isIAP = (body[@"offerName"] != nil) ? 1 : 0;
+        if (oneios_store_should_rewrite_post_auth_buy_c(request.URL.host.UTF8String, request.URL.path.UTF8String,
+                                                        pricing.UTF8String, adamId.UTF8String, isIAP)) {
+            NSString *guid = [body[@"guid"] description] ?: oneios_store_device_guid();
+            NSString *query = guid.length > 0 ? [NSString stringWithFormat:@"?guid=%@", guid] : @"";
+            NSString *urlString = [NSString stringWithFormat:@"https://%@/WebObjects/MZFinance.woa/wa/buyProduct%@",
+                                                             oneios_store_buy_host(request), query];
+            NSURL *targetURL = [NSURL URLWithString:urlString];
+            if (targetURL) {
+                os_log(OS_LOG_DEFAULT,
+                       "OneiOSAppleID: rewrote post-auth buy redirect %{public}@ -> "
+                       "/WebObjects/MZFinance.woa/wa/buyProduct adamId=%{public}@",
+                       request.URL.path, adamId);
+                request.URL = targetURL;
+                [request setValue:nil forHTTPHeaderField:@"X-Apple-ActionSignature"];
+                [request setValue:oneios_store_configurator_user_agent() forHTTPHeaderField:@"User-Agent"];
+            }
+        }
+    }
     oneios_store_note_sent(@"store purchase", request, [body[@"guid"] description]);
 }
 
@@ -2402,8 +2439,9 @@ static id oneios_maybe_rewrite_store_request(id request)
     /* The program that asked, before its user agent is replaced below. */
     NSString *requesterAgent = [originalRequest valueForHTTPHeaderField:@"User-Agent"];
     NSString *requester = [requesterAgent componentsSeparatedByString:@"/"].firstObject;
-    int uaMode = oneios_store_request_ua_mode_ex_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
-                                                   useFast ? 1 : 0);
+    int uaMode = oneios_store_request_ua_mode_for_program_c(
+        getenv("ONEIOS_STORE_AUTH_MODE"), getenv("ONEIOS_STORE_AUTH_FAST"), getprogname(), host.UTF8String,
+        path.UTF8String, requesterAgent.UTF8String, hasStoreAuth ? 1 : 0);
     BOOL wantsUserAgent = (uaMode != kOneiOSStoreUAKeepNative);
     BOOL wantsAMD = oneios_store_request_needs_amd_headers_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
                                                              hasAMD ? 1 : 0) != 0;
@@ -2427,8 +2465,8 @@ static id oneios_maybe_rewrite_store_request(id request)
     /* Opt-in (ONEIOS_STORE_DOWNLOAD=1): STDRDL buyProduct -> volumeStoreDownloadProduct without
      * the unprovisioned fairplayd.H2 kbsync, appExtVrsId forwarded as externalVersionId. */
     if (oneios_store_download_enabled() &&
-        oneios_store_should_rewrite_stdrdl_c(path.UTF8String, pricingParameters.UTF8String, adamId.UTF8String,
-                                             guid.UTF8String)) {
+        oneios_store_should_rewrite_stdrdl_ex_c(host.UTF8String, path.UTF8String, pricingParameters.UTF8String,
+                                                adamId.UTF8String, guid.UTF8String)) {
         NSString *externalVersionId = oneios_store_clean_external_version(body[@"appExtVrsId"]);
         NSString *query = originalRequest.URL.query.length
                               ? [NSString stringWithFormat:@"?%@", originalRequest.URL.query]
@@ -2558,10 +2596,13 @@ static id oneios_maybe_rewrite_store_request(id request)
                                                           oneios_store_guid_known(), requester ?: @"(unknown)"]);
         }
     }
-    if ([path containsString:@"buyProduct"])
+    const BOOL isBuyReq =
+        oneios_store_is_buy_request_c(host.UTF8String, path.UTF8String, adamId.length > 0 ? 1 : 0,
+                                      pricingParameters.length > 0 ? 1 : 0) != 0;
+    if (isBuyReq)
         oneios_store_prepare_purchase(rewritten, body);
     if (oneios_store_download_enabled() && body &&
-        ([path containsString:@"buyProduct"] || [path containsString:@"volumeStoreDownloadProduct"])) {
+        (isBuyReq || [path containsString:@"volumeStoreDownloadProduct"])) {
         objc_setAssociatedObject(rewritten, &oneios_store_context_key,
                                  oneios_store_context_for_request(rewritten, body, purchaseUserAgent),
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
@@ -2685,8 +2726,9 @@ static id oneios_align_session_request_headers(id request)
     BOOL hasStoreCookie = NO;
     BOOL hasStoreAuth = oneios_inspect_store_auth(originalRequest, &hasXToken, &hasDsid, &hasStoreCookie);
     BOOL hasAMD = [originalRequest valueForHTTPHeaderField:@"X-Apple-AMD"].length > 0;
-    int uaMode = oneios_store_request_ua_mode_ex_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
-                                                   oneios_store_request_use_fast(originalRequest) ? 1 : 0);
+    int uaMode = oneios_store_request_ua_mode_for_program_c(
+        getenv("ONEIOS_STORE_AUTH_MODE"), getenv("ONEIOS_STORE_AUTH_FAST"), getprogname(), host.UTF8String,
+        path.UTF8String, [originalRequest valueForHTTPHeaderField:@"User-Agent"].UTF8String, hasStoreAuth ? 1 : 0);
     BOOL wantsUA = (uaMode != kOneiOSStoreUAKeepNative);
     BOOL wantsAMD = oneios_store_request_needs_amd_headers_c(host.UTF8String, path.UTF8String, hasStoreAuth ? 1 : 0,
                                                              hasAMD ? 1 : 0) != 0;
@@ -2898,7 +2940,17 @@ static id oneios_store_finish_answer(id decoded, id mutableData, id taskObject)
     NSURLRequest *currentRequest = task.currentRequest ?: task.originalRequest;
     if (host.length > 0 && oneios_fp_is_buy_host_c(host.UTF8String) && currentRequest)
         oneios_fairplay_auto_enroll_on_request(currentRequest);
-    BOOL isBuyProduct = [path containsString:@"buyProduct"];
+    NSDictionary *context = objc_getAssociatedObject(task, &oneios_store_context_key);
+    if (!context && currentRequest) {
+        context = oneios_store_context_for_request(currentRequest, oneios_store_request_body(currentRequest),
+                                                   oneios_store_configurator_user_agent());
+    }
+    NSString *ctxAdamId = [context[@"adamId"] isKindOfClass:NSString.class] ? context[@"adamId"] : nil;
+    NSString *ctxPricing =
+        [context[@"pricingParameters"] isKindOfClass:NSString.class] ? context[@"pricingParameters"] : nil;
+    BOOL isBuyProduct =
+        oneios_store_is_buy_request_c(host.UTF8String, path.UTF8String, ctxAdamId.length > 0 ? 1 : 0,
+                                       ctxPricing.length > 0 ? 1 : 0) != 0;
     BOOL isVolumeDownload = [path containsString:@"volumeStoreDownloadProduct"];
     if ((!isBuyProduct && !isVolumeDownload) || !oneios_store_host_is_itunes_c(host.UTF8String))
         return decoded;
@@ -2909,11 +2961,6 @@ static id oneios_store_finish_answer(id decoded, id mutableData, id taskObject)
     if (oneios_store_song_list_valid(dictionary))
         oneios_fairplay_cache_song_list(dictionary);
 
-    NSDictionary *context = objc_getAssociatedObject(task, &oneios_store_context_key);
-    if (!context && currentRequest) {
-        context = oneios_store_context_for_request(currentRequest, oneios_store_request_body(currentRequest),
-                                                   oneios_store_configurator_user_agent());
-    }
     if (!context)
         return decoded;
 
@@ -2942,8 +2989,8 @@ static id oneios_store_finish_answer(id decoded, id mutableData, id taskObject)
                adamId);
         NSDictionary *volumeDictionary = nil;
         NSData *volumeData = nil;
-        const useconds_t autoDelays[3] = {0, 500000, 1000000};
-        for (int attempt = 0; attempt < 3; ++attempt) {
+        const useconds_t autoDelays[4] = {0, 500000, 1200000, 2000000};
+        for (int attempt = 0; attempt < 4; ++attempt) {
             if (autoDelays[attempt] > 0)
                 usleep(autoDelays[attempt]);
             NSData *data = nil;
@@ -2955,9 +3002,10 @@ static id oneios_store_finish_answer(id decoded, id mutableData, id taskObject)
             }
             id failureType = [candidate isKindOfClass:NSDictionary.class] ? candidate[@"failureType"] : nil;
             os_log(OS_LOG_DEFAULT,
-                   "OneiOSAppleID: STDQ auto-download attempt %d adamId=%{public}@ no songList (failureType=%{public}@)",
+                   "OneiOSAppleID: STDQ auto-download attempt %d/4 adamId=%{public}@ no songList (failureType=%{public}@)",
                    attempt + 1, adamId, failureType ?: @"nil");
-            if (failureType && ![[failureType description] isEqualToString:@"9610"])
+            if (!oneios_store_stdq_auto_download_should_retry_c(
+                    failureType ? [[failureType description] UTF8String] : NULL))
                 break;
         }
         if (volumeDictionary && volumeData) {
@@ -3470,6 +3518,19 @@ void oneios_appleid_reset_for_test(void)
     oneios_ss_fairplay_device_type_hooked = NO;
     __atomic_store_n(&oneios_fairplay_direct_bypass, 1, __ATOMIC_RELEASE);
     __atomic_store_n(&oneios_fairplay_native_failed, 0, __ATOMIC_RELEASE);
+    oneios_orig_dc_is_supported = NULL;
+    oneios_orig_dc_is_supported_priv = NULL;
+    oneios_orig_dc_web_is_supported = NULL;
+    oneios_orig_dc_device_is_supported = NULL;
+    oneios_orig_dc_create_key = NULL;
+    oneios_orig_dc_create_key_team = NULL;
+    oneios_dc_is_supported_hooked = NO;
+    oneios_dc_is_supported_priv_hooked = NO;
+    oneios_dc_web_is_supported_hooked = NO;
+    oneios_dc_device_is_supported_hooked = NO;
+    oneios_dc_create_key_hooked = NO;
+    oneios_dc_create_key_team_hooked = NO;
+    __atomic_store_n(&oneios_dc_logged, 0, __ATOMIC_RELEASE);
     oneios_original_ssv_signature_with_data = NULL;
     oneios_original_ssv_sign_data_completion = NULL;
     oneios_original_ic_sap_sign_data = NULL;
@@ -5790,6 +5851,125 @@ static BOOL oneios_appleid_activate_store_ui_media(NSError **error)
     return ok;
 }
 
+/* --- devicecheckd honest non-SEP capability reporting (BSD-2-Clause-Patent) --- */
+static void oneios_dc_log_once(const char *reason)
+{
+    if (__atomic_exchange_n(&oneios_dc_logged, 1, __ATOMIC_ACQ_REL) == 0) {
+        os_log(OS_LOG_DEFAULT, "OneiOSAppleID(devicecheckd): reporting non-SEP unsupported (%s)",
+               reason ? reason : "?");
+    }
+}
+
+static void oneios_dc_reply_unsupported_bool(void (^completion)(BOOL, NSError *), const char *reason)
+{
+    oneios_dc_log_once(reason);
+    if (!completion)
+        return;
+    void (^cb)(BOOL, NSError *) = [completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        cb(NO, nil);
+    });
+}
+
+static void oneios_dc_reply_unsupported_key(void (^completion)(id, NSError *), const char *reason)
+{
+    oneios_dc_log_once(reason);
+    if (!completion)
+        return;
+    void (^cb)(id, NSError *) = [completion copy];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = [NSError errorWithDomain:@"com.apple.devicecheck.error" code:1 userInfo:nil];
+        cb(nil, err);
+    });
+}
+
+static BOOL oneios_dc_is_supported(id self, SEL selector)
+{
+    (void)self;
+    (void)selector;
+    oneios_dc_log_once("isSupported");
+    return NO;
+}
+
+static void oneios_dc_is_supported_priv(id self, SEL selector, BOOL isPriv, void (^completion)(BOOL, NSError *))
+{
+    (void)self;
+    (void)selector;
+    (void)isPriv;
+    oneios_dc_reply_unsupported_bool(completion, "isSupportedForPrivService");
+}
+
+static void oneios_dc_web_is_supported(id self, SEL selector, void (^completion)(BOOL, NSError *))
+{
+    (void)self;
+    (void)selector;
+    oneios_dc_reply_unsupported_bool(completion, "appAttestationWebIsSupported");
+}
+
+static void oneios_dc_device_is_supported(id self, SEL selector, void (^completion)(BOOL, NSError *))
+{
+    (void)self;
+    (void)selector;
+    oneios_dc_reply_unsupported_bool(completion, "appAttestationDeviceIsSupported");
+}
+
+static void oneios_dc_create_key(id self, SEL selector, id appId, void (^completion)(id, NSError *))
+{
+    (void)self;
+    (void)selector;
+    (void)appId;
+    oneios_dc_reply_unsupported_key(completion, "appAttestationCreateKey");
+}
+
+static void oneios_dc_create_key_team(id self, SEL selector, id teamId, id appUUID, void (^completion)(id, NSError *))
+{
+    (void)self;
+    (void)selector;
+    (void)teamId;
+    (void)appUUID;
+    oneios_dc_reply_unsupported_key(completion, "appAttestationCreateKeyWithTeamIdentifier");
+}
+
+static BOOL oneios_appleid_activate_devicecheck_compat(NSError **error)
+{
+    Class handler = objc_getClass("DCClientHandler");
+    if (!handler)
+        return YES;
+    static const char *const kArgs0[] = {"@", ":"};
+    static const char *const kArgsComp[] = {"@", ":", "@?"};
+    static const char *const kArgsPrivComp[] = {"@", ":", "BOOL", "@?"};
+    static const char *const kArgsObjComp[] = {"@", ":", "@", "@?"};
+    static const char *const kArgsObjObjComp[] = {"@", ":", "@", "@", "@?"};
+    os_unfair_lock_lock(&oneios_appleid_lock);
+    BOOL ok = YES;
+    NSError *first = nil;
+    oneios_try_hook(&ok, &first, handler, "isSupported", "BOOL", kArgs0, 2,
+                    reinterpret_cast<IMP>(oneios_dc_is_supported), &oneios_orig_dc_is_supported,
+                    &oneios_dc_is_supported_hooked, @"-[DCClientHandler isSupported]");
+    oneios_try_hook(&ok, &first, handler, "isSupportedForPrivService:completion:", "v", kArgsPrivComp, 4,
+                    reinterpret_cast<IMP>(oneios_dc_is_supported_priv), &oneios_orig_dc_is_supported_priv,
+                    &oneios_dc_is_supported_priv_hooked, @"-[DCClientHandler isSupportedForPrivService:completion:]");
+    oneios_try_hook(&ok, &first, handler, "appAttestationWebIsSupportedWithCompletion:", "v", kArgsComp, 3,
+                    reinterpret_cast<IMP>(oneios_dc_web_is_supported), &oneios_orig_dc_web_is_supported,
+                    &oneios_dc_web_is_supported_hooked,
+                    @"-[DCClientHandler appAttestationWebIsSupportedWithCompletion:]");
+    oneios_try_hook(&ok, &first, handler, "appAttestationDeviceIsSupportedWithCompletion:", "v", kArgsComp, 3,
+                    reinterpret_cast<IMP>(oneios_dc_device_is_supported), &oneios_orig_dc_device_is_supported,
+                    &oneios_dc_device_is_supported_hooked,
+                    @"-[DCClientHandler appAttestationDeviceIsSupportedWithCompletion:]");
+    oneios_try_hook(&ok, &first, handler, "appAttestationCreateKey:completion:", "v", kArgsObjComp, 4,
+                    reinterpret_cast<IMP>(oneios_dc_create_key), &oneios_orig_dc_create_key,
+                    &oneios_dc_create_key_hooked, @"-[DCClientHandler appAttestationCreateKey:completion:]");
+    oneios_try_hook(&ok, &first, handler, "appAttestationCreateKeyWithTeamIdentifier:appUUID:completion:", "v",
+                    kArgsObjObjComp, 5, reinterpret_cast<IMP>(oneios_dc_create_key_team),
+                    &oneios_orig_dc_create_key_team, &oneios_dc_create_key_team_hooked,
+                    @"-[DCClientHandler appAttestationCreateKeyWithTeamIdentifier:appUUID:completion:]");
+    os_unfair_lock_unlock(&oneios_appleid_lock);
+    if (!ok && error)
+        *error = first;
+    return ok;
+}
+
 static void oneios_appleid_apply(void)
 {
     @autoreleasepool {
@@ -5838,6 +6018,11 @@ static void oneios_appleid_apply(void)
             error = nil;
             if (!oneios_appleid_activate_signin_compat(&error))
                 os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(signin-compat): %{public}@", error);
+        }
+        if (oneios_active_devicecheck_compat) {
+            error = nil;
+            if (!oneios_appleid_activate_devicecheck_compat(&error))
+                os_log_error(OS_LOG_DEFAULT, "OneiOSAppleID(devicecheckd): %{public}@", error);
         }
         error = nil;
         if ((roles & kOneiOSAppleIDRoleKeychain) &&
@@ -5958,13 +6143,16 @@ __attribute__((constructor)) static void oneios_appleid_start(void)
         const char *sc = getenv("ONEIOS_APPLEID_SIGNIN_COMPAT");
         oneios_active_signin_compat = (sc && !strcmp(sc, "0")) ? NO : YES;
     }
+    oneios_active_devicecheck_compat =
+        oneios_appleid_wants_devicecheck_compat_c(name, getenv("ONEIOS_DEVICECHECK_NATIVE")) ? YES : NO;
     /* Processes injected on demand by ikernel's Mach-O dependency scanner (e.g., Podcasts, AppleTV,
      * Books, News, Fitness, Maps, Freeform, Mail, FindMy, Notes, Reminders, Home, Health, Preferences)
      * activate Store/Keychain roles dynamically when dyld loads AppleMediaServices/iTunesCloud/Accounts/CloudKit.
-     * Keep core auth/install/activation/location daemons strictly on their explicit roles. */
+     * Keep core auth/install/activation/location/devicecheck daemons strictly on their explicit roles. */
     oneios_active_on_demand = NO;
     if (name && strcmp(name, "fairplayd.H2") && strcmp(name, "mobileactivationd") && strcmp(name, "locationd") &&
-        strcmp(name, "installd") && strcmp(name, "akd") && strcmp(name, "adid") && strcmp(name, "accountsd")) {
+        strcmp(name, "installd") && strcmp(name, "akd") && strcmp(name, "adid") && strcmp(name, "accountsd") &&
+        strcmp(name, "devicecheckd")) {
         oneios_active_on_demand = YES;
     }
     if (roles & (kOneiOSAppleIDRoleFairPlay | kOneiOSAppleIDRoleStore)) {
@@ -5989,7 +6177,7 @@ __attribute__((constructor)) static void oneios_appleid_start(void)
     }
     __atomic_store_n(&oneios_active_roles, roles, __ATOMIC_RELAXED);
     if (roles == kOneiOSAppleIDRoleNone && !oneios_active_anisette && !oneios_active_signin_compat &&
-        !oneios_active_on_demand)
+        !oneios_active_devicecheck_compat && !oneios_active_on_demand)
         return;
     _dyld_register_func_for_add_image(oneios_appleid_image_added);
 }

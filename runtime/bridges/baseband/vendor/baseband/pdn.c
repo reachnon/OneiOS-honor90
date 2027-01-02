@@ -14,7 +14,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { APN_SIZE = 101, ATTEMPTS = 3 };
+enum { APN_SIZE = 101, ATTEMPTS = 3, RELEASE_WAIT_S = 3600 };
 struct attach {
     int sub;
     bool mapped, sole;
@@ -29,7 +29,7 @@ struct br_pdn {
     char *scratch;
     unsigned slot;
     struct attach by_slot[2];
-    bool radio, enabled, guest, stopping, busy, release_failed, slot_map_verified;
+    bool radio, enabled, guest, stopping, busy, release_failed, release_pending, slot_map_verified;
     int active_sub;
     unsigned active_slot;
     uint64_t epoch;
@@ -120,6 +120,30 @@ static bool remember_queried_apn(br_pdn *p, uint64_t epoch, int sub, const char 
     return current;
 }
 
+static void set_release_pending(br_pdn *p, bool on) {
+    pthread_mutex_lock(&p->mu);
+    p->release_pending = on;
+    pthread_cond_broadcast(&p->changed);
+    pthread_mutex_unlock(&p->mu);
+}
+
+// During a 2G/CSFB call the network suspends packet data and the modem answers StopNetwork only when the call is
+// over. The mux stays ours until then; nothing is sent again. True: released.
+static bool late_release(br_pdn *p, qmi_client *c, uint16_t *err) {
+    fprintf(stderr, "pdn: StopNetwork not answered yet, waiting (a voice call suspends data)\n");
+    set_release_pending(p, true);
+    int rc = -ETIMEDOUT;
+    for (unsigned s = 0; rc == -ETIMEDOUT && s < RELEASE_WAIT_S; ++s) {
+        pthread_mutex_lock(&p->mu);
+        bool stop = p->stopping;
+        pthread_mutex_unlock(&p->mu);
+        if (stop) break;
+        rc = qmi_wds_stop_network_late(c, 1000, err);
+    }
+    set_release_pending(p, false);
+    return !rc;
+}
+
 static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
     for (unsigned attempt = 1; attempt <= ATTEMPTS; ++attempt) {
         if (cancelled(p, epoch, attempt == 1 ? 0 : 60)) return;
@@ -181,8 +205,8 @@ static void host_call(br_pdn *p, uint64_t epoch, const struct attach *a) {
         // or a failed setup, must stop the exact handle on its owning client.
         // QMI_ERR_NO_EFFECT (0x001a) means the modem already dropped the bearer
         // (e.g. during LTE/5G NSA attach transition): the mux is already free.
-        bool stop_err = started && qmi_wds_stop_network(c, handle.handle, &err);
-        bool failed = stop_err && err != QMUX_ERR_NO_EFFECT;
+        int stop_rc = started ? qmi_wds_stop_network(c, handle.handle, &err) : 0;
+        bool failed = stop_rc && err != QMUX_ERR_NO_EFFECT && (stop_rc != -ETIMEDOUT || !late_release(p, c, &err));
         qmi_client_close(c);
         if (failed) {
             fprintf(stderr, "pdn: StopNetwork failed (QMI 0x%04x), mux unavailable\n", err);
@@ -341,11 +365,19 @@ void br_pdn_configure(br_pdn *p, bool radio, bool enabled, unsigned slot) {
 bool br_pdn_guest_start(br_pdn *p) {
     if (!p) return true;
     pthread_mutex_lock(&p->mu);
-    if (p->radio && p->enabled && !p->guest) {
+    bool taken = p->radio && p->enabled && !p->guest && !p->release_pending;
+    if (taken) {
         p->guest = true;
         advance(p);
     }
-    while (p->busy) pthread_cond_wait(&p->changed, &p->mu);
+    // The caller holds the proxy lock, so a release that waits for the end of a call must not block it:
+    // hanging up goes through the same proxy. The guest is refused and the host keeps the data session.
+    while (p->busy && !p->release_pending) pthread_cond_wait(&p->changed, &p->mu);
+    if (p->busy) {
+        if (taken) { p->guest = false; advance(p); }
+        pthread_mutex_unlock(&p->mu);
+        return false;
+    }
     bool ok = p->guest && p->radio && p->enabled && !p->release_failed && !p->stopping;
     pthread_mutex_unlock(&p->mu);
     return ok;

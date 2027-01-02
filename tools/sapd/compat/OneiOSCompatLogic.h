@@ -518,6 +518,23 @@ static inline int oneios_store_request_ua_mode_c(const char *host, const char *p
     return oneios_store_request_ua_mode_ex_c(host, path, has_store_auth, 1);
 }
 
+static inline int oneios_store_is_entitlements_host_c(const char *host)
+{
+    return oneios_host_is_or_dash_suffix_c(host, "entitlements.itunes.apple.com") ||
+           oneios_host_is_or_dash_suffix_c(host, "mzstorekit.itunes.apple.com");
+}
+
+static inline int oneios_store_request_ua_mode_for_program_c(const char *env_auth_mode, const char *env_auth_fast,
+                                                             const char *program, const char *host, const char *path,
+                                                             const char *user_agent, int has_store_auth)
+{
+    const int fast_for_req =
+        (oneios_store_auth_use_fast_c(env_auth_mode, env_auth_fast) && oneios_store_is_entitlements_host_c(host))
+            ? 1
+            : oneios_store_request_use_fast_c(env_auth_mode, env_auth_fast, program, path, user_agent);
+    return oneios_store_request_ua_mode_ex_c(host, path, has_store_auth, fast_for_req);
+}
+
 /*
  * True when an HTTPS Apple URL is a storefront API / media token endpoint whose JSON response
  * may carry a genuine storefront JWT (`token`, `mediaToken`, or `apiToken`).
@@ -893,6 +910,21 @@ static inline int oneios_appleid_wants_signin_compat_c(const char *progname)
 }
 
 /*
+ * devicecheckd honest non-SEP capability reporting (enabled by default; ONEIOS_DEVICECHECK_NATIVE=1
+ * disables). Honor 90 has no Apple Secure Enclave, so reporting DeviceCheck / App Attest unsupported
+ * stops apps from creating software ref-keys via AKS selector 43 that always fail attestKey while
+ * keeping aks_soft intact for securityd/ctkd/TrustedPeersHelper/iCloud E2EE.
+ */
+static inline int oneios_appleid_wants_devicecheck_compat_c(const char *progname, const char *env_native)
+{
+    if (!progname || strcmp(progname, "devicecheckd") != 0)
+        return 0;
+    if (env_native && !strcmp(env_native, "1"))
+        return 0;
+    return 1;
+}
+
+/*
  * Decide whether to hook -[AMSUserAgent _sharedComponentFairPlayDeviceType] -> nil.
  * Unlike a FairPlay-less port, OneiOS ships a real kernel FairPlayIOKit bridge (hosted 0118)
  * that serves Apple's real fairplayd.H2. Keep AMSUserAgent native whenever 0118 is present
@@ -1123,6 +1155,16 @@ static inline int oneios_store_failure_type_is_transient_c(const char *failure_t
     return failure_type != NULL && strcmp(failure_type, "5002") == 0;
 }
 
+/* STDQ auto-download volumeStoreDownloadProduct retry policy: right after buyProduct returns
+ * status=0, Apple's volume download endpoint can transiently answer 9610 (entitlement propagation),
+ * 5002 (transient store error), or an empty songList without failureType. */
+static inline int oneios_store_stdq_auto_download_should_retry_c(const char *failure_type)
+{
+    if (failure_type == NULL || failure_type[0] == '\0')
+        return 1;
+    return strcmp(failure_type, "9610") == 0 || oneios_store_failure_type_is_transient_c(failure_type);
+}
+
 /* The number of the account's store server ("itspod=55" in its cookies), or 0. */
 static inline int oneios_store_pod_c(const char *cookies)
 {
@@ -1133,6 +1175,25 @@ static inline int oneios_store_pod_c(const char *cookies)
         return pod > 0 && pod < 10000 ? (int)pod : 0;
     }
     return 0;
+}
+
+/*
+ * True when a store POST is an app purchase request: either buyProduct directly, or a
+ * post-authentication redirect on buy.itunes.apple.com / pNN-buy.itunes.apple.com (for example
+ * /WebObjects/MZFinance.woa/wa/com.apple.jingle.app.finance.DirectAction/accountSummary after
+ * failureType=2034 MZCommerce.ExpiredPasswordToken) whose plist body still carries salableAdamId
+ * and pricingParameters.
+ */
+static inline int oneios_store_is_buy_request_c(const char *host, const char *path, int has_adam_id,
+                                                int has_pricing_params)
+{
+    if (!path || path[0] == '\0')
+        return 0;
+    if (strstr(path, "buyProduct") != NULL)
+        return 1;
+    if (!has_adam_id || !has_pricing_params || !host || host[0] == '\0')
+        return 0;
+    return oneios_host_is_or_dash_suffix_c(host, "buy.itunes.apple.com") && strstr(path, "MZFinance.woa") != NULL;
 }
 
 /* STDRDL buyProduct -> MZFinance.woa/wa/volumeStoreDownloadProduct: redfin rewrites only when
@@ -1146,6 +1207,45 @@ static inline int oneios_store_should_rewrite_stdrdl_c(const char *path, const c
     if (!pricing_parameters || strcmp(pricing_parameters, "STDRDL") != 0)
         return 0;
     return adam_id && adam_id[0] != '\0' && guid && guid[0] != '\0';
+}
+
+static inline int oneios_store_should_rewrite_stdrdl_ex_c(const char *host, const char *path,
+                                                          const char *pricing_parameters, const char *adam_id,
+                                                          const char *guid)
+{
+    if (oneios_store_should_rewrite_stdrdl_c(path, pricing_parameters, adam_id, guid))
+        return 1;
+    if (!pricing_parameters || strcmp(pricing_parameters, "STDRDL") != 0)
+        return 0;
+    if (!adam_id || adam_id[0] == '\0' || !guid || guid[0] == '\0')
+        return 0;
+    return oneios_store_is_buy_request_c(host, path, 1, 1);
+}
+
+/*
+ * True when a non-STDRDL, non-IAP app purchase POST (carrying salableAdamId and pricingParameters,
+ * e.g. STDQ) was redirected by Apple's post-auth URL action (for example after failureType=2034
+ * MZCommerce.ExpiredPasswordToken) to a non-purchase MZFinance.woa path such as
+ * /WebObjects/MZFinance.woa/wa/com.apple.jingle.app.finance.DirectAction/accountSummary.
+ * Posting a buyProduct plist there yields an empty 9-byte HTTP 200 ("Purchasing complete with no
+ * items in the response"), leaving App Store stuck on a spinner. Rewriting the path back to
+ * /WebObjects/MZFinance.woa/wa/buyProduct lets Apple execute the purchase with the fresh token.
+ */
+static inline int oneios_store_should_rewrite_post_auth_buy_c(const char *host, const char *path,
+                                                              const char *pricing_parameters, const char *adam_id,
+                                                              int is_iap)
+{
+    if (is_iap || !host || host[0] == '\0' || !path || path[0] == '\0')
+        return 0;
+    if (!adam_id || adam_id[0] == '\0' || !pricing_parameters || pricing_parameters[0] == '\0')
+        return 0;
+    if (strcmp(pricing_parameters, "STDRDL") == 0)
+        return 0;
+    if (strstr(path, "buyProduct") != NULL || strstr(path, "volumeStoreDownloadProduct") != NULL)
+        return 0;
+    if (oneios_store_is_account_wizard_c(path))
+        return 0;
+    return oneios_host_is_or_dash_suffix_c(host, "buy.itunes.apple.com") && strstr(path, "MZFinance.woa") != NULL;
 }
 
 /* Whether data starts as gzip does (RFC 1952). */
@@ -1399,6 +1499,66 @@ static inline int oneios_fairplay_sinf_cache_path_c(char *out, size_t cap, unsig
         return 0;
     const int n = snprintf(out, cap, "%s/oneios-fairplay-sinf-%llu.bin", ONEIOS_FAIRPLAY_SINF_CACHE_DIR, item_id);
     return n > 0 && (size_t)n < cap;
+}
+
+/* Adaptive status polling interval (in microseconds) for fairplay_prepare_asset: snappy (250 ms)
+ * for small/cached jobs, backing off to 500 ms and 1000 ms for multi-minute IPA downloads to avoid
+ * accumulating thousands of loopback TIME_WAIT sockets. */
+static inline unsigned oneios_fairplay_poll_interval_us_c(long long elapsed_ms)
+{
+    if (elapsed_ms < 3000LL)
+        return 250000u;
+    if (elapsed_ms < 15000LL)
+        return 500000u;
+    return 1000000u;
+}
+
+/* Convert live FairPlay daemon download bytes into an NSProgress completedUnitCount in [1%, 92%]
+ * of expected_bytes (leaving 92%..100% for offline decryption and the final loopback transfer into
+ * appstored). Returns 0 when expected_bytes == 0. */
+static inline unsigned long long oneios_fairplay_progress_units_c(unsigned long long rx_delta,
+                                                                  unsigned long long expected_bytes)
+{
+    if (expected_bytes == 0ULL)
+        return 0ULL;
+    const unsigned long long min_units = expected_bytes >= 100ULL ? (expected_bytes / 100ULL) : 1ULL;
+    const unsigned long long max_units =
+        expected_bytes >= 100ULL ? ((expected_bytes / 100ULL) * 92ULL) : expected_bytes;
+    const unsigned long long scaled = rx_delta < expected_bytes ? rx_delta : expected_bytes;
+    const unsigned long long mapped = (scaled / 100ULL) * 92ULL;
+    if (mapped < min_units)
+        return min_units;
+    return mapped > max_units ? max_units : mapped;
+}
+
+/* Map live FairPlay daemon download bytes onto AppStoreDaemon's overall ASDProgress unit scale
+ * (typically total_units = 1000 with a 60% download portion). Returns at least 1 unit immediately
+ * so the App Store UI transitions out of the Waiting spinner into the circular progress ring,
+ * advancing smoothly up to 57% (95% of the 60% download phase) while the subsequent loopback
+ * transfer into appstored finishes 57% -> 60% -> Pending Install -> 100%. */
+static inline long long oneios_fairplay_overall_progress_units_c(unsigned long long rx_delta,
+                                                                 unsigned long long expected_bytes,
+                                                                 long long total_units)
+{
+    if (total_units <= 0LL)
+        total_units = 1000LL;
+    const long long dl_cap = (total_units * 57LL) / 100LL;
+    const long long max_u = dl_cap > 1LL ? dl_cap : 1LL;
+    if (expected_bytes == 0ULL || rx_delta == 0ULL)
+        return 1LL;
+    unsigned long long num = rx_delta < expected_bytes ? rx_delta : expected_bytes;
+    unsigned long long den = expected_bytes;
+    const unsigned long long u_max = (unsigned long long)max_u;
+    while (num > 0ULL && den > 1ULL && u_max > (~0ULL / num)) {
+        num >>= 1;
+        den >>= 1;
+    }
+    long long units = den > 0ULL ? (long long)((num * u_max) / den) : 1LL;
+    if (units < 1LL)
+        units = 1LL;
+    if (units > max_u)
+        units = max_u;
+    return units;
 }
 
 /* Loopback sapd transient connect-refused retry policy (e.g. while sapd is starting/respawning). */

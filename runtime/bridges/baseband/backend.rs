@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type RawFn = unsafe extern "C" fn(*mut c_void, *const u8, usize);
 type DataFn = unsafe extern "C" fn(*mut c_void, u32, *const u8, usize);
@@ -268,6 +268,45 @@ impl Drop for Pipe {
     }
 }
 
+/// Limits how often one guest channel may be rebuilt. Each rebuild looks up the modem's services, reads the cards
+/// and opens new clients; a guest that asks for modem resets in a loop would do that about 15 times a second.
+#[derive(Default)]
+struct Reopen {
+    opens: std::collections::VecDeque<Instant>,
+    /// The guest holds the channel open while its pipe waits for the end of the pause.
+    held: Option<Instant>,
+    reported: bool,
+}
+impl Reopen {
+    const BURST: usize = 4;
+    const WINDOW: Duration = Duration::from_secs(30);
+    const PAUSE: Duration = Duration::from_secs(10);
+
+    fn allow(&mut self, now: Instant) -> bool {
+        self.opens.retain(|at| now.duration_since(*at) < Self::WINDOW);
+        if self.opens.len() < Self::BURST {
+            self.opens.push_back(now);
+            self.held = None;
+            self.reported = false;
+            return true;
+        }
+        self.held = Some(now);
+        false
+    }
+    /// True once per loop, for the log.
+    fn report(&mut self) -> bool {
+        !std::mem::replace(&mut self.reported, true)
+    }
+    /// The guest still uses a held channel after the pause: build its pipe now.
+    fn resume(&mut self, now: Instant) -> bool {
+        if self.held.is_none_or(|at| now.duration_since(at) < Self::PAUSE) {
+            return false;
+        }
+        self.opens.clear();
+        self.allow(now)
+    }
+}
+
 enum Event {
     Packet(u64, u16, Vec<u8>),
     NativePower(u64, bool),
@@ -313,6 +352,7 @@ impl Backend {
             let mut generation = 0;
             let mut pdn = config.as_ref().and_then(Pdn::open);
             let mut slots: [Option<Pipe>; 2] = [None, None];
+            let mut reopen: [Reopen; 2] = Default::default();
             let mut watcher = None;
             let mut bootstrap_due = false;
             let mut reported_up = false;
@@ -443,6 +483,7 @@ impl Backend {
                 let current = state.generation.load(Ordering::Acquire);
                 if generation != current {
                     slots = [None, None];
+                    reopen = Default::default();
                     watcher = None;
                     bootstrap_due = false;
                     reported_up = false;
@@ -497,8 +538,18 @@ impl Backend {
                     match Request::parse(kind, &payload) {
                         Some(Request::LinkState) => reply = Some(slots.iter().any(Option::is_some)),
                         Some(Request::Open(interface)) => {
-                            let slot = &mut slots[(interface - OB_BB_IF_QMUX1) as usize];
-                            if slot.is_none() && (config.is_none() || pdn.is_some()) {
+                            let index = (interface - OB_BB_IF_QMUX1) as usize;
+                            let slot = &mut slots[index];
+                            if slot.is_none()
+                                && (config.is_none() || pdn.is_some())
+                                && !reopen[index].allow(Instant::now())
+                            {
+                                if reopen[index].report() {
+                                    xh_core::loge!(
+                                        "baseband: guest reopens modem channel {interface} in a loop, pausing it"
+                                    );
+                                }
+                            } else if slot.is_none() && (config.is_none() || pdn.is_some()) {
                                 *slot = Pipe::open(
                                     &state,
                                     generation,
@@ -513,10 +564,25 @@ impl Backend {
                         Some(Request::Close(interface)) => {
                             let index = (interface - OB_BB_IF_QMUX1) as usize;
                             slots[index] = None;
+                            reopen[index].held = None;
                             state.calls.lock().unwrap_or_else(|e| e.into_inner())[index] = [None; 2];
                         }
                         Some(Request::Qmux { interface, bytes }) => {
-                            if let Some(slot) = &slots[(interface - OB_BB_IF_QMUX1) as usize] {
+                            let index = (interface - OB_BB_IF_QMUX1) as usize;
+                            if slots[index].is_none()
+                                && (config.is_none() || pdn.is_some())
+                                && reopen[index].resume(Instant::now())
+                            {
+                                slots[index] = Pipe::open(
+                                    &state,
+                                    generation,
+                                    PipeKind::Guest(interface),
+                                    simulated,
+                                    native_guest,
+                                    pdn.as_ref(),
+                                );
+                            }
+                            if let Some(slot) = &slots[index] {
                                 slot.push(0, bytes);
                             }
                         }
@@ -631,6 +697,23 @@ impl Drop for Backend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reopen_loop_is_paused_and_resumes() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut r = Reopen::default();
+        assert!((0..4).all(|i| r.allow(at(i * 50))));
+        // A tight guest reopen loop (~60 ms): none of it reaches the modem.
+        assert!((4..200).all(|i| !r.allow(at(i * 60))));
+        assert!(r.report() && !r.report(), "one log line per loop");
+        assert!(!r.resume(at(199 * 60 + 9_999)));
+        assert!(r.resume(at(199 * 60 + 10_000)));
+        assert!(!r.resume(at(60_000)), "an open channel is not rebuilt by its traffic");
+        // Ordinary reopens spread over time are never held.
+        let mut r = Reopen::default();
+        assert!((0..50).all(|i| r.allow(at(i * 8_000))));
+    }
 
     #[test]
     fn simulated_qmux_negotiation_uses_native_adapter_and_resets() {

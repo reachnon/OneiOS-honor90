@@ -214,6 +214,41 @@ static void test_store_session_ua_alignment(void)
            kOneiOSStoreUAConfigurator);
     assert(oneios_store_request_ua_mode_ex_c("entitlements.itunes.apple.com", "/inApps/v1/subsEntitlements", 1, 0) ==
            kOneiOSStoreUAConfigurator);
+    /* Per-program UA alignment: entitlements/mzstorekit use MacAppStore(dt:1) even inside appstored
+     * so subsEntitlements avoids 3027 MZCommerce.NoAuthorization, while purchases/downloads and auth/v1/native
+     * stay on Configurator/2.21 for iOS-only apps. */
+    assert(oneios_store_is_entitlements_host_c("entitlements.itunes.apple.com") == 1);
+    assert(oneios_store_is_entitlements_host_c("p44-entitlements.itunes.apple.com") == 1);
+    assert(oneios_store_is_entitlements_host_c("mzstorekit.itunes.apple.com") == 1);
+    assert(oneios_store_is_entitlements_host_c("p25-mzstorekit.itunes.apple.com") == 1);
+    assert(oneios_store_is_entitlements_host_c("buy.itunes.apple.com") == 0);
+    assert(oneios_store_is_entitlements_host_c("auth.itunes.apple.com") == 0);
+    assert(oneios_store_is_entitlements_host_c("notentitlements.itunes.apple.com") == 0);
+    assert(oneios_store_is_entitlements_host_c(NULL) == 0);
+    assert(oneios_store_request_ua_mode_for_program_c(NULL, NULL, "appstored", "entitlements.itunes.apple.com",
+                                                      "/inApps/v1/subsEntitlements", "appstored/1.0", 1) ==
+           kOneiOSStoreUAMacAppStore);
+    assert(oneios_store_request_ua_mode_for_program_c(NULL, NULL, "appstored", "mzstorekit.itunes.apple.com",
+                                                      "/inApps/v2/history", "appstored/1.0", 1) ==
+           kOneiOSStoreUAMacAppStore);
+    assert(oneios_store_request_ua_mode_for_program_c(NULL, NULL, "appstored", "p44-buy.itunes.apple.com",
+                                                      "/WebObjects/MZFinance.woa/wa/buyProduct", "appstored/1.0",
+                                                      1) == kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_for_program_c(NULL, NULL, "appstored", "p44-buy.itunes.apple.com",
+                                                      "/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct",
+                                                      "appstored/1.0", 1) == kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_for_program_c(NULL, NULL, "AppStore", "auth.itunes.apple.com",
+                                                      "/auth/v1/native", "AppStore/3.0 iOS/27.2", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_for_program_c(NULL, NULL, "accountsd", "auth.itunes.apple.com",
+                                                      "/auth/v1/native", "AppStore/3.0 iOS/27.2", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_for_program_c(NULL, "0", "appstored", "entitlements.itunes.apple.com",
+                                                      "/inApps/v1/subsEntitlements", "appstored/1.0", 1) ==
+           kOneiOSStoreUAConfigurator);
+    assert(oneios_store_request_ua_mode_for_program_c("configurator", NULL, "appstored",
+                                                      "entitlements.itunes.apple.com", "/inApps/v1/subsEntitlements",
+                                                      "appstored/1.0", 1) == kOneiOSStoreUAConfigurator);
     assert(oneios_store_request_ua_mode_ex_c("bag.itunes.apple.com", "/bag.xml", 1, 0) == kOneiOSStoreUAKeepNative);
     assert(oneios_store_request_ua_mode_c("bag.itunes.apple.com", "/bag.xml", 1) == kOneiOSStoreUAKeepNative);
     assert(oneios_store_request_ua_mode_c("amp-api.music.apple.com", "/v1/me/social/profile", 1) ==
@@ -398,6 +433,16 @@ static void test_signin_compat_procs(void)
     assert(oneios_appleid_wants_signin_compat_c("SpringBoard") == 0);
     assert(oneios_appleid_wants_signin_compat_c("") == 0);
     assert(oneios_appleid_wants_signin_compat_c(NULL) == 0);
+
+    /* devicecheckd honest non-SEP capability reporting (enabled unless ONEIOS_DEVICECHECK_NATIVE=1). */
+    assert(oneios_appleid_wants_devicecheck_compat_c("devicecheckd", NULL) == 1);
+    assert(oneios_appleid_wants_devicecheck_compat_c("devicecheckd", "") == 1);
+    assert(oneios_appleid_wants_devicecheck_compat_c("devicecheckd", "0") == 1);
+    assert(oneios_appleid_wants_devicecheck_compat_c("devicecheckd", "1") == 0);
+    assert(oneios_appleid_wants_devicecheck_compat_c("appstored", NULL) == 0);
+    assert(oneios_appleid_wants_devicecheck_compat_c("SpringBoard", NULL) == 0);
+    assert(oneios_appleid_wants_devicecheck_compat_c("", NULL) == 0);
+    assert(oneios_appleid_wants_devicecheck_compat_c(NULL, NULL) == 0);
 }
 
 static void test_gsa_hosts(void)
@@ -913,6 +958,14 @@ static void test_store_download_decisions(void)
     assert(oneios_store_failure_type_is_transient_c("50021") == 0);
     assert(oneios_store_failure_type_is_transient_c(NULL) == 0);
 
+    // STDQ auto-download retries empty failureType, 9610, and transient 5002, but aborts on fatal failures.
+    assert(oneios_store_stdq_auto_download_should_retry_c(NULL) == 1);
+    assert(oneios_store_stdq_auto_download_should_retry_c("") == 1);
+    assert(oneios_store_stdq_auto_download_should_retry_c("9610") == 1);
+    assert(oneios_store_stdq_auto_download_should_retry_c("5002") == 1);
+    assert(oneios_store_stdq_auto_download_should_retry_c("2002") == 0);
+    assert(oneios_store_stdq_auto_download_should_retry_c("3027") == 0);
+
     // STDRDL buyProduct -> volumeStoreDownloadProduct needs buyProduct in the path, STDRDL
     // pricing, and both salableAdamId and guid in the body.
     assert(oneios_store_should_rewrite_stdrdl_c("/WebObjects/MZBuy.woa/wa/buyProduct", "STDRDL", "517661419",
@@ -939,6 +992,48 @@ static void test_store_download_decisions(void)
     assert(oneios_store_pod_c("itspod=evil.example") == 0);
     assert(oneios_store_pod_c(NULL) == 0);
 
+    // Redirected post-auth purchase POST (e.g. failureType=2034 MZCommerce.ExpiredPasswordToken
+    // -> DirectAction/accountSummary carrying salableAdamId + pricingParameters=STDQ).
+    const char *acct_summary =
+        "/WebObjects/MZFinance.woa/wa/com.apple.jingle.app.finance.DirectAction/accountSummary";
+    assert(oneios_store_is_buy_request_c("p44-buy.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/buyProduct", 0, 0) ==
+           1);
+    assert(oneios_store_is_buy_request_c("p44-buy.itunes.apple.com", acct_summary, 1, 1) == 1);
+    assert(oneios_store_is_buy_request_c("buy.itunes.apple.com", acct_summary, 1, 1) == 1);
+    assert(oneios_store_is_buy_request_c("p44-buy.itunes.apple.com", acct_summary, 1, 0) == 0);
+    assert(oneios_store_is_buy_request_c("p44-buy.itunes.apple.com", acct_summary, 0, 1) == 0);
+    assert(oneios_store_is_buy_request_c("pd.itunes.apple.com", acct_summary, 1, 1) == 0);
+    assert(oneios_store_is_buy_request_c("p44-buy.itunes.apple.com", "/WebObjects/Other.woa/wa/summary", 1, 1) == 0);
+    assert(oneios_store_should_rewrite_stdrdl_ex_c("p44-buy.itunes.apple.com", acct_summary, "STDRDL", "835599320",
+                                                   "0F1B5EA46D9A") == 1);
+    assert(oneios_store_should_rewrite_stdrdl_ex_c("p44-buy.itunes.apple.com", acct_summary, "STDQ", "835599320",
+                                                   "0F1B5EA46D9A") == 0);
+
+    // Non-STDRDL post-auth purchase redirects (e.g. failureType=2034 -> DirectAction/accountSummary
+    // carrying salableAdamId + STDQ) must rewrite back to /WebObjects/MZFinance.woa/wa/buyProduct.
+    assert(oneios_store_should_rewrite_post_auth_buy_c("p44-buy.itunes.apple.com", acct_summary, "STDQ", "835599320",
+                                                       0) == 1);
+    assert(oneios_store_should_rewrite_post_auth_buy_c("buy.itunes.apple.com", acct_summary, "STDQ", "835599320", 0) ==
+           1);
+    assert(oneios_store_should_rewrite_post_auth_buy_c("p44-buy.itunes.apple.com",
+                                                       "/WebObjects/MZFinance.woa/wa/buyProduct", "STDQ", "835599320",
+                                                       0) == 0);
+    assert(oneios_store_should_rewrite_post_auth_buy_c(
+               "p44-buy.itunes.apple.com", "/WebObjects/MZFinance.woa/wa/volumeStoreDownloadProduct", "STDQ",
+               "835599320", 0) == 0);
+    assert(oneios_store_should_rewrite_post_auth_buy_c("p44-buy.itunes.apple.com", acct_summary, "STDRDL", "835599320",
+                                                       0) == 0);
+    assert(oneios_store_should_rewrite_post_auth_buy_c("p44-buy.itunes.apple.com", acct_summary, "STDQ", "835599320",
+                                                       1) == 0);
+    assert(oneios_store_should_rewrite_post_auth_buy_c("p44-buy.itunes.apple.com", acct_summary, "", "835599320", 0) ==
+           0);
+    assert(oneios_store_should_rewrite_post_auth_buy_c("p44-buy.itunes.apple.com", acct_summary, "STDQ", "", 0) == 0);
+    assert(oneios_store_should_rewrite_post_auth_buy_c("p44-buy.itunes.apple.com",
+                                                       "/WebObjects/MZFinance.woa/wa/signupWizard", "STDQ", "835599320",
+                                                       0) == 0);
+    assert(oneios_store_should_rewrite_post_auth_buy_c("pd.itunes.apple.com", acct_summary, "STDQ", "835599320", 0) ==
+           0);
+
     // One-tap STDQ auto-download: purchase answered status=0, no dialog, no failure, empty
     // songList, and the pricing parameters name the free app (empty or STDQ).
     assert(oneios_store_should_auto_download_stdq_c(0, 1, 0, 0, 0, "STDQ") == 1);
@@ -950,6 +1045,19 @@ static void test_store_download_decisions(void)
     assert(oneios_store_should_auto_download_stdq_c(0, 1, 1, 0, 0, "STDQ") == 0);
     assert(oneios_store_should_auto_download_stdq_c(0, 1, 0, 1, 0, "STDQ") == 0);
     assert(oneios_store_should_auto_download_stdq_c(0, 1, 0, 0, 1, "STDQ") == 0);
+
+    // Adaptive FairPlay status polling and live download progress mapping.
+    assert(oneios_fairplay_poll_interval_us_c(0) == 250000u);
+    assert(oneios_fairplay_poll_interval_us_c(2999) == 250000u);
+    assert(oneios_fairplay_poll_interval_us_c(3000) == 500000u);
+    assert(oneios_fairplay_poll_interval_us_c(14999) == 500000u);
+    assert(oneios_fairplay_poll_interval_us_c(15000) == 1000000u);
+
+    assert(oneios_fairplay_progress_units_c(0, 0) == 0ULL);
+    assert(oneios_fairplay_progress_units_c(0, 1000000ULL) == 10000ULL);        // 1% minimum once queued
+    assert(oneios_fairplay_progress_units_c(500000ULL, 1000000ULL) == 460000ULL); // 50% rx -> 46% ring
+    assert(oneios_fairplay_progress_units_c(1000000ULL, 1000000ULL) == 920000ULL); // 100% rx -> 92% cap
+    assert(oneios_fairplay_progress_units_c(2000000ULL, 1000000ULL) == 920000ULL); // clamped at 92%
 }
 
 static void test_absinthe_bag_json(void)
@@ -1098,6 +1206,14 @@ static void test_sapd_retry_and_pat_policy(void)
     assert(oneios_appleid_allow_native_mescal_fallback_c("") == 0);
     assert(oneios_appleid_allow_native_mescal_fallback_c("0") == 0);
     assert(oneios_appleid_allow_native_mescal_fallback_c("1") == 1);
+
+    /* ASDProgress overall unit mapping transitions off 0 immediately and caps at 57% of total_units. */
+    assert(oneios_fairplay_overall_progress_units_c(0ULL, 100000000ULL, 1000LL) == 1LL);
+    assert(oneios_fairplay_overall_progress_units_c(0ULL, 0ULL, 0LL) == 1LL);
+    assert(oneios_fairplay_overall_progress_units_c(50000000ULL, 100000000ULL, 1000LL) == 285LL);
+    assert(oneios_fairplay_overall_progress_units_c(100000000ULL, 100000000ULL, 1000LL) == 570LL);
+    assert(oneios_fairplay_overall_progress_units_c(200000000ULL, 100000000ULL, 1000LL) == 570LL);
+    assert(oneios_fairplay_overall_progress_units_c(1ULL << 60, 1ULL << 61, 1000000000LL) == 285000000LL);
 }
 
 int main(void)

@@ -379,11 +379,23 @@ static id account_page_completion(id completionHandler) {
   } copy];
 }
 
+static id entitlements_completion(id completionHandler) {
+  void (^done)(id, id) = [completionHandler copy];
+  return [^(id result, id error) {
+    oneios_signin_note_answer(@"store entitlements", property(result, @"response"), property(result, @"data"), error);
+    done(result, error);
+  } copy];
+}
+
 id oneios_store_signin_completion(id session, id request, id completionHandler) {
   if (completionHandler && [request isKindOfClass:[NSURLRequest class]] &&
       oneios_store_is_convert_wizard_c(static_cast<NSURLRequest *>(request).URL.path.UTF8String) &&
       takes_result_and_error(completionHandler))
     return account_page_completion(completionHandler);
+  if (completionHandler && [request isKindOfClass:[NSURLRequest class]] &&
+      oneios_store_is_entitlements_host_c(static_cast<NSURLRequest *>(request).URL.host.UTF8String) &&
+      takes_result_and_error(completionHandler))
+    return entitlements_completion(completionHandler);
   if (!completionHandler || !is_signin(request) || !takes_result_and_error(completionHandler)) return completionHandler;
   void (^done)(id, id) = [completionHandler copy];
   const BOOL may_repeat = [session respondsToSelector:@selector(dataTaskPromiseWithRequest:)];

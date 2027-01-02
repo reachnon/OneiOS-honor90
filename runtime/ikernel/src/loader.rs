@@ -69,12 +69,48 @@ pub struct Image {
     pub uuid: [u8; 16],   // LC_UUID of the selected Mach-O slice, zero if absent
     pub cdhash: [u8; 20], // LC_CODE_SIGNATURE SHA-256 cdhash (first 20 bytes)
     pub has_cdhash: bool,
+    pub all_image_info_addr: u64, // __all_image_info section address in dyld (slid)
+    pub all_image_info_size: u64, // __all_image_info section size in dyld
 }
 
 impl Default for Image {
     fn default() -> Self {
-        Self { mh: 0, entry: 0, dev: 0, ino: 0, platform: 2, uuid: [0; 16], cdhash: [0; 20], has_cdhash: false }
+        Self {
+            mh: 0,
+            entry: 0,
+            dev: 0,
+            ino: 0,
+            platform: 2,
+            uuid: [0; 16],
+            cdhash: [0; 20],
+            has_cdhash: false,
+            all_image_info_addr: 0,
+            all_image_info_size: 0,
+        }
     }
+}
+
+/// Finds the `__all_image_info` section inside an `LC_SEGMENT_64` load command
+/// (mirroring XNU's `load_segment` for `/usr/lib/dyld`), returning `(slid_addr, size)`.
+fn find_all_image_info_section(seg_cmd: &[u8], slide: u64) -> Option<(u64, u64)> {
+    const SEG64_SIZE: usize = 72;
+    const SECT64_SIZE: usize = 80;
+    if seg_cmd.len() < SEG64_SIZE {
+        return None;
+    }
+    let nsects = rd_u32(&seg_cmd[64..]) as usize;
+    let end = SEG64_SIZE.checked_add(nsects.checked_mul(SECT64_SIZE)?)?;
+    let sects = seg_cmd.get(SEG64_SIZE..end)?;
+    for sect in sects.chunks_exact(SECT64_SIZE) {
+        if &sect[..16] == b"__all_image_info" {
+            let addr = rd_u64(&sect[32..]).wrapping_add(slide);
+            let size = rd_u64(&sect[40..]);
+            if addr != 0 && size != 0 {
+                return Some((addr, size));
+            }
+        }
+    }
+    None
 }
 
 impl Image {
@@ -1873,6 +1909,8 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     let mut off: u32 = 0;
     let mut prefetch_left = readahead::EXE_BUDGET;
     let mut fairplay_decrypted: u64 = 0;
+    let mut all_image_info_addr: u64 = 0;
+    let mut all_image_info_size: u64 = 0;
     for _ in 0..ncmds {
         let mut cmd = 0u32;
         let size = macho::command_at(&cmds, sizeofcmds, off, &mut cmd);
@@ -1906,6 +1944,12 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
                 // sizeof(segment_command_64)
                 unsafe { libc::close(fd) };
                 return 8;
+            }
+            if filetype == 7 && all_image_info_addr == 0 {
+                if let Some((addr, sz)) = find_all_image_info_section(c, slide) {
+                    all_image_info_addr = addr;
+                    all_image_info_size = sz;
+                }
             }
             let mut name = [0u8; 17];
             name[..16].copy_from_slice(&c[8..24]);
@@ -2114,7 +2158,15 @@ fn map_macho(guest_path: &CStr, filetype: u32, out: &mut Image) -> c_int {
     }
     let dev = trap::volume_dev(cbuf(&host)) as u32;
     register_file(u64::from(dev), st.st_ino as u64, cbuf(&canonical));
-    *out = Image { mh, entry, dev: u64::from(dev), ino: st.st_ino as u64, ..image };
+    *out = Image {
+        mh,
+        entry,
+        dev: u64::from(dev),
+        ino: st.st_ino as u64,
+        all_image_info_addr,
+        all_image_info_size,
+        ..image
+    };
     0
 }
 
@@ -2467,6 +2519,25 @@ mod tests {
         let mut next = Image::default();
         next.read_metadata(0x32, &[0; 24]);
         assert_eq!(next.uuid, [0; 16]);
+    }
+
+    #[test]
+    fn finds_all_image_info_section_with_slide() {
+        let mut seg = vec![0u8; 72 + 2 * 80];
+        let seg_len = seg.len() as u32;
+        seg[0..4].copy_from_slice(&0x19u32.to_ne_bytes());
+        seg[4..8].copy_from_slice(&seg_len.to_ne_bytes());
+        seg[64..68].copy_from_slice(&2u32.to_ne_bytes());
+        // Section 0: __data
+        seg[72..78].copy_from_slice(b"__data");
+        // Section 1: __all_image_info at 0xc8000, size 0x170
+        let s1 = 72 + 80;
+        seg[s1..s1 + 16].copy_from_slice(b"__all_image_info");
+        seg[s1 + 16..s1 + 28].copy_from_slice(b"__DATA_DIRTY");
+        seg[s1 + 32..s1 + 40].copy_from_slice(&0xc8000u64.to_ne_bytes());
+        seg[s1 + 40..s1 + 48].copy_from_slice(&0x170u64.to_ne_bytes());
+        assert_eq!(find_all_image_info_section(&seg, 0x1_0400_0000), Some((0x1_040c_8000, 0x170)));
+        assert_eq!(find_all_image_info_section(&seg[..72], 0x1_0400_0000), None);
     }
 
     #[test]

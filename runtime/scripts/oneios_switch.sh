@@ -526,25 +526,55 @@ check_list() {
         IDS="$STAGE/$kind.ids"
         [ -f "$IDS" ] && root_only "$IDS" || refuse "$kind.ids is missing or not root's: stage the $kind again"
     fi
-    while read -r sum name || [ -n "$sum" ]; do
-        f="$STAGE/$kind/$name"
-        [ -f "$f" ] && [ ! -L "$f" ] || refuse "$kind/$name is missing or a link: stage the $kind again"
-        root_only "$f" || refuse "$kind/$name is not root's or is writable by others"
-        hash=1
-        if [ "$how" != full ]; then
-            want=$(awk -v n="$name" '$2 == n { print $1 }' "$IDS")
-            [ -n "$want" ] && [ "$(file_id "$f")" = "$want" ] ||
-                refuse "$kind/$name changed since it was staged: stage the $kind again"
-            if [ "$how" = quick ]; then hash=0
-            # (awk, not the shell: Android's sh counts in 32 bits, and an image of several GB wraps.)
-            else [ "${ONEIOS_VERIFY_IMAGE:-0}" = 1 ] || awk -v b="$(stat -c %s "$f" 2>/dev/null)" 'BEGIN { exit !(b + 0 < 67108864) }' || hash=0
-            fi
-        fi
-        if [ $hash = 1 ]; then
-            [ "$(sha256sum "$f" 2>/dev/null | cut -d' ' -f1)" = "$sum" ] ||
-                refuse "$kind/$name does not match its SHA-256: stage the $kind again"
-        fi
-    done < "$SUMS"
+    # Validate names before passing them to xargs. Each batch stays below ARG_MAX.
+    # Compare by path and require complete output, including if a tool fails mid-batch.
+    # No file contents are read until the whole metadata pass succeeds.
+    error=$(
+        cd "$STAGE/$kind" || exit 1
+        names=$(awk '{print $2}' "$SUMS") || exit 1
+        metadata=$(printf '%s\n' "$names" | xargs -n 128 stat -c '%u %A %d:%i:%s:%Y %n' 2>/dev/null) ||
+            { echo "a listed file is missing or unreadable"; exit 1; }
+        selected=$(printf '%s\n' "$metadata" | awk -v owner="$OWNER" -v mode="$how" -v ids="${IDS:-}" \
+            -v all="${ONEIOS_VERIFY_IMAGE:-0}" -v sums="$SUMS" '
+            BEGIN {
+                while ((getline < sums) > 0) expected[$2]=1
+                if (mode != "full") while ((getline < ids) > 0) {
+                    if ($2 in id) id[$2]=""; else id[$2]=$1
+                }
+            }
+            function fail(msg) { print "!" msg; bad=1; exit 1 }
+            {
+                name=$4
+                if (NF!=4 || !(name in expected)) fail("unexpected stat result")
+                delete expected[name]
+                if (substr($2,1,1)!="-") fail(name " is missing or a link")
+                if ($1!=owner || substr($2,6,1)=="w" || substr($2,9,1)=="w")
+                    fail(name " has unsafe ownership or permissions")
+                if (mode!="full" && id[name]!=$3) fail(name " changed since it was staged")
+                split($3,parts,":")
+                if (mode=="full" || (mode!="quick" && (all==1 || parts[3]+0<67108864))) print name
+            }
+            END { if (!bad) for (name in expected) fail(name " is missing") }
+        ') || { printf '%s\n' "$selected" | sed -n 's/^!//p'; exit 1; }
+        [ -n "$selected" ] || exit 0
+        hashes=$(printf '%s\n' "$selected" | xargs -n 128 sha256sum) ||
+            { echo "could not hash staged files"; exit 1; }
+        # Android awk rejects literal newlines in -v values. Feed both lists
+        # through stdin. The validated paths above can never start with '-'.
+        printf '%s\n' "$selected" '--' "$hashes" | awk -v sums="$SUMS" '
+            BEGIN { while ((getline < sums) > 0) sha[$2]=$1 }
+            !reading_hashes && $0=="--" { reading_hashes=1; next }
+            !reading_hashes { need[$0]=1; next }
+            NF!=2 || !($2 in need) || ("x" $1)!=("x" sha[$2]) {
+                print $2 " does not match its SHA-256"; bad=1; exit 1
+            }
+            { delete need[$2] }
+            END {
+                if (!reading_hashes) { print "incomplete hash list"; exit 1 }
+                if (!bad) for (name in need) { print name " was not hashed"; exit 1 }
+            }
+        '
+    ) || refuse "$kind/${error:-cannot verify staged files}: stage the $kind again"
     # Nothing the list does not name (a leftover would be visible to xnuhost): one awk that reads the list once,
     # not one awk for each file.
     extra=$(cd "$STAGE/$kind" && find . ! -type d | sed 's|^\./||' |
@@ -723,7 +753,10 @@ native_root_check() {
     native_tool="$STAGE/runtime/bin/oneios-tool"
     [ -f "$native_tool" ] && [ -x "$native_tool" ] && root_only "$native_tool" ||
         refuse "iKernel needs the matching runtime's bin/oneios-tool"
-    native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" --check </dev/null 2>&1) ||
+    # Only the switch's first preflight (0) asks about optional label work.
+    # The post-preparation check (1) must still verify the guest after a failed attempt.
+    native_result=$(ONEIOS_NATIVE_PREPARED=${ONEIOS_NATIVE_PREPARED:-0} \
+        "$native_tool" phone ikernel prepare-v54 --local "$STAGE" --check </dev/null 2>&1) ||
         native_root_failure "$?" "root check"
     # Android's dynamic linker may warn on stderr even on success. Still
     # require exactly one status line before allowing preparation or takeover.
@@ -740,7 +773,7 @@ native_root_check() {
             # Stream preparation progress to switch.log. Collect stderr for
             # the same single-line refusal as --check and retain it in full.
             {
-                native_result=$("$native_tool" phone ikernel prepare-v54 --local "$STAGE" </dev/null 2>&1 >&3)
+                native_result=$(ONEIOS_NATIVE_PREPARED=0 "$native_tool" phone ikernel prepare-v54 --local "$STAGE" </dev/null 2>&1 >&3)
                 native_status=$?
             } 3>&1
             [ -z "$native_result" ] || printf '%s\n' "$native_result" >&2

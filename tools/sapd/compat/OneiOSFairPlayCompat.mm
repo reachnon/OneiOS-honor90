@@ -45,6 +45,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -120,6 +121,115 @@ pthread_mutex_t g_fp_mu = PTHREAD_MUTEX_INITIALIZER;
 NSMutableDictionary<NSString *, NSData *> *g_sinf_cache = nil;
 NSMutableDictionary<NSString *, NSArray<NSData *> *> *g_sinfs_cache = nil;
 NSMutableDictionary<NSString *, NSString *> *g_fp_asset_cache = nil;
+id g_progress_cache = nil;
+IMP g_orig_progress_cache_init = nullptr;
+BOOL g_h_progress_cache_init = NO;
+
+id hook_progress_cache_init(id self, SEL _cmd) {
+  id res = g_orig_progress_cache_init
+               ? reinterpret_cast<id (*)(id, SEL)>(g_orig_progress_cache_init)(self, _cmd)
+               : nil;
+  if (res != nil) {
+    pthread_mutex_lock(&g_fp_mu);
+    g_progress_cache = res;
+    pthread_mutex_unlock(&g_fp_mu);
+  }
+  return res;
+}
+
+void fairplay_push_progress_cache(NSString *bid, unsigned long long rxBytes, unsigned long long expectedBytes,
+                                  double throughputBps, BOOL logEvent) {
+  if (![bid isKindOfClass:[NSString class]] || bid.length == 0) return;
+  id cache = nil;
+  pthread_mutex_lock(&g_fp_mu);
+  cache = g_progress_cache;
+  pthread_mutex_unlock(&g_fp_mu);
+  if (!cache) {
+    if (logEvent) {
+      oneios_fairplay_note([NSString stringWithFormat:@"FairPlay progress cache unavailable bundle=%@", bid]);
+    }
+    return;
+  }
+  id qObj = get_ivar_obj(cache, "_dispatchQueue");
+  if (!qObj) return;
+  dispatch_queue_t q = (dispatch_queue_t)qObj;
+  NSString *bidCopy = [bid copy];
+  dispatch_async(q, ^{
+    @autoreleasepool {
+      id storeObj = get_ivar_obj(cache, "_progressStore");
+      id nc = get_ivar_obj(cache, "_notificationCenter");
+      id info = [storeObj isKindOfClass:[NSDictionary class]] ? ((NSDictionary *)storeObj)[bidCopy] : nil;
+      id asd = info ? get_ivar_obj(info, "_asdProgress") : nil;
+      if (!asd) {
+        if (logEvent) {
+          oneios_fairplay_note([NSString stringWithFormat:@"FairPlay progress cache miss bundle=%@ store=%d info=%d",
+                                                          bidCopy, storeObj != nil ? 1 : 0, info != nil ? 1 : 0]);
+        }
+        return;
+      }
+      int64_t totalUnits = 1000LL;
+      SEL selTotal = sel_registerName("totalUnitCount");
+      if ([asd respondsToSelector:selTotal]) {
+        const int64_t curTotal = reinterpret_cast<int64_t (*)(id, SEL)>(objc_msgSend)(asd, selTotal);
+        if (curTotal > 0LL) totalUnits = curTotal;
+      }
+      const int64_t overallUnits = oneios_fairplay_overall_progress_units_c(rxBytes, expectedBytes, totalUnits);
+      const int64_t dlTotal = (expectedBytes > 0ULL && expectedBytes <= static_cast<unsigned long long>(INT64_MAX))
+                                  ? static_cast<int64_t>(expectedBytes)
+                                  : 0LL;
+      int64_t dlDone = (rxBytes <= static_cast<unsigned long long>(INT64_MAX)) ? static_cast<int64_t>(rxBytes)
+                                                                                : dlTotal;
+      if (dlTotal > 0LL && dlDone > dlTotal) dlDone = dlTotal;
+      SEL selSetPhase = sel_registerName("setPhase:");
+      SEL selSetCompleted = sel_registerName("setCompletedUnitCount:");
+      SEL selSetTotal = sel_registerName("setTotalUnitCount:");
+      SEL selSetDlDone = sel_registerName("setDownloadCompletedUnitCount:");
+      SEL selSetDlTotal = sel_registerName("setDownloadTotalUnitCount:");
+      SEL selSetThroughput = sel_registerName("setThroughput:");
+      if ([asd respondsToSelector:selSetPhase])
+        reinterpret_cast<void (*)(id, SEL, int64_t)>(objc_msgSend)(asd, selSetPhase, 2LL);
+      if ([asd respondsToSelector:selSetTotal])
+        reinterpret_cast<void (*)(id, SEL, int64_t)>(objc_msgSend)(asd, selSetTotal, totalUnits);
+      if ([asd respondsToSelector:selSetCompleted])
+        reinterpret_cast<void (*)(id, SEL, int64_t)>(objc_msgSend)(asd, selSetCompleted, overallUnits);
+      if (dlTotal > 0LL && [asd respondsToSelector:selSetDlTotal])
+        reinterpret_cast<void (*)(id, SEL, int64_t)>(objc_msgSend)(asd, selSetDlTotal, dlTotal);
+      if (dlTotal > 0LL && [asd respondsToSelector:selSetDlDone])
+        reinterpret_cast<void (*)(id, SEL, int64_t)>(objc_msgSend)(asd, selSetDlDone, dlDone);
+      if (throughputBps >= 0.0 && [asd respondsToSelector:selSetThroughput])
+        reinterpret_cast<void (*)(id, SEL, double)>(objc_msgSend)(asd, selSetThroughput, throughputBps);
+
+      id snap = [asd respondsToSelector:@selector(copy)] ? [asd copy] : asd;
+      id ncQueueObj = nc ? get_ivar_obj(nc, "_dispatchQueue") : nil;
+      if (nc && ncQueueObj && snap) {
+        dispatch_queue_t ncQueue = (dispatch_queue_t)ncQueueObj;
+        dispatch_async(ncQueue, ^{
+          @autoreleasepool {
+            id clientsObj = get_ivar_obj(nc, "_notificationClients");
+            NSArray *clients = [clientsObj isKindOfClass:[NSArray class]] ? [(NSArray *)clientsObj copy] : nil;
+            NSArray *arr = @[ snap ];
+            SEL selDeliver = sel_registerName("deliverProgress:withBarrierBlock:");
+            // deliverProgress:withBarrierBlock: forwards the barrier block to libdispatch;
+            // passing nil triggers _dispatch_bug_client ("NULL was passed where a block should have been").
+            void (^noopBarrier)(void) = ^{};
+            unsigned long sent = 0UL;
+            for (id client in clients) {
+              if ([client respondsToSelector:selDeliver]) {
+                reinterpret_cast<void (*)(id, SEL, id, id)>(objc_msgSend)(client, selDeliver, arr, noopBarrier);
+                sent++;
+              }
+            }
+            if (logEvent) {
+              oneios_fairplay_note([NSString stringWithFormat:
+                                    @"FairPlay progress pushed bundle=%@ phase=2 units=%lld/%lld dl=%lld/%lld clients=%lu",
+                                    bidCopy, overallUnits, totalUnits, dlDone, dlTotal, sent]);
+            }
+          }
+        });
+      }
+    }
+  });
+}
 
 NSString *item_cache_key(unsigned long long item_id) {
   char buf[64] = "";
@@ -318,10 +428,19 @@ BOOL fairplay_available() {
   return obj && [obj[@"available"] boolValue] ? YES : NO;
 }
 
+unsigned long long fairplay_read_daemon_rx_bytes() {
+  int64_t val = 0;
+  size_t len = sizeof(val);
+  if (sysctlbyname("kern.oneios.fairplayd_rx_bytes", &val, &len, nullptr, 0) == 0 && len == sizeof(val) && val > 0)
+    return static_cast<unsigned long long>(val);
+  return 0ULL;
+}
+
 BOOL fairplay_prepare_asset(id dlTask, NSString *sourceURL, NSArray<NSData *> *sinfs, unsigned long long itemId,
-                            NSString *bid, NSString *__autoreleasing *outURL, unsigned long long *outSize,
-                            BOOL *outPlaintextVerified, BOOL *outPassthrough) {
+                            NSString *bid, unsigned long long expectedBytes, NSString *__autoreleasing *outURL,
+                            unsigned long long *outSize, BOOL *outPlaintextVerified, BOOL *outPassthrough) {
   if (sourceURL.length == 0) return NO;
+  const unsigned long long rxStart = fairplay_read_daemon_rx_bytes();
   NSMutableDictionary *req = [NSMutableDictionary dictionaryWithDictionary:@{
     @"url" : sourceURL,
     @"item_id" : [NSString stringWithFormat:@"%llu", itemId],
@@ -355,16 +474,44 @@ BOOL fairplay_prepare_asset(id dlTask, NSString *sourceURL, NSArray<NSData *> *s
       !oneios_fairplay_asset_url_c(assetURLC, sizeof assetURLC, assetId.UTF8String))
     return NO;
   NSString *statusPath = [NSString stringWithUTF8String:statusPathC];
-  const int64_t deadline = monotonic_ms() + 15LL * 60LL * 1000LL;
+
+  id installInfo = get_ivar_obj(dlTask, "_installInfo");
+  id rawProgress = get_ivar_obj(installInfo, "_downloadProgress");
+  NSProgress *dlProgress = [rawProgress isKindOfClass:[NSProgress class]] ? (NSProgress *)rawProgress : nil;
+  unsigned long long progressTotal = expectedBytes;
+  if (progressTotal == 0ULL && dlProgress && dlProgress.totalUnitCount > 0)
+    progressTotal = static_cast<unsigned long long>(dlProgress.totalUnitCount);
+  unsigned long long lastReportedUnits = 0ULL;
+  BOOL touchedProgress = NO;
+  if (dlProgress && progressTotal > 0ULL && progressTotal <= static_cast<unsigned long long>(INT64_MAX)) {
+    if (dlProgress.totalUnitCount <= 0) dlProgress.totalUnitCount = static_cast<int64_t>(progressTotal);
+    const unsigned long long initial = oneios_fairplay_progress_units_c(0ULL, progressTotal);
+    if (initial > 0ULL && dlProgress.completedUnitCount < static_cast<int64_t>(initial)) {
+      dlProgress.completedUnitCount = static_cast<int64_t>(initial);
+      lastReportedUnits = initial;
+      touchedProgress = YES;
+    }
+  }
+  oneios_fairplay_note([NSString stringWithFormat:@"FairPlay asset queued item=%llu id=%@ progress=%d expected=%llu",
+                                                  itemId, assetId, dlProgress ? 1 : 0, progressTotal]);
+  const int64_t startedMs = monotonic_ms();
+  // Immediately transition App Store UI from Waiting spinner to Downloading circular progress ring.
+  fairplay_push_progress_cache(bid, 0ULL, progressTotal, 0.0, YES);
+  unsigned long long lastPushedRx = 0ULL;
+  int64_t lastPushMs = startedMs;
+  const int64_t deadline = startedMs + 15LL * 60LL * 1000LL;
   for (;;) {
     if (dlTask && [dlTask respondsToSelector:sel_registerName("isCancelled")] &&
         reinterpret_cast<BOOL (*)(id, SEL)>(objc_msgSend)(dlTask, sel_registerName("isCancelled"))) {
       oneios_fairplay_note([NSString stringWithFormat:@"FairPlay asset cancelled item=%llu id=%@", itemId, assetId]);
+      if (touchedProgress && dlProgress) dlProgress.completedUnitCount = 0;
       fairplay_remove_asset_id(assetId);
       return NO;
     }
-    if (monotonic_ms() >= deadline) {
+    const int64_t nowMs = monotonic_ms();
+    if (nowMs >= deadline) {
       oneios_fairplay_note([NSString stringWithFormat:@"FairPlay asset timeout item=%llu id=%@", itemId, assetId]);
+      if (touchedProgress && dlProgress) dlProgress.completedUnitCount = 0;
       fairplay_remove_asset_id(assetId);
       return NO;
     }
@@ -372,27 +519,66 @@ BOOL fairplay_prepare_asset(id dlTask, NSString *sourceURL, NSArray<NSData *> *s
     NSData *sr = fairplay_json_request(@"GET", statusPath, nil, &sst);
     if (sst != 200 || sr.length == 0) {
       oneios_fairplay_note([NSString stringWithFormat:@"FairPlay asset status failed item=%llu status=%ld", itemId, sst]);
+      if (touchedProgress && dlProgress) dlProgress.completedUnitCount = 0;
       return NO;
     }
     id so = parse_json_object(sr);
-    if (!so) return NO;
+    if (!so) {
+      if (touchedProgress && dlProgress) dlProgress.completedUnitCount = 0;
+      return NO;
+    }
     NSDictionary *dict = (NSDictionary *)so;
     NSString *state = [dict[@"state"] isKindOfClass:[NSString class]] ? dict[@"state"] : nil;
     if ([state isEqualToString:@"ready"]) {
       fairplay_track_asset(itemId, bid, assetId);
+      const unsigned long long readySize = parse_u64_obj(dict[@"bytes"]);
       if (outURL) *outURL = [NSString stringWithUTF8String:assetURLC];
-      if (outSize) *outSize = parse_u64_obj(dict[@"bytes"]);
+      if (outSize) *outSize = readySize;
       if (outPlaintextVerified) *outPlaintextVerified = [dict[@"plaintext_verified"] boolValue] ? YES : NO;
       if (outPassthrough) *outPassthrough = [dict[@"passthrough"] boolValue] ? YES : NO;
+      if (dlProgress && progressTotal > 0ULL && progressTotal <= static_cast<unsigned long long>(INT64_MAX)) {
+        const unsigned long long nearDone =
+            progressTotal >= 100ULL ? ((progressTotal / 100ULL) * 95ULL) : progressTotal;
+        if (nearDone > lastReportedUnits) dlProgress.completedUnitCount = static_cast<int64_t>(nearDone);
+      }
+      const unsigned long long finalExpected = readySize > 0ULL ? readySize : progressTotal;
+      fairplay_push_progress_cache(bid, finalExpected, finalExpected, 0.0, YES);
       return YES;
     }
     if ([state isEqualToString:@"failed"]) {
       NSString *err = [dict[@"error"] isKindOfClass:[NSString class]] ? dict[@"error"] : @"unknown";
       oneios_fairplay_note([NSString stringWithFormat:@"FairPlay asset failed item=%llu error=%@", itemId, err]);
+      if (touchedProgress && dlProgress) dlProgress.completedUnitCount = 0;
       fairplay_remove_asset_id(assetId);
       return NO;
     }
-    usleep(200000);
+    unsigned long long daemonExpected = parse_u64_obj(dict[@"expected_bytes"]);
+    unsigned long long rxDelta = parse_u64_obj(dict[@"downloaded_bytes"]);
+    if (daemonExpected > 0ULL && daemonExpected <= static_cast<unsigned long long>(INT64_MAX)) {
+      progressTotal = daemonExpected;
+      if (dlProgress && dlProgress.totalUnitCount != static_cast<int64_t>(progressTotal))
+        dlProgress.totalUnitCount = static_cast<int64_t>(progressTotal);
+    }
+    if (rxDelta == 0ULL) {
+      const unsigned long long rxNow = fairplay_read_daemon_rx_bytes();
+      rxDelta = (rxNow >= rxStart) ? (rxNow - rxStart) : 0ULL;
+    }
+    if (dlProgress && progressTotal > 0ULL && progressTotal <= static_cast<unsigned long long>(INT64_MAX)) {
+      const unsigned long long units = oneios_fairplay_progress_units_c(rxDelta, progressTotal);
+      if (units > lastReportedUnits) {
+        dlProgress.completedUnitCount = static_cast<int64_t>(units);
+        lastReportedUnits = units;
+        touchedProgress = YES;
+      }
+    }
+    if (rxDelta > lastPushedRx || (nowMs - lastPushMs) >= 1000LL) {
+      const double elapsedSec = static_cast<double>(nowMs > startedMs ? (nowMs - startedMs) : 1LL) / 1000.0;
+      const double bps = elapsedSec > 0.0 ? (static_cast<double>(rxDelta) / elapsedSec) : 0.0;
+      fairplay_push_progress_cache(bid, rxDelta, progressTotal, bps, NO);
+      lastPushedRx = rxDelta;
+      lastPushMs = nowMs;
+    }
+    usleep(oneios_fairplay_poll_interval_us_c(static_cast<long long>(nowMs - startedMs)));
   }
 }
 
@@ -571,7 +757,11 @@ void hook_app_dl_main(id self, SEL _cmd, id handler) {
           NSString *localURL = nil;
           unsigned long long newSize = 0;
           BOOL verified = NO, passthrough = NO;
-          if (fairplay_prepare_asset(self, us, sinfsToSend, itemId, bid, &localURL, &newSize, &verified, &passthrough)) {
+          const unsigned long long expectedBytes = parse_u64_obj(
+              pdict[@"bytes_total"] ?: pdict[@"file_size"] ?: pdict[@"disk_usage"] ?: pdict[@"uncompressedSize"] ?:
+              pdict[@"uncompressed_size"]);
+          if (fairplay_prepare_asset(self, us, sinfsToSend, itemId, bid, expectedBytes, &localURL, &newSize, &verified,
+                                     &passthrough)) {
             const unsigned long long uncompressedSize =
                 parse_u64_obj(pdict[@"uncompressedSize"] ?: pdict[@"uncompressed_size"]);
             if (rewrite_package_asset(pkg, pprops, localURL, newSize, uncompressedSize, sinf, itemId, bid)) {
@@ -1334,6 +1524,13 @@ BOOL oneios_appleid_activate_fairplay_install(NSError **error) {
                             sizeof(kInstallArgs) / sizeof(kInstallArgs[0]),
                             reinterpret_cast<IMP>(hook_app_inst_main), &g_orig_app_inst_main, &g_h_app_inst_main,
                             @"-[AppInstallInstallTask main]", &first);
+      }
+      Class progressCache = objc_getClass("ProgressCache");
+      if (progressCache) {
+        (void)register_hook(progressCache, "init", "@", kInstallArgs,
+                            sizeof(kInstallArgs) / sizeof(kInstallArgs[0]),
+                            reinterpret_cast<IMP>(hook_progress_cache_init), &g_orig_progress_cache_init,
+                            &g_h_progress_cache_init, @"-[ProgressCache init]", &first);
       }
     }
   }

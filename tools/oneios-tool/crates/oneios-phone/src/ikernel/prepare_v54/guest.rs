@@ -15,7 +15,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
+pub(super) const STAMP: &str = "System/Library/Caches/idroid/oneios-guest.sha256";
 pub(super) const TREE: &str = "System/Library/Caches/idroid/DeviceTree";
 const LAUNCHD: &str = "System/Library/xpc/launchd.plist";
 const STOCK: &str = "System/Library/xpc/launchd.plist.orig";

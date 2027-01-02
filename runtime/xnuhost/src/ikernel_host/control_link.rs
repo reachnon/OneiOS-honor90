@@ -342,6 +342,7 @@ struct LogTail {
     file: Option<(File, u64, u64)>,
     offset: u64,
     partial: String,
+    skip_fragment: bool,
     lines: VecDeque<String>,
 }
 
@@ -352,7 +353,14 @@ impl LogTail {
     }
 
     fn new(path: Option<PathBuf>) -> Self {
-        Self { path, file: None, offset: 0, partial: String::new(), lines: VecDeque::with_capacity(RECENT_LINES) }
+        Self {
+            path,
+            file: None,
+            offset: 0,
+            partial: String::new(),
+            skip_fragment: false,
+            lines: VecDeque::with_capacity(RECENT_LINES),
+        }
     }
 
     fn poll(&mut self) -> bool {
@@ -366,20 +374,18 @@ impl LogTail {
             return false;
         }
         let (dev, ino) = (meta.dev(), meta.ino());
-        if self.file.as_ref().is_some_and(|&(_, cur_dev, cur_ino)| (cur_dev, cur_ino) != (dev, ino)) {
+        let len = meta.len();
+        let reset = len < self.offset
+            || self.file.as_ref().is_some_and(|&(_, cur_dev, cur_ino)| (cur_dev, cur_ino) != (dev, ino));
+        if reset {
             self.file = None;
             self.offset = 0;
             self.partial.clear();
-            self.lines.clear();
-        }
-        let len = meta.len();
-        if len < self.offset {
-            self.offset = 0;
-            self.partial.clear();
+            self.skip_fragment = false;
             self.lines.clear();
         }
         if len == self.offset {
-            return false;
+            return reset;
         }
         if self.file.is_none() {
             let Ok(file) = File::open(path) else { return false };
@@ -389,9 +395,12 @@ impl LogTail {
             }
             self.file = Some((file, fmeta.dev(), fmeta.ino()));
         }
-        // On initial attach to a large existing log, jump to the trailing chunk.
-        if self.offset == 0 && len > LOG_TAIL_CHUNK_BYTES as u64 {
+        // A busy boot can outpace the control link indefinitely. Always read the newest chunk.
+        // Never expose the suffix of a line whose leading privacy marker fell outside that window.
+        if len - self.offset > LOG_TAIL_CHUNK_BYTES as u64 {
             self.offset = len - LOG_TAIL_CHUNK_BYTES as u64;
+            self.partial.clear();
+            self.skip_fragment = true;
         }
         let Some((file, _, _)) = self.file.as_mut() else { return false };
         if file.seek(SeekFrom::Start(self.offset)).is_err() {
@@ -409,8 +418,12 @@ impl LogTail {
         }
         self.offset += n as u64;
         let text = String::from_utf8_lossy(&buf[..n]);
-        let mut added = false;
+        let mut added = reset;
         for chunk in text.split_inclusive('\n') {
+            if self.skip_fragment {
+                self.skip_fragment = !chunk.ends_with('\n');
+                continue;
+            }
             self.partial.push_str(chunk);
             if chunk.ends_with('\n') {
                 let raw = std::mem::take(&mut self.partial);
@@ -423,7 +436,7 @@ impl LogTail {
                     added = true;
                 }
             } else if self.partial.len() > LINE_BYTES * 2 {
-                self.partial.truncate(LINE_BYTES);
+                self.partial = sanitize_log_line(&self.partial);
             }
         }
         added
@@ -2026,6 +2039,24 @@ mod tests {
         assert!(tail.poll());
         assert_ne!(tail.file.as_ref().map(|&(_, _, ino)| ino), open_ino);
         assert_eq!(tail.format(), "[  14.000] xnuhost I ikernel: rotated\n");
+    }
+
+    #[test]
+    fn live_tail_skips_backlog_and_never_shows_a_partial_secret() {
+        let fixture = Fixture::new();
+        let path = fixture.0.join("xnuhost.log");
+        fs::write(&path, "ready\n").unwrap();
+        let mut tail = LogTail::new(Some(path.clone()));
+        assert!(tail.poll());
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        writeln!(file, "password={}hidden", "x".repeat(LOG_TAIL_CHUNK_BYTES * 2)).unwrap();
+        writeln!(file, "latest").unwrap();
+        assert!(tail.poll());
+        assert_eq!(tail.format(), "ready\nlatest\n");
+        assert!(!tail.poll());
+        file.set_len(0).unwrap();
+        assert!(tail.poll());
+        assert!(tail.format().is_empty());
     }
 
     #[test]

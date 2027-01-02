@@ -222,6 +222,7 @@ static kEntries: &[Entry] = &[
     e!("vm.ecc.enabled", [0], || i32(0)),
     e!("kern.bootobjectspath", [0], || str(c"")),
     e!("kern.memorystatus_level", [0], || i32(proc::memorystatus_level() as i64)),
+    e!("kern.oneios.fairplayd_rx_bytes", [0], || i64(proc::fairplayd_rx_bytes() as i64)),
     e!("hw.machine", [6, 1], || str(if loader::is_macos() { c"arm64" } else { id().machine() })),
     e!("hw.model", [6, 2], || str(if loader::is_macos() { c"MacBookAir10,1" } else { id().board() })),
     e!("hw.ncpu", [6, 3], || i32(ncpu() as i64)),

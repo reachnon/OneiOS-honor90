@@ -3,6 +3,7 @@
 #define _GNU_SOURCE
 #include "qmi.h"
 #include <errno.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
@@ -200,18 +201,33 @@ int qrtr_lookup(qmi_transport *t, uint32_t service, qrtr_server *out, unsigned m
 #endif
 struct sockaddr_qrtr_ { sa_family_t sq_family; uint32_t sq_node; uint32_t sq_port; };
 
-typedef struct { qmi_transport t; int fd; } qrtr_sock;
+typedef struct { qmi_transport t; int fd; bool full; } qrtr_sock;
+
+// QRTR lets about ten messages wait at a modem service that does not read them, then sendto blocks for as long as the
+// service is stuck. The callers hold locks that every other service needs, so wait only this long for room.
+#define QRTR_SEND_MS 100
 
 static int q_send(qmi_transport *t, uint32_t node, uint32_t port, const void *data, size_t length)
 {
   qrtr_sock *s = (qrtr_sock *)t;
   struct sockaddr_qrtr_ to = { AF_QIPCRTR, node, port };
-  for (;;) {
-    ssize_t n = sendto(s->fd, data, length, 0, (struct sockaddr *)&to, sizeof to);
-    if (n >= 0) return (int)n;
-    if (errno == EINTR) continue;
-    return -errno;
+  ssize_t n;
+  do {
+    n = sendto(s->fd, data, length, MSG_DONTWAIT, (struct sockaddr *)&to, sizeof to);
+  } while (n < 0 && errno == EINTR);
+  if (n < 0 && errno == EAGAIN && !s->full) {
+    do {
+      n = sendto(s->fd, data, length, 0, (struct sockaddr *)&to, sizeof to);   // SO_SNDTIMEO
+    } while (n < 0 && errno == EINTR);
   }
+  if (n >= 0) { s->full = false; return (int)n; }
+  int e = errno;
+  // Once it has been waited for in vain, this service is not waited for again until it takes a message.
+  if (e == EAGAIN && !s->full) {
+    s->full = true;
+    fprintf(stderr, "qmi: modem port %u:%u takes no more messages\n", node, port);
+  }
+  return -e;
 }
 static int q_recv(qmi_transport *t, void *buf, size_t cap, uint32_t *node, uint32_t *port, int timeout_ms)
 {
@@ -245,8 +261,8 @@ qmi_transport *qmi_qrtr_open(void)
 {
   int fd = socket(AF_QIPCRTR, SOCK_DGRAM | SOCK_CLOEXEC, 0);
   if (fd < 0) return NULL;
-  struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
-  (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+  struct timeval wait = { .tv_usec = QRTR_SEND_MS * 1000 };
+  if (setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &wait, sizeof wait) < 0) { int e = errno; close(fd); errno = e; return NULL; }
   qrtr_sock *s = calloc(1, sizeof *s);
   if (!s) { close(fd); errno = ENOMEM; return NULL; }
   s->fd = fd;
@@ -307,6 +323,12 @@ int qmi_call(qmi_client *c, qmi_buf *req, qmi_buf *rbuf, qmi_msg *resp, int time
   req->data[2] = (uint8_t)(c->txn >> 8);
   int rc = c->t->send(c->t, c->server.node, c->server.port, req->data, req->size);
   if (rc < 0) return rc;
+  return qmi_wait_response(c, sent.msg, rbuf, resp, timeout_ms);
+}
+
+int qmi_wait_response(qmi_client *c, uint16_t msg, qmi_buf *rbuf, qmi_msg *resp, int timeout_ms)
+{
+  int rc;
   int64_t end = now_ms() + timeout_ms;
   for (;;) {
     int64_t left = end - now_ms();
@@ -317,7 +339,7 @@ int qmi_call(qmi_client *c, qmi_buf *req, qmi_buf *rbuf, qmi_msg *resp, int time
     qmi_msg m;
     if (node != c->server.node || port != c->server.port || !qmi_parse(rbuf->data, rbuf->size, &m)) continue;
     if (m.type == QMI_INDICATION) { if (c->on_ind) c->on_ind(c->ind_ctx, c->service, &m); continue; }
-    if (m.type == QMI_RESPONSE && m.txn == c->txn && m.msg == sent.msg) { *resp = m; return 0; }
+    if (m.type == QMI_RESPONSE && m.txn == c->txn && m.msg == msg) { *resp = m; return 0; }
   }
 }
 

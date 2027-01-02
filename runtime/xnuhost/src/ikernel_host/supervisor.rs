@@ -214,8 +214,9 @@ unsafe fn raise_oom_score_adj_in_child(floor: i32) {
     if let Some(value) = current.and_then(|c| raised_oom_score_adj(c, floor)) {
         let mut buf = [0u8; 12];
         let out = fmt_i32(value, &mut buf);
-        // SAFETY: writes our stack buffer to our descriptor (procfs takes the value at offset 0 or any).
-        unsafe { libc::write(fd, out.as_ptr().cast(), out.len()) };
+        // SAFETY: writes our stack buffer at offset 0 (read() above advanced the fd offset, and Linux procfs
+        // oom_score_adj_write requires writing at offset 0 on GKI 5.10 kernels).
+        unsafe { libc::pwrite(fd, out.as_ptr().cast(), out.len(), 0) };
     }
     // SAFETY: our descriptor.
     unsafe { libc::close(fd) };

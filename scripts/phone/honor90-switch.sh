@@ -13,6 +13,7 @@
 #   honor90_switch.sh status
 #   honor90_switch.sh monitor start|stop|status
 #   honor90_switch.sh config [hz=60|90|120] [scale=2|3] [ubwc=0|1] [fb_prim=overlap|no_flush|off]
+#   honor90_switch.sh cache-labels [--force]
 #   honor90_switch.sh log [lines]
 set -eu
 
@@ -162,6 +163,40 @@ escape_cgroup() {
     # or closing the switcher app never kills the transition or hardware button monitor.
     [ -w /sys/fs/cgroup/cgroup.procs ] && printf '%s\n' "$$" > /sys/fs/cgroup/cgroup.procs 2>/dev/null || true
     [ -w /dev/cpuset/cgroup.procs ] && printf '%s\n' "$$" > /dev/cpuset/cgroup.procs 2>/dev/null || true
+}
+
+raise_oom_adj() {
+    # KernelSU `su` shells inherit oom_score_adj=-1000 (unkillable); if xnuhost and
+    # every iOS guest inherit -1000, any Linux OOM / order-3 failure triggers
+    # AP_S_PANIC ("System is deadlocked on memory"). Raise only (never lower).
+    target="${1:-500}"
+    [ -r /proc/self/oom_score_adj ] && [ -w /proc/self/oom_score_adj ] || return 0
+    cur=$(cat /proc/self/oom_score_adj 2>/dev/null || echo 0)
+    case "$cur" in
+        ''|*[!0-9-]*) return 0 ;;
+    esac
+    if [ "$cur" -lt "$target" ]; then
+        printf '%s\n' "$target" > /proc/self/oom_score_adj 2>/dev/null || true
+    fi
+}
+
+is_thp_awake() {
+    # On Honor 90 (honor_thp), /sys/touchscreen/thp_status prints `status=0x...` where
+    # bit 0 (0x1, THP_STATUS_POWER) is set to 1 in thp_after_resume_work_fn and cleared
+    # to 0 on suspend. If the node is absent (non-THP device), treat as awake.
+    [ -r /sys/touchscreen/thp_status ] || return 0
+    raw=$(cat /sys/touchscreen/thp_status 2>/dev/null | tr -d '[:space:]')
+    hex=${raw#status=}
+    case "$hex" in
+        0x*[0-9a-fA-F]|0X*[0-9a-fA-F])
+            last=${hex#${hex%?}}
+            case "$last" in
+                1|3|5|7|9|b|d|f|B|D|F) return 0 ;;
+                *) return 1 ;;
+            esac
+            ;;
+    esac
+    return 0
 }
 
 start_detached() {
@@ -597,17 +632,30 @@ do_start() {
     fi
 
     # Ensure display + Honor THP0 touch IC are awake (not in AOD/sleep) before stopping MagicOS.
+    # Checking mWakefulness=Awake alone is not enough: after returning from iOS or during
+    # AOD/lockscreen transitions, MagicOS can report Awake while THP0 still has THP_STATUS_POWER
+    # (bit 0 of /sys/touchscreen/thp_status) = 0, leaving touch dead for the entire iOS boot.
     if command -v input >/dev/null 2>&1; then
-        woke=0
-        for _ in 1 2 3 4 5; do
-            if dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake'; then
-                woke=1
+        thp_ok=0
+        for attempt in 1 2 3 4 5 6; do
+            awake=0
+            dumpsys power 2>/dev/null | grep -q 'mWakefulness=Awake' && awake=1
+            if [ "$awake" = "1" ] && is_thp_awake; then
+                thp_ok=1
                 break
+            fi
+            if [ "$awake" = "1" ] && [ "$attempt" -eq 3 ]; then
+                # MagicOS already thinks it is Awake so KEYCODE_WAKEUP is ignored; force a
+                # sleep->wake cycle so SurfaceFlinger/dsi_panel_enable runs thp_after_resume.
+                log_quiet "start: mWakefulness=Awake but THP0 still asleep ($(cat /sys/touchscreen/thp_status 2>/dev/null || echo ?)); cycling sleep->wake..."
+                input keyevent KEYCODE_SLEEP >/dev/null 2>&1 || true
+                sleep 2
             fi
             input keyevent KEYCODE_WAKEUP >/dev/null 2>&1 || true
             sleep 1
         done
-        if [ "$woke" = "1" ]; then
+        log_quiet "start: pre-takeover display/THP state: ok=$thp_ok $(cat /sys/touchscreen/thp_status 2>/dev/null || echo none)"
+        if [ "$thp_ok" = "1" ]; then
             # Give SurfaceFlinger / dsi_panel_enable / Honor THP0 touch resume time to settle.
             sleep 1
         fi
@@ -843,6 +891,9 @@ do_start() {
     if [ -n "$H90_E_CORES" ] && [ "$H90_E_CORES" != "none" ]; then
         set -- "$@" --set ikernel-e-cores="$H90_E_CORES"
     fi
+    if [ -n "${HONOR90_DECODER_CODECS:-}" ]; then
+        set -- "$@" --set decoder-codecs="$HONOR90_DECODER_CODECS"
+    fi
 
     # Ensure wpa_supplicant (HIDL ISupplicant@1.4 on Honor 90) is running; keep audioserver untouched.
     setprop ctl.start wpa_supplicant 2>/dev/null || true
@@ -1029,6 +1080,7 @@ SMSPLIST
                     mv -f "$sms_plist.tmp" "$sms_plist" 2>/dev/null || rm -f "$sms_plist.tmp"
                 fi
             fi
+            raise_oom_adj 500
             if [ -x /data/adb/ksu/bin/busybox ]; then
                 exec /data/adb/ksu/bin/busybox setsid "$STAGE/runtime/bin/xnuhost" "$@"
             else
@@ -1056,6 +1108,7 @@ SMSPLIST
 
 do_boot_splash_feed() {
     escape_cgroup
+    raise_oom_adj 0
     xp="$1"
     bdir="$STAGE/session/boot-status"
     logf="$STAGE/logs/xnuhost.log"
@@ -1088,6 +1141,7 @@ do_boot_splash_feed() {
 
 do_session_watch() {
     escape_cgroup
+    raise_oom_adj 0
     xp="${1:-}"
     [ -n "$xp" ] || exit 2
     printf '%s\n' "$$" > "$STAGE/session/watch.pid"
@@ -1144,6 +1198,7 @@ do_session_watch() {
 
 do_monitor_loop() {
     escape_cgroup
+    raise_oom_adj 0
     printf '%s\n' "$$" > "$STAGE/session/monitor.pid"
     vdevs=$(find_vol_devs)
     log_quiet "monitor: started bidirectional hardware button monitor (pid=$$, Vol Up + Vol Down 3.5s on $vdevs)"
@@ -1240,8 +1295,54 @@ do_monitor() {
     esac
 }
 
+do_cache_labels() {
+    force=0
+    if [ "${1:-}" = "--force" ]; then
+        force=1
+    fi
+    if is_xnuhost_running >/dev/null 2>&1; then
+        log_msg "cache-labels: stop iOS before running restorecon on ikernel-root"
+        exit 1
+    fi
+    root="$STAGE/ikernel-root"
+    record="$STAGE/.oneios-restorecon"
+    if [ ! -d "$root" ] || [ -L "$root" ]; then
+        log_msg "cache-labels: missing or unsafe $root"
+        exit 1
+    fi
+    if [ ! -x /system/bin/restorecon ]; then
+        log_msg "cache-labels: /system/bin/restorecon unavailable"
+        exit 1
+    fi
+    fp=$(getprop ro.build.fingerprint 2>/dev/null || true)
+    ino=$(stat -c %i "$root" 2>/dev/null || echo 0)
+    key="${fp}:${ino}"
+    if [ "$force" = "0" ] && [ -f "$record" ]; then
+        prev=$(cat "$record" 2>/dev/null || true)
+        if [ "$prev" = "present $key" ] && getfattr -n security.sehash "$root" >/dev/null 2>&1; then
+            log_msg "cache-labels: security.sehash already cached for current build and root inode"
+            exit 0
+        fi
+    fi
+    log_msg "cache-labels: running restorecon -R on $root (may take several minutes)..."
+    rc=0
+    /system/bin/restorecon -R "$root" >/dev/null 2>&1 || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        log_msg "cache-labels: restorecon exited with status $rc (SELinux context: $(ls -ldZ "$root" 2>/dev/null | awk '{print $4}' || echo ?))"
+        exit "$rc"
+    fi
+    if getfattr -n security.sehash "$root" 2>/dev/null | grep -q 'security.sehash'; then
+        printf 'present %s\n' "$key" > "$record.tmp" && mv -f "$record.tmp" "$record"
+        chmod 600 "$record" 2>/dev/null || true
+        log_msg "cache-labels: security.sehash present for $root"
+    else
+        ctx=$(ls -ldZ "$root" 2>/dev/null | awk '{print $4}' || echo "?")
+        log_msg "cache-labels: restorecon succeeded (no security.sehash xattr reported; context=$ctx)"
+    fi
+}
+
 CMD="${1:-}"
-[ -n "$CMD" ] || { echo "usage: $0 start|stop|status|monitor|config|log" >&2; exit 2; }
+[ -n "$CMD" ] || { echo "usage: $0 start|stop|status|monitor|config|cache-labels|log" >&2; exit 2; }
 shift
 
 case "$CMD" in
@@ -1251,6 +1352,7 @@ case "$CMD" in
     status) do_status "$@" ;;
     monitor) do_monitor "$@" ;;
     config) do_config "$@" ;;
+    cache-labels) do_cache_labels "$@" ;;
     log)
         n="${1:-80}"
         tail -n "$n" "$SWITCH_LOG" 2>/dev/null || echo "no switch.log yet"
@@ -1259,7 +1361,7 @@ case "$CMD" in
     _boot-splash-feed) do_boot_splash_feed "$@" ;;
     _monitor-loop) do_monitor_loop "$@" ;;
     *)
-        echo "unknown command: $CMD (expected launch|start|stop|status|monitor|config|log)" >&2
+        echo "unknown command: $CMD (expected launch|start|stop|status|monitor|config|cache-labels|log)" >&2
         exit 2
         ;;
 esac

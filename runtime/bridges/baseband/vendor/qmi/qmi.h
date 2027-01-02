@@ -87,6 +87,8 @@ int         qmi_client_fd(const qmi_client *c);
 // Sends the request in req (built with qmi_msg_begin ... qmi_msg_end; its transaction id is set here) and waits for
 // the response: 0 with *resp parsed in rbuf (valid while rbuf is); -ETIMEDOUT; -errno. The QMI result is not looked at.
 int         qmi_call(qmi_client *c, qmi_buf *req, qmi_buf *rbuf, qmi_msg *resp, int timeout_ms);
+// Goes on waiting for the answer to the client's last request (msg) after qmi_call gave -ETIMEDOUT; sends nothing.
+int         qmi_wait_response(qmi_client *c, uint16_t msg, qmi_buf *rbuf, qmi_msg *resp, int timeout_ms);
 // qmi_call, and the result TLV checked: -EREMOTEIO with *qmi_err the QMI error when the modem refused.
 int         qmi_call_ok(qmi_client *c, qmi_buf *req, qmi_buf *rbuf, qmi_msg *resp, int timeout_ms, uint16_t *qmi_err);
 // Waits up to timeout_ms for one packet; an indication goes to the callback (returns 1), anything else is dropped (2);
@@ -212,6 +214,8 @@ int qmi_voice_decode_calls(const qmi_msg *m, qmi_voice_calls *out);
 typedef struct { uint32_t handle; uint16_t end_reason, verbose_type; int verbose_reason; bool have_reason; } qmi_wds_started;
 int qmi_wds_start_network(qmi_client *c, int profile_index, const char *apn, int ip_family, qmi_wds_started *out, uint16_t *qmi_err);
 int qmi_wds_stop_network(qmi_client *c, uint32_t handle, uint16_t *qmi_err);
+// After it gave -ETIMEDOUT: the same request's late answer. A call that is already gone counts as stopped.
+int qmi_wds_stop_network_late(qmi_client *c, int timeout_ms, uint16_t *qmi_err);
 // Per client: the endpoint (type 4 = embedded, interface 1) and mux id of the rmnet link its calls use; the IP family (4 or 6).
 int qmi_wds_bind_mux_data_port(qmi_client *c, uint32_t ep_type, uint32_t iface, int mux_id, uint16_t *qmi_err);
 int qmi_wds_set_ip_family(qmi_client *c, int family, uint16_t *qmi_err);

@@ -870,6 +870,11 @@ static TABLE: [HostDevice; 22] = [
             "hw-backend=treble",
             "hw-backend-fallback=1",
             "encoder=auto",
+            // SM7450 has hardware H.264/HEVC/VP9 decoders only (no hardware AV1 decoder): advertising av01 as
+            // VideoToolbox HW routes both AVIF thumbnails and YouTube video through Android's software dav1d
+            // (95-629 ms/frame and ImageIO decodeImageImp NULL _blockArray failures); excluding av1 lets iOS
+            // decode AVIF stills natively and steers YouTube onto Qualcomm hardware VP9/H.264.
+            "decoder-codecs=h264,hevc,vp9",
             "display-ack=send",
             "clocks-top=oneui",
             "gpu-level=deadline",

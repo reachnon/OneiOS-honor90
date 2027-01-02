@@ -9,7 +9,7 @@ import UIKit
 import QuartzCore
 import Darwin
 
-/// Samples live local iOS telemetry when `/private/var/run/oneios/telemetry.json` is unavailable.
+/// Samples live local iOS telemetry when `/private/var/oneios/run/telemetry.json` is unavailable.
 @MainActor
 public final class LocalDeviceSampler {
     private var displayLink: CADisplayLink?

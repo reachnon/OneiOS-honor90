@@ -15,6 +15,7 @@
 #import <objc/message.h>
 #import <objc/runtime.h>
 
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <math.h>
@@ -25,6 +26,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -2761,7 +2763,64 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 /* Tab 4: Logs (iOS 27 HIG Navigation Bar + Segmented Filter + Live Tail)     */
 /* -------------------------------------------------------------------------- */
 
-@interface OneiOSLogsViewController : UIViewController
+/* The same local archive reader as helpers/oneios-oslog.m. Never attach a
+ * continuous diagnosticd stream. Only the foreground Logs tab requests a
+ * sweep, retaining the archive cursor and a bounded in-memory error tail. */
+@protocol OneiOSLocalLogStore <NSObject>
++ (id)localStore;
++ (id)localStoreAndReturnError:(NSError **)error;
+- (void)prepareWithCompletionHandler:(void (^)(id, NSError *))completion;
+@end
+
+@protocol OneiOSLocalLogEvent <NSObject>
+- (NSUInteger)type;
+- (NSUInteger)logType;
+- (NSString *)process;
+- (NSString *)processImagePath;
+- (NSString *)composedMessage;
+- (NSString *)formatString;
+- (NSUUID *)bootUUID;
+- (NSDate *)date;
+@end
+
+@protocol OneiOSArchiveStream <NSObject>
+- (instancetype)initWithSource:(id)source;
+- (void)setEventHandler:(void (^)(id<OneiOSLocalLogEvent>))handler;
+- (void)setInvalidationHandler:(void (^)(NSUInteger, id))handler;
+- (void)activateStreamFromLastBoot;
+- (void)activateStreamFromPosition:(id)position;
+- (void)invalidate;
+@end
+
+static NSString *oneios_error_line(id<OneiOSLocalLogEvent> event, NSUUID *boot) {
+    // iOS 27's OSLogEventProxy returns NO from -respondsToSelector:.
+    Class cls = object_getClass(event);
+    if (!class_respondsToSelector(cls, @selector(logType)) ||
+        (class_respondsToSelector(cls, @selector(type)) && event.type != 0x400)) return nil;
+    NSUInteger severity = event.logType;
+    if (severity != 0x10 && severity != 0x11) return nil;
+    if (boot && class_respondsToSelector(cls, @selector(bootUUID)) &&
+        event.bootUUID && ![boot isEqual:event.bootUUID]) return nil;
+    NSString *message = class_respondsToSelector(cls, @selector(composedMessage)) ? event.composedMessage : nil;
+    if (!message.length && class_respondsToSelector(cls, @selector(formatString))) message = event.formatString;
+    if (!message.length) return nil;
+    NSString *process = class_respondsToSelector(cls, @selector(process)) ? event.process : nil;
+    if (!process.length && class_respondsToSelector(cls, @selector(processImagePath)))
+        process = event.processImagePath.lastPathComponent;
+    NSString *clock = @"";
+    if (class_respondsToSelector(cls, @selector(date)) && event.date) {
+        NSString *stamp = event.date.description;
+        if (stamp.length >= 19) clock = [stamp substringWithRange:NSMakeRange(11, 8)];
+    }
+    if (message.length > 512) message = [message substringWithRange:
+        [message rangeOfComposedCharacterSequencesForRange:NSMakeRange(0, 512)]];
+    return [NSString stringWithFormat:@"%@ %@ %@  %@", clock, process ?: @"iOS",
+            severity == 0x11 ? @"Fault" : @"Error",
+            [[message componentsSeparatedByCharactersInSet:NSCharacterSet.newlineCharacterSet]
+                componentsJoinedByString:@" "]];
+}
+
+@interface OneiOSLogsViewController : UIViewController <UISearchBarDelegate>
 @end
 
 @implementation OneiOSLogsViewController {
@@ -2772,6 +2831,16 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     NSString *_filteredLogText;
     NSString *_resolvedLogPath;
     BOOL _visible;
+    BOOL _paused;
+    BOOL _reading;
+    NSUInteger _generation;
+    UISegmentedControl *_source;
+    UISearchBar *_search;
+    UIBarButtonItem *_pauseItem;
+    id<OneiOSArchiveStream> _stream;
+    id _cursor;
+    NSString *_archiveText;
+    NSTimeInterval _nextSweep;
 }
 
 - (instancetype)init {
@@ -2806,6 +2875,18 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
                target:self
                action:@selector(copyLogs)];
     self.navigationItem.rightBarButtonItems = @[ shareItem, copyItem, refreshItem ];
+    _pauseItem = [[UIBarButtonItem alloc] initWithTitle:@"Pause" style:UIBarButtonItemStylePlain
+                                               target:self action:@selector(togglePause)];
+    self.navigationItem.leftBarButtonItem = _pauseItem;
+    _source = [[UISegmentedControl alloc] initWithItems:@[ @"Runtime", @"iOS errors" ]];
+    _source.translatesAutoresizingMaskIntoConstraints = NO;
+    _source.selectedSegmentIndex = 0;
+    [_source addTarget:self action:@selector(sourceChanged) forControlEvents:UIControlEventValueChanged];
+    _search = [[UISearchBar alloc] init];
+    _search.translatesAutoresizingMaskIntoConstraints = NO;
+    _search.searchBarStyle = UISearchBarStyleMinimal;
+    _search.placeholder = @"Search process or message";
+    _search.delegate = self;
 
     _filterControl = [[UISegmentedControl alloc] initWithItems:@[ @"All", @"GPU", @"Wi-Fi", @"Camera", @"Thermal" ]];
     _filterControl.translatesAutoresizingMaskIntoConstraints = NO;
@@ -2831,6 +2912,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     _textView.editable = NO;
     _textView.selectable = YES;
     _textView.alwaysBounceVertical = YES;
+    _textView.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
     _textView.backgroundColor = UIColor.clearColor;
     _textView.textColor = UIColor.labelColor;
     _textView.font = oneios_mono_code_font(12.0);
@@ -2838,13 +2920,21 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     _textView.textContainerInset = UIEdgeInsetsMake(12.0, 12.0, 12.0, 12.0);
     [logCard addSubview:_textView];
 
+    [self.view addSubview:_source];
+    [self.view addSubview:_search];
     [self.view addSubview:_filterControl];
     [self.view addSubview:_metaLabel];
     [self.view addSubview:logCard];
 
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
-        [_filterControl.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8.0],
+        [_source.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8.0],
+        [_source.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16.0],
+        [_source.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16.0],
+        [_search.topAnchor constraintEqualToAnchor:_source.bottomAnchor],
+        [_search.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:8.0],
+        [_search.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-8.0],
+        [_filterControl.topAnchor constraintEqualToAnchor:_search.bottomAnchor],
         [_filterControl.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16.0],
         [_filterControl.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-16.0],
 
@@ -2867,18 +2957,20 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
                                              selector:@selector(onTelemetryTick)
                                                  name:kOneiOSTelemetryUpdatedNotification
                                                object:nil];
-    [self reloadLogs];
+    [[NSNotificationCenter defaultCenter] addObserver:self selector:@selector(cancelRead)
+        name:UIApplicationDidEnterBackgroundNotification object:nil];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     _visible = YES;
-    [self reloadLogs];
+    if (!_paused) [self reloadLogs];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     _visible = NO;
+    [self cancelRead];
 }
 
 - (void)dealloc {
@@ -2886,12 +2978,14 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 }
 
 - (void)onTelemetryTick {
-    if (_visible) {
+    if (_visible && !_paused && UIApplication.sharedApplication.applicationState == UIApplicationStateActive &&
+        (!_source.selectedSegmentIndex || NSProcessInfo.processInfo.systemUptime >= _nextSweep)) {
         [self reloadLogs];
     }
 }
 
 - (BOOL)lineMatchesCurrentFilter:(NSString *)line {
+    if (_search.text.length && ![line localizedCaseInsensitiveContainsString:_search.text]) return NO;
     NSInteger idx = _filterControl.selectedSegmentIndex;
     if (idx <= 0) return YES;
     NSString *low = line.lowercaseString;
@@ -2923,8 +3017,8 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     BOOL atBottom = (_textView.contentOffset.y + _textView.bounds.size.height + 36.0 >= _textView.contentSize.height);
     if (_rawLogText.length == 0) {
         _filteredLogText = @"";
-        _textView.text = [NSString stringWithFormat:@"No log entries yet.\n\nWaiting for %@ from the OneiOS host bridge.",
-                                                    _resolvedLogPath];
+        _textView.text = _source.selectedSegmentIndex ? @"No iOS errors or faults in this session." :
+            @"Waiting for the OneiOS runtime log.";
         _metaLabel.text = [NSString stringWithFormat:@"%@ · empty", _resolvedLogPath];
         return;
     }
@@ -2941,7 +3035,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
     NSString *filterName = [_filterControl titleForSegmentAtIndex:_filterControl.selectedSegmentIndex] ?: @"All";
     if (matched.count == 0) {
         _filteredLogText = @"";
-        _textView.text = [NSString stringWithFormat:@"No %@ log entries in the recent buffer.", filterName];
+        _textView.text = @"No recent entries match these filters.";
         _metaLabel.text = [NSString stringWithFormat:@"%@ · 0 matching (%@)", _resolvedLogPath, filterName];
         return;
     }
@@ -2958,7 +3052,140 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
                                                  _resolvedLogPath, (unsigned long)matched.count, filterName];
 }
 
+- (void)searchBar:(UISearchBar *)searchBar textDidChange:(NSString *)text {
+    (void)searchBar;
+    (void)text;
+    [self applyFilter];
+}
+
+- (void)searchBarSearchButtonClicked:(UISearchBar *)searchBar {
+    [searchBar resignFirstResponder];
+}
+
+- (void)cancelRead {
+    ++_generation;
+    _reading = NO;
+    if ([_stream respondsToSelector:@selector(invalidate)]) [_stream invalidate];
+    _stream = nil;
+}
+
+- (void)togglePause {
+    _paused = !_paused;
+    _pauseItem.title = _paused ? @"Resume" : @"Pause";
+    if (_paused) [self cancelRead];
+    else [self reloadLogs];
+}
+
+- (void)sourceChanged {
+    [self cancelRead];
+    _resolvedLogPath = _source.selectedSegmentIndex ? @"iOS · UTC" : @"Runtime";
+    _rawLogText = _source.selectedSegmentIndex ? (_archiveText ?: @"") : @"";
+    [self applyFilter];
+    [self reloadLogs];
+}
+
+- (void)archiveUnavailable:(NSUInteger)generation {
+    if (generation != _generation || !_reading) return;
+    [self cancelRead];
+    _cursor = nil;
+    _nextSweep = DBL_MAX; // Allow manual retry without repeatedly scanning an inaccessible store.
+    _metaLabel.text = @"iOS log unavailable · Tap refresh to retry";
+    if (!_rawLogText.length) _textView.text = @"This session could not read the local iOS log. Runtime logs remain available.";
+}
+
+- (void)readArchive:(NSUInteger)generation {
+    if (!_archiveText.length) _metaLabel.text = @"Reading iOS errors and faults…";
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 30 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+        [weakSelf archiveUnavailable:generation];
+    });
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        static dispatch_once_t once;
+        dispatch_once(&once, ^{
+            dlopen("/System/Library/PrivateFrameworks/LoggingSupport.framework/LoggingSupport", RTLD_LAZY | RTLD_LOCAL);
+        });
+        @try {
+            Class<OneiOSLocalLogStore> cls = NSClassFromString(@"OSLogEventStore");
+            id<OneiOSLocalLogStore> store = [cls respondsToSelector:@selector(localStore)]
+                ? [cls localStore] : [cls localStoreAndReturnError:NULL];
+            if (store) {
+                [store prepareWithCompletionHandler:^(id source, NSError *error) {
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        [weakSelf startArchiveStream:error ? nil : source generation:generation];
+                    });
+                }];
+                return;
+            }
+        } @catch (__unused NSException *exception) {}
+        dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf archiveUnavailable:generation]; });
+    });
+}
+
+- (void)startArchiveStream:(id)source generation:(NSUInteger)generation {
+    if (generation != _generation || !_reading) return;
+    @try {
+        Class cls = NSClassFromString(@"OSLogEventStream");
+        _stream = source ? [(id<OneiOSArchiveStream>)[cls alloc] initWithSource:source] : nil;
+        if (!_stream) {
+            [self archiveUnavailable:generation];
+            return;
+        }
+        char uuid[64] = {0};
+        size_t len = sizeof(uuid) - 1;
+        NSUUID *boot = nil;
+        if (!sysctlbyname("kern.bootsessionuuid", uuid, &len, NULL, 0)) {
+            boot = [[NSUUID alloc] initWithUUIDString:[NSString stringWithUTF8String:uuid]];
+        }
+        BOOL resume = _cursor && [_stream respondsToSelector:@selector(activateStreamFromPosition:)];
+        NSMutableArray<NSString *> *lines = resume && _archiveText.length
+            ? [[_archiveText componentsSeparatedByString:@"\n"] mutableCopy] : [NSMutableArray array];
+        [_stream setEventHandler:^(id<OneiOSLocalLogEvent> event) {
+            @autoreleasepool {
+                @try {
+                    NSString *line = oneios_error_line(event, boot);
+                    if (!line) return;
+                    @synchronized (lines) {
+                        if (lines.count >= 256) [lines removeObjectAtIndex:0];
+                        [lines addObject:line];
+                    }
+                } @catch (__unused NSException *exception) {}
+            }
+        }];
+        __weak typeof(self) weakSelf = self;
+        [_stream setInvalidationHandler:^(NSUInteger reason, id position) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                typeof(self) owner = weakSelf;
+                if (!owner || owner->_generation != generation || !owner->_reading) return;
+                if (reason != 5) { // LoggingSupport EOF
+                    [owner archiveUnavailable:generation];
+                    return;
+                }
+                owner->_stream = nil;
+                owner->_reading = NO;
+                owner->_nextSweep = NSProcessInfo.processInfo.systemUptime + 5.0;
+                if (position) owner->_cursor = position;
+                @synchronized (lines) {
+                    owner->_archiveText = [lines componentsJoinedByString:@"\n"];
+                }
+                owner->_rawLogText = owner->_archiveText;
+                [owner applyFilter];
+            });
+        }];
+        if (resume) [_stream activateStreamFromPosition:_cursor];
+        else [_stream activateStreamFromLastBoot];
+    } @catch (__unused NSException *exception) {
+        [self archiveUnavailable:generation];
+    }
+}
+
 - (void)reloadLogs {
+    if (_reading || !_visible) return;
+    _reading = YES;
+    NSUInteger generation = ++_generation;
+    if (_source.selectedSegmentIndex) {
+        [self readArchive:generation];
+        return;
+    }
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
         NSString *resolved = oneios_resolve_read_path(kOneiOSRecentLogFile);
         NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:resolved];
@@ -2977,6 +3204,9 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
             }
         }
         dispatch_async(dispatch_get_main_queue(), ^{
+            if (self->_generation != generation) return;
+            self->_reading = NO;
+            if ([self->_resolvedLogPath isEqualToString:resolved] && [self->_rawLogText isEqualToString:text]) return;
             self->_resolvedLogPath = resolved;
             self->_rawLogText = text ?: @"";
             [self applyFilter];
@@ -2985,7 +3215,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 }
 
 - (void)copyLogs {
-    NSString *payload = _filteredLogText.length > 0 ? _filteredLogText : _rawLogText;
+    NSString *payload = _filteredLogText;
     if (payload.length > 0) {
         UIPasteboard.generalPasteboard.string = payload;
         _metaLabel.text = @"Copied visible logs to clipboard.";
@@ -2995,7 +3225,7 @@ static OneiOSIslandPreviewMetrics oneios_compute_island_preview(NSString *mode,
 }
 
 - (void)shareLogs:(UIBarButtonItem *)sender {
-    NSString *payload = _filteredLogText.length > 0 ? _filteredLogText : _rawLogText;
+    NSString *payload = _filteredLogText;
     if (payload.length == 0) {
         _metaLabel.text = @"No log entries available to share.";
         return;

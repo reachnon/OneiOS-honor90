@@ -2319,9 +2319,16 @@ fn is_loopback_darwin_addr(addr: u64, len: u64) -> bool {
 }
 
 /// Counts successful guest file I/O (virtual disk) and IPv4/IPv6 socket transfers on macOS,
-/// feeding Activity Monitor / IOKit IOBlockStorageDriver and en0/lo0 counters.
+/// feeding Activity Monitor / IOKit IOBlockStorageDriver and en0/lo0 counters. On iOS, only
+/// `oneios-fairplayd`'s non-loopback TCP RX bytes are counted so `appstored` can report real
+/// download progress while waiting on offline FairPlay decryption.
 pub fn transfer(fd: c_int, write: bool, result: Sys, darwin_peer: u64, darwin_peer_len: u64) -> Sys {
-    if result.err != 0 || result.v0 == 0 || !crate::identity::mac() {
+    if result.err != 0 || result.v0 == 0 {
+        return result;
+    }
+    let is_mac = crate::identity::mac();
+    let fp_rx = !is_mac && !write && proc::is_fairplayd();
+    if !is_mac && !fp_rx {
         return result;
     }
     let mut st: libc::stat = unsafe { zeroed() };
@@ -2329,7 +2336,7 @@ pub fn transfer(fd: c_int, write: bool, result: Sys, darwin_peer: u64, darwin_pe
         return result;
     }
     match st.st_mode & S_IFMT {
-        S_IFREG => {
+        S_IFREG if is_mac => {
             let t = proc::transfers();
             if write {
                 t.writes.fetch_add(1, Ordering::Relaxed);
@@ -2364,8 +2371,14 @@ pub fn transfer(fd: c_int, write: bool, result: Sys, darwin_peer: u64, darwin_pe
                         }
                     }
                 }
-                let pkts = if is_tcp { result.v0.saturating_add(1459) / 1460 } else { 1 }.max(1);
-                proc::record_net(is_tcp, write, is_lo, result.v0, pkts);
+                if fp_rx {
+                    if is_tcp && !is_lo {
+                        proc::record_fairplayd_rx(result.v0);
+                    }
+                } else {
+                    let pkts = if is_tcp { result.v0.saturating_add(1459) / 1460 } else { 1 }.max(1);
+                    proc::record_net(is_tcp, write, is_lo, result.v0, pkts);
+                }
             }
         }
         _ => {}

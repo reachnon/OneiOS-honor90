@@ -442,6 +442,20 @@ int qmi_wds_stop_network(qmi_client *c, uint32_t handle, uint16_t *qmi_err)
   return qmi_call_ok(c, &req, &rb, &m, 5000, qmi_err);
 }
 
+int qmi_wds_stop_network_late(qmi_client *c, int timeout_ms, uint16_t *qmi_err)
+{
+  qmi_buf rb;
+  qmi_msg m;
+  uint16_t result = 0, error = 0;
+  if (qmi_err) *qmi_err = 0;
+  int rc = qmi_wait_response(c, 0x21, &rb, &m, timeout_ms);
+  if (rc) return rc;
+  if (!qmi_result(&m, &result, &error)) return -EPROTO;
+  if (!result || error == 0x0009 || error == 0x000f || error == 0x001a) return 0;   // invalid handle, out of call, no effect
+  if (qmi_err) *qmi_err = error;
+  return -EREMOTEIO;
+}
+
 int qmi_uim_ready_subscription(const qmi_uim_status *s)
 {
   int card[2] = { s->gw_primary_card, s->gw_secondary_card }, app[2] = { s->gw_primary_app, s->gw_secondary_app };

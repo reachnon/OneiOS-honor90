@@ -80,6 +80,7 @@ fn host_device() {
                     | "ios16-serial"
                     | "pen"
                     | "encoder"
+                    | "decoder-codecs"
                     | "session-mode"
                     | "wifi"
                     | "gpu-level"
@@ -176,7 +177,9 @@ fn host_device() {
     assert!(std::ptr::eq(host_find("XIAOMI-MI-A3").unwrap(), &t[9]));
     assert!(std::ptr::eq(host_find("GALAXY-FLIP6").unwrap(), &t[10]));
     assert!(std::ptr::eq(host_find("GALAXY-S23").unwrap(), &t[11]) && host_find("pixel").is_none());
-    assert!(std::ptr::eq(host_find("HONOR-90").unwrap(), &t[21]));
+    let honor90 = host_find("HONOR-90").unwrap();
+    assert!(std::ptr::eq(honor90, &t[21]));
+    assert!(honor90.config.contains(&"decoder-codecs=h264,hevc,vp9"));
     assert_eq!(
         host_names(),
         "galaxy-s24-ultra, galaxy-s25-ultra, galaxy-s25, galaxy-s25-plus, galaxy-s26-ultra, galaxy-s26, galaxy-s26-exynos, galaxy-a56, galaxy-a55, xiaomi-mi-a3, galaxy-flip6, galaxy-s23, galaxy-s22-plus, galaxy-a35, galaxy-s23-plus, galaxy-s23-ultra, galaxy-flip5, galaxy-flip7, galaxy-fold5, galaxy-fold6, galaxy-fold7, honor-90"

@@ -739,22 +739,30 @@ impl MemoryWatch {
 /// On a Project Treble standalone host (hw-backend=treble, e.g. the Mi A3), xnuhost is started by Android's `init`
 /// (`oneios_treble` service) and inherits init's `oom_score_adj` of -1000: when the host runs out of memory the kernel
 /// then finds "no killable processes" and panics the phone (`kernel_panic,oom`, Mi A3 2026-12-01 04:36, 243 s after the
-/// start, while the home screen's GPU buffers grew). Raise it to 0 so the OOM killer ends xnuhost instead and the phone
-/// stays up. Raising only (CLAUDE.md: xnuhost never lowers its own score); other hosts are untouched.
+/// start, while the home screen's GPU buffers grew). The same happens in takeover mode when launched from a root `su`
+/// shell that carries `oom_score_adj=-1000` (Honor 90 `AP_S_PANIC: System is deadlocked on memory`): raise it to 500
+/// for iKernel takeover sessions (matching the session shell's 500 so iOS guests at 800+ rank cleanly ahead of xnuhost
+/// and ikernel-gpuhost) or 0 for Treble/other takeover sessions so the OOM killer never panics the phone. Raising only
+/// (CLAUDE.md: xnuhost never lowers its own score).
 pub fn treble_oom_adj(config: &Config) {
     let treble = config.hw.backend(onebridges::hw::Bridge::Display, onebridges::hw::Backend::Unset)
         == onebridges::hw::Backend::Treble;
-    if !treble {
+    let takeover = config.session_mode == crate::config::SessionMode::Takeover;
+    if !treble && !takeover {
         return;
     }
+    let target = if takeover && config.engine == crate::config::Engine::Ikernel { 500 } else { 0 };
+    let why = if treble { "hw-backend=treble" } else { "session-mode=takeover" };
     let (_, adj) = ramfix::oom_score();
     match adj {
-        Some(a) if a < 0 => match std::fs::write("/proc/self/oom_score_adj", "0") {
+        Some(a) if a < target => match std::fs::write("/proc/self/oom_score_adj", target.to_string()) {
             Ok(()) => logi!(
-                "memory: oom_score_adj {} inherited from init raised to 0 (hw-backend=treble): out of memory ends xnuhost, not the phone",
-                a
+                "memory: oom_score_adj {} inherited from parent raised to {} ({}): out of memory ends a guest or xnuhost, not the phone",
+                a,
+                target,
+                why
             ),
-            Err(e) => loge!("memory: oom_score_adj {} inherited from init, raising it to 0 failed: {}", a, e),
+            Err(e) => loge!("memory: oom_score_adj {} inherited from parent, raising it to {} failed: {}", a, target, e),
         },
         _ => {}
     }

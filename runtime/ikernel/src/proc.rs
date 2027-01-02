@@ -363,6 +363,8 @@ struct Proc {
     coalition_id: [u64; 2],                                    // resource (0) and jetsam (1) coalition ids (inherited)
     task_role: i32,                          // task_role_t, TASK_UNSPECIFIED (0) until set; kept over exec
     task_suppression: TaskSuppressionPolicy, // TASK_SUPPRESSION_POLICY (macOS); reset on exec
+    all_image_info_addr: u64,                // dyld_all_image_infos guest address (TASK_DYLD_INFO)
+    all_image_info_size: u64,                // dyld_all_image_infos byte size
     tcp_rx_bytes: AtomicU64,
     tcp_tx_bytes: AtomicU64,
     tcp_rx_packets: AtomicU64,
@@ -412,16 +414,111 @@ struct Table {
     // so forks and other processes read pid 1's live value)
     sched_setattr_logged: AtomicU32, // 1 once sched_setattr failure errno has been logged
     sched_readback_logged: AtomicU32, // 1 once UI sched nice/uclamp readback has been logged
-    transfers: Transfers,            // shared disk/network I/O counters
-    procs: [Proc; kMaxProcs],        // a slot stays taken until the process is reaped
+    fairplayd_rx_bytes: AtomicU64,    // non-loopback TCP RX bytes downloaded by oneios-fairplayd
+    pmtu_wifi: PmtuSlot,              // learned path MTU on en0 (from TX EMSGSIZE + IP_MTU/IPV6_MTU)
+    pmtu_cell: PmtuSlot,              // learned path MTU on pdp_ip0 (from TX EMSGSIZE + IP_MTU/IPV6_MTU)
+    transfers: Transfers,             // shared disk/network I/O counters
+    procs: [Proc; kMaxProcs],         // a slot stays taken until the process is reaped
 }
+
+#[repr(C)]
+struct PmtuSlot {
+    // Packed as `(u64::from(uplink_ip) << 32) | u64::from(pmtu)`.
+    ip_and_mtu: AtomicU64,
+    until_sec: AtomicU64,
+}
+
+impl PmtuSlot {
+    const fn new() -> Self {
+        Self { ip_and_mtu: AtomicU64::new(0), until_sec: AtomicU64::new(0) }
+    }
+}
+
+const PMTU_MIN_BYTES: u32 = 576;
+const PMTU_MAX_LEARNED_BYTES: u32 = 1499;
+const PMTU_TTL_SECS: u64 = 600;
 
 static g: AtomicPtr<Table> = AtomicPtr::new(null_mut());
 static g_self: AtomicI32 = AtomicI32::new(0); // slot (== task) of this process
+static g_is_fairplayd: AtomicBool = AtomicBool::new(false);
 static g_fallback_events: AtomicU32 = AtomicU32::new(0);
+static g_fallback_fairplayd_rx_bytes: AtomicU64 = AtomicU64::new(0);
+static g_fallback_pmtu_wifi: PmtuSlot = PmtuSlot::new();
+static g_fallback_pmtu_cell: PmtuSlot = PmtuSlot::new();
 static g_fallback_transfers: Transfers = Transfers::new();
 static g_fallback_sched_setattr_logged: AtomicU32 = AtomicU32::new(0);
 static g_fallback_sched_readback_logged: AtomicU32 = AtomicU32::new(0);
+
+fn pmtu_slot(ifindex: u32) -> Option<&'static PmtuSlot> {
+    let t = table_ptr();
+    match ifindex {
+        crate::bsd_if::IFINDEX_WIFI => {
+            if t.is_null() {
+                Some(&g_fallback_pmtu_wifi)
+            } else {
+                // SAFETY: table lives in shm for the session's lifetime.
+                Some(unsafe { &(*t).pmtu_wifi })
+            }
+        }
+        crate::bsd_if::IFINDEX_CELL => {
+            if t.is_null() {
+                Some(&g_fallback_pmtu_cell)
+            } else {
+                // SAFETY: table lives in shm for the session's lifetime.
+                Some(unsafe { &(*t).pmtu_cell })
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Records a kernel-learned path MTU (from Linux `IP_MTU`/`IPV6_MTU` after TX `EMSGSIZE`)
+/// in shared memory so NECP across all guest processes can immediately advertise the real
+/// bottleneck MTU (e.g. 1358 B on encapsulated Wi-Fi/tether uplinks). Returns `true` when
+/// the effective learned PMTU decreased or became active for this uplink.
+pub fn record_learned_pmtu(ifindex: u32, uplink_ip: u32, pmtu: u32, now_sec: u64) -> bool {
+    if !(PMTU_MIN_BYTES..=PMTU_MAX_LEARNED_BYTES).contains(&pmtu) {
+        return false;
+    }
+    let Some(slot) = pmtu_slot(ifindex) else {
+        return false;
+    };
+    let next_until = now_sec.saturating_add(PMTU_TTL_SECS);
+    let cur = slot.ip_and_mtu.load(Ordering::Acquire);
+    let cur_until = slot.until_sec.load(Ordering::Acquire);
+    let cur_ip = (cur >> 32) as u32;
+    let cur_mtu = cur as u32;
+    let same_fresh =
+        cur_ip == uplink_ip && (PMTU_MIN_BYTES..=PMTU_MAX_LEARNED_BYTES).contains(&cur_mtu) && now_sec < cur_until;
+    let effective = if same_fresh { cur_mtu.min(pmtu) } else { pmtu };
+    let packed = (u64::from(uplink_ip) << 32) | u64::from(effective);
+    slot.ip_and_mtu.store(packed, Ordering::Release);
+    slot.until_sec.store(next_until, Ordering::Release);
+    !same_fresh || effective < cur_mtu
+}
+
+/// Returns the active learned path MTU for `ifindex` and `uplink_ip`, if fresh.
+pub fn learned_pmtu(ifindex: u32, uplink_ip: u32, now_sec: u64) -> Option<u32> {
+    let slot = pmtu_slot(ifindex)?;
+    let until = slot.until_sec.load(Ordering::Acquire);
+    if until == 0 || now_sec >= until {
+        return None;
+    }
+    let packed = slot.ip_and_mtu.load(Ordering::Acquire);
+    let stored_ip = (packed >> 32) as u32;
+    let stored_mtu = packed as u32;
+    (stored_ip == uplink_ip && (PMTU_MIN_BYTES..=PMTU_MAX_LEARNED_BYTES).contains(&stored_mtu)).then_some(stored_mtu)
+}
+
+#[cfg(test)]
+pub fn clear_learned_pmtu_for_test() {
+    for idx in [crate::bsd_if::IFINDEX_WIFI, crate::bsd_if::IFINDEX_CELL] {
+        if let Some(slot) = pmtu_slot(idx) {
+            slot.ip_and_mtu.store(0, Ordering::Release);
+            slot.until_sec.store(0, Ordering::Release);
+        }
+    }
+}
 
 /// Shared atomic disk/network I/O counters across guest processes.
 pub fn transfers() -> &'static Transfers {
@@ -431,6 +528,33 @@ pub fn transfers() -> &'static Transfers {
     } else {
         // SAFETY: table lives in shm for the session's lifetime.
         unsafe { &(*t).transfers }
+    }
+}
+
+#[inline]
+pub fn is_fairplayd() -> bool {
+    g_is_fairplayd.load(Ordering::Relaxed)
+}
+
+#[inline]
+pub fn record_fairplayd_rx(bytes: u64) {
+    let t = table_ptr();
+    if t.is_null() {
+        g_fallback_fairplayd_rx_bytes.fetch_add(bytes, Ordering::Relaxed);
+    } else {
+        // SAFETY: table lives in shm for the session's lifetime.
+        unsafe { (*t).fairplayd_rx_bytes.fetch_add(bytes, Ordering::Relaxed) };
+    }
+}
+
+#[inline]
+pub fn fairplayd_rx_bytes() -> u64 {
+    let t = table_ptr();
+    if t.is_null() {
+        g_fallback_fairplayd_rx_bytes.load(Ordering::Relaxed)
+    } else {
+        // SAFETY: table lives in shm for the session's lifetime.
+        unsafe { (*t).fairplayd_rx_bytes.load(Ordering::Relaxed) }
     }
 }
 
@@ -629,8 +753,8 @@ fn publish_exec(path: &CStr, uuid: [u8; 16], args: ExecArgs, replacing: bool) {
     let entitled = trap::entitlement(path, c"com.apple.private.memorystatus", &mut [0; 16]);
     let t = table_ptr();
     // SAFETY: t is the live shared process table.
-    unsafe {
-        let _wakes = {
+    let oom_update = unsafe {
+        let (_wakes, update) = {
             let _h = shm::Hold::new(&(*t).lock);
             let s = self_ptr();
             copy_cstr(&mut (*s).path, path.to_bytes());
@@ -640,14 +764,23 @@ fn publish_exec(path: &CStr, uuid: [u8; 16], args: ExecArgs, replacing: bool) {
             (*s).memorystatus_entitled = entitled;
             // XNU's exec_handle_sugid: every exec clears the taint. No image here is run set-ID, so none sets it again.
             (*s).cred.sugid = false;
-            if !replacing {
-                return;
-            }
-            // XNU resets requested suppression policy on exec while keeping task_role inherited.
-            (*s).task_suppression = TaskSuppressionPolicy::default();
-            (*s).execs = (*s).execs.wrapping_add(1);
-            Wakes::of(s, null())
+            let update = memory::record_oom_update(&mut *s);
+            let wakes = if !replacing {
+                None
+            } else {
+                // XNU resets requested suppression policy on exec while keeping task_role inherited.
+                (*s).task_suppression = TaskSuppressionPolicy::default();
+                (*s).all_image_info_addr = 0;
+                (*s).all_image_info_size = 0;
+                (*s).execs = (*s).execs.wrapping_add(1);
+                Some(Wakes::of(s, null()))
+            };
+            (wakes, update)
         };
+        update
+    };
+    if let Some((host, adj)) = oom_update {
+        memory::sync_host_oom_adj(host, adj);
     }
 }
 
@@ -1246,6 +1379,7 @@ fn classify_service_dylibs(
                     | b"passd"
                     | b"nehelper"
                     | b"Passwords"
+                    | b"devicecheckd"
             ) && avail.appleid
             {
                 out[n] = kAppleIdDylibPath.to_bytes();
@@ -2574,6 +2708,10 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
         copy_cstr(&mut *crate::g_exe_path.get(), path_cstr.to_bytes());
     }
     {
+        let p = path_cstr.to_bytes();
+        g_is_fairplayd.store(p == b"oneios-fairplayd" || p.ends_with(b"/oneios-fairplayd"), Ordering::Relaxed);
+    }
+    {
         // The host thread name shows the guest program in ps/top (15 characters).
         let bytes = path_cstr.to_bytes();
         let base_off = bytes.iter().rposition(|&b| b == b'/').map_or(0, |i| i + 1);
@@ -2662,6 +2800,7 @@ fn enter_image(path_in: &CStr, argv_in: *const *const c_char, envp_in: *const *c
     if de != 0 {
         fatal!("cannot load dyld: errno %d", de);
     }
+    set_dyld_info(dyld.all_image_info_addr, dyld.all_image_info_size);
     crate::home_cores::on_exec(path_cstr.to_bytes());
 
     // posix_spawn with START_SUSPENDED: hold until task_resume/pid_resume.
@@ -4136,6 +4275,8 @@ pub fn fork() -> Sys {
         (*p).coalition_id = (*s).coalition_id;
         (*p).task_role = (*s).task_role;
         (*p).task_suppression = (*s).task_suppression;
+        (*p).all_image_info_addr = (*s).all_image_info_addr;
+        (*p).all_image_info_size = (*s).all_image_info_size;
         (*p).sandboxed.store((*s).sandboxed.load(Ordering::Acquire), Ordering::Release);
         (*p).sandbox_bypass.store((*s).sandbox_bypass.load(Ordering::Acquire), Ordering::Release);
         (*p).container = (*s).container;
@@ -4580,6 +4721,39 @@ pub fn cred_of_pid(pid: i32, out: &mut Cred) -> bool {
         }
         *out = (*p).cred;
         true
+    }
+}
+
+/// Records this process's dyld_all_image_infos guest address and size (from
+/// `/usr/lib/dyld`'s `__all_image_info` section or `PROC_INFO_CALL_SET_DYLD_IMAGES`).
+pub fn set_dyld_info(addr: u64, size: u64) {
+    let t = table_ptr();
+    if t.is_null() {
+        return;
+    }
+    // SAFETY: t is the live shared process table; lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let s = self_ptr();
+        (*s).all_image_info_addr = addr;
+        (*s).all_image_info_size = size;
+    }
+}
+
+/// Returns a process's dyld_all_image_infos `(addr, size)`, or `None` if no such process.
+pub fn dyld_info_of_pid(pid: i32) -> Option<(u64, u64)> {
+    let t = table_ptr();
+    if t.is_null() {
+        return None;
+    }
+    // SAFETY: t is the live shared process table; lock guards procs.
+    unsafe {
+        let _h = shm::Hold::new(&(*t).lock);
+        let p = by_pid(t, pid);
+        if p.is_null() {
+            return None;
+        }
+        Some(((*p).all_image_info_addr, (*p).all_image_info_size))
     }
 }
 
@@ -6294,6 +6468,7 @@ pub(crate) mod tests {
             b"/usr/libexec/searchpartyd",
             b"/System/Library/CoreServices/audioaccessoryd",
             b"/System/Library/PrivateFrameworks/CoreBluetooth.framework/cloudpaird",
+            b"/usr/libexec/devicecheckd",
         ] {
             assert_eq!(classify_service_dylibs(path, true, true, all, &mut slots), 1);
             assert_eq!(slots[0], kAppleIdDylibPath.to_bytes());

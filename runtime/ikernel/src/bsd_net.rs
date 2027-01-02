@@ -257,6 +257,94 @@ fn socket_kind(fd: c_int) -> SocketKind {
     kind
 }
 
+fn is_inet_datagram(fd: c_int) -> bool {
+    matches!(socket_kind(fd), SocketKind::Ipv4Datagram | SocketKind::Ipv6Datagram)
+}
+
+/// On Linux, ICMP Fragmentation Needed / Packet Too Big sets `sk->sk_err = EMSGSIZE` on a
+/// connected IPv4/IPv6 UDP socket with `IP_PMTUDISC_DO` / `IPV6_DONTFRAG`, causing the next
+/// `recvmsg`/`recvfrom` or `SO_ERROR` to fail with `EMSGSIZE` while clearing `sk_err`.
+/// XNU (`udp_ctlinput(PRC_MSGSIZE)` -> `in_rtchange`) updates the route MTU for TX without
+/// poisoning RX or `so_error`; Apple Network.framework/QUIC treats RX `EMSGSIZE` as fatal and
+/// tears down the QUIC connection. TX `sendmsg`/`sendto` still returns `EMSGSIZE` for PMTUD.
+fn suppress_inet_dgram_async_emsgsize(fd: c_int, err: c_int) -> bool {
+    err == EMSGSIZE && is_inet_datagram(fd)
+}
+
+const LINUX_IP_MTU: c_int = 14;
+const LINUX_IPV6_MTU: c_int = 24;
+
+fn monotonic_secs() -> u64 {
+    let mut ts = timespec { tv_sec: 0, tv_nsec: 0 };
+    // SAFETY: `ts` is a valid writable stack struct.
+    if unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) } == 0 && ts.tv_sec > 0 {
+        ts.tv_sec as u64
+    } else {
+        0
+    }
+}
+
+fn socket_learned_pmtu(fd: c_int, kind: SocketKind) -> Option<u32> {
+    let query = |level: c_int, opt: c_int| -> Option<u32> {
+        let mut mtu: c_int = 0;
+        let mut len = size_of::<c_int>() as socklen_t;
+        // SAFETY: `mtu` and `len` are valid stack locals.
+        let rc = unsafe { getsockopt(fd, level, opt, ptr::from_mut(&mut mtu).cast(), &mut len) };
+        (rc == 0 && len as usize == size_of::<c_int>() && (576..1500).contains(&mtu)).then_some(mtu as u32)
+    };
+    match kind {
+        SocketKind::Ipv4Datagram => query(IPPROTO_IP, LINUX_IP_MTU),
+        // Dual-stack AF_INET6 UDP sockets used for IPv4 peers report IPv4 PMTU via IP_MTU.
+        SocketKind::Ipv6Datagram => query(IPPROTO_IPV6, LINUX_IPV6_MTU).or_else(|| query(IPPROTO_IP, LINUX_IP_MTU)),
+        _ => None,
+    }
+}
+
+fn effective_interface_mtu(index: u32, routes: &NecpRoutes) -> u32 {
+    let link_mtu = bsd_if::net_if_mtu(index);
+    let uplink_ip = match index {
+        INTERFACE_INDEX => routes.wifi_addr,
+        CELL_INTERFACE_INDEX => routes.cell_route_addr,
+        _ => return link_mtu,
+    };
+    match crate::proc::learned_pmtu(index, uplink_ip, monotonic_secs()) {
+        Some(learned) => link_mtu.min(learned),
+        None => link_mtu,
+    }
+}
+
+/// When TX `sendmsg`/`sendto` on an INET/INET6 UDP socket hits `EMSGSIZE` (for instance on a
+/// 1358-byte encapsulated Wi-Fi/tether path), read Linux's cached path MTU from the socket,
+/// publish it into shared memory, and wake NECP evaluators so `libquic` immediately shrinks its
+/// datagram size below the true path MTU instead of repeating oversized sends until timeout.
+fn note_tx_emsgsize(fd: c_int, kind: SocketKind) {
+    let Some(pmtu) = socket_learned_pmtu(fd, kind) else {
+        return;
+    };
+    let ifindex = connected_out_if(fd)
+        .ok()
+        .filter(|&i| matches!(i, INTERFACE_INDEX | CELL_INTERFACE_INDEX))
+        .unwrap_or_else(bsd_if::net_primary_ifindex);
+    if !matches!(ifindex, INTERFACE_INDEX | CELL_INTERFACE_INDEX) {
+        return;
+    }
+    let link_mtu = bsd_if::net_if_mtu(ifindex);
+    if pmtu >= link_mtu {
+        return;
+    }
+    let routes = bsd_if::net_necp_interfaces();
+    let uplink_ip = if ifindex == INTERFACE_INDEX { routes.wifi_addr } else { routes.cell_route_addr };
+    if crate::proc::record_learned_pmtu(ifindex, uplink_ip, pmtu, monotonic_secs()) {
+        let ifname = if ifindex == INTERFACE_INDEX { c"en0" } else { c"pdp_ip0" };
+        logf!("ikernel: net: learned path MTU %u on %s (link %u)", pmtu, ifname.as_ptr(), link_mtu);
+        if necp_opened() {
+            let _lock = lock::Hold::new(&G_NECP_LOCK);
+            // SAFETY: `G_NECP_LOCK` serializes NECP descriptor list traversal.
+            unsafe { refresh_route() };
+        }
+    }
+}
+
 fn clear_fd_net_opts(fd: c_int) {
     if (0..FD_CACHE_BITS).contains(&fd) {
         let i = fd as usize;
@@ -2141,6 +2229,9 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                         )
                     };
                     let mut r = receive();
+                    if r < 0 && suppress_inet_dgram_async_emsgsize(fd, errno()) {
+                        r = receive();
+                    }
                     if r < 0 && errno() == EFAULT && crate::memobj::prepare_write(a[1], a[2]) {
                         r = receive();
                     }
@@ -2216,6 +2307,12 @@ pub fn net_call(n: c_int, a: &[u64], out: &mut Sys) -> bool {
                     r = send_once();
                 }
                 let res = if e != 0 { Sys::fail(e) } else { lo_sent(&addr, dgram, r, a[2] as usize) };
+                if res.err == d::err(EMSGSIZE) {
+                    let kind = socket_kind(fd);
+                    if matches!(kind, SocketKind::Ipv4Datagram | SocketKind::Ipv6Datagram) {
+                        note_tx_emsgsize(fd, kind);
+                    }
+                }
                 *out = crate::bsd::transfer(fd, true, res, a[4], a[5]);
             }
             true
@@ -3161,10 +3258,14 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
             } else {
                 0
             };
-            return match peer {
+            let res = match peer {
                 Some(ref address) => lo_sent(address, dgram, r, size),
                 None => sent(dgram, r),
             };
+            if res.err == d::err(EMSGSIZE) && matches!(kind, SocketKind::Ipv4Datagram | SocketKind::Ipv6Datagram) {
+                note_tx_emsgsize(fd, kind);
+            }
+            return res;
         }
         let control_room = if h.control != 0 { h.control_len } else { 0 };
         if control_room != 0 {
@@ -3188,6 +3289,9 @@ fn socket_message(fd: c_int, addr: u64, flags: c_int, receive: bool) -> Sys {
             }
         }
         let mut r = recvmsg(fd, &mut msg, flags);
+        if r < 0 && suppress_inet_dgram_async_emsgsize(fd, errno()) {
+            r = recvmsg(fd, &mut msg, flags);
+        }
         if r < 0 && errno() == EFAULT {
             let mut prepared = false;
             for i in 0..count {
@@ -4295,6 +4399,9 @@ fn socket_error(fd: c_int, a: &[u64]) -> Sys {
     // SAFETY: getsockopt writes at most size bytes to the live value.
     if unsafe { getsockopt(fd, SOL_SOCKET, SO_ERROR, ptr::from_mut(&mut value).cast(), &mut size) } < 0 {
         return Sys::fail(d::err(errno()));
+    }
+    if suppress_inet_dgram_async_emsgsize(fd, value) {
+        value = 0;
     }
     let value = if value != 0 { d::err(value) } else { 0 };
     if value == 0 {
@@ -5457,6 +5564,8 @@ struct NecpInner {
     flow_updates: bool,
     routes: NecpRoutes,
     dns_hash: u32,
+    wifi_mtu: u32,
+    cell_mtu: u32,
     noffered: usize,
     client: [NecpClient; 4096],
     flow: [NecpFlow; 16384],
@@ -5470,10 +5579,25 @@ struct NecpState {
 }
 
 impl NecpInner {
+    #[cfg(test)]
     fn install_routes(&mut self, routes: NecpRoutes, dns_hash: u32) -> bool {
+        self.install_routes_with_mtu(routes, dns_hash, self.wifi_mtu, self.cell_mtu)
+    }
+
+    fn install_routes_with_mtu(
+        &mut self,
+        routes: NecpRoutes,
+        dns_hash: u32,
+        wifi_mtu: u32,
+        cell_mtu: u32,
+    ) -> bool {
         let old = self.routes;
         let old_dns = self.dns_hash;
-        if old == routes && old_dns == dns_hash {
+        let old_wifi_mtu = self.wifi_mtu;
+        let old_cell_mtu = self.cell_mtu;
+        let wifi_mtu_changed = old_wifi_mtu != wifi_mtu;
+        let cell_mtu_changed = old_cell_mtu != cell_mtu;
+        if old == routes && old_dns == dns_hash && !wifi_mtu_changed && !cell_mtu_changed {
             return false;
         }
         if old != routes {
@@ -5488,8 +5612,13 @@ impl NecpInner {
         }
         self.routes = routes;
         self.dns_hash = dns_hash;
+        self.wifi_mtu = wifi_mtu;
+        self.cell_mtu = cell_mtu;
         for c in self.clients_mut() {
-            if old_dns != dns_hash || c.scope.changed(old, routes) {
+            let active = c.scope.interface(routes);
+            let mtu_changed = (active == INTERFACE_INDEX && wifi_mtu_changed)
+                || (active == CELL_INTERFACE_INDEX && cell_mtu_changed);
+            if old_dns != dns_hash || mtu_changed || c.scope.changed(old, routes) {
                 c.read = false;
             }
         }
@@ -5945,15 +6074,17 @@ unsafe fn refresh_route() {
     if !necp_uplink_ready(&routes, root) {
         routes.primary = 0;
     }
-    // Compute the DNS digest once outside descriptor locks so clients re-evaluate immediately.
+    // Compute the DNS digest and effective MTUs once outside descriptor locks so clients re-evaluate immediately.
     let dns_hash = if routes.primary != 0 { host_dns4_hash() } else { 0 };
+    let wifi_mtu = effective_interface_mtu(INTERFACE_INDEX, &routes);
+    let cell_mtu = effective_interface_mtu(CELL_INTERFACE_INDEX, &routes);
     unsafe {
         for desc in necp_list().iter_mut() {
             let state_ptr = desc.state.0;
             let _hold = shm::Hold::new(&(*state_ptr).lock);
             let state = &mut (*state_ptr).inner;
             state.withdraw_claimed(desc);
-            if !state.install_routes(routes, dns_hash) {
+            if !state.install_routes_with_mtu(routes, dns_hash, wifi_mtu, cell_mtu) {
                 continue;
             }
             if let Some(fd) = desc.fds.first() {
@@ -6262,7 +6393,12 @@ fn necp_copy_result(
         return Sys::ok(0);
     }
     let active = c.scope.interface(routes);
-    let mtu = if active != 0 { bsd_if::net_if_mtu(active) } else { 1500 };
+    let mtu = match active {
+        0 => 1500,
+        INTERFACE_INDEX if state.wifi_mtu != 0 => state.wifi_mtu,
+        CELL_INTERFACE_INDEX if state.cell_mtu != 0 => state.cell_mtu,
+        _ => effective_interface_mtu(active, &routes),
+    };
     let mut base = [0u8; NECP_RESULT_MAX];
     let n = necp_result(
         &c.id,
@@ -6363,13 +6499,22 @@ fn necp_action(a: &[u64]) -> Sys {
                 return Sys::fail(d::EINVAL_);
             }
             let req_index = id.cast::<u32>().read_unaligned();
+            let routes = bsd_if::net_necp_interfaces();
             let iface = if req_index == INTERFACE_INDEX {
-                // Keep COPY_INTERFACE consistent with en0's IFF_MULTICAST and IPv6 routability.
+                // Keep COPY_INTERFACE consistent with en0's IFF_MULTICAST, IPv6 routability, and learned PMTU.
                 let mut flags = 0x1400 | NECP_INTERFACE_FLAG_SUPPORTS_MULTICAST;
-                if bsd_if::net_necp_interfaces().wifi_ipv6_routable {
+                if routes.wifi_ipv6_routable {
                     flags |= NECP_INTERFACE_FLAG_IPV6_ROUTABLE;
                 }
-                necp_interface(b"en0", INTERFACE_INDEX, 1, 3, 0, flags, bsd_if::net_if_mtu(INTERFACE_INDEX))
+                necp_interface(
+                    b"en0",
+                    INTERFACE_INDEX,
+                    1,
+                    3,
+                    0,
+                    flags,
+                    effective_interface_mtu(INTERFACE_INDEX, &routes),
+                )
             } else if req_index == CELL_INTERFACE_INDEX {
                 // IFRTYPE_FUNCTIONAL_CELLULAR (5), EXPENSIVE | HAS_DNS | IPV4_ROUTABLE (0x1401)
                 necp_interface(
@@ -6379,7 +6524,7 @@ fn necp_action(a: &[u64]) -> Sys {
                     5,
                     0,
                     0x1401,
-                    bsd_if::net_if_mtu(CELL_INTERFACE_INDEX),
+                    effective_interface_mtu(CELL_INTERFACE_INDEX, &routes),
                 )
             } else if req_index == bsd_if::IFINDEX_LO {
                 necp_interface(b"lo0", bsd_if::IFINDEX_LO, 1, 1, 0, 0, 16384)
@@ -10439,5 +10584,97 @@ mod tests {
             net_fd_closed(necp_fd);
             close(necp_fd);
         });
+    }
+
+    #[test]
+    fn inet_dgram_suppresses_async_rx_emsgsize_only_for_inet_udp() {
+        use std::os::fd::AsRawFd;
+        let udp4 = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let tcp4 = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (unix_a, _unix_b) = std::os::unix::net::UnixDatagram::pair().unwrap();
+
+        assert!(suppress_inet_dgram_async_emsgsize(udp4.as_raw_fd(), EMSGSIZE));
+        assert!(!suppress_inet_dgram_async_emsgsize(udp4.as_raw_fd(), EAGAIN));
+        assert!(!suppress_inet_dgram_async_emsgsize(udp4.as_raw_fd(), ECONNREFUSED));
+        assert!(!suppress_inet_dgram_async_emsgsize(tcp4.as_raw_fd(), EMSGSIZE));
+        assert!(!suppress_inet_dgram_async_emsgsize(unix_a.as_raw_fd(), EMSGSIZE));
+        if let Ok(udp6) = std::net::UdpSocket::bind("[::1]:0") {
+            assert!(suppress_inet_dgram_async_emsgsize(udp6.as_raw_fd(), EMSGSIZE));
+            net_fd_closed(udp6.as_raw_fd());
+        }
+        net_fd_closed(udp4.as_raw_fd());
+        net_fd_closed(tcp4.as_raw_fd());
+        net_fd_closed(unix_a.as_raw_fd());
+    }
+
+    #[test]
+    fn learned_pmtu_clamps_necp_effective_mtu_and_wakes_clients_without_dropping_tcp() {
+        crate::proc::clear_learned_pmtu_for_test();
+        let ip_a = u32::from_ne_bytes([10, 14, 148, 17]);
+        let ip_b = u32::from_ne_bytes([192, 168, 1, 50]);
+
+        // Initial learn drops effective PMTU to 1358; duplicate/higher learn is a no-op; tighter bottleneck shrinks.
+        assert_eq!(crate::proc::learned_pmtu(INTERFACE_INDEX, ip_a, 100), None);
+        assert!(crate::proc::record_learned_pmtu(INTERFACE_INDEX, ip_a, 1358, 100));
+        assert_eq!(crate::proc::learned_pmtu(INTERFACE_INDEX, ip_a, 100), Some(1358));
+        assert!(!crate::proc::record_learned_pmtu(INTERFACE_INDEX, ip_a, 1358, 105));
+        assert!(!crate::proc::record_learned_pmtu(INTERFACE_INDEX, ip_a, 1400, 105));
+        assert_eq!(crate::proc::learned_pmtu(INTERFACE_INDEX, ip_a, 105), Some(1358));
+        assert!(crate::proc::record_learned_pmtu(INTERFACE_INDEX, ip_a, 1280, 110));
+        assert_eq!(crate::proc::learned_pmtu(INTERFACE_INDEX, ip_a, 110), Some(1280));
+        // Switching Wi-Fi IP or expiring TTL immediately clears the old PMTU.
+        assert_eq!(crate::proc::learned_pmtu(INTERFACE_INDEX, ip_b, 110), None);
+        assert_eq!(crate::proc::learned_pmtu(INTERFACE_INDEX, ip_a, 710), None);
+        // Bogus MTU values outside [576, 1499] or non-uplink interfaces are ignored.
+        assert!(!crate::proc::record_learned_pmtu(INTERFACE_INDEX, ip_a, 1500, 800));
+        assert!(!crate::proc::record_learned_pmtu(INTERFACE_INDEX, ip_a, 200, 800));
+        assert!(!crate::proc::record_learned_pmtu(bsd_if::IFINDEX_LO, ip_a, 1358, 800));
+
+        // NECP wakes matching Wi-Fi clients with EFFECTIVE_MTU=1358 while keeping existing TCP streams viable.
+        unsafe {
+            let fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+            assert!(fd >= 0);
+            let mapped = mmap(
+                ptr::null_mut(),
+                size_of::<NecpState>(),
+                PROT_READ | PROT_WRITE,
+                MAP_SHARED | MAP_ANONYMOUS,
+                -1,
+                0,
+            );
+            assert_ne!(mapped, MAP_FAILED);
+            let guard = NecpMapped(mapped.cast());
+            let state = &mut (*guard.0).inner;
+            let wifi = NecpRoutes { primary: INTERFACE_INDEX, wifi_addr: ip_a, ..Default::default() };
+            let client_id = [0x42; 16];
+            state.client[0] = NecpClient {
+                id: client_id,
+                read: true,
+                socket_wifi: true,
+                socket_cell: true,
+                scope: NecpScope::Primary,
+                pid: getpid(),
+            };
+            state.nclients.store(1, Ordering::SeqCst);
+            assert!(state.install_routes_with_mtu(wifi, 0, 1500, 1420));
+            let mut out = [0u8; NECP_RESULT_MAX];
+            assert_eq!(necp_copy_result(state, &[], 4, client_id, &mut out), Sys::ok(NECP_RESULT_MAX as u64));
+            assert_eq!(u32::from_ne_bytes(out[53..57].try_into().unwrap()), 1500);
+            assert!(state.client[0].read);
+
+            // Drop en0 effective MTU to 1358 -> client becomes unread and receives EFFECTIVE_MTU=1358.
+            assert!(state.install_routes_with_mtu(wifi, 0, 1358, 1420));
+            assert!(!state.client[0].read);
+            state.sync(fd);
+            assert!(state.signalled);
+            assert_eq!(necp_copy_result(state, &[], 16, client_id, &mut out), Sys::ok(NECP_RESULT_MAX as u64));
+            assert_eq!(u32::from_ne_bytes(out[53..57].try_into().unwrap()), 1358);
+            // Unchanged MTU is a no-op.
+            assert!(!state.install_routes_with_mtu(wifi, 0, 1358, 1420));
+
+            drop(guard);
+            close(fd);
+        }
+        crate::proc::clear_learned_pmtu_for_test();
     }
 }

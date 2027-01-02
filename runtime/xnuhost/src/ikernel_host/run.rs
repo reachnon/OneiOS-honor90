@@ -265,6 +265,20 @@ pub fn ikernel_env(
     out
 }
 
+/// What ikernel took over from iDroid is on, on every phone; `ikernel-features=-NAME` is the way to switch one off.
+/// xnuhost's own words of `ikernel-features`, kept out of what ikernel reads (it has no such feature).
+const XNUHOST_FEATURES: &[&str] = &["guest-oom-first"];
+
+fn features_env(env: &mut Vec<String>, settings: &Settings) {
+    let ours = |w: &&str| XNUHOST_FEATURES.contains(&w.trim().trim_start_matches('-'));
+    let list = settings.features.split(',').filter(|w| !w.trim().is_empty() && !ours(w)).collect::<Vec<_>>().join(",");
+    if list.is_empty() {
+        env.retain(|e| !e.starts_with("IKERNEL_FEATURES="));
+    } else {
+        set_env_var(env, "IKERNEL_FEATURES", &list);
+    }
+}
+
 fn env() -> Vec<String> {
     std::env::vars_os().filter_map(|(k, v)| Some(format!("{}={}", k.to_str()?, v.to_str()?))).collect()
 }
@@ -331,6 +345,7 @@ fn follow_thread_with_exit(
 pub fn main(config: &Config) -> i32 {
     let s = &config.ikernel;
     // 1. what iOS gets, while this process has one thread
+    crate::session::memory::treble_oom_adj(config);
     let cpus = claim_all_cpus();
     logi!("{}", Resources::of(s, cpus.len(), config.ram_session_reserve).line());
     let throttle = Throttle::read("");
@@ -639,9 +654,7 @@ fn run_children(
     logi!("ikernel: {}", argv.join(" "));
     let mut ik_env = ikernel_env(&env, s, bridge.resolv_conf().as_deref(), config.ram_session_reserve);
     swap_pacing_env(&mut ik_env, s, bridge.is_s24_ultra() || bridge.is_honor_90());
-    if !s.features.is_empty() {
-        set_env_var(&mut ik_env, "IKERNEL_FEATURES", &s.features);
-    }
+    features_env(&mut ik_env, s);
     set_env_var(&mut ik_env, "ONEIOS_S25_PDN", if bridge.s25_pdn() { "1" } else { "0" });
     set_env_var(&mut ik_env, "ONEIOS_NATIVE_SAPD", if sapd { "1" } else { "0" });
     // AppleAuthStore / Anisette / FairPlay compat switches (default on, off with =0 in boot_args or env).
@@ -668,7 +681,14 @@ fn run_children(
     if bridge.pen_stylus_active() {
         set_env_var(&mut ik_env, "IDROID_PEN", "1");
     }
-    let ik = match supervisor::spawn(&argv, &ik_env, policy) {
+    // iOS's tree goes ahead of the GPU host and xnuhost in the OOM killer's order (#551; supervisor.rs).
+    let oom_floor = s.feature_on("guest-oom-first").then_some(supervisor::GUEST_OOM_SCORE_ADJ);
+    logi!(
+        "ikernel: OOM order: iOS's processes oom_score_adj {}, the GPU host and xnuhost as inherited (guest-oom-first {})",
+        oom_floor.map_or_else(|| "as inherited".to_owned(), |f| format!("at least {f}")),
+        if oom_floor.is_some() { "on" } else { "off" }
+    );
+    let ik = match supervisor::spawn_ranked(&argv, &ik_env, policy, oom_floor) {
         Ok(c) => c,
         Err(e) => {
             loge!("ikernel: cannot start {}: {}", s.bin, e);
@@ -1102,6 +1122,22 @@ mod tests {
             cur.backend(onebridges::hw::Bridge::Haptics, onebridges::hw::Backend::Unset),
             onebridges::hw::Backend::Treble
         );
+    }
+
+    #[test]
+    fn features_env_filters_xnuhost_owned_guest_oom_first() {
+        let mut s = Settings::default();
+        let mut env = Vec::new();
+        assert!(s.feature_on("guest-oom-first"));
+        features_env(&mut env, &s);
+        assert!(env.is_empty());
+        s.set("ikernel-features", "-guest-oom-first,-port-limit").unwrap();
+        assert!(!s.feature_on("guest-oom-first"));
+        features_env(&mut env, &s);
+        assert_eq!(env, ["IKERNEL_FEATURES=-port-limit"]);
+        s.set("ikernel-features", "-guest-oom-first").unwrap();
+        features_env(&mut env, &s);
+        assert!(env.is_empty());
     }
 
     #[test]

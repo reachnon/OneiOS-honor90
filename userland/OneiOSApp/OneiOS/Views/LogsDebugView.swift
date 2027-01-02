@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // LogsDebugView.swift — Live tail of OneiOS host/guest diagnostic lines from
-// /private/var/run/oneios/telemetry.json and /private/var/run/oneios/recent.log
+// /private/var/oneios/run/telemetry.json and /private/var/oneios/run/recent.log
 // with search, category filter chips, auto-scroll, and copy-to-clipboard.
 
 import SwiftUI

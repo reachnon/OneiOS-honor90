@@ -80,8 +80,9 @@ impl Dirty {
 pub(crate) fn dirty_control(pid: i32, flavor: c_int, value: u32) -> Sys {
     let now = steady_now_ns();
     let t = table_ptr();
+    let mut oom_update: Option<(libc::pid_t, i32)> = None;
     // SAFETY: the table lock covers the caller's identity, lookup and dirty transition.
-    unsafe {
+    let result = unsafe {
         let _hold = shm::Hold::new(&(*t).lock);
         let me = self_ptr();
         let p = by_pid(t, pid);
@@ -96,9 +97,109 @@ pub(crate) fn dirty_control(pid: i32, flavor: c_int, value: u32) -> Sys {
         }
         let result = (*p).dirty.update(flavor, value, p == me, now);
         if result.err == 0 && matches!(flavor, 1 | 2) {
-            (*p).memstat.transition((*p).dirty, now)
+            (*p).memstat.transition((*p).dirty, now);
+            oom_update = record_oom_update(&mut *p);
         }
         result
+    };
+    if let Some((host, adj)) = oom_update {
+        sync_host_oom_adj(host, adj);
+    }
+    result
+}
+
+/// Minimum Linux `oom_score_adj` for any guest process (matches xnuhost's `GUEST_OOM_SCORE_ADJ`).
+/// Keeps every iOS process +300 ahead of `xnuhost` and `ikernel-gpuhost` (500) so the Linux OOM
+/// killer reclaims a guest process instead of terminating the GPU host or panicking the device.
+pub(super) const GUEST_OOM_FLOOR: i32 = 800;
+
+/// Maps XNU process jetsam state into a Linux `oom_score_adj` within `[800, 950]`:
+/// - `800`: `launchd` and core protected daemons (`SpringBoard`, `backboardd`, `runningboardd`, …)
+/// - `840`: foreground / user-initiated apps (`band >= 90`)
+/// - `890`: active background apps and regular daemons
+/// - `940`: active non-WebKit `.appex/` extensions
+/// - `950`: idle, clean-idle, or suspended processes (evicted first under Linux OOM)
+pub(super) fn linux_oom_score_adj(pid: i32, path: &[u8], band: i16, suspended: bool, clean_idle: bool) -> i32 {
+    if pid <= 1 || protected_daemon(path) {
+        return GUEST_OOM_FLOOR;
+    }
+    if suspended || clean_idle || band <= 20 {
+        return 950;
+    }
+    if band >= 90 {
+        return 840;
+    }
+    if is_dup_capped_appex(path) && band <= 30 {
+        return 940;
+    }
+    890
+}
+
+/// Updates `p.memstat.oom_adj` under the table lock and returns `(host_pid, adj)` when the
+/// Linux `/proc/<host_pid>/oom_score_adj` rank changed and should be synced after dropping the lock.
+pub(super) fn record_oom_update(p: &mut Proc) -> Option<(libc::pid_t, i32)> {
+    if p.exited || p.host_pid <= 0 {
+        return None;
+    }
+    let path = cbuf(&p.path).to_bytes();
+    let suspended = p.suspend_count.load(Ordering::Acquire) > 0 || p.held_since.load(Ordering::Acquire) > 0;
+    let band = reclaim_band(p);
+    let adj = linux_oom_score_adj(p.pid, path, band, suspended, p.dirty.clean_idle());
+    if p.memstat.oom_adj == adj as i16 {
+        return None;
+    }
+    p.memstat.oom_adj = adj as i16;
+    Some((p.host_pid, adj))
+}
+
+/// Best-effort write of `/proc/<host_pid>/oom_score_adj` outside the shared process lock.
+pub(super) fn sync_host_oom_adj(host_pid: libc::pid_t, adj: i32) {
+    if host_pid <= 0 {
+        return;
+    }
+    let adj = adj.clamp(GUEST_OOM_FLOOR, 1000);
+    let mut path = [0u8; 40];
+    let mut len = 0usize;
+    let push = |dst: &mut [u8; 40], pos: &mut usize, src: &[u8]| {
+        let n = src.len().min(dst.len().saturating_sub(*pos + 1));
+        dst[*pos..*pos + n].copy_from_slice(&src[..n]);
+        *pos += n;
+    };
+    push(&mut path, &mut len, b"/proc/");
+    let mut num = [0u8; 12];
+    let mut v = host_pid as u32;
+    let mut i = num.len();
+    loop {
+        i -= 1;
+        num[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    push(&mut path, &mut len, &num[i..]);
+    push(&mut path, &mut len, b"/oom_score_adj");
+    path[len] = 0;
+
+    let mut val = [0u8; 12];
+    let mut a = adj as u32;
+    let mut j = val.len();
+    loop {
+        j -= 1;
+        val[j] = b'0' + (a % 10) as u8;
+        a /= 10;
+        if a == 0 {
+            break;
+        }
+    }
+    let bytes = &val[j..];
+    // SAFETY: NUL-terminated stack path and valid stack buffer; best-effort write on Linux procfs.
+    unsafe {
+        let fd = libc::open(path.as_ptr().cast(), libc::O_WRONLY | libc::O_CLOEXEC);
+        if fd >= 0 {
+            let _ = libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+            libc::close(fd);
+        }
     }
 }
 
@@ -111,6 +212,7 @@ pub(super) struct Status {
     requested: i16,
     effective: i16,
     assertion: i16,
+    oom_adj: i16,
     assigned: bool,
     updated: bool,
     head: bool,
@@ -400,8 +502,9 @@ pub(crate) fn control(cmd: u32, pid: i32, flags: u32, addr: u64, len: u64) -> Sy
         }
     }
     let now = steady_now_ns();
+    let mut oom_updates: Vec<(libc::pid_t, i32)> = Vec::new();
     // SAFETY: lookup and updates share one lock. Group validation precedes all mutation.
-    unsafe {
+    let res = unsafe {
         let _hold = shm::Hold::new(&(*t).lock);
         if cmd == 100 {
             for e in group.chunks_exact(56) {
@@ -412,32 +515,53 @@ pub(crate) fn control(cmd: u32, pid: i32, flags: u32, addr: u64, len: u64) -> Sy
                 let p = by_pid(t, id);
                 if !p.is_null() && !(*p).exited {
                     let _ = (*p).memstat.priority(i32_at(e, 8), cookie(e, 16), false, (*p).dirty, now);
+                    if let Some(u) = record_oom_update(&mut *p) {
+                        oom_updates.push(u);
+                    }
                 }
             }
-            return Sys::ok(0);
-        }
-        let p = by_pid(t, pid);
-        if p.is_null() || (*p).exited {
-            return Sys::fail(d::ESRCH_);
-        }
-        let status = &mut (*p).memstat;
-        match cmd {
-            16 => status.managed = flags != 0,
-            17 => return Sys::ok(status.managed as u64),
-            _ if pid == 1 => return Sys::fail(d::EPERM_),
-            14 | 15 => status.elevate(cmd == 14, flags != 0, (*p).dirty, now),
-            2 => {
-                if flags == 1 && !status.managed {
-                    return Sys::fail(d::EPERM_);
-                }
-                if let Err(e) = status.priority(i32_at(&single, 0), cookie(&single, 8), flags == 1, (*p).dirty, now) {
-                    return Sys::fail(e);
-                }
+            Sys::ok(0)
+        } else {
+            let p = by_pid(t, pid);
+            if p.is_null() || (*p).exited {
+                return Sys::fail(d::ESRCH_);
             }
-            _ => {}
+            let status = &mut (*p).memstat;
+            match cmd {
+                16 => {
+                    status.managed = flags != 0;
+                    Sys::ok(0)
+                }
+                17 => return Sys::ok(status.managed as u64),
+                _ if pid == 1 => return Sys::fail(d::EPERM_),
+                14 | 15 => {
+                    status.elevate(cmd == 14, flags != 0, (*p).dirty, now);
+                    if let Some(u) = record_oom_update(&mut *p) {
+                        oom_updates.push(u);
+                    }
+                    Sys::ok(0)
+                }
+                2 => {
+                    if flags == 1 && !status.managed {
+                        return Sys::fail(d::EPERM_);
+                    }
+                    if let Err(e) = status.priority(i32_at(&single, 0), cookie(&single, 8), flags == 1, (*p).dirty, now)
+                    {
+                        return Sys::fail(e);
+                    }
+                    if let Some(u) = record_oom_update(&mut *p) {
+                        oom_updates.push(u);
+                    }
+                    Sys::ok(0)
+                }
+                _ => Sys::ok(0),
+            }
         }
+    };
+    for (host, adj) in oom_updates {
+        sync_host_oom_adj(host, adj);
     }
-    Sys::ok(0)
+    res
 }
 
 static SESSION_START: AtomicI64 = AtomicI64::new(0);
@@ -755,6 +879,30 @@ mod tests {
             assert_eq!((*self_ptr()).memstat.user_data, 15);
             assert_eq!(control(100, 0, 8, page, 111), Sys::fail(d::EINVAL_));
             assert_eq!(control(100, 0, 8, u64::MAX, 56), Sys::fail(d::EFAULT_));
+        }
+    }
+
+    #[test]
+    fn linux_oom_score_adj_ranks_guest_jetsam_tiers_above_floor() {
+        assert_eq!(linux_oom_score_adj(1, b"/sbin/launchd", 0, true, true), GUEST_OOM_FLOOR);
+        assert_eq!(
+            linux_oom_score_adj(42, b"/System/Library/CoreServices/SpringBoard.app/SpringBoard", 0, true, true),
+            GUEST_OOM_FLOOR
+        );
+        assert_eq!(linux_oom_score_adj(43, b"/usr/libexec/backboardd", 0, false, true), GUEST_OOM_FLOOR);
+        assert_eq!(linux_oom_score_adj(100, b"/var/containers/Bundle/YouTube.app/YouTube", 100, false, false), 840);
+        assert_eq!(linux_oom_score_adj(100, b"/var/containers/Bundle/YouTube.app/YouTube", 50, false, false), 890);
+        assert_eq!(linux_oom_score_adj(100, b"/var/containers/Bundle/YouTube.app/YouTube", 0, false, false), 950);
+        assert_eq!(linux_oom_score_adj(100, b"/var/containers/Bundle/YouTube.app/YouTube", 100, true, false), 950);
+        assert_eq!(linux_oom_score_adj(101, b"/usr/libexec/some-bg-daemon", 30, false, true), 950);
+        assert_eq!(linux_oom_score_adj(102, b"/A/ClockWidget.appex/ClockWidget", 30, false, false), 940);
+        assert_eq!(
+            linux_oom_score_adj(103, b"/A/Content.appex/com.apple.WebKit.WebContent", 30, false, false),
+            890
+        );
+        for band in [-2, 0, 10, 30, 50, 90, 100, 180] {
+            let adj = linux_oom_score_adj(200, b"/usr/libexec/example", band, false, false);
+            assert!((GUEST_OOM_FLOOR..=950).contains(&adj));
         }
     }
 

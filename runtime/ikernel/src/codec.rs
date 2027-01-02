@@ -1871,6 +1871,14 @@ fn color_matrix_from_description(d: &ImageDescription<'_>) -> ColorMatrix {
     }
 }
 
+/// Returns true when a `colr`/`nclx` atom marks full-range (0..255) YCbCr, as AVIF/HEIF
+/// still images do (`full_range_flag` = bit 7 of byte 10).
+fn full_range_from_description(d: &ImageDescription<'_>) -> bool {
+    find_atom(d.extensions, cc(b"colr")).is_some_and(|colr| {
+        colr.body.len() >= 11 && &colr.body[0..4] == b"nclx" && (colr.body[10] & 0x80) != 0
+    })
+}
+
 fn codec_index(codec: u32) -> Option<usize> {
     if codec == cc(b"avc1") || codec == cc(b"avc3") {
         Some(0)
@@ -2580,6 +2588,7 @@ struct Session {
     bitrate: u32,
     sync_interval: u32,
     color_matrix: ColorMatrix,
+    full_range: bool,
     nal_length: usize,
     parameter_sets: Vec<u8>,
     parameters_sent: bool,
@@ -2607,6 +2616,7 @@ impl Session {
             bitrate: 0,
             sync_interval: u32::MAX,
             color_matrix: ColorMatrix::Rec709,
+            full_range: false,
             nal_length: 4,
             parameter_sets: Vec::new(),
             parameters_sent: false,
@@ -3040,25 +3050,70 @@ extern "C" fn decode_worker_entry(raw: *mut c_void) -> *mut c_void {
             SessionEvent::DecodedFrame(frame) => {
                 let mut copied = false;
                 let mut pixel_uuid = [0u8; 16];
+                let mut drop_reason: Option<String> = None;
                 if frame.error == 0 && frame.bytes > 0 {
                     let req = arg.next_req.fetch_add(1, Ordering::Relaxed);
                     let mut w = VtWriter::new(cc(b"Dbuf"), FLAG_HOST_REQUEST, &arg.uuid, req);
                     w.s64(cc(b",frm"), frame.pts);
-                    if let Some(reply) = wait_guest_reply(&arg.shared, &arg.queue, req, &w.into_bytes()) {
-                        if reply.error == 0 {
+                    match wait_guest_reply(&arg.shared, &arg.queue, req, &w.into_bytes()) {
+                        Some(reply) if reply.error == 0 => {
                             if let Some(surf_id) = reply.surface_id {
                                 pixel_uuid = reply.uuid;
                                 if let Some(src) = arg.pool.slice(frame.offset, frame.bytes as usize) {
+                                    let mut bad_layout: Option<(u32, u32, u64, u64)> = None;
                                     copied = host_bridge::with_surface(surf_id, false, |layout, base| {
-                                        copy_nv12_to_surface(src, frame.width, frame.height, frame.stride, layout, base)
+                                        let ok = copy_nv12_to_surface(
+                                            src,
+                                            frame.width,
+                                            frame.height,
+                                            frame.stride,
+                                            layout,
+                                            base,
+                                        );
+                                        if !ok {
+                                            bad_layout = Some((
+                                                layout.pixel_format,
+                                                layout.plane_count,
+                                                layout.planes[0].width,
+                                                layout.planes[0].height,
+                                            ));
+                                        }
+                                        ok
                                     })
                                     .unwrap_or(false);
+                                    if !copied {
+                                        drop_reason = Some(match bad_layout {
+                                            Some((fmt, planes, sw, sh)) => format!(
+                                                "copy failed surf={surf_id} fmt={} planes={planes} surf={sw}x{sh} frame={}x{}/{}",
+                                                fourcc_text(fmt),
+                                                frame.width,
+                                                frame.height,
+                                                frame.stride
+                                            ),
+                                            None => format!("with_surface failed surf={surf_id}"),
+                                        });
+                                    }
+                                } else {
+                                    drop_reason = Some(format!(
+                                        "pool slice missing off={} bytes={}",
+                                        frame.offset, frame.bytes
+                                    ));
                                 }
+                            } else {
+                                drop_reason = Some("Dbuf reply missing IOSurface".to_string());
                             }
+                        }
+                        Some(reply) => {
+                            drop_reason = Some(format!("Dbuf err={}", reply.error));
+                        }
+                        None => {
+                            drop_reason = Some("Dbuf timeout/stopped".to_string());
                         }
                     }
                     // Immediately release the client pool slot back to `codec_link`.
                     let _ = arg.io.send(ocdc_message(MSG_RELEASE, arg.host_session, &frame.index.to_le_bytes()));
+                } else {
+                    drop_reason = Some(format!("host frame err={} bytes={}", frame.error, frame.bytes));
                 }
 
                 let elapsed_us = {
@@ -3079,9 +3134,19 @@ extern "C" fn decode_worker_entry(raw: *mut c_void) -> *mut c_void {
                     e.s32(cc(b",err"), 0);
                     e.u32(cc(b",inf"), 1); // kVTDecodeInfo_Asynchronous
                     e.uuid(cc(b",uui"), &pixel_uuid);
-                    let _ = wait_guest_reply(&arg.shared, &arg.queue, req, &e.into_bytes());
+                    if let Some(reply) = wait_guest_reply(&arg.shared, &arg.queue, req, &e.into_bytes()) {
+                        if reply.error != 0 {
+                            host_bridge::log_line(&format!(
+                                "decode session {} Demt reply err={}",
+                                arg.host_session, reply.error
+                            ));
+                        }
+                    }
                     COUNTERS.record_decode_ok(arg.codec_idx, elapsed_us.max(frame.decode_us));
                 } else {
+                    if let Some(reason) = drop_reason {
+                        host_bridge::log_line(&format!("decode session {} frame drop: {reason}", arg.host_session));
+                    }
                     emit_dropped_decode(&arg, frame.pts);
                 }
             }
@@ -4182,6 +4247,7 @@ impl Client {
         s.config_record = rec_body.to_vec();
         s.parameters_sent = false;
         s.color_matrix = color_matrix_from_description(&d);
+        s.full_range = full_range_from_description(&d);
         true
     }
 
@@ -4287,7 +4353,17 @@ impl Client {
         let plane_align = row_align.max(256);
         let mut p = Plist::default();
         let fmt = p.integer(i64::from(cc(b"420v")));
-        let fmts = if self.sessions.get(uuid).is_some_and(|s| s.codec == FTVC) {
+        let fmts = if msg_type == cc(b"Dpba") {
+            // Advertise both 420v and 420f for decode so ImageIO/CMPhoto (AVIF/HEIF full-range
+            // thumbnails requesting 420f without pixel transfer) and video players (420v) both
+            // intersect cleanly with zero VTPixelTransferSession fallback.
+            let full = p.integer(i64::from(cc(b"420f")));
+            if self.sessions.get(uuid).is_some_and(|s| s.full_range) {
+                p.array(&[full, fmt])
+            } else {
+                p.array(&[fmt, full])
+            }
+        } else if self.sessions.get(uuid).is_some_and(|s| s.codec == FTVC) {
             let full = p.integer(i64::from(cc(b"420f")));
             p.array(&[full, fmt])
         } else {
@@ -4393,6 +4469,7 @@ impl Client {
         };
         let config_rec = configuration_atom(&d).map(|a| a.body.to_vec()).unwrap_or_default();
         let color_matrix = color_matrix_from_description(&d);
+        let full_range = full_range_from_description(&d);
 
         let Some(s) = self.sessions.get_mut(uuid) else { return VT_INVALID_SESSION };
         Self::teardown_session(&self.io, s);
@@ -4418,6 +4495,7 @@ impl Client {
         s.parameters_sent = false;
         s.config_record = config_rec;
         s.color_matrix = color_matrix;
+        s.full_range = full_range;
         s.host_session = host_session;
 
         self.io
@@ -4446,25 +4524,28 @@ impl Client {
         };
         s.worker = Some(tid);
         self.send_pixel_buffer_attrs(uuid, cc(b"Dpba"), 0, 0, d.width, d.height, false);
+        let range = if full_range { "full" } else { "video" };
         if coded_w != d.width || coded_h != d.height {
             host_bridge::log_line(&format!(
-                "decode session {} open: {} {}x{} (coded {}x{}) matrix={}",
+                "decode session {} open: {} {}x{} (coded {}x{}) matrix={} range={}",
                 host_session,
                 ["avc1", "hvc1", "vp09", "av01"][idx],
                 d.width,
                 d.height,
                 coded_w,
                 coded_h,
-                color_matrix.iosurface_value()
+                color_matrix.iosurface_value(),
+                range
             ));
         } else {
             host_bridge::log_line(&format!(
-                "decode session {} open: {} {}x{} matrix={}",
+                "decode session {} open: {} {}x{} matrix={} range={}",
                 host_session,
                 ["avc1", "hvc1", "vp09", "av01"][idx],
                 d.width,
                 d.height,
-                color_matrix.iosurface_value()
+                color_matrix.iosurface_value(),
+                range
             ));
         }
         0
@@ -5818,8 +5899,13 @@ mod tests {
 
         let hd = build_image_desc(b"avc1", 1920, 1080, b"avcC", &[1, 100, 0, 41]);
         assert_eq!(color_matrix_from_description(&parse_image_description(&hd).unwrap()), ColorMatrix::Rec709);
+        assert!(!full_range_from_description(&parse_image_description(&hd).unwrap()));
         let sd = build_image_desc(b"avc1", 640, 360, b"avcC", &[1, 100, 0, 30]);
         assert_eq!(color_matrix_from_description(&parse_image_description(&sd).unwrap()), ColorMatrix::Rec601);
+        let full_avif = build_image_desc(b"av01", 640, 360, b"colr", b"nclx\x00\x01\x00\x0d\x00\x06\x80");
+        assert!(full_range_from_description(&parse_image_description(&full_avif).unwrap()));
+        let video_av1 = build_image_desc(b"av01", 640, 360, b"colr", b"nclx\x00\x01\x00\x01\x00\x01\x00");
+        assert!(!full_range_from_description(&parse_image_description(&video_av1).unwrap()));
     }
 
     #[test]
@@ -7124,5 +7210,68 @@ mod tests {
         assert_eq!(close_user_client(handle), kIOReturnSuccess);
         server.join().unwrap();
         assert_eq!(*opened_dims.lock().unwrap(), vec![(1, 1126, 1100), (1, 130, 128)]);
+    }
+
+    #[test]
+    fn dpba_advertises_420f_and_420v_by_color_range() {
+        let _guard = TEST_SOCK_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        let path = temp_sock_path("dpba_420f");
+        let server = spawn_mock_host(&path);
+        let cpath = CString::new(path.clone()).unwrap();
+        set_socket(&cpath);
+        let handle = open_user_client(0).expect("open_user_client");
+
+        let req0 = MethodRequest {
+            selector: 0,
+            scalars: &[FIRST_SEND_BYTES],
+            struct_in: &[],
+            scalar_out_count: 3,
+            struct_out_cap: 0,
+            async_port: 0,
+            async_ref: [0; 8],
+            async_ref_count: 0,
+        };
+        let mut resp0 = MethodResponse::default();
+        assert_eq!(external_method(handle, &req0, &mut resp0), kIOReturnSuccess);
+        let send_addr = resp0.scalars[1];
+        let queue_addr = resp0.scalars[2];
+        assert_eq!(register_notification_port(handle, 0, 99), kIOReturnSuccess);
+
+        let uuid = [0x61u8; 16];
+        let mut w_create = VtWriter::new(cc(b"+dec"), FLAG_REQUEST, &uuid, 1);
+        w_create.s32(cc(b",cod"), cc(b"av01") as i32);
+        send_guest_msg(handle, send_addr, &w_create.into_bytes(), &[]);
+        let _ = dequeue_guest(queue_addr);
+
+        let check_fmts = |fds: &[u8], req_id: u64| -> Vec<i64> {
+            let mut w_sta = VtWriter::new(cc(b"dsta"), FLAG_REQUEST, &uuid, req_id);
+            w_sta.para(cc(b",fds"), cc(b"=fds"), fds);
+            send_guest_msg(handle, send_addr, &w_sta.into_bytes(), &[]);
+            let dpba = dequeue_guest(queue_addr);
+            assert_eq!(parse_vt_header(&dpba).unwrap().msg_type, cc(b"Dpba"));
+            let r_sta = dequeue_guest(queue_addr);
+            assert_eq!(param_s32(&r_sta, cc(b",err")), Some(0));
+            let pba = find_param(&dpba, cc(b",pba")).unwrap();
+            let plist = PropertyList::parse(pba.value).unwrap();
+            let dict: Vec<_> = plist.dictionary().unwrap().collect();
+            let fmt_node = dict.iter().find(|(k, _)| *k == "PixelFormatType").unwrap().1;
+            plist
+                .collection(fmt_node, 10, plist.ref_size)
+                .unwrap()
+                .chunks_exact(plist.ref_size)
+                .filter_map(|r| plist.number(unsigned(r)).map(|v| v as i64))
+                .collect()
+        };
+
+        // Full-range AVIF (colr nclx full_range_flag=0x80) puts 420f first and still offers 420v.
+        let full_avif = build_image_desc(b"av01", 640, 360, b"colr", b"nclx\x00\x01\x00\x0d\x00\x06\x80");
+        assert_eq!(check_fmts(&full_avif, 2), vec![i64::from(cc(b"420f")), i64::from(cc(b"420v"))]);
+
+        // Video-range AV1 keeps 420v first and also offers 420f so ImageIO/CMPhoto never misses.
+        let video_av1 = build_image_desc(b"av01", 640, 360, b"colr", b"nclx\x00\x01\x00\x01\x00\x01\x00");
+        assert_eq!(check_fmts(&video_av1, 3), vec![i64::from(cc(b"420v")), i64::from(cc(b"420f"))]);
+
+        assert_eq!(close_user_client(handle), kIOReturnSuccess);
+        server.join().unwrap();
     }
 }

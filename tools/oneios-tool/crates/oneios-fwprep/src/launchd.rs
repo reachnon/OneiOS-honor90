@@ -139,6 +139,7 @@ const PRUNE_V32_DISABLED_LABELS: &[&str] = &[
     "com.apple.fairplayd.A2",
     "com.apple.fairplayd.T2",
     "com.apple.lskdd",
+    "com.apple.lskdP7d",
     "com.apple.fileindexerd",
     "com.apple.intelligenceflowd",
     "com.apple.intelligencecontextd",
@@ -159,6 +160,7 @@ pub(crate) const LAUNCHD_DISABLED_LABELS: &[&str] = &[
     "com.apple.fairplayd.A2",
     "com.apple.fairplayd.T2",
     "com.apple.lskdd",
+    "com.apple.lskdP7d",
     "com.apple.watchdogd",
     "com.apple.DumpPanic",
     "com.apple.dt.remotepairingdeviced",
@@ -2052,6 +2054,7 @@ mod tests {
         let expected_disabled = [
             "com.apple.fileindexerd",
             "com.apple.lskdd",
+            "com.apple.lskdP7d",
             "com.apple.fairplayd.A2",
             "com.apple.fairplayd.T2",
             "com.apple.intelligenceflowd",

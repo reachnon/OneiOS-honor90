@@ -207,6 +207,43 @@ impl Drop for StageLock {
     }
 }
 
+// The staged-image path shares the same refresh decision once the loader and
+// the default V54 root have been verified.
+fn prepare_guest(stage: &Path, root: &Path, config: &str, check: bool, repair: bool) -> Result<()> {
+    let payload = guest::Payload::load(stage, config)?;
+    let update = !payload.current(root)?;
+    // The switch sets 0 for its initial check and preparation, then 1 for
+    // the mandatory recheck. App readiness and repair verification leave it unset.
+    let initial_switch = std::env::var("ONEIOS_NATIVE_PREPARED").as_deref() == Ok("0");
+    if check {
+        let reason = if update {
+            Some("V54 guest update")
+        } else if storage::stale(stage, root)? {
+            Some("refresh iOS storage")
+        } else if initial_switch && upgrade::labels_pending(stage) {
+            Some("refresh Android labels")
+        } else {
+            None
+        };
+        if let Some(reason) = reason {
+            println!("iKernel root needs preparation before takeover ({reason})");
+            return Ok(());
+        }
+    } else {
+        if update {
+            payload.install(stage, root, config)?;
+            println!("iKernel guest updated");
+        }
+        upgrade::refresh_labels(stage, repair);
+        // A label-only switch should not also walk the entire tree for storage.
+        if update || repair || !initial_switch || storage::stale(stage, root)? {
+            storage::prepare(root)?;
+        }
+    }
+    println!("iKernel root ready");
+    Ok(())
+}
+
 pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Result<()> {
     let stage = &stage.canonicalize().context("opening OneiOS stage")?;
     if repair {
@@ -240,22 +277,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
                 repair_firmware(stage, &lock.0, &kernel, &root, &problem)?;
             }
             if root == stage.join("ikernel-root") && guest::v54(stage, &root)? {
-                let payload = guest::Payload::load(stage, &config)?;
-                if !payload.current(&root)? {
-                    if check {
-                        println!("iKernel root needs preparation before takeover (V54 guest update)");
-                        return Ok(());
-                    }
-                    payload.install(stage, &root, &config)?;
-                    println!("iKernel guest updated");
-                }
-                if check && storage::stale(stage, &root)? {
-                    println!("iKernel root needs preparation before takeover (refresh iOS storage)");
-                    return Ok(());
-                }
-                if !check {
-                    storage::prepare(&root)?;
-                }
+                return prepare_guest(stage, &root, &config, check, repair);
             }
             println!("iKernel root ready");
             return Ok(());
@@ -324,6 +346,7 @@ pub(super) fn local_with_repair(stage: &Path, check: bool, repair: bool) -> Resu
     disk_space(&lock.0, 2)?;
     storage::prepare(&tmp)?;
     publish(&work, &root)?;
+    upgrade::refresh_labels(stage, false);
     println!("iKernel root prepared");
     Ok(())
 }

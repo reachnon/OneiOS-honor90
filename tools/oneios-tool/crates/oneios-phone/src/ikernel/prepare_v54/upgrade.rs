@@ -16,8 +16,10 @@ use std::process::Command;
 mod cleanup;
 mod data_check;
 pub(super) mod exchange;
+mod labels;
 pub(in crate::ikernel) use cleanup::clean;
 use exchange::exchange_pair;
+pub(super) use labels::{labels_pending, refresh_labels};
 mod profile;
 mod update;
 pub(in crate::ikernel) use profile::build_arg;
@@ -220,7 +222,12 @@ fn lock_stage(stage: &Path, check: bool) -> Result<StageLock> {
 }
 
 pub(in crate::ikernel) fn prepare(stage: &Path, build: &str) -> Result<()> {
-    prepare_locked(stage, build, &lock_stage(stage, false)?)
+    let lock = lock_stage(stage, false)?;
+    prepare_locked(stage, build, &lock)?;
+    // update-v54 calls prepare_locked and then selects immediately. Only
+    // label the final paths once, after the exchange in that case.
+    refresh_labels(stage, false);
+    Ok(())
 }
 
 fn prepare_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
@@ -349,6 +356,7 @@ fn select_locked(stage: &Path, build: &str, lock: &StageLock) -> Result<()> {
         disk_space(&lock.0, 2)?;
         stopped(stage)?;
         exchange_pair(stage, &slot, || check(&active, &stage.join("disks")))?;
+        refresh_labels(stage, false);
     } else {
         check(&active, &stage.join("disks"))?;
     }

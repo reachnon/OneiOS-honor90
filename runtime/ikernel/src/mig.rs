@@ -407,11 +407,24 @@ fn task_info(task: c_int, flavor: i32, out: &mut [i32], cap: u32) -> u32 {
             8
         }
         17 => {
-            // TASK_DYLD_INFO: all_image_info_addr, size, format (none registered)
-            if cap < 5 {
-                cap
-            } else {
+            // TASK_DYLD_INFO: all_image_info_addr (u64), all_image_info_size (u64),
+            // all_image_info_format (i32 = TASK_DYLD_ALL_IMAGE_INFO_64 = 1).
+            if cap < 4 {
+                return 0;
+            }
+            let pid = ipc::pid_of_task(task);
+            let Some((addr, size)) = (pid >= 0).then(|| proc::dyld_info_of_pid(pid)).flatten() else {
+                return 0;
+            };
+            out[0] = addr as u32 as i32;
+            out[1] = (addr >> 32) as u32 as i32;
+            out[2] = size as u32 as i32;
+            out[3] = (size >> 32) as u32 as i32;
+            if cap >= 5 {
+                out[4] = 1; // TASK_DYLD_ALL_IMAGE_INFO_64
                 5
+            } else {
+                4
             }
         }
         _ => {
@@ -1953,6 +1966,33 @@ mod tests {
         assert_eq!(reply[16], 0x00FE_0004);
         assert_eq!(reply[17], 1);
         assert_eq!(reply[18], 1);
+    }
+
+    #[test]
+    fn task_dyld_info_returns_registered_all_image_info_and_64bit_format() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        proc::init_first(1);
+        let task = ipc::current_task() as u64;
+        let mut ctx = Ctx { uc: core::ptr::null_mut(), th: core::ptr::null_mut() };
+        // Register relocated dyld_all_image_infos via PROC_INFO_CALL_SET_DYLD_IMAGES (0xf).
+        let addr = 0x1_040c_8000u64;
+        let size = 0x170u64;
+        assert_eq!(crate::bsd_proc::proc_info(&mut ctx, &[0xf, 1, 0, 0, addr, size]).err, 0);
+        // Cross-process SET_DYLD_IMAGES is rejected with EPERM.
+        assert_eq!(crate::bsd_proc::proc_info(&mut ctx, &[0xf, 2, 0, 0, addr, size]).err, crate::darwin::EPERM_);
+        // Invalid (zero) address is rejected with EINVAL.
+        assert_eq!(crate::bsd_proc::proc_info(&mut ctx, &[0xf, 1, 0, 0, 0, size]).err, crate::darwin::EINVAL_);
+        // task_info(TASK_DYLD_INFO = 17, count = 5) returns addr, size, and TASK_DYLD_ALL_IMAGE_INFO_64 (1).
+        let reply = wire_reply(MIG_task_info_from_user, Kobj::kTask, task, &[17, 5]);
+        assert_eq!(reply[8], KERN_SUCCESS as u32);
+        assert_eq!(reply[9], 5);
+        let got_addr = u64::from(reply[10]) | (u64::from(reply[11]) << 32);
+        let got_size = u64::from(reply[12]) | (u64::from(reply[13]) << 32);
+        assert_eq!(got_addr, addr);
+        assert_eq!(got_size, size);
+        assert_eq!(reply[14], 1);
     }
 
     #[test]

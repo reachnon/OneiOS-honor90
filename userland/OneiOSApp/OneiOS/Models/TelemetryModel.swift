@@ -10,13 +10,13 @@ public let oneiOSTelemetrySchemaVersion = 1
 /// Canonical runtime IPC and telemetry paths shared with the host bridge.
 public enum OneiOSPaths {
     public static let runtimeDirectory = "/private/var/run/oneios"
-    public static let telemetryJSON = "/private/var/run/oneios/telemetry.json"
+    public static let telemetryJSON = "/private/var/oneios/run/telemetry.json"
     public static let controlSocket = "/private/var/run/oneios/control.sock"
     public static let returnRequest = "/private/var/run/oneios/return.request"
     public static let attestRequest = "/private/var/run/oneios/attest.request"
     public static let attestResponse = "/private/var/run/oneios/attest.response.json"
     public static let importWifiRequest = "/private/var/run/oneios/import_wifi.request"
-    public static let recentLog = "/private/var/run/oneios/recent.log"
+    public static let recentLog = "/private/var/oneios/run/recent.log"
     public static let islandPreferencesPlist = "/private/var/mobile/Library/Preferences/com.oneios.island.plist"
     public static let islandDarwinNotification = "org.oneios.island.changed"
     public static let islandPreferenceDomain = "com.oneios.island"
@@ -563,7 +563,7 @@ public struct HardwareBridges: Codable, Sendable, Equatable {
     }
 }
 
-/// Top-level JSON telemetry payload read from `/private/var/run/oneios/telemetry.json` (schema v1).
+/// Top-level JSON telemetry payload read from `/private/var/oneios/run/telemetry.json` (schema v1).
 public struct TelemetrySnapshot: Codable, Sendable, Equatable {
     public let version: Int
     public let timestampMs: Int64
@@ -661,7 +661,7 @@ public struct TelemetrySnapshot: Codable, Sendable, Equatable {
 }
 
 /// Exact snake_case wire format serialized by `runtime/xnuhost/src/ikernel_host/control_link.rs`
-/// into `/private/var/run/oneios/telemetry.json` (version 1).
+/// into `/private/var/oneios/run/telemetry.json` (version 1).
 private struct ControlLinkHostSnapshot: Decodable {
     struct HostDisplay: Decodable {
         let width: Int?

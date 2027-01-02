@@ -1148,14 +1148,13 @@ else
     wait_hidl_composer && [ "$(getprop "init.svc.$COMPOSER_SVC")" = running ] ||
         failsafe "the display composer (HIDL) did not come back"
 fi
-# surfaceflinger was the old composer's client: it ends with it and init
-# starts it again. One that is still the old process after 5 s is restarted by
-# name; one that is not running is started.
-n=0; sf=""
-while [ $n -lt 10 ]; do
-    sf=$(pidof surfaceflinger 2>/dev/null)
-    [ -n "$sf" ] && [ "$sf" != "$SF_OLD" ] && break
+# Give an existing SurfaceFlinger 5 s to follow the composer restart. DRM
+# takeover can leave both stopped. There is then no old client to exit and
+# ctl.start is idempotent if init is already bringing up the new one.
+n=0; sf=$(pidof surfaceflinger 2>/dev/null)
+while [ -n "$SF_OLD" ] && { [ -z "$sf" ] || [ "$sf" = "$SF_OLD" ]; } && [ $n -lt 10 ]; do
     sleep 0.5; n=$((n + 1))
+    sf=$(pidof surfaceflinger 2>/dev/null)
 done
 if [ -z "$sf" ]; then setprop ctl.start surfaceflinger
 elif [ "$sf" = "$SF_OLD" ]; then setprop ctl.restart surfaceflinger; fi

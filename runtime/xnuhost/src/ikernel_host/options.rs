@@ -62,6 +62,8 @@ pub struct Settings {
     pub realtime: bool,
     /// ikernel-log=MASK: ikernel's own --log mask ("" none: it logs only its links and its faults)
     pub log: String,
+    /// ikernel-log-only=PROG,PROG: ikernel's --only list; the --log detail kinds apply to these programs alone
+    pub log_only: String,
     /// ikernel-features=LIST: comma-separated iKernel feature switches (`-name` disables a default-on feature)
     pub features: String,
     /// ikernel-p-cores=PROGRAMS: comma-separated guest basenames pinned to P-cores at exec (`ikernel --p-cores`)
@@ -106,6 +108,7 @@ const KEYS: &[&str] = &[
     "ikernel-display-scale",
     "ikernel-realtime",
     "ikernel-log",
+    "ikernel-log-only",
     "ikernel-features",
     "ikernel-p-cores",
     "ikernel-e-cores",
@@ -138,6 +141,7 @@ impl Default for Settings {
             display_scale: 0,
             realtime: true,
             log: String::new(),
+            log_only: String::new(),
             features: String::new(),
             p_cores: String::new(),
             e_cores: String::new(),
@@ -219,6 +223,12 @@ impl Settings {
                 }
                 self.log = value.to_owned();
             }
+            "ikernel-log-only" => {
+                if !value.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b',') || value.len() > 128 {
+                    return Err(KeyError::Bad);
+                }
+                self.log_only = value.to_owned();
+            }
             "ikernel-features" => {
                 if !value.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b',' | b'-' | b' '))
                     || value.len() > 256
@@ -291,6 +301,7 @@ impl Settings {
                 "ikernel-display-scale" => self.display_scale = lower.display_scale,
                 "ikernel-realtime" => self.realtime = lower.realtime,
                 "ikernel-log" => self.log.clone_from(&lower.log),
+                "ikernel-log-only" => self.log_only.clone_from(&lower.log_only),
                 "ikernel-features" => self.features.clone_from(&lower.features),
                 "ikernel-p-cores" => self.p_cores.clone_from(&lower.p_cores),
                 "ikernel-e-cores" => self.e_cores.clone_from(&lower.e_cores),
@@ -509,6 +520,10 @@ pub fn argv(s: &Settings, panel: Panel) -> Vec<String> {
         a.push("--log".into());
         a.push(s.log.clone());
     }
+    if !s.log_only.is_empty() {
+        a.push("--only".into());
+        a.push(s.log_only.clone());
+    }
     a.push(s.program.clone());
     a
 }
@@ -571,6 +586,7 @@ mod tests {
         assert_eq!(s.set("ikernel-program", "sbin/launchd"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-realtime", "maybe"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-log", "trap;rm"), Err(KeyError::Bad));
+        assert_eq!(s.set("ikernel-log-only", "fairplayd;rm"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-p-cores", "backboardd;rm"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-e-cores", "logd bird"), Err(KeyError::Bad));
         assert_eq!(s.set("ikernel-gpu-driver", ""), Err(KeyError::Bad));
@@ -684,8 +700,10 @@ mod tests {
         assert!(!argv(&off, Panel { width: 1, height: 1, hz: 60 }).iter().any(|a| a == "--gpu"));
         off.set("ikernel-p-cores", "backboardd,SpringBoard").unwrap();
         off.set("ikernel-e-cores", "logd,bird").unwrap();
+        off.set("ikernel-log-only", "fairplayd.H2,appstored").unwrap();
         let cluster_line = argv(&off, Panel { width: 1, height: 1, hz: 60 }).join(" ");
         assert!(cluster_line.contains("--p-cores backboardd,SpringBoard --e-cores logd,bird"));
+        assert!(cluster_line.contains("--only fairplayd.H2,appstored"));
     }
 
     #[test]

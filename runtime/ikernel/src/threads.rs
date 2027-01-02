@@ -10,6 +10,7 @@ use core::cell::Cell;
 use core::ffi::{c_int, c_long, c_void};
 use core::ptr;
 use core::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::Arc;
 
 use crate::darwin;
 use crate::features::{self, Feature};
@@ -187,6 +188,7 @@ const kQosUserInteractive: u32 = 6;
 // bsdthread_create flags (bsd/pthread/kern_support.c).
 const kPthreadStartSetSched: u32 = 0x02000000;
 const kPthreadStartQosClass: u32 = 0x08000000;
+const kPthreadStartSuspended: u32 = 0x20000000;
 const kBasePriDefault: i32 = 31;
 
 /// Maps `(process_tier, darwin_qos_class, is_event_manager)` to a Linux `SCHED_OTHER` nice value
@@ -412,6 +414,8 @@ struct Start {
     initial_nice: c_int,
     initial_state: u32,
     pthread_made: bool, // XNU's thread_terminate refuses it
+    suspended: bool,
+    ready: Option<Arc<AtomicI32>>, // signaled after startup_enter + set_thread_port (for PTHREAD_START_SUSPENDED)
 }
 
 /// Threads started and not in the live table yet: exec waits for them too (stop_exec_siblings cannot see them).
@@ -455,13 +459,25 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
         let base = current_process_sched_tier().baseline_nice();
         set_thread_nice(0, s.initial_nice);
         start_state_packed(s.initial_state, base);
+        if s.regs.x[1] == s.port.name as u64 {
+            s.regs.x[1] = port.name as u64;
+        }
     }
+    // Publish a complete startup frame (and unstarted/suspend_count for suspended pthreads) before any peer can
+    // resolve this thread's port.
+    crate::signals::startup_enter(th, &s.regs, s.suspended);
     // SAFETY: thread_prepare returns this thread's live block.
     let host_tid = unsafe {
         (*th).set_thread_port(port);
         ilog!(kTrap, "  thread port %#x is host tid %d", port.name, (*th).host_tid);
         (*th).host_tid
     };
+    if let Some(ready) = s.ready.take() {
+        // SAFETY: x18 is the new pthread's guest TSD base, mapped by libpthread before bsdthread_create.
+        unsafe { set_port_slot(s.regs.x18, port.name) };
+        ready.store(1, Ordering::Release);
+        futex(&ready, FUTEX_WAKE_PRIVATE, 1);
+    }
     if !s.worker.is_null() {
         CURRENT_WORKER.with(|c| c.set(s.worker));
         // SAFETY: s.worker is this thread's live Worker (never freed).
@@ -475,15 +491,24 @@ extern "C" fn host_thread_main(arg: *mut c_void) -> *mut c_void {
             sync_worker_port(th, s.worker);
             s.kevent_flags = 0;
         }
-    } else if s.regs.x[1] == s.port.name as u64 {
-        s.regs.x[1] = port.name as u64;
+        // SAFETY: th is this thread's live block; update the startup frame to the built upcall before startup_leave.
+        unsafe {
+            let m = &mut (*th).fast_uc.uc_mcontext;
+            m.regs[..8].copy_from_slice(&s.regs.x);
+            m.regs[18] = s.regs.x18;
+            m.sp = s.regs.sp;
+            m.pc = s.regs.pc;
+            (*th).tsd = s.regs.x18;
+            set_port_slot(s.regs.x18, (*th).thread_port().name);
+        }
+    } else {
+        // SAFETY: th is this thread's block; x18 is the new thread's TSD base.
+        unsafe {
+            (*th).tsd = s.regs.x18;
+            set_port_slot(s.regs.x18, (*th).thread_port().name);
+        }
     }
-    // SAFETY: th is this thread's block; x18 is the new thread's TSD base.
-    unsafe {
-        (*th).tsd = s.regs.x18;
-        set_port_slot(s.regs.x18, (*th).thread_port().name);
-    }
-    crate::proc::wait_pid_hold();
+    crate::signals::startup_leave(th);
     crate::signals::end_if_terminating();
     enter_guest(&s.regs)
 }
@@ -929,6 +954,8 @@ fn dispatch_worker_request(rq: &Request) {
                 initial_nice: want_nice,
                 initial_state: 0,
                 pthread_made: true,
+                suspended: false,
+                ready: None,
             });
             if e != 0 {
                 // SAFETY: the failed start never published the worker.
@@ -1230,7 +1257,9 @@ fn spawn_with_nice(
     initial_nice: c_int,
     initial_state: u32,
     pthread_made: bool,
-) {
+    suspended: bool,
+    ready: Option<Arc<AtomicI32>>,
+) -> c_int {
     let cur = current_thread();
     let sigmask = if !cur.is_null() {
         // SAFETY: cur is the calling thread's live ThreadHost block.
@@ -1247,12 +1276,22 @@ fn spawn_with_nice(
         initial_nice,
         initial_state,
         pthread_made,
-    });
+        suspended,
+        ready,
+    })
 }
 
 /// Starts a host thread that enters guest code with these registers.
 pub fn spawn(r: &GuestRegs, thread_port: u32) {
-    spawn_with_nice(r, ipc::ThreadPort::from_name(thread_port), current_process_sched_tier().baseline_nice(), 0, false);
+    let _ = spawn_with_nice(
+        r,
+        ipc::ThreadPort::from_name(thread_port),
+        current_process_sched_tier().baseline_nice(),
+        0,
+        false,
+        false,
+        None,
+    );
 }
 
 /// bsdthread_create(func, func_arg, stack, pthread, flags)
@@ -1263,7 +1302,8 @@ pub fn bsdthread_create(c: &mut Ctx, a: &[u64]) -> Sys {
     if flags & 0x01000000 == 0 {
         return Sys::fail(darwin::EINVAL_); // PTHREAD_START_CUSTOM
     }
-    flags &= !0x20000000u32; // SUSPENDED
+    let suspended = (raw_flags & kPthreadStartSuspended) != 0;
+    flags &= !kPthreadStartSuspended;
     flags |= 0x10000000; // TSD_BASE_SET
     let port = ipc::ThreadPort::create();
     let mut r = GuestRegs { pc: reg().thread_start, ..Default::default() };
@@ -1281,7 +1321,17 @@ pub fn bsdthread_create(c: &mut Ctx, a: &[u64]) -> Sys {
     unsafe { set_port_slot(r.x18, port.name) };
     let initial_state = qos::decode_bsdthread_create_state(raw_flags);
     let initial_nice = nice_for_bsdthread_create(current_process_sched_tier(), raw_flags);
-    spawn_with_nice(&r, port, initial_nice, initial_state, true);
+    let ready = suspended.then(|| Arc::new(AtomicI32::new(0)));
+    let e = spawn_with_nice(&r, port, initial_nice, initial_state, true, suspended, ready.clone());
+    if e != 0 {
+        port.terminate(port.name);
+        return Sys::fail(darwin::EAGAIN_);
+    }
+    if let Some(ready) = ready {
+        while ready.load(Ordering::Acquire) == 0 {
+            futex(&ready, FUTEX_WAIT_PRIVATE, 0);
+        }
+    }
     // SAFETY: as above.
     let sig = unsafe { (a[3] as *const u64).read_unaligned() };
     ilog!(
@@ -1838,5 +1888,51 @@ mod tests {
         // Legacy MIG_thread_policy (POLICY_FIFO pri=50 -> importance +19 -> -5).
         let leg = qos::apply(0, qos::decode_thread_policy(4, &[50]).unwrap());
         assert_eq!(nice_for_state(ProcessSchedTier::Default, leg, 0), -5);
+    }
+
+    #[test]
+    fn suspended_pthread_startup_parks_until_resumed() {
+        let _guard = crate::shm::TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::shm::init();
+        ipc::init(1);
+        crate::proc::init_first(1);
+        let ready = Arc::new(AtomicI32::new(0));
+        let passed = Arc::new(AtomicBool::new(false));
+        let port = ipc::ThreadPort::create();
+        let regs = GuestRegs { x: [1, 2, 3, 4, 5, 6, 7, 8], sp: 0x3000, pc: 0x1000, x18: 0x4010 };
+        let ready_t = Arc::clone(&ready);
+        let passed_t = Arc::clone(&passed);
+        let handle = std::thread::spawn(move || {
+            let th = thread_prepare();
+            crate::signals::startup_enter(th, &regs, true);
+            // SAFETY: this thread's live block.
+            unsafe { (*th).set_thread_port(port) };
+            ready_t.store(1, Ordering::Release);
+            futex(&ready_t, FUTEX_WAKE_PRIVATE, 1);
+            crate::signals::startup_leave(th);
+            passed_t.store(true, Ordering::Release);
+            port.terminate(port.name);
+            thread_retire();
+        });
+        while ready.load(Ordering::Acquire) == 0 {
+            futex(&ready, FUTEX_WAIT_PRIVATE, 0);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        assert!(!passed.load(Ordering::Acquire), "suspended pthread must remain parked before thread_resume");
+        let mut out = [0u64; 34];
+        let mut count = 68u32;
+        assert_eq!(
+            crate::signals::thread_get_state_port(port.name, 6, out.as_mut_ptr().cast(), &mut count),
+            0
+        );
+        assert_eq!((&out[..8], out[18], out[31], out[32]), (&regs.x[..], regs.x18, regs.sp, regs.pc));
+        let unstarted = crate::signals::with_thread_voucher_target(port.name, ptr::null_mut(), |key, allowed| {
+            assert_eq!(key, port.key);
+            c_int::from(allowed)
+        });
+        assert_eq!(unstarted, Some(1));
+        assert_eq!(crate::signals::thread_resume_port(port.name), 0);
+        handle.join().unwrap();
+        assert!(passed.load(Ordering::Acquire), "suspended pthread must proceed after thread_resume");
     }
 }

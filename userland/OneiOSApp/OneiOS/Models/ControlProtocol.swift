@@ -4,7 +4,7 @@
 //    - `return_to_android` (with fallback `/private/var/run/oneios/return.request`)
 //    - `attest` (with fallback `/private/var/run/oneios/attest.request` -> `/private/var/run/oneios/attest.response.json`)
 //    - `import_wifi` (opt-in, with fallback `/private/var/run/oneios/import_wifi.request`)
-// 2. Tail reader for `/private/var/run/oneios/recent.log`
+// 2. Tail reader for `/private/var/oneios/run/recent.log`
 
 import Foundation
 
@@ -240,9 +240,16 @@ public struct OneiOSControlClient: Sendable {
         self.recentLogPath = recentLogPath
     }
 
-    /// Read and decode `/private/var/run/oneios/telemetry.json` if present and valid.
+    /// Prefer the bridge directory, with legacy fallback only for default paths.
+    private func readURL(_ path: String, defaultPath: String) -> URL {
+        let url = URL(fileURLWithPath: path)
+        guard path == defaultPath, !FileManager.default.isReadableFile(atPath: path) else { return url }
+        return URL(fileURLWithPath: OneiOSPaths.runtimeDirectory).appendingPathComponent(url.lastPathComponent)
+    }
+
+    /// Read and decode the current bridge snapshot.
     public func readHostTelemetry() -> TelemetrySnapshot? {
-        let url = URL(fileURLWithPath: telemetryPath)
+        let url = readURL(telemetryPath, defaultPath: OneiOSPaths.telemetryJSON)
         guard let data = try? Data(contentsOf: url), !data.isEmpty else {
             return nil
         }
@@ -642,9 +649,10 @@ public struct OneiOSControlClient: Sendable {
         #endif
     }
 
-    /// Read up to the last `maxLines` lines from `/private/var/run/oneios/recent.log`.
+    /// Read up to the last `maxLines` lines from `/private/var/oneios/run/recent.log`.
     public func readRecentLogEntries(maxLines: Int = 250) -> [LogEntry] {
-        let url = URL(fileURLWithPath: recentLogPath)
+        guard maxLines > 0 else { return [] }
+        let url = readURL(recentLogPath, defaultPath: OneiOSPaths.recentLog)
         guard let handle = try? FileHandle(forReadingFrom: url) else {
             return []
         }
@@ -658,10 +666,8 @@ public struct OneiOSControlClient: Sendable {
             try? handle.seek(toOffset: 0)
         }
 
-        guard let data = try? handle.readToEnd(),
-              let text = String(data: data, encoding: .utf8) else {
-            return []
-        }
+        guard let data = try? handle.readToEnd() else { return [] }
+        let text = String(decoding: data, as: UTF8.self)
 
         let rawLines = text
             .split(whereSeparator: \.isNewline)
